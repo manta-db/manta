@@ -28,7 +28,7 @@ use manta_app::settings_state::{
     step_ui_scale,
 };
 use manta_app::ui::brand::agent_icon;
-use manta_app::ui::chrome::{BACKDROP_RGBA, TypeStyleExt as _, segmented_switch, ui_rem};
+use manta_app::ui::chrome::{BACKDROP_RGBA, TypeStyleExt as _, ui_rem};
 use manta_app::ui::components::{
     access_pill, danger_button, engine_badge, env_dot, ghost_button, icon_button, outline_button,
     pill, primary_button,
@@ -43,7 +43,7 @@ use manta_app::ui::theme_catalog::{
 };
 use manta_app::ui::theme_runtime::{
     active_theme_def, all_themes, apply_preview_theme, clear_preview_theme, current_ui_prefs,
-    delete_custom_theme_and_fallback, hsla_from_rgb, mono_font, mono_font_size, palette,
+    hsla_from_rgb, mono_font, mono_font_size, palette,
     save_custom_theme_and_activate, themes_dir, ui_scale, with_alpha,
 };
 use manta_app::ui::theme_store::{export_theme_json, slugify_theme_id};
@@ -82,36 +82,6 @@ pub struct SettingsPaths {
     pub table_prefs: Option<PathBuf>,
     pub history_db: PathBuf,
     pub data_dir: PathBuf,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ThemeGalleryFilter {
-    All,
-    Dark,
-    Light,
-    Custom,
-}
-
-impl ThemeGalleryFilter {
-    const ALL: [Self; 4] = [Self::All, Self::Dark, Self::Light, Self::Custom];
-
-    const fn label(self) -> &'static str {
-        match self {
-            Self::All => "All",
-            Self::Dark => "Dark",
-            Self::Light => "Light",
-            Self::Custom => "Custom",
-        }
-    }
-
-    fn matches(self, def: &ThemeDefinition) -> bool {
-        match self {
-            Self::All => true,
-            Self::Dark => def.kind == ThemeKind::Dark,
-            Self::Light => def.kind == ThemeKind::Light,
-            Self::Custom => !def.built_in,
-        }
-    }
 }
 
 fn hsla_to_u32(color: Hsla) -> u32 {
@@ -204,7 +174,6 @@ impl EventEmitter<SettingsEvent> for SettingsPage {}
 
 pub struct SettingsPage {
     route: SettingsRoute,
-    theme_filter: ThemeGalleryFilter,
     confirm_delete_theme: Option<String>,
     theme_import_error: Option<String>,
     theme_imported_banner: Option<(String, String)>,
@@ -268,7 +237,6 @@ impl SettingsPage {
         let active_def = active_theme_def(cx);
         let mut page = Self {
             route: initial_route,
-            theme_filter: ThemeGalleryFilter::All,
             confirm_delete_theme: None,
             theme_import_error: None,
             theme_imported_banner: None,
@@ -432,7 +400,6 @@ impl SettingsPage {
                             this.theme_import_error = None;
                             this.theme_imported_banner =
                                 Some((saved.id.clone(), saved.name.clone()));
-                            this.theme_filter = ThemeGalleryFilter::All;
                             cx.emit(SettingsEvent::ThemeCatalogChanged);
                             cx.notify();
                         }
@@ -2794,11 +2761,6 @@ impl SettingsPage {
         let current_scale = ui_scale(cx);
         let current_mono = mono_font_size(cx);
 
-        let all_count = themes.len();
-        let dark_count = themes.iter().filter(|t| t.kind == ThemeKind::Dark).count();
-        let light_count = themes.iter().filter(|t| t.kind == ThemeKind::Light).count();
-        let custom_count = themes.iter().filter(|t| !t.built_in).count();
-
         let mode_switch = Self::segmented(
             "settings-theme",
             vec![
@@ -2813,434 +2775,53 @@ impl SettingsPage {
             p,
         );
 
-        let active_for_new = active_def.clone();
-        let gallery_top_row = div()
-            .px_4()
-            .py_3()
+        let edit_active = active_def.clone();
+        let your_themes = div()
             .flex()
-            .flex_wrap()
             .items_center()
-            .justify_between()
-            .gap_3()
+            .gap_2()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2p5()
-                    .child(
-                        div()
-                            .text_role(TypeRole::Body)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(p.text))
-                            .child("Mode"),
-                    )
-                    .child(mode_switch),
+                outline_button("settings-import-theme", "Import VS Code theme", Some(IconName::Import))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.trigger_import_theme(window, cx);
+                    })),
             )
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        outline_button("settings-import-theme", "Import Theme…", Some(IconName::Import))
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.trigger_import_theme(window, cx);
-                            })),
-                    )
-                    .child(
-                        primary_button("settings-new-theme", "New Theme", Some(IconName::Plus))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.open_theme_editor(&active_for_new, true, window, cx);
-                            })),
-                    ),
+                outline_button("settings-edit-theme", "Edit theme", Some(IconName::Pencil))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.open_theme_editor(&edit_active, false, window, cx);
+                    })),
             );
 
-        let filter_switch = segmented_switch(
-            p,
-            ThemeGalleryFilter::ALL.into_iter().map(|filter| {
-                let count = match filter {
-                    ThemeGalleryFilter::All => all_count,
-                    ThemeGalleryFilter::Dark => dark_count,
-                    ThemeGalleryFilter::Light => light_count,
-                    ThemeGalleryFilter::Custom => custom_count,
-                };
-                MantaButton::new(SharedString::from(format!("settings-theme-filter-{filter:?}")))
-                    .label(format!("{} ({count})", filter.label()))
-                    .ghost()
-                    .selected(self.theme_filter == filter)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.theme_filter = filter;
-                        this.confirm_delete_theme = None;
-                        cx.notify();
-                    }))
-            }),
-        );
-
-        let filter_row = div()
-            .px_4()
-            .py_2p5()
-            .border_t_1()
-            .border_color(rgb(dialog_border(p)))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(filter_switch)
-            .when(prefs.theme == ThemePref::System, |d| {
-                d.child(
-                    div()
-                        .type_role(TypeRole::Micro)
-                        .text_color(rgb(p.muted))
-                        .child("System switches between System Dark and System Light."),
-                )
-            });
-
-        let filtered: Vec<(usize, ThemeDefinition)> = themes
-            .into_iter()
-            .filter(|def| self.theme_filter.matches(def))
-            .enumerate()
-            .collect();
-
-        let gallery_grid = if filtered.is_empty() {
-            div()
-                .p_6()
-                .border_t_1()
-                .border_color(rgb(dialog_border(p)))
-                .flex()
-                .items_center()
-                .justify_center()
-                .type_role(TypeRole::Secondary)
-                .text_color(rgb(p.muted))
-                .child("No custom themes yet. Click New Theme or Import Theme… to create one.")
-        } else {
-            let rows = filtered.chunks(3).map(|chunk| {
-                let mut row_div = div().flex().items_stretch().gap_3();
-                for (idx, def) in chunk {
-                    let idx = *idx;
-                    let card_p = derive_palette(def);
-                    let is_active = def.id == active_def.id;
-                    let is_sys_dark =
-                        prefs.theme == ThemePref::System && def.id == prefs.dark_theme_id;
-                    let is_sys_light =
-                        prefs.theme == ThemePref::System && def.id == prefs.light_theme_id;
-                    let highlighted = is_active || is_sys_dark || is_sys_light;
-                    let confirming_del =
-                        self.confirm_delete_theme.as_deref() == Some(def.id.as_str());
-
-                    let select_id = def.id.clone();
-                    let select_kind = def.kind;
-                    let edit_def = def.clone();
-                    let del_prompt_id = def.id.clone();
-                    let del_confirm_id = def.id.clone();
-
-                    let preview_strip = div()
-                        .h(ui_rem(42.))
-                        .corner_md()
-                        .border_1()
-                        .border_color(rgb(card_p.border))
-                        .bg(rgb(card_p.bg))
-                        .overflow_hidden()
-                        .flex()
-                        .child(
-                            div()
-                                .w(ui_rem(28.))
-                                .h_full()
-                                .bg(rgb(card_p.sidebar))
-                                .border_r_1()
-                                .border_color(rgb(card_p.border))
-                                .p_1p5()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(div().h(px(3.)).w_full().corner_sm().bg(rgb(card_p.accent)))
-                                .child(
-                                    div()
-                                        .h(px(2.))
-                                        .w(px(12.))
-                                        .corner_sm()
-                                        .bg(with_alpha(card_p.muted, 0.5)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .h_full()
-                                .bg(rgb(card_p.panel))
-                                .px_2()
-                                .py_1p5()
-                                .flex()
-                                .flex_col()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .h(px(3.))
-                                                .w(px(18.))
-                                                .corner_sm()
-                                                .bg(rgb(def.core.sql_keyword)),
-                                        )
-                                        .child(
-                                            div()
-                                                .h(px(3.))
-                                                .w(px(22.))
-                                                .corner_sm()
-                                                .bg(rgb(def.core.sql_string)),
-                                        )
-                                        .child(
-                                            div()
-                                                .h(px(3.))
-                                                .w(px(14.))
-                                                .corner_sm()
-                                                .bg(with_alpha(card_p.text, 0.7)),
-                                        ),
-                                )
-                                .child(
-                                    div().flex().items_center().gap_1().children(
-                                        [
-                                            def.core.sidebar,
-                                            def.core.panel,
-                                            def.core.accent,
-                                            def.core.sql_keyword,
-                                            def.core.sql_string,
-                                        ]
-                                        .into_iter()
-                                        .map(|dot| {
-                                            div()
-                                                .w(px(8.))
-                                                .h(px(8.))
-                                                .rounded_full()
-                                                .bg(rgb(dot))
-                                                .border_1()
-                                                .border_color(rgb(card_p.border))
-                                        }),
-                                    ),
-                                ),
-                        );
-
-                    let kind_chip = div()
-                        .px_1p5()
-                        .py(px(1.))
-                        .corner_sm()
-                        .bg(rgb(dialog_hover(p)))
-                        .type_role(TypeRole::Micro)
-                        .text_color(rgb(p.muted))
-                        .child(match def.kind {
-                            ThemeKind::Dark => "Dark",
-                            ThemeKind::Light => "Light",
-                        });
-
-                    let badges = div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1()
-                        .child(kind_chip)
-                        .when(!def.built_in, |d| {
-                            d.child(
-                                div()
-                                    .px_1p5()
-                                    .py(px(1.))
-                                    .corner_sm()
-                                    .bg(with_alpha(p.muted, 0.14))
-                                    .type_role(TypeRole::Micro)
-                                    .text_color(rgb(p.muted))
-                                    .child("Custom"),
-                            )
-                        })
-                        .when(is_active, |d| {
-                            d.child(pill(
-                                "Active",
-                                None,
-                                p.accent,
-                                with_alpha(p.accent, 0.16),
-                            ))
-                        })
-                        .when(is_sys_dark, |d| {
-                            d.child(pill(
-                                "System Dark",
-                                None,
-                                p.text,
-                                with_alpha(p.muted, 0.16),
-                            ))
-                        })
-                        .when(is_sys_light, |d| {
-                            d.child(pill(
-                                "System Light",
-                                None,
-                                p.text,
-                                with_alpha(p.muted, 0.16),
-                            ))
-                        });
-
-                    let actions = div()
-                        .pt_1()
-                        .border_t_1()
-                        .border_color(rgb(dialog_border(p)))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_1()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(if confirming_del {
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_1()
-                                .child(
-                                    danger_button(
-                                        SharedString::from(format!("theme-del-yes-{idx}")),
-                                        "Delete",
-                                        None,
-                                    )
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                        if let Err(err) = delete_custom_theme_and_fallback(
-                                            &del_confirm_id,
-                                            window,
-                                            cx,
-                                        ) {
-                                            this.theme_import_error = Some(err);
-                                        } else {
-                                            this.theme_import_error = None;
-                                            if this
-                                                .theme_imported_banner
-                                                .as_ref()
-                                                .is_some_and(|(id, _)| id == &del_confirm_id)
-                                            {
-                                                this.theme_imported_banner = None;
-                                            }
-                                            cx.emit(SettingsEvent::ThemeCatalogChanged);
-                                        }
-                                        this.confirm_delete_theme = None;
-                                        cx.notify();
-                                    })),
-                                )
-                                .child(
-                                    MantaButton::new(SharedString::from(format!("theme-del-no-{idx}")))
-                                        .label("Cancel")
-                                        .ghost()
-                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                            this.confirm_delete_theme = None;
-                                            cx.notify();
-                                        })),
-                                )
-                                .into_any_element()
-                        } else {
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_1()
-                                .child(
-                                    MantaButton::new(SharedString::from(format!("theme-customize-{idx}")))
-                                        .label("Customize")
-                                        .ghost()
-                                        .on_click(cx.listener(
-                                            move |this, _: &ClickEvent, window, cx| {
-                                                this.open_theme_editor(&edit_def, false, window, cx);
-                                            },
-                                        )),
-                                )
-                                .when(!def.built_in, |d| {
-                                    d.child(
-                                        MantaButton::new(SharedString::from(format!("theme-delete-{idx}")))
-                                            .icon(IconName::Trash)
-                                            .size(ButtonSize::Icon)
-                                            .ghost()
-                                            .tooltip("Delete custom theme")
-                                            .on_click(cx.listener(
-                                                move |this, _: &ClickEvent, _, cx| {
-                                                    this.confirm_delete_theme =
-                                                        Some(del_prompt_id.clone());
-                                                    cx.notify();
-                                                },
-                                            )),
-                                    )
-                                })
-                                .into_any_element()
-                        });
-
-                    let card = div()
-                        .id(("settings-theme-card", idx))
-                        .flex_1()
-                        .min_w_0()
-                        .p_2p5()
-                        .corner_md()
-                        .border_1()
-                        .border_color(if highlighted {
-                            rgb(p.accent)
-                        } else {
-                            rgb(dialog_border(p))
-                        })
-                        .bg(if highlighted {
-                            with_alpha(p.accent, 0.06)
-                        } else {
-                            rgb(p.bg)
-                        })
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(dialog_hover(p))))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.confirm_delete_theme = None;
-                            this.theme_import_error = None;
-                            cx.emit(SettingsEvent::SetThemeSelection {
-                                id: select_id.clone(),
-                                kind: select_kind,
-                            });
-                            cx.notify();
-                        }))
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(preview_strip)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_role(TypeRole::Body)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(p.text))
-                                        .truncate()
-                                        .child(def.name.clone()),
-                                )
-                                .child(badges),
-                        )
-                        .child(actions);
-
-                    row_div = row_div.child(card);
-                }
-                for _ in chunk.len()..3 {
-                    row_div = row_div.child(div().flex_1().min_w_0());
-                }
-                row_div
-            });
-
-            div()
-                .p_4()
-                .border_t_1()
-                .border_color(rgb(dialog_border(p)))
-                .flex()
-                .flex_col()
-                .gap_3()
-                .children(rows)
-        };
-
-        let gallery_card = Self::card(p)
-            .child(gallery_top_row)
-            .child(filter_row)
-            .child(gallery_grid);
+        let theme_card = Self::card(p)
+            .child(Self::card_row(
+                "Mode",
+                Some("Follow the system, or stay light or dark.".into()),
+                mode_switch,
+                false,
+                p,
+            ))
+            .child(Self::card_row(
+                "Dark",
+                None,
+                self.theme_tiles(&themes, ThemeKind::Dark, &prefs.dark_theme_id, p, cx),
+                true,
+                p,
+            ))
+            .child(Self::card_row(
+                "Light",
+                None,
+                self.theme_tiles(&themes, ThemeKind::Light, &prefs.light_theme_id, p, cx),
+                true,
+                p,
+            ))
+            .child(Self::card_row(
+                "Your themes",
+                Some("Import one from VS Code, or change the colors of the one you use.".into()),
+                your_themes,
+                true,
+                p,
+            ));
 
         let scale_switch = div()
             .flex()
@@ -3314,29 +2895,29 @@ impl SettingsPage {
         );
 
         let scale_hint = if cfg!(target_os = "macos") {
-            "Scales interface text, chrome toolbars, and dialog widths (⌘= / ⌘- / ⌘0)."
+            "Sidebar, tabs, dialogs and menus (⌘= / ⌘- / ⌘0)."
         } else {
-            "Scales interface text, chrome toolbars, and dialog widths (Ctrl+= / Ctrl+- / Ctrl+0)."
+            "Sidebar, tabs, dialogs and menus (Ctrl+= / Ctrl+- / Ctrl+0)."
         };
 
         let typography_card = Self::card(p)
             .child(Self::card_row(
-                "UI Scale",
+                "UI scale",
                 Some(scale_hint.into()),
                 scale_switch,
                 false,
                 p,
             ))
             .child(Self::card_row(
-                "Data & Code Font Size",
-                Some("Applies to Data Grid, SQL Editor, Cell Inspector, and Agent Terminal.".into()),
+                "Data and code font size",
+                Some("Data grid, SQL editor, cell inspector, agent terminal.".into()),
                 mono_stepper,
                 true,
                 p,
             ))
             .child(Self::card_row(
-                "Grid Density",
-                Some("Row height in data tables and query result grids.".into()),
+                "Grid density",
+                Some("Row height in tables and query results.".into()),
                 density_switch,
                 true,
                 p,
@@ -3423,26 +3004,96 @@ impl SettingsPage {
             .flex()
             .flex_col()
             .gap(ui_rem(26.))
-            .children(error_banner)
-            .children(imported_banner)
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::heading("Theme Gallery", Some(all_count.to_string()), None, p))
-                    .child(gallery_card)
+                    .child(Self::heading("Theme", None, None, p))
+                    .child(theme_card)
                     .child(Self::caption(
-                        "Click a theme to preview and activate it across chrome, SQL editor, and terminals.",
+                        "In System mode Manta swaps between your light and dark pick.",
                         p,
-                    )),
+                    ))
+                    .children(error_banner.map(|b| b.mt_2()))
+                    .children(imported_banner.map(|b| b.mt_2())),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::heading("Typography & Scaling", None, None, p))
+                    .child(Self::heading("Text and density", None, None, p))
                     .child(typography_card),
             )
+    }
+
+    /// Theme tiles of one `kind` (built-ins first, then custom); `selected_id` gets the accent
+    /// border and a click makes a tile that slot's pick.
+    fn theme_tiles(
+        &self,
+        themes: &[ThemeDefinition],
+        kind: ThemeKind,
+        selected_id: &str,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(ui_rem(8.))
+            .children(themes.iter().filter(|t| t.kind == kind).map(|def| {
+                let card_p = derive_palette(def);
+                let selected = def.id == selected_id;
+                let id = def.id.clone();
+                div()
+                    .id(SharedString::from(format!("settings-theme-tile-{}", def.id)))
+                    .w(ui_rem(92.))
+                    .p(ui_rem(4.))
+                    .corner_md()
+                    .border(px(1.5))
+                    .border_color(gpui_kit::transparent_black())
+                    .when(selected, |d| d.border_color(rgb(p.accent)))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(dialog_hover(p))))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.theme_import_error = None;
+                        cx.emit(SettingsEvent::SetThemeSelection { id: id.clone(), kind });
+                        cx.notify();
+                    }))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(ui_rem(5.))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(ui_rem(34.))
+                            .corner_sm()
+                            .border_1()
+                            .border_color(rgb(card_p.border))
+                            .bg(rgb(card_p.bg))
+                            .p(ui_rem(7.))
+                            .flex()
+                            .flex_col()
+                            .gap(ui_rem(4.))
+                            .child(div().h(px(3.)).w(relative(0.6)).corner_sm().bg(rgb(card_p.accent)))
+                            .child(
+                                div()
+                                    .h(px(3.))
+                                    .w(relative(0.4))
+                                    .corner_sm()
+                                    .bg(rgb(def.core.sql_keyword)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .text_center()
+                            .truncate()
+                            .type_role(TypeRole::Micro)
+                            .text_color(rgb(if selected { p.text } else { p.muted }))
+                            .child(def.name.clone()),
+                    )
+            }))
     }
 
     fn render_theme_editor(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
