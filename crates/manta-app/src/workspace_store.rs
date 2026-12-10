@@ -21,17 +21,37 @@ impl WorkspaceStore {
     /// `None` when another instance holds the lock (or the lock file cannot be opened).
     pub fn open(path: PathBuf) -> Option<Self> {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).ok()?;
+            std::fs::create_dir_all(dir)
+                .inspect_err(|e| log::warn!("cannot create {}: {e}", dir.display()))
+                .ok()?;
         }
         let mut lock_name = path.as_os_str().to_owned();
         lock_name.push(".lock");
+        let lock_path = PathBuf::from(lock_name);
         let lock = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
-            .open(PathBuf::from(lock_name))
+            .open(&lock_path)
+            .inspect_err(|e| log::warn!("cannot open {}: {e}", lock_path.display()))
             .ok()?;
-        lock.try_lock().ok()?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                log::info!(
+                    "{} is locked: another instance holds it; tabs will not be saved",
+                    path.display()
+                );
+                return None;
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                log::warn!(
+                    "cannot lock {}: {e}; tabs will not be saved",
+                    path.display()
+                );
+                return None;
+            }
+        }
         Some(Self {
             path,
             _lock: lock,
