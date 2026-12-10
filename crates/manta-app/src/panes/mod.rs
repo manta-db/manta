@@ -2240,10 +2240,8 @@ impl Shell {
         let bridge = match &self.services.bridge {
             Ok(bridge) => bridge.handle.clone(),
             Err(err) => {
+                // A restored tab stays asleep (record kept) and waking (not retried this run).
                 self.agent_error = Some(format!("Agent bridge unavailable: {err}"));
-                if let Some(tab) = into {
-                    self.end_wake(&key, tab);
-                }
                 return;
             }
         };
@@ -2325,7 +2323,11 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let fallback_name = request.display_name();
-        let woke = request.into.is_none_or(|tab| self.end_wake(&key, tab));
+        // Until the PTY runs, a restored tab stays asleep (its record is still saved) and
+        // waking (not retried this run); a tab closed meanwhile is no longer waking.
+        let woke = request
+            .into
+            .is_none_or(|tab| self.waking.contains(&(key.clone(), tab)));
         let launched = match launched {
             Ok(launched) => launched,
             Err(err) => {
@@ -2359,6 +2361,9 @@ impl Shell {
                 return;
             }
         };
+        if let Some(tab) = request.into {
+            self.end_wake(&key, tab);
+        }
         let terminal = cx.new(|cx| TerminalView::new(session, cx));
         style_terminal(&terminal, cx);
         let session_id = request.agent_session_id.clone();
