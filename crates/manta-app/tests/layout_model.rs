@@ -519,3 +519,30 @@ fn unsettle_keeps_existing_active() {
     assert!(l.unsettle(ids[1]));
     assert_eq!(l.active(), Some(ids[0]));
 }
+
+#[test]
+fn is_consistent_accepts_exactly_its_panes() {
+    let (l, _) = row(2);
+    assert!(l.is_consistent(&[t(1), t(2)].into()));
+}
+
+#[test]
+fn is_consistent_rejects_a_pane_outside_the_tab_set() {
+    let (l, _) = row(2);
+    assert!(!l.is_consistent(&[t(1)].into()));
+}
+
+#[test]
+fn is_consistent_rejects_a_tab_in_no_layout() {
+    let (l, _) = row(2);
+    assert!(!l.is_consistent(&[t(1), t(2), t(3)].into()));
+}
+
+#[test]
+fn is_consistent_rejects_a_layout_id_past_next_id() {
+    let (l, _) = row(1);
+    let mut v = serde_json::to_value(&l).unwrap();
+    v["next_id"] = 0.into();
+    let l: Layouts = serde_json::from_value(v).unwrap();
+    assert!(!l.is_consistent(&[t(1)].into()));
+}
