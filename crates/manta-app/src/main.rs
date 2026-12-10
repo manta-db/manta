@@ -132,16 +132,135 @@ fn window_options() -> WindowOptions {
 
 /// Matches `assets/logo/manta.desktop` (Wayland app_id, X11 WM_CLASS).
 const APP_ID: &str = "manta";
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/logo/desktop/manta-256.png");
+#[cfg(target_os = "linux")]
+const DESKTOP_ENTRY_TEMPLATE: &str = include_str!("../assets/logo/manta.desktop");
 
 /// The X11 window icon (`_NET_WM_ICON`); Wayland docks take the icon from `manta.desktop`.
 fn app_icon() -> Option<Arc<image::RgbaImage>> {
-    let png = include_bytes!("../assets/logo/desktop/manta-256.png");
-    match image::load_from_memory_with_format(png, image::ImageFormat::Png) {
+    match image::load_from_memory_with_format(APP_ICON_PNG, image::ImageFormat::Png) {
         Ok(img) => Some(Arc::new(img.into_rgba8())),
         Err(err) => {
             eprintln!("manta: window icon unavailable: {err}");
             None
         }
+    }
+}
+
+/// Escapes an executable path for a Freedesktop `Exec=` line.
+#[cfg(target_os = "linux")]
+fn desktop_exec_value(exe: &Path) -> String {
+    let raw = exe.to_string_lossy().replace('%', "%%");
+    let needs_quote = raw.is_empty()
+        || raw.chars().any(|c| {
+            matches!(
+                c,
+                ' ' | '\t'
+                    | '\n'
+                    | '"'
+                    | '\''
+                    | '\\'
+                    | '>'
+                    | '<'
+                    | '~'
+                    | '|'
+                    | '&'
+                    | ';'
+                    | '$'
+                    | '*'
+                    | '?'
+                    | '#'
+                    | '('
+                    | ')'
+                    | '`'
+            )
+        });
+    if !needs_quote {
+        return raw;
+    }
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for c in raw.chars() {
+        match c {
+            '\\' => out.push_str(r"\\\\"),
+            '"' | '$' | '`' => {
+                out.push_str(r"\\");
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Installs a user-local `manta.desktop` and hicolor icon when no system package provides
+/// `manta.desktop`, so Wayland taskbars and app switchers resolve `app_id = "manta"`.
+/// Returns `true` when either file was newly created.
+#[cfg(target_os = "linux")]
+fn ensure_linux_desktop_entry(
+    data_dir: &Path,
+    xdg_data_dirs: Option<&std::ffi::OsStr>,
+    exe: &Path,
+) -> std::io::Result<bool> {
+    let desktop_rel = Path::new("applications").join(format!("{APP_ID}.desktop"));
+    let system_dirs = xdg_data_dirs
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| std::ffi::OsStr::new("/usr/local/share:/usr/share"));
+    if std::env::split_paths(system_dirs)
+        .filter(|dir| !dir.as_os_str().is_empty() && dir != data_dir)
+        .any(|dir| dir.join(&desktop_rel).is_file())
+    {
+        return Ok(false);
+    }
+
+    let mut changed = false;
+    let icon_path = data_dir
+        .join("icons/hicolor/256x256/apps")
+        .join(format!("{APP_ID}.png"));
+    if !icon_path.exists() {
+        if let Some(parent) = icon_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&icon_path, APP_ICON_PNG)?;
+        changed = true;
+    }
+
+    let desktop_path = data_dir.join(&desktop_rel);
+    if !desktop_path.exists() {
+        if let Some(parent) = desktop_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let exec_line = format!("Exec={}", desktop_exec_value(exe));
+        let contents = DESKTOP_ENTRY_TEMPLATE.replace("Exec=manta-app", &exec_line);
+        std::fs::write(&desktop_path, contents)?;
+        changed = true;
+    }
+
+    Ok(changed)
+}
+
+#[cfg(target_os = "linux")]
+fn register_linux_desktop_entry(data_dir: &Path, current_exe: &Path) {
+    let launch_exe = std::env::var_os("APPIMAGE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| current_exe.to_path_buf());
+    match ensure_linux_desktop_entry(
+        data_dir,
+        std::env::var_os("XDG_DATA_DIRS").as_deref(),
+        &launch_exe,
+    ) {
+        Ok(true) => {
+            // Refresh KDE's service cache so the first launch picks up the icon immediately.
+            let _ = std::process::Command::new("kbuildsycoca6")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        Ok(false) => {}
+        Err(err) => eprintln!("manta: desktop entry setup skipped: {err}"),
     }
 }
 
@@ -153,10 +272,13 @@ fn main() {
     let data_dir = dirs::data_dir().expect("cannot determine the data directory (is $HOME set?)");
     let config_path =
         default_config_path().expect("cannot determine the config directory (is $HOME set?)");
-    let cli_bin_dir = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    let current_exe = std::env::current_exe().expect("cannot locate the app executable");
+    let cli_bin_dir = current_exe
+        .parent()
+        .map(Path::to_path_buf)
         .expect("cannot locate the app executable");
+    #[cfg(target_os = "linux")]
+    register_linux_desktop_entry(&data_dir, &current_exe);
 
     let store = Arc::new(ConnectionStore::new(
         config_path,
@@ -308,5 +430,57 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         ensure_private_dir(&dir).expect("existing dir");
         assert_eq!(mode(&dir), 0o700);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_desktop_entry_installs_icon_and_desktop_once() {
+        use std::ffi::OsStr;
+
+        use super::{APP_ICON_PNG, desktop_exec_value, ensure_linux_desktop_entry};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().join("user-share");
+        let sys_dir = tmp.path().join("sys-share");
+        let exe = Path::new("/opt/manta/manta-app");
+
+        assert!(
+            ensure_linux_desktop_entry(&data_dir, Some(sys_dir.as_os_str()), exe)
+                .expect("first install")
+        );
+        let desktop_path = data_dir.join("applications/manta.desktop");
+        let icon_path = data_dir.join("icons/hicolor/256x256/apps/manta.png");
+        let desktop = std::fs::read_to_string(&desktop_path).expect("read desktop");
+        assert!(desktop.contains("Exec=/opt/manta/manta-app\n"));
+        assert!(desktop.contains("Icon=manta\n"));
+        assert!(desktop.contains("StartupWMClass=manta"));
+        assert_eq!(std::fs::read(&icon_path).expect("read icon"), APP_ICON_PNG);
+
+        // Second call is a no-op and preserves user edits.
+        std::fs::write(&desktop_path, "custom").expect("customize");
+        assert!(
+            !ensure_linux_desktop_entry(&data_dir, Some(sys_dir.as_os_str()), exe)
+                .expect("second install")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&desktop_path).expect("read custom"),
+            "custom"
+        );
+
+        // System-wide desktop entry prevents user-local shadowing.
+        let fresh_user = tmp.path().join("fresh-user-share");
+        let sys_desktop = sys_dir.join("applications/manta.desktop");
+        std::fs::create_dir_all(sys_desktop.parent().unwrap()).expect("sys dir");
+        std::fs::write(&sys_desktop, "[Desktop Entry]\n").expect("sys desktop");
+        assert!(
+            !ensure_linux_desktop_entry(&fresh_user, Some(OsStr::new(&sys_dir)), exe)
+                .expect("system desktop exists")
+        );
+        assert!(!fresh_user.exists());
+
+        assert_eq!(
+            desktop_exec_value(Path::new("/home/a b/100%/$manta")),
+            "\"/home/a b/100%%/\\\\$manta\""
+        );
     }
 }
