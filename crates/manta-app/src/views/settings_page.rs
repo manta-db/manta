@@ -3,8 +3,9 @@
 //! - 190px left nav: `Settings` title with a close button, then six flat sections
 //!   (Appearance, Agents, Accounts, MCP, Data, Updates).
 //! - Scrolling page: a stack of groups (heading, rounded card of rows, optional caption); each
-//!   row is title + muted description on the left, the control on the right. Sub-pages (agent
-//!   detail, theme editor) start with a "← Parent" link.
+//!   row is title + muted description on the left, the control on the right. An agent's row
+//!   expands in place; the theme editor is a sub-page that starts with a "← Appearance" link.
+
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use std::collections::HashMap;
@@ -2260,7 +2261,7 @@ impl SettingsPage {
             .children(caption)
     }
 
-    // ─── Section 2: AI Provider Accounts ──────────────────────────────────────
+    // ─── Accounts ─────────────────────────────────────────────────────────────
 
     /// Accounts page: one group per provider, then limits, then status-bar options.
     fn render_accounts_page(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
@@ -2303,7 +2304,7 @@ impl SettingsPage {
             )
     }
 
-    // ─── Section 3: Usage & Limits ────────────────────────────────────────────
+    // ─── Accounts: limits and status bar ──────────────────────────────────────
 
     fn render_usage_section(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let mode_switch = Self::segmented(
@@ -2534,7 +2535,7 @@ impl SettingsPage {
             )
     }
 
-    // ─── Section 4: MCP Server (Unified from McpDialog) ───────────────────────
+    // ─── MCP ──────────────────────────────────────────────────────────────────
 
     fn render_mcp_section(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let mono = mono_font(cx);
@@ -2816,7 +2817,7 @@ impl SettingsPage {
             )
     }
 
-    // ─── Section 5: Appearance & General + Live Theme Editor ──────────────────
+    // ─── Appearance and theme editor ──────────────────────────────────────────
 
     fn render_appearance_section(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let prefs = current_ui_prefs(cx);
@@ -3607,7 +3608,7 @@ impl SettingsPage {
             .children(group_sections)
     }
 
-    // ─── Section 6: Data Grid & Explorer ──────────────────────────────────────
+    // ─── Data: grid ───────────────────────────────────────────────────────────
 
     /// Data page: grid, history, table layouts and storage paths.
     fn render_data_page(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
@@ -3674,7 +3675,7 @@ impl SettingsPage {
             )
     }
 
-    // ─── Section 7: Query History ─────────────────────────────────────────────
+    // ─── Data: history ────────────────────────────────────────────────────────
 
     fn render_history_group(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let record_switch = MantaSwitch::new("settings-history-record")
@@ -3723,7 +3724,7 @@ impl SettingsPage {
             )
     }
 
-    // ─── Section 8: Storage & Layouts ─────────────────────────────────────────
+    // ─── Data: storage and layouts ────────────────────────────────────────────
 
     fn render_storage_groups(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let mono = mono_font(cx);
@@ -4071,8 +4072,8 @@ fn agent_groups(
         .partition(|a| detected.get(a).and_then(Option::as_ref).is_some())
 }
 
-/// The CLI inputs hold text that differs from the saved override, as "Save CLI Config" would
-/// store it (trimmed).
+/// The CLI inputs hold text that differs from the saved override, as committing would store
+/// it (trimmed).
 fn cli_inputs_differ(saved: &BuiltInAgentOverride, bin: &str, args: &str) -> bool {
     let saved_bin = saved.binary_path.as_ref().map(|p| p.to_string_lossy()).unwrap_or_default();
     bin.trim() != saved_bin.trim() || args.trim() != saved.extra_args.trim()
