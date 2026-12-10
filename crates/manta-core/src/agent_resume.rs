@@ -1,6 +1,8 @@
 //! Pure per-provider rules for resuming agent sessions across app restarts.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -47,7 +49,7 @@ pub fn fresh_session(agent: BuiltInAgent, data_dir: &Path) -> Option<ProviderSes
             transcript_path: None,
         }),
         BuiltInAgent::Pi => {
-            let dir = data_dir.join("agent-sessions");
+            let dir = session_files_dir(data_dir);
             let _ = std::fs::create_dir_all(&dir);
             Some(ProviderSession {
                 transcript_path: Some(dir.join(format!("{id}.jsonl"))),
@@ -56,6 +58,36 @@ pub fn fresh_session(agent: BuiltInAgent, data_dir: &Path) -> Option<ProviderSes
         }
         _ => None,
     }
+}
+
+/// Where Manta keeps the session files it picks (see [`fresh_session`]).
+pub fn session_files_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("agent-sessions")
+}
+
+/// `path` is a session file Manta picked: a `*.jsonl` directly in [`session_files_dir`].
+pub fn is_session_file(data_dir: &Path, path: &Path) -> bool {
+    path.parent() == Some(session_files_dir(data_dir).as_path())
+        && path.extension().is_some_and(|e| e == "jsonl")
+}
+
+/// Session files not in `keep` and last modified before `cutoff`.
+pub fn stale_session_files(
+    data_dir: &Path,
+    keep: &HashSet<PathBuf>,
+    cutoff: SystemTime,
+) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(session_files_dir(data_dir)) else {
+        return Vec::new();
+    };
+    rd.flatten()
+        .filter(|e| {
+            e.metadata()
+                .is_ok_and(|m| m.is_file() && m.modified().is_ok_and(|t| t < cutoff))
+        })
+        .map(|e| e.path())
+        .filter(|p| is_session_file(data_dir, p) && !keep.contains(p))
+        .collect()
 }
 
 /// Empty when the id or the value passed looks like a flag (`-…`): it would be read as one.
@@ -135,6 +167,51 @@ mod tests {
             s.transcript_path,
             Some(d.join("agent-sessions").join(format!("{}.jsonl", s.id)))
         );
+    }
+
+    #[test]
+    fn is_session_file_only_matches_jsonl_directly_in_the_dir() {
+        let d = Path::new("/d");
+        assert!(is_session_file(d, Path::new("/d/agent-sessions/a.jsonl")));
+        for p in [
+            "/d/agent-sessions/a.json",
+            "/d/agent-sessions/x/a.jsonl",
+            "/d/agent-sessions/../a.jsonl",
+            "/d/a.jsonl",
+            "/e/agent-sessions/a.jsonl",
+        ] {
+            assert!(!is_session_file(d, Path::new(p)), "{p}");
+        }
+    }
+
+    #[test]
+    fn stale_session_files_skips_kept_new_and_other_files() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = session_files_dir(t.path());
+        std::fs::create_dir_all(dir.join("sub.jsonl")).unwrap();
+        let old = SystemTime::now() - std::time::Duration::from_secs(8 * 24 * 3600);
+        let cutoff = SystemTime::now() - std::time::Duration::from_secs(7 * 24 * 3600);
+        for (name, aged) in [
+            ("stale.jsonl", true),
+            ("kept.jsonl", true),
+            ("new.jsonl", false),
+            ("other.txt", true),
+        ] {
+            let f = std::fs::File::create(dir.join(name)).unwrap();
+            if aged {
+                f.set_modified(old).unwrap();
+            }
+        }
+        std::fs::File::open(dir.join("sub.jsonl"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let keep = HashSet::from([dir.join("kept.jsonl")]);
+        assert_eq!(
+            stale_session_files(t.path(), &keep, cutoff),
+            [dir.join("stale.jsonl")]
+        );
+        assert!(stale_session_files(&t.path().join("none"), &keep, cutoff).is_empty());
     }
 
     #[test]
