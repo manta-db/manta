@@ -14,6 +14,7 @@ use serde_json::json;
 use crate::agent_detect::{
     AgentSearchEnv, is_windows_batch_shim, parse_command_line, wrap_windows_batch_command,
 };
+use crate::agent_resume::{SessionStart, session_args};
 use crate::codex_notify::UserNotify;
 use crate::connection::{AccessMode, EngineKind, WorktreeKey};
 use crate::ipc::resolve_bridge_endpoint;
@@ -245,6 +246,8 @@ pub struct AgentLaunchContext {
     pub account_env: Vec<(String, String)>,
     /// Active account identifier (defaults to `"system"` when `None`), used for usage cache wiring.
     pub account_id: Option<String>,
+    /// Provider session flags for built-in agents; custom and ad-hoc launches ignore it.
+    pub session: Option<SessionStart>,
 }
 
 /// A fully resolved process to spawn.
@@ -691,6 +694,14 @@ impl AgentRegistry {
             }
         }
 
+        let session = ctx
+            .session
+            .as_ref()
+            .map(|s| session_args(agent, s))
+            .unwrap_or_default();
+        args.splice(0..0, session.leading);
+        args.extend(session.trailing);
+
         if let Some(extra) = ctx.extra_args.as_deref().filter(|s| !s.trim().is_empty()) {
             let parsed = parse_command_line(extra)?;
             args.extend(parsed.iter().map(|a| expand_placeholders(a, ctx, &bundle)));
@@ -768,6 +779,15 @@ mod tests {
     }
 
     fn launch(f: &Fx, agent: BuiltInAgent) -> (AgentLaunchSpec, SessionBundle) {
+        launch_with(f, agent, None, None)
+    }
+
+    fn launch_with(
+        f: &Fx,
+        agent: BuiltInAgent,
+        session: Option<SessionStart>,
+        extra_args: Option<&str>,
+    ) -> (AgentLaunchSpec, SessionBundle) {
         let ctx = AgentLaunchContext {
             worktree: WorktreeKey::new("conn-1", "appdb"),
             engine: EngineKind::Postgres,
@@ -780,13 +800,14 @@ mod tests {
             cli_bin_dir: f.cli.path().to_path_buf(),
             custom_command: None,
             binary_override: None,
-            extra_args: None,
+            extra_args: extra_args.map(str::to_string),
             search_env: None,
             account_env: vec![(
                 "CODEX_HOME".into(),
                 f.codex_home.path().to_string_lossy().into_owned(),
             )],
             account_id: None,
+            session,
         };
         AgentRegistry::new()
             .build_builtin_launch(agent, &ctx)
@@ -883,5 +904,88 @@ mod tests {
         let (spec, bundle) = launch(&f, BuiltInAgent::Codex);
         assert!(notify_arg(&spec).is_none());
         assert!(!bundle.status_hooks);
+    }
+
+    fn sess(id: &str) -> crate::agent_resume::ProviderSession {
+        crate::agent_resume::ProviderSession {
+            id: id.into(),
+            transcript_path: None,
+        }
+    }
+
+    fn pos(args: &[String], needle: &str) -> usize {
+        args.iter().position(|a| a == needle).unwrap()
+    }
+
+    #[test]
+    fn claude_fresh_session_id_flag() {
+        let f = fx();
+        let (spec, _) = launch_with(
+            &f,
+            BuiltInAgent::ClaudeCode,
+            Some(SessionStart::Fresh(sess("abc"))),
+            None,
+        );
+        let i = pos(&spec.args, "--session-id");
+        assert_eq!(spec.args[i + 1], "abc");
+    }
+
+    #[test]
+    fn claude_resume_flag_replaces_session_id() {
+        let f = fx();
+        let (spec, _) = launch_with(
+            &f,
+            BuiltInAgent::ClaudeCode,
+            Some(SessionStart::Resume(sess("abc"))),
+            None,
+        );
+        let i = pos(&spec.args, "--resume");
+        assert_eq!(spec.args[i + 1], "abc");
+        assert!(!spec.args.contains(&"--session-id".to_string()));
+    }
+
+    #[test]
+    fn codex_resume_after_manta_flags() {
+        let f = fx();
+        let (spec, _) = launch_with(
+            &f,
+            BuiltInAgent::Codex,
+            Some(SessionStart::Resume(sess("abc"))),
+            None,
+        );
+        let n = spec.args.len();
+        assert_eq!(
+            spec.args[n - 2..],
+            ["resume".to_string(), "abc".to_string()]
+        );
+        let r = pos(&spec.args, "resume");
+        for (i, a) in spec.args.iter().enumerate() {
+            if a == "-c" {
+                assert!(i < r);
+            }
+        }
+    }
+
+    #[test]
+    fn session_flags_precede_user_extra_args() {
+        let f = fx();
+        let (spec, _) = launch_with(
+            &f,
+            BuiltInAgent::ClaudeCode,
+            Some(SessionStart::Resume(sess("abc"))),
+            Some("--model x"),
+        );
+        assert!(pos(&spec.args, "--resume") < pos(&spec.args, "--model"));
+    }
+
+    #[test]
+    fn no_session_leaves_args_unchanged() {
+        let f = fx();
+        for agent in BuiltInAgent::ALL {
+            let (spec, _) = launch_with(&f, agent, None, None);
+            for flag in ["--session-id", "--resume", "resume", "--session"] {
+                assert!(!spec.args.iter().any(|a| a == flag), "{agent:?} {flag}");
+            }
+        }
     }
 }

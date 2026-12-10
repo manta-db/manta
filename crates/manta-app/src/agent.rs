@@ -11,6 +11,7 @@ use manta_core::agent::{
     BuiltInAgentOverride, CustomAgentProfile, SessionBundle, build_custom_profile_launch,
 };
 use manta_core::agent_detect::AgentSearchEnv;
+use manta_core::agent_resume::SessionStart;
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
 use manta_core::{MantaError, Result};
 
@@ -120,6 +121,8 @@ pub struct AgentLaunchRequest {
     pub search_env: Option<AgentSearchEnv>,
     pub account_env: Vec<(String, String)>,
     pub account_id: Option<String>,
+    /// Provider session flags for a built-in agent; `None` launches as before.
+    pub session: Option<SessionStart>,
 }
 
 impl AgentLaunchRequest {
@@ -144,6 +147,7 @@ impl AgentLaunchRequest {
             search_env: None,
             account_env: Vec::new(),
             account_id: None,
+            session: None,
         }
     }
 
@@ -221,6 +225,7 @@ pub async fn launch_agent(
         search_env: request.search_env.clone(),
         account_env: request.account_env.clone(),
         account_id: request.account_id.clone(),
+        session: request.session.clone(),
     };
     let built = match &request.id {
         AgentId::BuiltIn(agent) => registry.build_builtin_launch(*agent, &ctx),
