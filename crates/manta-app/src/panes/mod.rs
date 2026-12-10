@@ -2259,7 +2259,11 @@ impl Shell {
         });
         if let Some(rec) = &wake {
             let home = dirs::home_dir();
-            if let Some(note) = request.resume(rec, &self.ui_prefs.ai_agents, home.as_deref()) {
+            let config = std::env::var_os("CLAUDE_CONFIG_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+            let prefs = &self.ui_prefs.ai_agents;
+            if let Some(note) = request.resume(rec, prefs, home.as_deref(), config.as_deref()) {
                 self.agent_error = Some(note);
             }
         }

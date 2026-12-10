@@ -10,7 +10,7 @@ use manta_core::agent::{
     AgentId, AgentLaunchContext, AgentLaunchSpec, AgentRegistry, BuiltInAgent,
     BuiltInAgentOverride, CustomAgentProfile, SessionBundle, build_custom_profile_launch,
 };
-use manta_core::agent_account::resolve_account_env;
+use manta_core::agent_account::{resolve_account_env, system_provider_dir};
 use manta_core::agent_detect::AgentSearchEnv;
 use manta_core::agent_resume::{
     AgentSessionRecord, ProviderSession, SessionStart, claude_conversation_exists, fresh_session,
@@ -197,12 +197,14 @@ impl AgentLaunchRequest {
 
     /// Sets up the launch that continues restored tab `rec`: its agent, account, provider
     /// session and working directory. Returns a note for the user when the earlier
-    /// conversation cannot continue. `home` holds Claude's default config dir (`.claude`).
+    /// conversation cannot continue. `home` holds Claude's default config dir (`.claude`);
+    /// `claude_config_dir` is the app's own `CLAUDE_CONFIG_DIR`, which Claude inherits.
     pub fn resume(
         &mut self,
         rec: &AgentSessionRecord,
         prefs: &AiAgentPrefs,
         home: Option<&Path>,
+        claude_config_dir: Option<&Path>,
     ) -> Option<String> {
         self.cwd = Some(rec.cwd.clone()).filter(|d| d.is_dir());
         match &rec.agent {
@@ -220,6 +222,7 @@ impl AgentLaunchRequest {
                     b.display_name()
                 ));
                 if kept.is_none() {
+                    self.session = fresh_session(b, &self.data_dir).map(SessionStart::Fresh);
                     return not_resumed;
                 }
                 match rec.provider_session.clone() {
@@ -229,7 +232,8 @@ impl AgentLaunchRequest {
                             .iter()
                             .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
                             .map(|(_, v)| PathBuf::from(v))
-                            .or_else(|| home.map(|h| h.join(".claude")));
+                            .or_else(|| claude_config_dir.map(Path::to_path_buf))
+                            .or_else(|| system_provider_dir(b, home));
                         let exists = config.is_some_and(|c| claude_conversation_exists(&c, &s.id));
                         self.session = Some(if exists {
                             SessionStart::Resume(s)

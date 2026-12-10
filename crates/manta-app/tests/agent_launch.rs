@@ -491,7 +491,7 @@ fn resume_picks_account_session_and_note_from_record() {
     let resume = |r: &AgentSessionRecord, home: Option<&Path>| {
         let mut req =
             AgentLaunchRequest::new(r.agent.clone(), sqlite_connection(), "main", &data, "/bin");
-        let note = req.resume(r, &prefs, home);
+        let note = req.resume(r, &prefs, home, None);
         (req, note)
     };
     let not_resumed = |name: &str| {
@@ -519,6 +519,19 @@ fn resume_picks_account_session_and_note_from_record() {
     let (req, _) = resume(&rec(BuiltInAgent::ClaudeCode, "system", Some("c1")), None);
     assert_eq!(req.session, Some(SessionStart::Fresh(ps("c1"))));
 
+    // The system account honours a CLAUDE_CONFIG_DIR inherited by the app.
+    let inherited = t.path().join("inherited");
+    transcript(&inherited, "i1");
+    let resume_inherited = |id: &str| {
+        let r = rec(BuiltInAgent::ClaudeCode, "system", Some(id));
+        let mut req =
+            AgentLaunchRequest::new(r.agent.clone(), sqlite_connection(), "main", &data, "/bin");
+        req.resume(&r, &prefs, Some(&home), Some(&inherited));
+        req.session
+    };
+    assert_eq!(resume_inherited("i1"), Some(SessionStart::Resume(ps("i1"))));
+    assert_eq!(resume_inherited("c1"), Some(SessionStart::Fresh(ps("c1"))));
+
     // A managed account looks in its own config dir.
     let (req, note) = resume(
         &rec(BuiltInAgent::ClaudeCode, "work", Some("w1")),
@@ -532,13 +545,17 @@ fn resume_picks_account_session_and_note_from_record() {
             .any(|(k, _)| k == "CLAUDE_CONFIG_DIR")
     );
 
-    // A removed account falls back to the active one, without a session.
+    // A removed account falls back to the active one, with a new session.
     let (req, note) = resume(
         &rec(BuiltInAgent::ClaudeCode, "removed", Some("c1")),
         Some(&home),
     );
     assert_eq!(req.account_id.as_deref(), Some("system"));
-    assert_eq!((req.session, note), (None, not_resumed("Claude Code")));
+    assert_eq!(note, not_resumed("Claude Code"));
+    match req.session {
+        Some(SessionStart::Fresh(s)) => assert_ne!(s.id, "c1"),
+        other => panic!("expected a fresh session, got {other:?}"),
+    }
 
     // Codex resumes a reported thread; without one it starts fresh and says so.
     let (req, note) = resume(&rec(BuiltInAgent::Codex, "system", Some("x")), Some(&home));
