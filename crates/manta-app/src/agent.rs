@@ -253,7 +253,12 @@ impl AgentLaunchRequest {
             AgentId::CustomProfile(id) => self.custom_profile = prefs.custom_profile(id).cloned(),
             AgentId::AdHocCustom => self.custom_command = rec.custom_command.clone(),
         }
-        None
+        (!matches!(rec.agent, AgentId::BuiltIn(_))).then(|| {
+            format!(
+                "{} started a new session (custom agents can't resume).",
+                self.display_name()
+            )
+        })
     }
 }
 

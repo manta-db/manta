@@ -8,7 +8,7 @@ use manta_app::agent::{
 use manta_app::state::{TabKind, WorktreeState};
 use manta_app::ui::prefs::AiAgentPrefs;
 use manta_bridge::{BridgeConfig, BridgeHandle, BridgeServer};
-use manta_core::agent::{AgentId, AgentRegistry, BuiltInAgent};
+use manta_core::agent::{AgentId, AgentRegistry, BuiltInAgent, CustomAgentProfile};
 use manta_core::agent_account::ManagedAccount;
 use manta_core::agent_resume::{AgentSessionRecord, ProviderSession, SessionStart};
 use manta_core::approval::{ApprovalEvent, ApprovalManager, ApprovalRequest, ApprovalState};
@@ -477,6 +477,12 @@ fn resume_picks_account_session_and_note_from_record() {
         label: "Work".into(),
         created_at_ms: 0,
     });
+    prefs.custom_profiles.push(CustomAgentProfile {
+        id: "p1".into(),
+        name: "Helper".into(),
+        command: "helper".into(),
+        enabled: true,
+    });
     let ps = |id: &str| ProviderSession {
         id: id.into(),
         transcript_path: None,
@@ -573,5 +579,21 @@ fn resume_picks_account_session_and_note_from_record() {
     adhoc.cwd = t.path().join("missing");
     let (req, note) = resume(&adhoc, Some(&home));
     assert_eq!(req.custom_command, Some(vec!["sh".to_string()]));
-    assert_eq!((req.cwd, note), (None, None));
+    let fresh = |name: &str| {
+        Some(format!(
+            "{name} started a new session (custom agents can't resume)."
+        ))
+    };
+    assert_eq!((req.cwd, note), (None, fresh("Custom")));
+
+    // A custom profile comes back from the prefs, also as a new session.
+    let mut custom = adhoc.clone();
+    custom.agent = AgentId::CustomProfile("p1".into());
+    custom.custom_command = None;
+    let (req, note) = resume(&custom, Some(&home));
+    assert_eq!(
+        req.custom_profile.map(|p| p.name).as_deref(),
+        Some("Helper")
+    );
+    assert_eq!(note, fresh("Helper"));
 }
