@@ -269,22 +269,27 @@ impl AiAgentPrefs {
     /// Returns the active account id for `agent`, falling back to `"system"` if missing or removed.
     pub fn active_account_id(&self, agent: BuiltInAgent) -> &str {
         match self.active_accounts.get(&agent) {
-            Some(id) if id == SYSTEM_ACCOUNT_ID => SYSTEM_ACCOUNT_ID,
-            Some(id)
-                if self
-                    .managed_accounts
-                    .iter()
-                    .any(|a| a.provider == agent && a.id == *id) =>
-            {
-                id.as_str()
-            }
+            Some(id) if self.has_account(agent, id) => id.as_str(),
             _ => SYSTEM_ACCOUNT_ID,
         }
     }
 
+    /// True for `"system"` and for a managed account of `agent` that still exists.
+    pub fn has_account(&self, agent: BuiltInAgent, id: &str) -> bool {
+        id == SYSTEM_ACCOUNT_ID
+            || self
+                .managed_accounts
+                .iter()
+                .any(|a| a.provider == agent && a.id == id)
+    }
+
     /// Human-readable label for the active account (`"System"` or managed account label).
     pub fn active_account_label(&self, agent: BuiltInAgent) -> String {
-        let id = self.active_account_id(agent);
+        self.account_label(agent, self.active_account_id(agent))
+    }
+
+    /// Human-readable label for account `id` of `agent` (`"System"` when it is not managed).
+    pub fn account_label(&self, agent: BuiltInAgent, id: &str) -> String {
         if id == SYSTEM_ACCOUNT_ID {
             return "System".to_string();
         }
@@ -1099,6 +1104,22 @@ mod tests {
             Some(PathBuf::from("/tmp/backups"))
         );
         assert_eq!(load_text(r#"{"backup_dir": 99}"#).backup_dir, None);
+    }
+
+    #[test]
+    fn has_account_only_for_existing_accounts() {
+        let mut prefs = AiAgentPrefs::default();
+        prefs.add_managed_account(ManagedAccount {
+            id: "work".into(),
+            provider: BuiltInAgent::ClaudeCode,
+            label: "Work".into(),
+            created_at_ms: 0,
+        });
+        assert!(prefs.has_account(BuiltInAgent::ClaudeCode, SYSTEM_ACCOUNT_ID));
+        assert!(prefs.has_account(BuiltInAgent::ClaudeCode, "work"));
+        assert!(!prefs.has_account(BuiltInAgent::Codex, "work"));
+        prefs.remove_managed_account(BuiltInAgent::ClaudeCode, "work");
+        assert!(!prefs.has_account(BuiltInAgent::ClaudeCode, "work"));
     }
 
     #[test]

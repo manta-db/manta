@@ -325,6 +325,28 @@ impl WorktreeState {
         }
     }
 
+    /// Points Agent tab `tab` at `agent_session_id` (a restored tab's relaunched session),
+    /// keeping its place in the tab row and in `live_agents`. False when `tab` is not an Agent
+    /// tab.
+    pub fn set_agent_session(&mut self, tab: TabId, agent_session_id: String) -> bool {
+        let Some(TabKind::Agent {
+            agent_session_id: id,
+        }) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == tab)
+            .map(|t| &mut t.kind)
+        else {
+            return false;
+        };
+        let old = std::mem::replace(id, agent_session_id.clone());
+        match self.live_agents.iter_mut().find(|s| **s == old) {
+            Some(s) => *s = agent_session_id,
+            None => self.live_agents.push(agent_session_id),
+        }
+        true
+    }
+
     pub fn rename_layout(&mut self, id: LayoutId, name: Option<String>) -> bool {
         self.layouts.rename(id, name)
     }
@@ -1795,6 +1817,34 @@ mod tests {
         assert_eq!(tabs[0].id, live.unwrap());
         assert_eq!(tabs[0].kind, SavedTabKind::Agent(rec()));
         assert_ne!(tabs[0].id, gone.unwrap());
+    }
+
+    #[test]
+    fn set_agent_session_rebinds_tab() {
+        let k = key("c1");
+        let ws = workspace_with(&k, |wt| {
+            wt.open_tab(query("select 1", None));
+            wt.open_tab(TabKind::Agent {
+                agent_session_id: "a".into(),
+            });
+        });
+        let (mut back, _) =
+            WorkspaceState::restore(ws.capture(|_, _, _| Some(rec()), &HashMap::new()));
+        let wt = back.worktree_mut(&k);
+        let (q, a) = (wt.tabs[0].id, wt.tabs[1].id);
+        let layouts = wt.layouts().clone();
+        assert!(wt.set_agent_session(a, "s2".into()));
+        assert_eq!(wt.tabs[1].id, a);
+        assert_eq!(
+            wt.tabs[1].kind,
+            TabKind::Agent {
+                agent_session_id: "s2".into()
+            }
+        );
+        assert_eq!(wt.live_agents, vec!["s2".to_string()]);
+        assert_eq!(wt.layouts(), &layouts);
+        assert!(!wt.set_agent_session(q, "s3".into()));
+        assert!(!wt.set_agent_session(TabId(99), "s3".into()));
     }
 
     #[test]

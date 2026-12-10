@@ -248,6 +248,9 @@ pub struct AgentLaunchContext {
     pub account_id: Option<String>,
     /// Provider session flags for built-in agents; custom and ad-hoc launches ignore it.
     pub session: Option<SessionStart>,
+    /// Working directory of a restored tab's earlier launch; `None` picks the repository or
+    /// scratch directory.
+    pub cwd: Option<PathBuf>,
 }
 
 /// A fully resolved process to spawn.
@@ -310,8 +313,12 @@ fn sanitize_component(s: &str) -> String {
     }
 }
 
-/// Repo when bound, otherwise a stable scratch directory created on demand.
+/// The given `cwd`, else the repo when bound, otherwise a stable scratch directory created on
+/// demand.
 fn working_dir(ctx: &AgentLaunchContext) -> Result<PathBuf> {
+    if let Some(cwd) = &ctx.cwd {
+        return Ok(cwd.clone());
+    }
     if let Some(repo) = &ctx.project_repo_path {
         return Ok(repo.clone());
     }
@@ -808,6 +815,7 @@ mod tests {
             )],
             account_id: None,
             session,
+            cwd: None,
         };
         AgentRegistry::new()
             .build_builtin_launch(agent, &ctx)

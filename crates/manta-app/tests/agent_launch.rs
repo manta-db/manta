@@ -6,9 +6,11 @@ use manta_app::agent::{
     AgentLaunchRequest, launch_agent, manta_cli_present, note_reported_session,
 };
 use manta_app::state::{TabKind, WorktreeState};
+use manta_app::ui::prefs::AiAgentPrefs;
 use manta_bridge::{BridgeConfig, BridgeHandle, BridgeServer};
 use manta_core::agent::{AgentId, AgentRegistry, BuiltInAgent};
-use manta_core::agent_resume::{ProviderSession, SessionStart};
+use manta_core::agent_account::ManagedAccount;
+use manta_core::agent_resume::{AgentSessionRecord, ProviderSession, SessionStart};
 use manta_core::approval::{ApprovalEvent, ApprovalManager, ApprovalRequest, ApprovalState};
 use manta_core::classifier::StatementKind;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
@@ -445,4 +447,107 @@ fn only_codex_takes_a_reported_session_id() {
     .session_record("/w".into());
     note_reported_session(&mut claude, Some("thread-1".into()));
     assert_eq!(claude.provider_session, None);
+}
+
+#[test]
+fn resume_picks_account_session_and_note_from_record() {
+    let t = tempfile::tempdir().unwrap();
+    let (data, home) = (t.path().join("data"), t.path().join("home"));
+    let transcript = |config: &Path, id: &str| {
+        let dir = config.join("projects").join("-repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{id}.jsonl")), "").unwrap();
+    };
+    transcript(&home.join(".claude"), "c1");
+    transcript(
+        &data.join("accounts").join("claude-code").join("work"),
+        "w1",
+    );
+    let mut prefs = AiAgentPrefs::default();
+    prefs.add_managed_account(ManagedAccount {
+        id: "work".into(),
+        provider: BuiltInAgent::ClaudeCode,
+        label: "Work".into(),
+        created_at_ms: 0,
+    });
+    let ps = |id: &str| ProviderSession {
+        id: id.into(),
+        transcript_path: None,
+    };
+    let rec = |agent: BuiltInAgent, account: &str, id: Option<&str>| AgentSessionRecord {
+        agent: AgentId::BuiltIn(agent),
+        custom_command: None,
+        account: Some(account.into()),
+        provider_session: id.map(ps),
+        cwd: t.path().into(),
+    };
+    let resume = |r: &AgentSessionRecord, home: Option<&Path>| {
+        let mut req =
+            AgentLaunchRequest::new(r.agent.clone(), sqlite_connection(), "main", &data, "/bin");
+        let note = req.resume(r, &prefs, home);
+        (req, note)
+    };
+    let not_resumed = |name: &str| {
+        Some(format!(
+            "Previous {name} conversation could not be resumed; started a new one."
+        ))
+    };
+
+    // A transcript on disk resumes; none starts fresh with the same id, without a note.
+    let (req, note) = resume(
+        &rec(BuiltInAgent::ClaudeCode, "system", Some("c1")),
+        Some(&home),
+    );
+    assert_eq!(req.session, Some(SessionStart::Resume(ps("c1"))));
+    assert_eq!((req.account_id.as_deref(), note), (Some("system"), None));
+    assert_eq!(req.cwd.as_deref(), Some(t.path()));
+    let (req, note) = resume(
+        &rec(BuiltInAgent::ClaudeCode, "system", Some("c2")),
+        Some(&home),
+    );
+    assert_eq!(
+        (req.session, note),
+        (Some(SessionStart::Fresh(ps("c2"))), None)
+    );
+    let (req, _) = resume(&rec(BuiltInAgent::ClaudeCode, "system", Some("c1")), None);
+    assert_eq!(req.session, Some(SessionStart::Fresh(ps("c1"))));
+
+    // A managed account looks in its own config dir.
+    let (req, note) = resume(
+        &rec(BuiltInAgent::ClaudeCode, "work", Some("w1")),
+        Some(&home),
+    );
+    assert_eq!(req.session, Some(SessionStart::Resume(ps("w1"))));
+    assert_eq!((req.account_id.as_deref(), note), (Some("work"), None));
+    assert!(
+        req.account_env
+            .iter()
+            .any(|(k, _)| k == "CLAUDE_CONFIG_DIR")
+    );
+
+    // A removed account falls back to the active one, without a session.
+    let (req, note) = resume(
+        &rec(BuiltInAgent::ClaudeCode, "removed", Some("c1")),
+        Some(&home),
+    );
+    assert_eq!(req.account_id.as_deref(), Some("system"));
+    assert_eq!((req.session, note), (None, not_resumed("Claude Code")));
+
+    // Codex resumes a reported thread; without one it starts fresh and says so.
+    let (req, note) = resume(&rec(BuiltInAgent::Codex, "system", Some("x")), Some(&home));
+    assert_eq!(
+        (req.session, note),
+        (Some(SessionStart::Resume(ps("x"))), None)
+    );
+    let (req, note) = resume(&rec(BuiltInAgent::Codex, "system", None), Some(&home));
+    assert_eq!((req.session, note), (None, not_resumed("Codex")));
+
+    // An ad-hoc command comes back from the record; a missing cwd launches where it would today.
+    let mut adhoc = rec(BuiltInAgent::ClaudeCode, "system", None);
+    adhoc.agent = AgentId::AdHocCustom;
+    adhoc.custom_command = Some(vec!["sh".into()]);
+    adhoc.cwd = t.path().join("missing");
+    let (req, note) = resume(&adhoc, Some(&home));
+    assert_eq!(req.custom_command, Some(vec!["sh".to_string()]));
+    assert_eq!((req.cwd, note), (None, None));
 }

@@ -10,12 +10,16 @@ use manta_core::agent::{
     AgentId, AgentLaunchContext, AgentLaunchSpec, AgentRegistry, BuiltInAgent,
     BuiltInAgentOverride, CustomAgentProfile, SessionBundle, build_custom_profile_launch,
 };
+use manta_core::agent_account::resolve_account_env;
 use manta_core::agent_detect::AgentSearchEnv;
-use manta_core::agent_resume::{AgentSessionRecord, ProviderSession, SessionStart};
+use manta_core::agent_resume::{
+    AgentSessionRecord, ProviderSession, SessionStart, claude_conversation_exists, fresh_session,
+};
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
 use manta_core::{MantaError, Result};
 
 use crate::plus_menu::PlusAgentItem;
+use crate::state::TabId;
 use crate::ui::prefs::AiAgentPrefs;
 
 /// Cached agent binary detection results + enriched search environment, refreshed on background
@@ -123,6 +127,10 @@ pub struct AgentLaunchRequest {
     pub account_id: Option<String>,
     /// Provider session flags for a built-in agent; `None` launches as before.
     pub session: Option<SessionStart>,
+    /// Working directory to reuse; `None` picks the repository or scratch directory.
+    pub cwd: Option<PathBuf>,
+    /// Restored tab the agent starts in; `None` opens a new tab.
+    pub into: Option<TabId>,
 }
 
 impl AgentLaunchRequest {
@@ -148,6 +156,8 @@ impl AgentLaunchRequest {
             account_env: Vec::new(),
             account_id: None,
             session: None,
+            cwd: None,
+            into: None,
         }
     }
 
@@ -183,6 +193,63 @@ impl AgentLaunchRequest {
             }),
             cwd,
         }
+    }
+
+    /// Sets up the launch that continues restored tab `rec`: its agent, account, provider
+    /// session and working directory. Returns a note for the user when the earlier
+    /// conversation cannot continue. `home` holds Claude's default config dir (`.claude`).
+    pub fn resume(
+        &mut self,
+        rec: &AgentSessionRecord,
+        prefs: &AiAgentPrefs,
+        home: Option<&Path>,
+    ) -> Option<String> {
+        self.cwd = Some(rec.cwd.clone()).filter(|d| d.is_dir());
+        match &rec.agent {
+            AgentId::BuiltIn(b) => {
+                let b = *b;
+                self.builtin_override = Some(prefs.builtin_override(b));
+                let kept = rec.account.as_deref().filter(|id| prefs.has_account(b, id));
+                let account = kept
+                    .unwrap_or_else(|| prefs.active_account_id(b))
+                    .to_string();
+                self.account_env = resolve_account_env(&self.data_dir, b, &account);
+                self.account_id = Some(account);
+                let not_resumed = Some(format!(
+                    "Previous {} conversation could not be resumed; started a new one.",
+                    b.display_name()
+                ));
+                if kept.is_none() {
+                    return not_resumed;
+                }
+                match rec.provider_session.clone() {
+                    Some(s) if b == BuiltInAgent::ClaudeCode => {
+                        let config = self
+                            .account_env
+                            .iter()
+                            .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
+                            .map(|(_, v)| PathBuf::from(v))
+                            .or_else(|| home.map(|h| h.join(".claude")));
+                        let exists = config.is_some_and(|c| claude_conversation_exists(&c, &s.id));
+                        self.session = Some(if exists {
+                            SessionStart::Resume(s)
+                        } else {
+                            SessionStart::Fresh(s)
+                        });
+                    }
+                    Some(s) => self.session = Some(SessionStart::Resume(s)),
+                    None => {
+                        self.session = fresh_session(b, &self.data_dir).map(SessionStart::Fresh);
+                        if !matches!(b, BuiltInAgent::ClaudeCode | BuiltInAgent::Pi) {
+                            return not_resumed;
+                        }
+                    }
+                }
+            }
+            AgentId::CustomProfile(id) => self.custom_profile = prefs.custom_profile(id).cloned(),
+            AgentId::AdHocCustom => self.custom_command = rec.custom_command.clone(),
+        }
+        None
     }
 }
 
@@ -253,6 +320,7 @@ pub async fn launch_agent(
         account_env: request.account_env.clone(),
         account_id: request.account_id.clone(),
         session: request.session.clone(),
+        cwd: request.cwd.clone(),
     };
     let built = match &request.id {
         AgentId::BuiltIn(agent) => registry.build_builtin_launch(*agent, &ctx),

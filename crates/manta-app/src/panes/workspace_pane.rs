@@ -24,7 +24,7 @@ use manta_app::db_tree::{RowKind, TreeRow};
 use manta_app::explorer::{LoadError, Loadable, conn_status};
 use manta_app::state::{
     DropAnchor, DropTarget, LayoutId, LayoutTab, PaneDrop, SplitAxis, SplitNode,
-    SplitSide, TabId, TabKind, TabState, WorktreeState, approval_strip_text, pane_drop_zone,
+    SplitSide, TabId, TabKind, TabState, Wake, WorktreeState, approval_strip_text, pane_drop_zone,
 };
 use manta_app::ui::brand::{IconRef, agent_icon};
 use manta_app::ui::chrome::{
@@ -40,6 +40,7 @@ use manta_app::ui::theme_runtime::{current_ui_prefs, mono_font, palette, with_al
 use manta_app::ui::tokens::{CARD_GAP, Palette, RADIUS_LG, TAB_FOOT, TAB_HEIGHT, TAB_PAD_X, TAB_ROW_HEIGHT, TypeRole};
 use manta_app::ui::assets::{TAB_FOOT_LEFT_ASSET, TAB_FOOT_RIGHT_ASSET};
 use manta_app::ui::window_chrome::ChromeLayout;
+use manta_core::agent::AgentId;
 use manta_core::approval::ApprovalState;
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
 
@@ -2018,8 +2019,22 @@ fn pane_card(
         TabKind::Agent { agent_session_id } => {
             let agent = match shell.agents.get(agent_session_id) {
                 Some(agent) => agent.render(cx).into_any_element(),
-                None => empty_view(IconName::Bot, "This agent is no longer running", cx)
-                    .into_any_element(),
+                None => match shell.asleep.get(&(key.clone(), id)) {
+                    Some(Wake::Agent(rec)) => {
+                        let name = match &rec.agent {
+                            AgentId::BuiltIn(b) => b.display_name().to_string(),
+                            AgentId::CustomProfile(p) => shell
+                                .ui_prefs
+                                .ai_agents
+                                .custom_profile(p)
+                                .map_or_else(|| "Custom".into(), |p| p.name.clone()),
+                            AgentId::AdHocCustom => "Custom".into(),
+                        };
+                        empty_view(IconName::Bot, format!("Resuming {name}…"), cx)
+                    }
+                    _ => empty_view(IconName::Bot, "This agent is no longer running", cx),
+                }
+                .into_any_element(),
             };
             match approval_strip(worktree, agent_session_id, cx) {
                 None => agent,
@@ -2066,8 +2081,11 @@ fn pane_card(
             Some((view, _)) => view.clone().into_any_element(),
             None => empty_state(&p, "Loading…").into_any_element(),
         },
-        TabKind::Cli { .. } => match shell.cli_tabs.get(&(key.clone(), id)) {
+        TabKind::Cli { label } => match shell.cli_tabs.get(&(key.clone(), id)) {
             Some(cli) => cli.render(cx).into_any_element(),
+            None if shell.asleep.contains_key(&(key.clone(), id)) => {
+                empty_view(IconName::Terminal, format!("Starting {label}…"), cx).into_any_element()
+            }
             None => empty_view(IconName::Terminal, "CLI session ended", cx).into_any_element(),
         },
     };

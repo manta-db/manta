@@ -365,6 +365,8 @@ pub struct Shell {
     pub(crate) agents: HashMap<String, AgentTab>,
     /// Restored Agent and Cli tabs not started yet, with what starts them.
     asleep: HashMap<(WorktreeKey, TabId), Wake>,
+    /// Asleep tabs whose start is under way, so each starts once.
+    waking: HashSet<(WorktreeKey, TabId)>,
     /// The workspace JSON last written to `services.workspace`, so unchanged ticks skip the disk.
     saved_workspace_json: String,
     /// The last workspace save error logged, so a failing disk logs once, not every second.
@@ -470,6 +472,16 @@ pub struct Shell {
     /// Search-field watches of the "+" menu and the palette, and the focus fallback.
     _watches: Vec<Subscription>,
 }
+
+/// A prepared CLI launch: tab label, command, tunnel, temp secrets, and the asleep tab it
+/// starts in (`None` opens a new tab).
+type PreparedCli = (
+    String,
+    manta_app::backup::tools::CommandSpec,
+    Option<manta_drivers::ssh::ActiveTunnel>,
+    manta_app::backup::temp_secrets::TempSecretDir,
+    Option<TabId>,
+);
 
 impl Shell {
     pub fn new(
@@ -644,6 +656,7 @@ impl Shell {
             delete_error: None,
             agents: HashMap::new(),
             asleep,
+            waking: HashSet::new(),
             saved_workspace_json: String::new(),
             save_error: None,
             pruned_saved_worktrees: false,
@@ -929,6 +942,43 @@ impl Shell {
             .map(|r| r.request.id.as_str())
             .collect();
         self.cards.retain(|id, _| live.contains(id.as_str()));
+    }
+
+    /// Starts the active worktree's asleep Agent and Cli tabs, each once.
+    fn ensure_woken_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Waits for the connection list: both launches need the connection.
+        let Some(key) = self
+            .state
+            .active_worktree_key()
+            .filter(|k| self.connection(&k.connection_id).is_some())
+            .cloned()
+        else {
+            return;
+        };
+        let due: Vec<(TabId, Option<AgentId>)> = self
+            .asleep
+            .iter()
+            .filter(|(slot, _)| slot.0 == key && !self.waking.contains(*slot))
+            .map(|((_, tab), wake)| match wake {
+                Wake::Agent(rec) => (*tab, Some(rec.agent.clone())),
+                Wake::Cli => (*tab, None),
+            })
+            .collect();
+        for (tab, agent) in due {
+            self.waking.insert((key.clone(), tab));
+            match agent {
+                Some(id) => self.launch_agent(id, Some(tab), window, cx),
+                None => self.launch_db_cli(Some(tab), window, cx),
+            }
+        }
+    }
+
+    /// Forgets asleep tab `tab` of `key`; false when its start was not under way (it never
+    /// began, or the tab was closed meanwhile).
+    fn end_wake(&mut self, key: &WorktreeKey, tab: TabId) -> bool {
+        let slot = (key.clone(), tab);
+        self.asleep.remove(&slot);
+        self.waking.remove(&slot)
     }
 
     /// Creates the views of any worktree's approval cards that have none yet.
@@ -1438,6 +1488,7 @@ impl Shell {
             {
                 let dropped = shell.state.retain_connections(&ids);
                 shell.asleep.retain(|(key, _), _| !dropped.contains(key));
+                shell.waking.retain(|(key, _)| !dropped.contains(key));
             }
             shell.connections = result
                 .map(|(list, groups)| {
@@ -1942,16 +1993,16 @@ impl Shell {
                 self.clear_placement();
                 self.toggle_approvals(cx)
             }
-            PlusAction::OpenDbCli => self.launch_db_cli(window, cx),
+            PlusAction::OpenDbCli => self.launch_db_cli(None, window, cx),
             PlusAction::OpenErDiagram => self.open_er_diagram_in_active(window, cx),
             PlusAction::OpenCompareSync => self.open_compare_sync_in_active(window, cx),
             PlusAction::OpenServerDashboard => self.open_server_dashboard_in_active(window, cx),
-            PlusAction::LaunchAgent { id } => self.launch_agent(id, window, cx),
+            PlusAction::LaunchAgent { id } => self.launch_agent(id, None, window, cx),
             PlusAction::ConfigureAiAgents => {
                 self.clear_placement();
                 self.open_settings_route(SettingsRoute::section(SettingsSection::Agents), window, cx)
             }
-            PlusAction::CustomCommand => self.launch_agent(AgentId::AdHocCustom, window, cx),
+            PlusAction::CustomCommand => self.launch_agent(AgentId::AdHocCustom, None, window, cx),
         }
         // Whatever the action did not consume (or hand to its launch) ends here; the palette
         // that "Open Table" shows keeps it until it closes.
@@ -1963,12 +2014,16 @@ impl Shell {
 
     /// Opens an interactive native database CLI (`psql`, `mysql`/`mariadb`, `sqlite3`, `duckdb`)
     /// in a PTY tab, routing automatically over the connection's SSH tunnel and TLS/credentials.
-    fn launch_db_cli(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.plus_menu.open = false;
-        // Applied only if the tab opens; every failure path below drops it.
-        let placement = self.take_placement();
-        self.agent_error = None;
-        cx.notify();
+    /// `into` is an asleep Cli tab of the active worktree to start in; `None` opens a new tab.
+    fn launch_db_cli(&mut self, into: Option<TabId>, window: &mut Window, cx: &mut Context<Self>) {
+        let mut placement = None;
+        if into.is_none() {
+            self.plus_menu.open = false;
+            // Applied only if the tab opens; every failure path below drops it.
+            placement = self.take_placement();
+            self.agent_error = None;
+            cx.notify();
+        }
         let Some(key) = self.state.active_worktree_key().cloned() else {
             return;
         };
@@ -1980,6 +2035,9 @@ impl Shell {
                 "Interactive CLI terminal is not supported for {:?}",
                 conn.engine
             ));
+            if let Some(tab) = into {
+                self.end_wake(&key, tab);
+            }
             cx.notify();
             return;
         };
@@ -2046,6 +2104,12 @@ impl Shell {
             };
             let _ = handle.update(cx, |_, window, cx| {
                 this.update(cx, |shell, cx| {
+                    // A tab closed while its CLI started never gets it.
+                    if into.is_some_and(|tab| !shell.end_wake(&key, tab)) {
+                        return;
+                    }
+                    let prepared =
+                        prepared.map(|(l, spec, tunnel, temp)| (l, spec, tunnel, temp, into));
                     shell.finish_db_cli_launch(key, conn, prepared, placement, window, cx);
                 })
                 .ok();
@@ -2054,24 +2118,17 @@ impl Shell {
         .detach();
     }
 
+    /// Opens the prepared CLI in a new tab, or in asleep tab `into` (the tuple's last item).
     fn finish_db_cli_launch(
         &mut self,
         key: WorktreeKey,
         conn: ConnectionConfig,
-        prepared: Result<
-            (
-                String,
-                manta_app::backup::tools::CommandSpec,
-                Option<manta_drivers::ssh::ActiveTunnel>,
-                manta_app::backup::temp_secrets::TempSecretDir,
-            ),
-            String,
-        >,
+        prepared: Result<PreparedCli, String>,
         placement: Option<(TabId, SplitSide)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (label, cmd_spec, tunnel, temp_dir) = match prepared {
+        let (label, cmd_spec, tunnel, temp_dir, into) = match prepared {
             Ok(v) => v,
             Err(err) => {
                 self.agent_error = Some(err);
@@ -2106,12 +2163,13 @@ impl Shell {
         };
         let terminal = cx.new(|cx| TerminalView::new(session, cx));
         style_terminal(&terminal, cx);
-        let kind = TabKind::Cli {
-            label: label.clone(),
-        };
         let worktree = self.state.worktree_mut(&key);
-        worktree.pending_placement = placement;
-        let tab = worktree.open_tab(kind);
+        let tab = into.unwrap_or_else(|| {
+            worktree.pending_placement = placement;
+            worktree.open_tab(TabKind::Cli {
+                label: label.clone(),
+            })
+        });
         let slot = (key.clone(), tab);
         let exit_watch = {
             let slot = slot.clone();
@@ -2129,7 +2187,7 @@ impl Shell {
                 }
             })
         };
-        if self.state.active_worktree_key() == Some(&key) && !self.has_modal_open(cx) {
+        if self.takes_focus(&key, into, cx) {
             terminal.focus_handle(cx).focus(window, cx);
         }
         let status = CliStatus {
@@ -2156,13 +2214,23 @@ impl Shell {
 
     /// Issues a scoped token and builds the launch spec on the tokio runtime, then spawns the
     /// PTY and opens the agent as a new tab in the worktree that was active when the user
-    /// asked.
-    fn launch_agent(&mut self, id: AgentId, window: &mut Window, cx: &mut Context<Self>) {
-        self.plus_menu.open = false;
-        // Applied only if the tab opens; every failure path below drops it.
-        let placement = self.take_placement();
-        self.agent_error = None;
-        cx.notify();
+    /// asked. `into` is an asleep Agent tab of the active worktree to start in, from its
+    /// record; `None` opens a new tab.
+    fn launch_agent(
+        &mut self,
+        id: AgentId,
+        into: Option<TabId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut placement = None;
+        if into.is_none() {
+            self.plus_menu.open = false;
+            // Applied only if the tab opens; every failure path below drops it.
+            placement = self.take_placement();
+            self.agent_error = None;
+            cx.notify();
+        }
         let Some(key) = self.state.active_worktree_key().cloned() else {
             return;
         };
@@ -2173,6 +2241,9 @@ impl Shell {
             Ok(bridge) => bridge.handle.clone(),
             Err(err) => {
                 self.agent_error = Some(format!("Agent bridge unavailable: {err}"));
+                if let Some(tab) = into {
+                    self.end_wake(&key, tab);
+                }
                 return;
             }
         };
@@ -2183,7 +2254,19 @@ impl Shell {
             self.services.data_dir.clone(),
             self.services.cli_bin_dir.clone(),
         );
+        request.into = into;
+        let wake = into.and_then(|tab| match self.asleep.get(&(key.clone(), tab)) {
+            Some(Wake::Agent(rec)) => Some(rec.clone()),
+            _ => None,
+        });
+        if let Some(rec) = &wake {
+            let home = dirs::home_dir();
+            if let Some(note) = request.resume(rec, &self.ui_prefs.ai_agents, home.as_deref()) {
+                self.agent_error = Some(note);
+            }
+        }
         match &id {
+            _ if wake.is_some() => {}
             AgentId::BuiltIn(b) => {
                 request.builtin_override = Some(self.ui_prefs.ai_agents.builtin_override(*b));
                 let active_id = self.ui_prefs.ai_agents.active_account_id(*b).to_string();
@@ -2242,6 +2325,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let fallback_name = request.display_name();
+        let woke = request.into.is_none_or(|tab| self.end_wake(&key, tab));
         let launched = match launched {
             Ok(launched) => launched,
             Err(err) => {
@@ -2250,6 +2334,18 @@ impl Shell {
                 return;
             }
         };
+        // A tab closed while its agent started never gets it.
+        if let Some(tab) = request.into
+            && !(woke
+                && self
+                    .state
+                    .worktree_mut(&key)
+                    .set_agent_session(tab, request.agent_session_id.clone()))
+        {
+            self.revoke(launched.token);
+            SessionBundle::cleanup_dir(&launched.session_dir);
+            return;
+        }
         let session = match PtySession::spawn(&launched.spec, INITIAL_GRID.0, INITIAL_GRID.1) {
             Ok(session) => session,
             Err(err) => {
@@ -2302,21 +2398,22 @@ impl Shell {
                 }
             })
         };
-        let kind = TabKind::Agent {
-            agent_session_id: session_id.clone(),
-        };
         let worktree = self.state.worktree_mut(&key);
-        worktree.pending_placement = placement;
-        let tab = worktree.open_tab(kind);
-        // A terminal never takes keys from under an open modal dialog.
-        if self.state.active_worktree_key() == Some(&key) && !self.has_modal_open(cx) {
+        let tab = request.into.unwrap_or_else(|| {
+            worktree.pending_placement = placement;
+            worktree.open_tab(TabKind::Agent {
+                agent_session_id: session_id.clone(),
+            })
+        });
+        if self.takes_focus(&key, request.into, cx) {
             terminal.focus_handle(cx).focus(window, cx);
         }
         let conn = &request.connection;
         let account_label = match &request.id {
-            AgentId::BuiltIn(b) if supports_multi_account(*b) => {
-                Some(self.ui_prefs.ai_agents.active_account_label(*b))
-            }
+            AgentId::BuiltIn(b) if supports_multi_account(*b) => request
+                .account_id
+                .as_deref()
+                .map(|id| self.ui_prefs.ai_agents.account_label(*b, id)),
             _ => None,
         };
         let status = AgentStatus {
@@ -2353,6 +2450,17 @@ impl Shell {
         );
         self.sync_inspector_flags(cx);
         cx.notify();
+    }
+
+    /// Whether a terminal just started in `key` takes keyboard focus: a new tab of the active
+    /// worktree does, a restored tab only while it is that worktree's active pane, and never
+    /// from under an open modal dialog.
+    fn takes_focus(&self, key: &WorktreeKey, into: Option<TabId>, cx: &App) -> bool {
+        self.state.active_worktree_key() == Some(key)
+            && into.is_none_or(|tab| {
+                self.state.worktree(key).and_then(|wt| wt.active_tab()) == Some(tab)
+            })
+            && !self.has_modal_open(cx)
     }
 
     /// Called whenever an agent terminal changes: on the first exit, records it for the tab
@@ -3798,7 +3906,7 @@ impl Shell {
         self.cli_tabs.remove(&(key.clone(), tab));
         self.queries.remove(&(key.clone(), tab));
         self.results.remove(&(key.clone(), tab));
-        self.asleep.remove(&(key.clone(), tab));
+        self.end_wake(key, tab);
         if let Some(session_id) = self.state.worktree_mut(key).close_tab(tab)
             && let Some(agent) = self.agents.remove(&session_id)
         {
@@ -4412,7 +4520,7 @@ impl Shell {
             AppAction::NewQuery => self.open_query(cx),
             AppAction::NewTable => self.open_new_table_in_active(window, cx),
             AppAction::NewConnection => self.open_form(window, cx),
-            AppAction::LaunchAgent(id) => self.launch_agent(id, window, cx),
+            AppAction::LaunchAgent(id) => self.launch_agent(id, None, window, cx),
             AppAction::OpenAiAgentSettings => {
                 self.open_settings_route(SettingsRoute::section(SettingsSection::Agents), window, cx)
             }
@@ -4476,7 +4584,7 @@ impl Shell {
             AppAction::OpenErDiagram => self.open_er_diagram_in_active(window, cx),
             AppAction::OpenCompareSync => self.open_compare_sync_in_active(window, cx),
             AppAction::OpenServerDashboard => self.open_server_dashboard_in_active(window, cx),
-            AppAction::OpenDbCli => self.launch_db_cli(window, cx),
+            AppAction::OpenDbCli => self.launch_db_cli(None, window, cx),
             AppAction::OpenDataFile => self.open_data_file_picker(window, cx),
             AppAction::OpenMantaBundle => self.open_manta_bundle_dialog(window, cx),
             AppAction::OpenProfiles => self.open_profiles_dialog(window, cx),
@@ -4750,7 +4858,13 @@ impl Shell {
                                 .unwrap_or_else(|| tab.title.clone()),
                             subtitle: Some(format!(
                                 "{location} · {}",
-                                if running { "running" } else { "exited" }
+                                if running {
+                                    "running"
+                                } else if self.asleep.contains_key(&(key.clone(), tab.id)) {
+                                    "asleep"
+                                } else {
+                                    "exited"
+                                }
                             )),
                             kind: PaletteKind::Agent,
                             target: PaletteTarget::FocusAgent(agent_session_id.clone()),
@@ -8816,7 +8930,7 @@ impl Shell {
         save_ui_prefs(cx, move |prefs| prefs.ai_agents = updated);
         self.close_settings_page(window, cx);
         if self.state.active_worktree_key().is_some() {
-            self.launch_agent(AgentId::BuiltIn(provider), window, cx);
+            self.launch_agent(AgentId::BuiltIn(provider), None, window, cx);
         } else {
             self.agent_error = Some(format!(
                 "Open a connection first to launch {} and complete sign-in.",
@@ -9202,6 +9316,7 @@ impl Render for Shell {
         self.ensure_query_views(window, cx);
         self.ensure_result_views(window, cx);
         self.ensure_cards(window, cx);
+        self.ensure_woken_tabs(window, cx);
         // Every input change notified first, so the cached sidebar, which renders after this,
         // is dirty too and reads the synced status.
         self.sync_agent_status(window, cx);
