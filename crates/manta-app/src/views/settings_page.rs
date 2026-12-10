@@ -1,17 +1,17 @@
-//! Settings dialog (herdr-style), centered over a dimmed, click-to-close backdrop:
+//! Settings dialog, centered over a dimmed, click-to-close backdrop:
 //! - Dialog `min(880, window − 80)` × `min(640, window − 80)`.
-//! - 190px left nav: `Settings` title with a close button (and the `{n} needs approval` chip
-//!   under it while approvals wait), live `Search settings` (`Ctrl+F`), and 3 navigation groups
-//!   (`AI CAPABILITIES`, `WORKSPACE`, `DATA & STORAGE`).
-//! - Scrolling content: section titles above rounded grouped cards; each row is title + muted
-//!   description on the left, the control on the right, hairlines between rows. A breadcrumb
-//!   bar (`Settings / Agents / Claude`) shows only for sub-pages and search results.
-//! - Unifies AI Agents (Master → Detail), AI Provider Accounts, Usage & Limits, Built-in MCP
-//!   Server, Appearance, Data Grid, Query History, and Storage & Layouts.
+//! - 190px left nav: `Settings` title with a close button, then six flat sections
+//!   (Appearance, Agents, Accounts, MCP, Data, Updates).
+//! - Scrolling page: a stack of groups (heading, rounded card of rows, optional caption); each
+//!   row is title + muted description on the left, the control on the right. An agent's row
+//!   expands in place; the theme editor is a sub-page that starts with a "← Appearance" link.
 
 use manta_app::ui::chrome::CornerExt as _;
-use manta_app::ui::components::{InputSize, MantaInputExt as _, tooltip_sized};
+use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use std::collections::HashMap;
+use std::cell::Cell;
+use std::time::Duration;
+use std::rc::Rc;
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
@@ -21,17 +21,19 @@ use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use manta_app::ui::switch::MantaSwitch;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use manta_app::account_login::LoginView;
 use manta_app::mcp::{McpClientPreset, client_snippet};
 use manta_app::settings_state::{
-    SettingsGroup, SettingsRoute, SettingsSection, ThemeEditorDraftState, escape_settings_route,
-    format_hex_rgb, navigate_settings_route, parse_hex_rgb, search_settings, step_mono_font_size,
+    RevertAction, SettingsRoute, SettingsSection, ThemeEditorDraftState, agent_to_commit,
+    escape_settings_route,
+    format_hex_rgb, navigate_settings_route, parse_hex_rgb, step_mono_font_size,
+    step_ui_scale,
 };
 use manta_app::ui::brand::agent_icon;
-use manta_app::ui::chrome::{BACKDROP_RGBA, TypeStyleExt as _, segmented_switch, ui_rem};
+use manta_app::ui::chrome::{BACKDROP_RGBA, TypeStyleExt as _, ui_rem};
 use manta_app::ui::components::{
     access_pill, danger_button, engine_badge, env_dot, ghost_button, icon_button, outline_button,
     pill, primary_button,
@@ -45,19 +47,23 @@ use manta_app::ui::theme_catalog::{
     CoreColorField, ThemeDefinition, ThemeKind, derive_palette,
 };
 use manta_app::ui::theme_runtime::{
-    active_theme_def, all_themes, apply_preview_theme, clear_preview_theme, current_ui_prefs,
-    delete_custom_theme_and_fallback, hsla_from_rgb, mono_font, mono_font_size, palette,
-    save_custom_theme_and_activate, themes_dir, ui_scale, with_alpha,
+    active_theme_def, adopt_custom_theme, all_themes, apply_preview_theme, clear_preview_theme,
+    current_ui_prefs, forget_custom_theme, hsla_from_rgb, mono_font,
+    mono_font_size, palette, save_custom_theme_and_activate, set_theme_selection, themes_dir,
+    ui_scale, with_alpha,
 };
-use manta_app::ui::theme_store::{export_theme_json, slugify_theme_id};
+use manta_app::ui::theme_store::{
+    delete_custom_theme, export_theme_json, save_custom_theme, slugify_theme_id,
+};
 use manta_app::ui::theme_vscode::import_theme_json;
 use manta_app::ui::tokens::{
     DEFAULT_MONO_FONT_SIZE, GridDensity, MAX_MONO_FONT_SIZE, MIN_MONO_FONT_SIZE, Palette,
-    TypeRole, UiScale, canvas_color, contrast,
+    TypeRole, UiScale, canvas_color, contrast, control_fill, dialog_border, dialog_fill,
+    dialog_hover,
 };
 use manta_app::usage_state::{
     UsageStore, format_snapshot_compact, headline_metric_badge, meter_tone,
-    snapshot_reset_caption, visual_fill_fraction,
+    visual_fill_fraction,
 };
 use manta_core::agent::{AgentId, BuiltInAgent, BuiltInAgentOverride, CustomAgentProfile};
 use manta_core::agent_account::{
@@ -70,8 +76,10 @@ use crate::views::usage_bar::{
 };
 use crate::views::window_frame;
 
+/// Called with the segment a `segmented` picker was clicked on.
+type OnPick<T> = Rc<dyn Fn(&T, &mut Window, &mut App)>;
+
 const SIDEBAR_WIDTH: f32 = 190.;
-const HEADER_HEIGHT: f32 = 44.;
 const DIALOG_WIDTH: f32 = 880.;
 const DIALOG_HEIGHT: f32 = 640.;
 
@@ -82,36 +90,6 @@ pub struct SettingsPaths {
     pub table_prefs: Option<PathBuf>,
     pub history_db: PathBuf,
     pub data_dir: PathBuf,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ThemeGalleryFilter {
-    All,
-    Dark,
-    Light,
-    Custom,
-}
-
-impl ThemeGalleryFilter {
-    const ALL: [Self; 4] = [Self::All, Self::Dark, Self::Light, Self::Custom];
-
-    const fn label(self) -> &'static str {
-        match self {
-            Self::All => "All",
-            Self::Dark => "Dark",
-            Self::Light => "Light",
-            Self::Custom => "Custom",
-        }
-    }
-
-    fn matches(self, def: &ThemeDefinition) -> bool {
-        match self {
-            Self::All => true,
-            Self::Dark => def.kind == ThemeKind::Dark,
-            Self::Light => def.kind == ThemeKind::Light,
-            Self::Custom => !def.built_in,
-        }
-    }
 }
 
 fn hsla_to_u32(color: Hsla) -> u32 {
@@ -168,8 +146,6 @@ pub enum SettingsEvent {
     SetUiScale(UiScale),
     SetMonoFontSize(f32),
     ThemeCatalogChanged,
-    /// The top bar's "{n} needs approval" chip: open the Approvals panel (the page closes next).
-    OpenApprovals,
     SetGridDensity(GridDensity),
     SetDefaultPageSize(PageSize),
     SetQueryRowLimit(QueryRowLimit),
@@ -196,6 +172,8 @@ pub enum SettingsEvent {
         provider: BuiltInAgent,
         account_id: String,
     },
+    /// Stop the background sign-in in progress.
+    CancelAccountLogin,
     ToggleMcpEnabled(bool),
     ToggleMcpConnection(String),
     RegenerateMcpToken,
@@ -206,10 +184,11 @@ impl EventEmitter<SettingsEvent> for SettingsPage {}
 
 pub struct SettingsPage {
     route: SettingsRoute,
-    search_input: Entity<InputState>,
-    search_query: String,
-    _search_sub: Subscription,
-    theme_filter: ThemeGalleryFilter,
+    /// The theme editor has a change not yet written; `theme_save_task` writes it 300ms later.
+    theme_save_pending: bool,
+    theme_save_task: Option<Task<()>>,
+    /// Last queued theme-file write or delete; each new one waits for it, so they land in order.
+    theme_io: Option<Task<()>>,
     confirm_delete_theme: Option<String>,
     theme_import_error: Option<String>,
     theme_imported_banner: Option<(String, String)>,
@@ -226,10 +205,22 @@ pub struct SettingsPage {
     detected_agents: HashMap<BuiltInAgent, Option<PathBuf>>,
     builtin_bin_input: Entity<InputState>,
     builtin_args_input: Entity<InputState>,
+    /// Commit program/arguments on Enter or blur.
+    _cli_subs: [Subscription; 2],
+    /// Not installed shows its first rows until "more" is clicked.
+    show_all_not_installed: bool,
+    page_scroll: ScrollHandle,
+    /// Set when an agent is opened; the expanded block scrolls itself into view once.
+    reveal_agent: Rc<Cell<bool>>,
     new_profile_name: Entity<InputState>,
     new_profile_cmd: Entity<InputState>,
-    adding_account_for: Option<BuiltInAgent>,
-    new_account_label: Entity<InputState>,
+    /// The background sign-in in progress, and the last one's error (per provider).
+    account_login: Option<LoginView>,
+    account_login_error: Option<(BuiltInAgent, String)>,
+    /// The account whose name is being edited, and its input (Enter or leaving it saves).
+    renaming: Option<(BuiltInAgent, String)>,
+    rename_input: Entity<InputState>,
+    _rename_sub: Subscription,
     mcp: McpSectionProps,
     mcp_preset: McpClientPreset,
     mcp_copied: bool,
@@ -239,9 +230,6 @@ pub struct SettingsPage {
     confirm_reset_layouts: bool,
     layouts_reset_done: bool,
     focus: FocusHandle,
-    /// Approvals waiting across every worktree, set by `Shell::render` each frame (the page is an
-    /// uncached child of the shell, so it renders right after).
-    pub(crate) pending_approvals: usize,
 }
 
 impl SettingsPage {
@@ -256,14 +244,6 @@ impl SettingsPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
-        let _search_sub = cx.subscribe(&search_input, |this, input, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change) {
-                this.search_query = input.read(cx).value().to_string();
-                cx.notify();
-            }
-        });
         let builtin_bin_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Optional custom binary path…")
         });
@@ -271,30 +251,41 @@ impl SettingsPage {
             InputState::new(window, cx)
                 .placeholder("Extra CLI args (supports {{skill_file}}, {{mcp_config}})")
         });
+        let _cli_subs = [&builtin_bin_input, &builtin_args_input].map(|input| {
+            cx.subscribe(input, |this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur)
+                    && let Some(agent) = this.route.agent_detail
+                {
+                    this.commit_cli_inputs(agent, cx);
+                }
+            })
+        });
         let new_profile_name =
             cx.new(|cx| InputState::new(window, cx).placeholder("Profile name"));
         let new_profile_cmd = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(r#"Command (e.g. amp --context "{{skill_file}}")"#)
         });
-        let new_account_label = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Account label (e.g. Work, Personal)")
+        let rename_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Leave empty to use the email"));
+        let _rename_sub = cx.subscribe(&rename_input, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                this.commit_rename(cx);
+            }
         });
 
         let active_def = active_theme_def(cx);
         let mut page = Self {
             route: initial_route,
-            search_input,
-            search_query: String::new(),
-            _search_sub,
-            theme_filter: ThemeGalleryFilter::All,
             confirm_delete_theme: None,
+            theme_save_pending: false,
+            theme_save_task: None,
+            theme_io: None,
             theme_import_error: None,
             theme_imported_banner: None,
             theme_editor_draft: None,
             theme_editor_error: None,
             theme_editor_notice: None,
-            pending_approvals: 0,
             default_page_size: prefs.default_page_size,
             query_row_limit: prefs.query_row_limit,
             history_paused: prefs.history_paused,
@@ -305,10 +296,17 @@ impl SettingsPage {
             detected_agents,
             builtin_bin_input,
             builtin_args_input,
+            _cli_subs,
+            show_all_not_installed: false,
+            page_scroll: ScrollHandle::new(),
+            reveal_agent: Rc::new(Cell::new(initial_route.agent_detail.is_some())),
             new_profile_name,
             new_profile_cmd,
-            adding_account_for: None,
-            new_account_label,
+            account_login: None,
+            account_login_error: None,
+            renaming: None,
+            rename_input,
+            _rename_sub,
             mcp,
             mcp_preset: McpClientPreset::ClaudeDesktop,
             mcp_copied: false,
@@ -334,12 +332,14 @@ impl SettingsPage {
     }
 
     pub fn navigate(&mut self, route: SettingsRoute, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(agent) = agent_to_commit(&self.route, &route) {
+            self.commit_cli_inputs(agent, cx);
+        }
         let exited_editor = {
             let mut draft_state = self.theme_editor_draft.as_ref().map(|d| d.state.clone());
             let mut next_route = self.route;
             let exited = navigate_settings_route(
                 &mut next_route,
-                &mut self.search_query,
                 &mut draft_state,
                 route,
             );
@@ -347,19 +347,19 @@ impl SettingsPage {
             exited
         };
         if exited_editor {
+            self.flush_theme_autosave(window, cx);
             self.theme_editor_draft = None;
             self.theme_editor_error = None;
             self.theme_editor_notice = None;
             clear_preview_theme(window, cx);
         }
-        self.search_input
-            .update(cx, |inp, cx| inp.set_value("", window, cx));
-        self.adding_account_for = None;
+        self.commit_rename(cx);
         self.confirm_reset_layouts = false;
         self.confirm_delete_theme = None;
         self.mcp_confirm_regen = false;
         if let Some(agent) = route.agent_detail {
             self.load_agent_inputs(agent, window, cx);
+            self.reveal_agent.set(true);
         }
         if route.theme_editor && self.theme_editor_draft.is_none() {
             let active = active_theme_def(cx);
@@ -369,11 +369,10 @@ impl SettingsPage {
         cx.notify();
     }
 
-    /// Input a scrim click would throw away: a dirty theme draft, an account being added, or
-    /// agent CLI edits not yet stored with "Save CLI Config".
+    /// Input a scrim click would throw away: an account name being edited, or agent CLI edits
+    /// not yet committed (Enter or leaving the field commits them). Theme edits save on close.
     fn has_unsaved(&self, cx: &App) -> bool {
-        self.theme_editor_draft.as_ref().is_some_and(|d| d.state.is_dirty())
-            || self.adding_account_for.is_some()
+        self.renaming.is_some()
             || self.route.agent_detail.is_some_and(|agent| {
                 cli_inputs_differ(
                     &self.ai_agents.builtin_override(agent),
@@ -384,6 +383,14 @@ impl SettingsPage {
     }
 
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(agent) = self.route.agent_detail {
+            self.commit_cli_inputs(agent, cx);
+        }
+        self.flush_theme_autosave(window, cx);
+        // Writes still queued finish after the dialog is gone.
+        if let Some(io) = self.theme_io.take() {
+            io.detach();
+        }
         if self.theme_editor_draft.take().is_some() || self.route.theme_editor {
             self.route.theme_editor = false;
             self.theme_editor_error = None;
@@ -455,7 +462,6 @@ impl SettingsPage {
                             this.theme_import_error = None;
                             this.theme_imported_banner =
                                 Some((saved.id.clone(), saved.name.clone()));
-                            this.theme_filter = ThemeGalleryFilter::All;
                             cx.emit(SettingsEvent::ThemeCatalogChanged);
                             cx.notify();
                         }
@@ -496,16 +502,22 @@ impl SettingsPage {
 
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Theme name"));
         name_input.update(cx, |inp, cx| inp.set_value(state.current.name.clone(), window, cx));
-        let _name_sub = cx.subscribe(&name_input, |this, input, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change)
-                && let Some(draft) = &mut this.theme_editor_draft
-            {
-                draft.state.set_name(input.read(cx).value().to_string());
-                this.theme_editor_notice = None;
-                this.theme_editor_error = None;
-                cx.notify();
-            }
-        });
+        let _name_sub = cx.subscribe_in(
+            &name_input,
+            window,
+            |this, input, ev: &InputEvent, window, cx| {
+                let Some(draft) = &mut this.theme_editor_draft else {
+                    return;
+                };
+                if matches!(ev, InputEvent::Change) {
+                    draft.state.set_name(input.read(cx).value().to_string());
+                    this.theme_editor_notice = None;
+                    this.theme_editor_error = None;
+                    this.schedule_theme_autosave(window, cx);
+                    cx.notify();
+                }
+            },
+        );
 
         let mut swatches = Vec::with_capacity(CoreColorField::ALL.len());
         for field in CoreColorField::ALL {
@@ -543,6 +555,7 @@ impl SettingsPage {
                         this.theme_editor_notice = None;
                         this.theme_editor_error = None;
                         apply_preview_theme(def, window, cx);
+                        this.schedule_theme_autosave(window, cx);
                         cx.notify();
                     }
                 },
@@ -570,6 +583,7 @@ impl SettingsPage {
                                 this.theme_editor_notice = None;
                                 this.theme_editor_error = None;
                                 apply_preview_theme(def, window, cx);
+                                this.schedule_theme_autosave(window, cx);
                                 cx.notify();
                             }
                         }
@@ -595,6 +609,7 @@ impl SettingsPage {
                                 this.theme_editor_notice = None;
                                 this.theme_editor_error = None;
                                 apply_preview_theme(def, window, cx);
+                                this.schedule_theme_autosave(window, cx);
                                 cx.notify();
                             }
                         } else if let Some(draft) = &this.theme_editor_draft {
@@ -622,9 +637,6 @@ impl SettingsPage {
             swatches,
         });
         self.route = SettingsRoute::theme_editor();
-        self.search_query.clear();
-        self.search_input
-            .update(cx, |inp, cx| inp.set_value("", window, cx));
         self.confirm_delete_theme = None;
         self.theme_imported_banner = None;
         self.theme_editor_error = None;
@@ -633,11 +645,115 @@ impl SettingsPage {
         cx.notify();
     }
 
-    fn revert_theme_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Marks the edited theme as changed; it is written 300ms after the last change.
+    fn schedule_theme_autosave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme_save_pending = true;
+        self.theme_save_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+            this.update_in(cx, |this, window, cx| this.flush_theme_autosave(window, cx))
+                .ok();
+        }));
+    }
+
+    /// Writes a pending theme change and makes it the active theme. A built-in is copied only
+    /// once the draft differs from it.
+    fn flush_theme_autosave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.theme_save_pending) {
+            return;
+        }
+        self.theme_save_task = None;
+        // Built-in ids too, so a renamed copy never takes a built-in's id.
+        let taken: Vec<String> = all_themes(cx).into_iter().map(|t| t.id).collect();
         let Some(draft) = &mut self.theme_editor_draft else {
             return;
         };
+        if !draft.state.should_autosave() {
+            return;
+        }
+        let def = draft.state.autosave_def(&taken);
+        let typed = draft.name_input.read(cx).value().trim().to_string();
+        // Show the "(custom)" name the first save gave; leave a field being cleared alone.
+        if !typed.is_empty() && typed != def.name {
+            let name = def.name.clone();
+            draft
+                .name_input
+                .update(cx, |inp, cx| inp.set_value(name, window, cx));
+        }
+        self.write_theme_file(def.clone(), cx);
+        adopt_custom_theme(def, window, cx);
+        cx.emit(SettingsEvent::ThemeCatalogChanged);
+        cx.notify();
+    }
+
+    fn write_theme_file(&mut self, def: ThemeDefinition, cx: &mut Context<Self>) {
+        let Some(dir) = themes_dir(cx) else {
+            self.theme_editor_error = Some("Custom themes directory is unavailable".into());
+            return;
+        };
+        let what = format!("Failed to save theme '{}'", def.name);
+        self.queue_theme_io(what, move || save_custom_theme(&dir, &def).map(|_| ()), cx);
+    }
+
+    /// Runs `op` on a background thread after every earlier queued theme write or delete.
+    fn queue_theme_io(
+        &mut self,
+        what: String,
+        op: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let prev = self.theme_io.take();
+        self.theme_io = Some(cx.spawn(async move |this, cx| {
+            if let Some(prev) = prev {
+                prev.await;
+            }
+            let res = cx.background_executor().spawn(async move { op() }).await;
+            if let Err(err) = res {
+                this.update(cx, |this, cx| {
+                    this.theme_editor_error = Some(format!("{what}: {err}"));
+                    cx.notify();
+                })
+                .ok();
+            }
+        }));
+    }
+
+    /// Deletes custom theme `id`: from memory now, from disk after queued writes.
+    fn delete_custom_theme_queued(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dir) = themes_dir(cx) else {
+            self.theme_editor_error = Some("Custom themes directory is unavailable".into());
+            return;
+        };
+        forget_custom_theme(&id, window, cx);
+        let what = format!("Failed to delete theme '{id}'");
+        self.queue_theme_io(what, move || delete_custom_theme(&dir, &id), cx);
+    }
+
+    /// Puts the theme back as it was when the editor opened. A copy made from a built-in is
+    /// deleted and the built-in selected again.
+    fn revert_theme_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme_save_pending = false;
+        self.theme_save_task = None;
+        let Some(draft) = &mut self.theme_editor_draft else {
+            return;
+        };
+        let action = draft.state.revert_action();
         draft.state.revert();
+        match action {
+            RevertAction::Nothing => {}
+            RevertAction::Restore => {
+                let def = draft.state.current.clone();
+                self.write_theme_file(def.clone(), cx);
+                adopt_custom_theme(def, window, cx);
+            }
+            RevertAction::DeleteCopy { copy_id, restore_id, kind } => {
+                draft.state = ThemeEditorDraftState::from_customize(&draft.state.initial, &[]);
+                self.delete_custom_theme_queued(copy_id, window, cx);
+                set_theme_selection(&restore_id, kind, window, cx);
+            }
+        }
+        let Some(draft) = &self.theme_editor_draft else {
+            return;
+        };
         let snap = draft.state.current.clone();
         draft
             .name_input
@@ -650,43 +766,34 @@ impl SettingsPage {
                 inp.set_value(format_hex_rgb(rgb_val), window, cx);
             });
         }
-        self.theme_editor_error = None;
         self.theme_editor_notice = None;
         apply_preview_theme(snap, window, cx);
+        cx.emit(SettingsEvent::ThemeCatalogChanged);
         cx.notify();
     }
 
-    fn save_theme_editor(&mut self, as_copy: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let existing_ids: Vec<String> = all_themes(cx)
-            .into_iter()
-            .filter(|t| !t.built_in)
-            .map(|t| t.id)
-            .collect();
-        let Some(draft) = &mut self.theme_editor_draft else {
+    /// Saves the edited theme, then opens and saves a copy of it ("<Name> Copy").
+    fn duplicate_theme_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_theme_autosave(window, cx);
+        let Some(source) = self.theme_editor_draft.as_ref().map(|d| d.state.current.clone()) else {
             return;
         };
-        let typed_name = draft.name_input.read(cx).value().to_string();
-        draft.state.set_name(typed_name);
-        let candidate = draft.state.prepared_for_save(as_copy, &existing_ids);
-
-        match save_custom_theme_and_activate(candidate, window, cx) {
-            Ok(saved) => {
-                draft.state.existing_id = Some(saved.id.clone());
-                draft.state.initial = saved.clone();
-                draft.state.current = saved.clone();
-                draft
-                    .name_input
-                    .update(cx, |inp, cx| inp.set_value(saved.name.clone(), window, cx));
-                self.theme_editor_error = None;
-                self.theme_editor_notice = Some(format!("Saved \"{}\"", saved.name));
-                cx.emit(SettingsEvent::ThemeCatalogChanged);
-                cx.notify();
-            }
-            Err(err) => {
-                self.theme_editor_error = Some(err);
-                cx.notify();
-            }
+        self.open_theme_editor(&source, true, window, cx);
+        self.theme_save_pending = true;
+        self.flush_theme_autosave(window, cx);
+        if let Some(draft) = &self.theme_editor_draft {
+            self.theme_editor_notice = Some(format!("Duplicated as \"{}\"", draft.state.current.name));
         }
+    }
+
+    /// Deletes the edited custom theme (after the confirm) and goes back to Appearance.
+    fn delete_theme_editor(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme_save_pending = false;
+        self.theme_save_task = None;
+        self.confirm_delete_theme = None;
+        self.delete_custom_theme_queued(id, window, cx);
+        cx.emit(SettingsEvent::ThemeCatalogChanged);
+        self.navigate(SettingsRoute::section(SettingsSection::Appearance), window, cx);
     }
 
     fn export_theme_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -766,6 +873,19 @@ impl SettingsPage {
         cx.notify();
     }
 
+    pub fn sync_account_login(
+        &mut self,
+        view: Option<LoginView>,
+        error: Option<(BuiltInAgent, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        if view.is_some() || error.is_some() {
+            self.account_login_error = error;
+        }
+        self.account_login = view;
+        cx.notify();
+    }
+
     pub fn sync_ai_agents(&mut self, ai_agents: AiAgentPrefs, cx: &mut Context<Self>) {
         self.ai_agents = ai_agents;
         cx.notify();
@@ -804,8 +924,7 @@ impl SettingsPage {
                 return true;
             }
         }
-        if self.adding_account_for.is_some() {
-            self.adding_account_for = None;
+        if self.renaming.take().is_some() {
             cx.notify();
             return true;
         }
@@ -814,25 +933,20 @@ impl SettingsPage {
             cx.notify();
             return true;
         }
-        let had_search = !self.search_query.is_empty();
+        if let Some(agent) = self.route.agent_detail {
+            self.commit_cli_inputs(agent, cx);
+        }
         let (consumed, clear_preview) = {
             let mut draft_state = self.theme_editor_draft.as_ref().map(|d| d.state.clone());
-            escape_settings_route(
-                &mut self.search_query,
-                &mut self.route,
-                &mut draft_state,
-            )
+            escape_settings_route(&mut self.route, &mut draft_state)
         };
         if consumed {
             if clear_preview {
+                self.flush_theme_autosave(window, cx);
                 self.theme_editor_draft = None;
                 self.theme_editor_error = None;
                 self.theme_editor_notice = None;
                 clear_preview_theme(window, cx);
-            }
-            if had_search {
-                self.search_input
-                    .update(cx, |inp, cx| inp.set_value("", window, cx));
             }
             self.focus.focus(window, cx);
             cx.notify();
@@ -879,6 +993,31 @@ impl SettingsPage {
         self.emit_ai_agents(cx);
     }
 
+    /// Saves the expanded agent's program and arguments when they differ from what is stored.
+    fn commit_cli_inputs(&mut self, agent: BuiltInAgent, cx: &mut Context<Self>) {
+        if cli_inputs_differ(
+            &self.ai_agents.builtin_override(agent),
+            &self.builtin_bin_input.read(cx).value(),
+            &self.builtin_args_input.read(cx).value(),
+        ) {
+            self.save_builtin_override(agent, cx);
+        }
+    }
+
+    /// Expands `agent`'s row on Agents, or collapses it if it is the expanded one. The row being
+    /// left commits its inputs first.
+    fn toggle_agent(&mut self, agent: BuiltInAgent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(open) = self.route.agent_detail {
+            self.commit_cli_inputs(open, cx);
+        }
+        if self.route.agent_detail == Some(agent) {
+            self.route.agent_detail = None;
+            cx.notify();
+        } else {
+            self.navigate(SettingsRoute::agent_detail(agent), window, cx);
+        }
+    }
+
     fn reset_builtin_override(
         &mut self,
         agent: BuiltInAgent,
@@ -912,33 +1051,45 @@ impl SettingsPage {
         self.emit_ai_agents(cx);
     }
 
-    fn begin_add_account(
+    /// Starts editing the name of managed account `id`.
+    fn begin_rename(
         &mut self,
         provider: BuiltInAgent,
+        id: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.adding_account_for = Some(provider);
-        self.new_account_label
-            .update(cx, |inp, cx| inp.set_value("", window, cx));
-        self.new_account_label.focus_handle(cx).focus(window, cx);
+        self.commit_rename(cx);
+        let current = self
+            .ai_agents
+            .managed_accounts
+            .iter()
+            .find(|a| a.provider == provider && a.id == id)
+            .map(|a| a.label.clone())
+            .unwrap_or_default();
+        self.rename_input
+            .update(cx, |inp, cx| inp.set_value(current, window, cx));
+        self.rename_input.focus_handle(cx).focus(window, cx);
+        self.renaming = Some((provider, id));
         cx.notify();
     }
 
-    fn submit_add_account(
-        &mut self,
-        provider: BuiltInAgent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let label = self.new_account_label.read(cx).value().trim().to_string();
-        if label.is_empty() {
+    /// Saves the name being edited; an empty name goes back to showing the email.
+    fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        let Some((provider, id)) = self.renaming.take() else {
             return;
+        };
+        let label = self.rename_input.read(cx).value().trim().to_string();
+        if let Some(acct) = self
+            .ai_agents
+            .managed_accounts
+            .iter_mut()
+            .find(|a| a.provider == provider && a.id == id)
+            && acct.label != label
+        {
+            acct.label = label;
+            self.emit_ai_agents(cx);
         }
-        self.adding_account_for = None;
-        self.new_account_label
-            .update(cx, |inp, cx| inp.set_value("", window, cx));
-        cx.emit(SettingsEvent::AddAccount { provider, label });
         cx.notify();
     }
 
@@ -953,57 +1104,22 @@ impl SettingsPage {
 
     fn section_icon(section: SettingsSection) -> IconName {
         match section {
+            SettingsSection::Appearance => IconName::Palette,
             SettingsSection::Agents => IconName::Bot,
             SettingsSection::Accounts => IconName::Shield,
-            SettingsSection::Usage => IconName::Sparkles,
-            SettingsSection::McpServer => IconName::Plug,
-            SettingsSection::Appearance => IconName::Palette,
-            SettingsSection::DataGrid => IconName::Table,
-            SettingsSection::QueryHistory => IconName::ScrollText,
-            SettingsSection::Storage => IconName::Database,
+            SettingsSection::Mcp => IconName::Plug,
+            SettingsSection::Data => IconName::Database,
+            SettingsSection::Updates => IconName::RefreshCw,
         }
     }
 
     // ─── Orca Card Primitives ─────────────────────────────────────────────────
 
-    fn page_hero(
-        title: &'static str,
-        subtitle: &'static str,
-        trailing: Option<AnyElement>,
-        p: &Palette,
-    ) -> Div {
-        div()
-            .flex()
-            .items_start()
-            .justify_between()
-            .gap_4()
-            .pb_1()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .type_role(TypeRole::PageTitle)
-                            .text_color(rgb(p.text))
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .type_role(TypeRole::Secondary)
-                            .text_color(rgb(p.muted))
-                            .child(subtitle),
-                    ),
-            )
-            .children(trailing)
-    }
-
     fn card(p: &Palette) -> Div {
         div()
             .corner_lg()
             .border_1()
-            .border_color(rgb(p.border))
+            .border_color(rgb(dialog_border(p)))
             // A step off the dialog's `panel`; text/muted AA on it is guarded in ui_tokens.rs.
             .bg(rgb(p.bg))
             .overflow_hidden()
@@ -1022,7 +1138,7 @@ impl SettingsPage {
             .min_h(ui_rem(52.))
             .px(ui_rem(16.))
             .py(ui_rem(12.))
-            .when(divided, |d| d.border_t_1().border_color(rgb(p.border)))
+            .when(divided, |d| d.border_t_1().border_color(rgb(dialog_border(p))))
             .flex()
             // A control too wide for the row wraps below the title instead of clipping.
             .flex_wrap()
@@ -1058,87 +1174,148 @@ impl SettingsPage {
             .child(div().flex_none().max_w_full().child(control))
     }
 
-    fn section_header(
+    /// A group's heading: semibold title, an optional plain muted count, an optional control at
+    /// the far right.
+    fn heading(
         title: impl Into<SharedString>,
-        count_pill: Option<String>,
-        subtitle: Option<&'static str>,
+        count: Option<String>,
         trailing: Option<AnyElement>,
         p: &Palette,
     ) -> Div {
         div()
             .flex()
             .items_center()
-            .justify_between()
-            .gap_3()
+            .gap(ui_rem(6.))
+            .px(ui_rem(2.))
             .pb(ui_rem(8.))
+            .text_role(TypeRole::Body)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(p.text))
+            .child(title.into())
+            .when_some(count, |d, cnt| {
+                d.child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(p.muted))
+                        .child(cnt),
+                )
+            })
+            .when_some(trailing, |d, t| {
+                d.child(
+                    div()
+                        .ml_auto()
+                        .font_weight(FontWeight::NORMAL)
+                        .child(t),
+                )
+            })
+    }
+
+    /// Muted note under a group's card.
+    fn caption(text: impl Into<SharedString>, p: &Palette) -> Div {
+        div()
+            .px(ui_rem(2.))
+            .pt(ui_rem(8.))
+            .type_role(TypeRole::Secondary)
+            .line_height(ui_rem(17.))
+            .text_color(rgb(p.muted))
+            .child(text.into())
+    }
+
+    /// `− value +` with 28px buttons on the control fill.
+    fn stepper(
+        id: &'static str,
+        value: impl Into<SharedString>,
+        can_step: (bool, bool),
+        on_minus: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        on_plus: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        p: &Palette,
+    ) -> Div {
+        let button = |suffix: &'static str, label: &'static str, enabled: bool| {
+            div()
+                .id(SharedString::from(format!("{id}-{suffix}")))
+                .w(ui_rem(28.))
+                .h(ui_rem(28.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(p.muted))
+                .when(enabled, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(rgb(dialog_hover(p))).text_color(rgb(p.text)))
+                })
+                .when(!enabled, |d| d.opacity(0.4))
+                .child(label)
+        };
+        let (can_minus, can_plus) = can_step;
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .corner_md()
+            .overflow_hidden()
+            .bg(rgb(control_fill(p)))
+            .border_1()
+            .border_color(rgb(dialog_border(p)))
+            .child(button("minus", "−", can_minus).when(can_minus, |d| d.on_click(on_minus)))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_role(TypeRole::Body)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(p.text))
-                                    .child(title.into()),
-                            )
-                            .when_some(count_pill, |d, cnt| {
-                                d.child(
-                                    div()
-                                        .px_2()
-                                        .py(px(1.))
-                                        .rounded_full()
-                                        .bg(rgb(p.hover))
-                                        .border_1()
-                                        .border_color(rgb(p.border))
-                                        .type_role(TypeRole::Micro)
-                                        .text_color(rgb(p.muted))
-                                        .child(cnt),
-                                )
-                            }),
-                    )
-                    .when_some(subtitle, |d, sub| {
-                        d.child(
-                            div()
-                                .type_role(TypeRole::Secondary)
-                                .text_color(rgb(p.muted))
-                                .child(sub),
-                        )
-                    }),
+                    .w(ui_rem(54.))
+                    .text_center()
+                    .text_role(TypeRole::Body)
+                    .text_color(rgb(p.text))
+                    .child(value.into()),
             )
-            .children(trailing)
+            .child(button("plus", "+", can_plus).when(can_plus, |d| d.on_click(on_plus)))
+    }
+
+    /// One-of-several picker: inset track, the chosen segment on the control fill.
+    fn segmented<T: Copy + PartialEq + 'static>(
+        id: &'static str,
+        items: Vec<(T, SharedString)>,
+        selected: T,
+        on_pick: OnPick<T>,
+        p: &Palette,
+    ) -> Div {
+        let border = dialog_border(p);
+        let control = control_fill(p);
+        let (text, muted) = (p.text, p.muted);
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.))
+            .p(px(2.))
+            .corner_md()
+            .bg(rgb(p.bg))
+            .border_1()
+            .border_color(rgb(border))
+            .children(items.into_iter().enumerate().map(|(i, (value, label))| {
+                let on_pick = on_pick.clone();
+                let active = value == selected;
+                div()
+                    .id(SharedString::from(format!("{id}-{i}")))
+                    .px(ui_rem(10.))
+                    .py(ui_rem(4.))
+                    .corner_sm()
+                    .border_1()
+                    .type_role(TypeRole::Secondary)
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.bg(rgb(control)).border_color(rgb(border)).text_color(rgb(text))
+                    })
+                    .when(!active, |d| {
+                        d.border_color(gpui_kit::transparent_black())
+                            .text_color(rgb(muted))
+                            .hover(|s| s.text_color(rgb(text)))
+                    })
+                    .on_click(move |_, window, cx| on_pick(&value, window, cx))
+                    .child(label)
+            }))
     }
 
     // ─── Nav & Breadcrumb ─────────────────────────────────────────────────────
 
     fn render_sidebar(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let pending = self.pending_approvals;
-        // Same look as the tab row's Approvals badge, which the backdrop covers while open.
-        let approvals_chip = (pending > 0).then(|| {
-            div()
-                .id("settings-approvals-chip")
-                .flex_none()
-                .px_1p5()
-                .rounded_full()
-                .bg(rgb(p.accent_fill))
-                .text_color(rgb(p.on_accent))
-                .type_role(TypeRole::Micro)
-                .cursor_pointer()
-                .tooltip(|w, cx| tooltip_sized(Tooltip::new("Open Approvals")).build(w, cx))
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    // Emitted before `Closed` so the shell still holds the subscription.
-                    cx.emit(SettingsEvent::OpenApprovals);
-                    this.close_settings(window, cx);
-                }))
-                .child(format!("{pending} needs approval"))
-        });
-        // The chip sits on its own line: beside the title it would not fit 190px.
         let header = div()
             .flex_none()
             .px(ui_rem(10.))
@@ -1168,128 +1345,35 @@ impl SettingsPage {
                                 this.close_settings(window, cx);
                             })),
                     ),
-            )
-            .when_some(approvals_chip, |d, chip| d.child(div().flex().px(ui_rem(10.)).pb_2().child(chip)));
-
-        let search_box = div()
-            .px(ui_rem(10.))
-            .pb_2p5()
-            .pt_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .px_2()
-                    .h(ui_rem(32.))
-                    .corner_md()
-                    .bg(rgb(p.bg))
-                    .border_1()
-                    .border_color(rgb(p.border))
-                    .child(
-                        Icon::new(IconName::Search)
-                            .size_3p5()
-                            .text_color(rgb(p.muted))
-                            .flex_none(),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                Input::new(&self.search_input)
-                                    .appearance(false)
-                                    .manta_input(InputSize::Regular)
-                                    .h_full(),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px_1p5()
-                            .py(px(1.))
-                            .corner_sm()
-                            .bg(rgb(p.hover))
-                            .type_role(TypeRole::Micro)
-                            .text_color(rgb(p.muted))
-                            .child(if cfg!(target_os = "macos") {
-                                "⌘F"
-                            } else {
-                                "Ctrl+F"
-                            }),
-                    ),
             );
 
-        let nav_groups = SettingsGroup::ALL.into_iter().map(|group| {
-            let items = SettingsSection::ALL
-                .into_iter()
-                .filter(|s| s.group() == group)
-                .map(|section| {
-                    let active =
-                        self.search_query.trim().is_empty() && self.route.section == section;
-                    div()
-                        .id(SharedString::from(format!("settings-nav-{section:?}")))
-                        .px(ui_rem(10.))
-                        .py(ui_rem(7.))
-                        .corner_md()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(ui_rem(10.))
-                        .text_role(TypeRole::SectionTitle)
-                        .cursor_pointer()
-                        .when(active, |d| {
-                            d.bg(rgb(p.selected)).text_color(rgb(p.text))
-                        })
-                        .when(!active, |d| {
-                            d.text_color(rgb(p.muted))
-                                .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.text)))
-                        })
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.navigate(SettingsRoute::section(section), window, cx);
-                        }))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(ui_rem(10.))
-                                .min_w_0()
-                                .child(
-                                    Icon::new(Self::section_icon(section))
-                                        .size(ui_rem(15.))
-                                        .flex_none()
-                                        .when(active, |i| i.text_color(rgb(p.accent))),
-                                )
-                                .child(div().truncate().child(section.label())),
-                        )
-                        .when_some(section.optional_badge(), |d, badge| {
-                            d.child(
-                                div()
-                                    .px_1()
-                                    .py(px(1.))
-                                    .corner_sm()
-                                    .bg(with_alpha(p.muted, 0.14))
-                                    .text_role(TypeRole::Micro)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(p.muted))
-                                    .child(badge),
-                            )
-                        })
-                });
-
+        let nav_items = SettingsSection::ALL.into_iter().map(|section| {
+            let active = self.route.section == section;
             div()
+                .id(SharedString::from(format!("settings-nav-{section:?}")))
+                .px(ui_rem(10.))
+                .py(ui_rem(7.))
+                .corner_md()
                 .flex()
-                .flex_col()
-                .gap_0p5()
+                .items_center()
+                .gap(ui_rem(10.))
+                .text_role(TypeRole::SectionTitle)
+                .cursor_pointer()
+                .when(active, |d| d.bg(rgb(control_fill(p))).text_color(rgb(p.text)))
+                .when(!active, |d| {
+                    d.text_color(rgb(p.muted))
+                        .hover(|s| s.bg(rgb(dialog_hover(p))).text_color(rgb(p.text)))
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.navigate(SettingsRoute::section(section), window, cx);
+                }))
                 .child(
-                    div()
-                        .px_2p5()
-                        .pt_2()
-                        .pb_1()
-                        .type_role(TypeRole::GroupLabel)
-                        .text_color(rgb(p.muted))
-                        .child(group.title()),
+                    Icon::new(Self::section_icon(section))
+                        .size(ui_rem(15.))
+                        .flex_none()
+                        .when(active, |i| i.text_color(rgb(p.accent))),
                 )
-                .children(items)
+                .child(div().truncate().child(section.label()))
         });
 
         div()
@@ -1297,11 +1381,10 @@ impl SettingsPage {
             .flex_none()
             .h_full()
             .border_r_1()
-            .border_color(rgb(p.border))
+            .border_color(rgb(dialog_border(p)))
             .flex()
             .flex_col()
             .child(header)
-            .child(search_box)
             .child(
                 div()
                     .id("settings-nav-scroll")
@@ -1313,214 +1396,37 @@ impl SettingsPage {
                     .flex()
                     .flex_col()
                     .gap(ui_rem(2.))
-                    .children(nav_groups),
+                    .children(nav_items),
             )
     }
 
-    /// Breadcrumb bar above sub-pages and search results; plain sections show none.
-    fn render_breadcrumb(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
-        let crumb = if !self.search_query.trim().is_empty() {
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_role(TypeRole::Body)
-                .child(div().text_color(rgb(p.muted)).child("Settings"))
-                .child(div().text_color(rgb(p.muted)).child("/"))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(rgb(p.text))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(format!("Search \"{}\"", self.search_query.trim())),
-                )
-        } else if let Some(agent) = self.route.agent_detail {
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_role(TypeRole::Body)
-                .child(div().text_color(rgb(p.muted)).child("Settings"))
-                .child(div().text_color(rgb(p.muted)).child("/"))
-                .child(
-                    div()
-                        .id("settings-crumb-agents")
-                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                        .px_1()
-                        .corner_sm()
-                        .text_color(rgb(p.muted))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.text)))
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.navigate(SettingsRoute::section(SettingsSection::Agents), window, cx);
-                        }))
-                        .child("Agents"),
-                )
-                .child(div().text_color(rgb(p.muted)).child("/"))
-                .child(
-                    div()
-                        .text_color(rgb(p.text))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(agent.display_name()),
-                )
-        } else if self.route.theme_editor {
-            let editor_crumb = if self
-                .theme_editor_draft
-                .as_ref()
-                .is_some_and(|d| d.state.existing_id.is_some())
-            {
-                "Edit Theme"
-            } else {
-                "New Theme"
-            };
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_role(TypeRole::Body)
-                .child(div().text_color(rgb(p.muted)).child("Settings"))
-                .child(div().text_color(rgb(p.muted)).child("/"))
-                .child(
-                    div()
-                        .id("settings-crumb-appearance")
-                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                        .px_1()
-                        .corner_sm()
-                        .text_color(rgb(p.muted))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.text)))
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.navigate(
-                                SettingsRoute::section(SettingsSection::Appearance),
-                                window,
-                                cx,
-                            );
-                        }))
-                        .child("Appearance & General"),
-                )
-                .child(div().text_color(rgb(p.muted)).child("/"))
-                .child(
-                    div()
-                        .text_color(rgb(p.text))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(editor_crumb),
-                )
+    /// "← Appearance" link at the top of the theme editor; none elsewhere.
+    fn render_back_link(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let (label, parent) = if self.route.theme_editor {
+            ("← Appearance", SettingsSection::Appearance)
         } else {
             return None;
         };
-
         Some(
-            div()
-                .h(ui_rem(HEADER_HEIGHT))
-                .flex_none()
-                .px_6()
-                .border_b_1()
-                .border_color(rgb(p.border))
-                .flex()
-                .items_center()
-                .child(crumb.min_w_0()),
+            div().flex().pb(ui_rem(12.)).child(
+                div()
+                    .id("settings-back-link")
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .type_role(TypeRole::Secondary)
+                    .text_color(rgb(p.muted))
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(rgb(p.text)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.navigate(SettingsRoute::section(parent), window, cx);
+                    }))
+                    .child(label),
+            ),
         )
     }
 
-    // ─── Search Results ───────────────────────────────────────────────────────
+    // ─── Agents ───────────────────────────────────────────────────────────────
 
-    fn render_search_results(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let hits = search_settings(&self.search_query);
-        if hits.is_empty() {
-            return div()
-                .py_10()
-                .flex()
-                .items_center()
-                .justify_center()
-                .type_role(TypeRole::Body)
-                .text_color(rgb(p.muted))
-                .child(format!(
-                    "No settings matching \"{}\"",
-                    self.search_query.trim()
-                ));
-        }
-
-        let rows = hits.into_iter().enumerate().map(|(idx, item)| {
-            let route = SettingsRoute {
-                section: item.section,
-                agent_detail: item.agent_detail,
-                theme_editor: false,
-            };
-            div()
-                .id(("settings-search-hit", idx))
-                .px_4()
-                .py_3()
-                .when(idx > 0, |d| d.border_t_1().border_color(rgb(p.border)))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(p.hover)))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.navigate(route, window, cx);
-                }))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_role(TypeRole::Body)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(p.text))
-                                        .child(item.title),
-                                )
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .py(px(1.))
-                                        .corner_sm()
-                                        .bg(rgb(p.hover))
-                                        .type_role(TypeRole::Micro)
-                                        .text_color(rgb(p.muted))
-                                        .child(item.section.label()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .type_role(TypeRole::Secondary)
-                                .text_color(rgb(p.muted))
-                                .child(item.description),
-                        ),
-                )
-                .child(
-                    Icon::new(IconName::ChevronRight)
-                        .size_4()
-                        .text_color(rgb(p.muted)),
-                )
-        });
-
-        div()
-            .flex()
-            .flex_col()
-            .child(Self::section_header(
-                "Search results",
-                Some(format!("{} matches", search_settings(&self.search_query).len())),
-                None,
-                None,
-                p,
-            ))
-            .child(Self::card(p).children(rows))
-    }
-
-    // ─── Section 1: Agents (Master List ↔ Detail Drill-In) ───────────────────
-
-    fn render_agents_master(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+    fn render_agents_page(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let mono = mono_font(cx);
         let default_label = match &self.ai_agents.default_agent {
             Some(AgentId::BuiltIn(b)) => b.display_name().to_string(),
@@ -1532,22 +1438,7 @@ impl SettingsPage {
             _ => "Auto (first installed)".into(),
         };
 
-        let mut installed = Vec::new();
-        let mut available = Vec::new();
-        for agent in BuiltInAgent::ALL {
-            if self.detected_agents.get(&agent).and_then(Option::as_ref).is_some() {
-                installed.push(agent);
-            } else {
-                available.push(agent);
-            }
-        }
-
-        let bar_switch = MantaSwitch::new("settings-agents-bottom-bar")
-            .checked(self.ai_usage.show_bottom_bar)
-            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                this.ai_usage.show_bottom_bar = *checked;
-                this.emit_usage_prefs(cx);
-            }));
+        let (installed, available) = agent_groups(&self.detected_agents);
 
         let defaults_card = Self::card(p)
             .child(Self::card_row(
@@ -1557,20 +1448,13 @@ impl SettingsPage {
                     .px_2p5()
                     .py_1()
                     .corner_md()
-                    .bg(rgb(p.hover))
+                    .bg(rgb(dialog_hover(p)))
                     .border_1()
-                    .border_color(rgb(p.border))
+                    .border_color(rgb(dialog_border(p)))
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.text))
                     .child(default_label),
                 false,
-                p,
-            ))
-            .child(Self::card_row(
-                "Usage meters in status bar",
-                Some("Show live 5h/weekly quota meters in the status bar.".into()),
-                bar_switch,
-                true,
                 p,
             ));
 
@@ -1615,15 +1499,15 @@ impl SettingsPage {
                 .id(("settings-agent-row", agent as usize))
                 .px_4()
                 .py_3()
-                .when(idx > 0, |d| d.border_t_1().border_color(rgb(p.border)))
+                .when(idx > 0, |d| d.border_t_1().border_color(rgb(dialog_border(p))))
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap_3()
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(p.hover)))
+                .hover(|s| s.bg(rgb(dialog_hover(p))))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.navigate(SettingsRoute::agent_detail(agent), window, cx);
+                    this.toggle_agent(agent, window, cx);
                 }))
                 .child(
                     div()
@@ -1639,7 +1523,7 @@ impl SettingsPage {
                                 .corner_md()
                                 .bg(rgb(p.bg))
                                 .border_1()
-                                .border_color(rgb(p.border))
+                                .border_color(rgb(dialog_border(p)))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -1700,7 +1584,11 @@ impl SettingsPage {
                         .flex()
                         .items_center()
                         .gap_2p5()
-                        .when(!dimmed && supports_multi_account(agent), |d| {
+                        .when(
+                            !dimmed
+                                && (supports_multi_account(agent)
+                                    || agent == BuiltInAgent::Antigravity),
+                            |d| {
                             d.child(
                                 div()
                                     .px_2()
@@ -1708,13 +1596,13 @@ impl SettingsPage {
                                     .corner_md()
                                     .bg(rgb(p.bg))
                                     .border_1()
-                                    .border_color(rgb(p.border))
+                                    .border_color(rgb(dialog_border(p)))
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
                                     .type_role(TypeRole::Micro)
                                     .text_color(rgb(p.muted))
-                                    .child(acct_label)
+                                    .child(div().max_w(ui_rem(160.)).truncate().child(acct_label))
                                     .when_some(headline_bar, |c, (fill, col)| {
                                         c.child(
                                             div()
@@ -1749,20 +1637,34 @@ impl SettingsPage {
                                 ),
                         )
                         .child(
-                            Icon::new(IconName::ChevronRight)
-                                .size_4()
-                                .text_color(rgb(p.muted)),
+                            Icon::new(if self.route.agent_detail == Some(agent) {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .size_4()
+                            .text_color(rgb(p.muted)),
                         ),
                 )
+        };
+        // A row, then its settings under it when it is the expanded one.
+        let agent_rows = |agents: &[BuiltInAgent], dimmed: bool, cx: &mut Context<Self>| {
+            let mut out: Vec<AnyElement> = Vec::new();
+            for (i, a) in agents.iter().enumerate() {
+                out.push(render_agent_row(i, *a, dimmed, cx).into_any_element());
+                if self.route.agent_detail == Some(*a) {
+                    out.push(self.render_agent_expanded(*a, p, cx).into_any_element());
+                }
+            }
+            out
         };
 
         let installed_section = div()
             .flex()
             .flex_col()
-            .child(Self::section_header(
+            .child(Self::heading(
                 "Installed",
-                Some(format!("{} detected", installed.len())),
-                None,
+                Some(installed.len().to_string()),
                 Some(
                     ghost_button("settings-agents-refresh", "Refresh", Some(IconName::RefreshCw))
                         .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
@@ -1779,32 +1681,62 @@ impl SettingsPage {
                         .py_4()
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
-                        .child("No built-in CLI agents detected on PATH. Click any provider below to set a custom binary path."),
+                        .child("No built-in CLI agents found on PATH. Click one under Not installed to set its program path."),
                 )
             } else {
-                Self::card(p).children(
-                    installed
-                        .iter()
-                        .enumerate()
-                        .map(|(i, a)| render_agent_row(i, *a, false, cx)),
-                )
+                Self::card(p).children(agent_rows(&installed, false, cx))
             });
 
+        // First 3, plus a deep-linked agent beyond them, until "more" is clicked.
+        let shown_available: Vec<BuiltInAgent> = if self.show_all_not_installed {
+            available.clone()
+        } else {
+            available
+                .iter()
+                .enumerate()
+                .filter(|(i, a)| *i < 3 || self.route.agent_detail == Some(**a))
+                .map(|(_, a)| *a)
+                .collect()
+        };
+        let hidden_available = available.len() - shown_available.len();
         let available_section = div()
             .flex()
             .flex_col()
-            .child(Self::section_header(
-                "Available to Install",
-                Some(format!("{} agents", available.len())),
-                Some("Click any provider to configure a custom binary path or launch arguments."),
+            .child(Self::heading(
+                "Not installed",
+                Some(available.len().to_string()),
                 None,
                 p,
             ))
-            .child(Self::card(p).children(
-                available
-                    .iter()
-                    .enumerate()
-                    .map(|(i, a)| render_agent_row(i, *a, true, cx)),
+            .child(Self::card(p).children(agent_rows(&shown_available, true, cx)).when(
+                hidden_available > 0,
+                |d| {
+                    d.child(
+                        div()
+                            .id("settings-agents-more")
+                            .px_4()
+                            .py_3()
+                            .border_t_1()
+                            .border_color(rgb(dialog_border(p)))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(dialog_hover(p))))
+                            .type_role(TypeRole::Secondary)
+                            .text_color(rgb(p.muted))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.show_all_not_installed = true;
+                                cx.notify();
+                            }))
+                            .child(format!("{hidden_available} more"))
+                            .child(Icon::new(IconName::ChevronDown).size_4()),
+                    )
+                },
+            ))
+            .child(Self::caption(
+                "Click an agent to set its program path or launch arguments.",
+                p,
             ));
 
         // Custom Agent Profiles card
@@ -1822,7 +1754,7 @@ impl SettingsPage {
                 div()
                     .px_4()
                     .py_3()
-                    .when(idx > 0, |d| d.border_t_1().border_color(rgb(p.border)))
+                    .when(idx > 0, |d| d.border_t_1().border_color(rgb(dialog_border(p))))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1926,7 +1858,7 @@ impl SettingsPage {
             .px_4()
             .py_3()
             .when(!custom_rows.is_empty(), |d| {
-                d.border_t_1().border_color(rgb(p.border))
+                d.border_t_1().border_color(rgb(dialog_border(p)))
             })
             .flex()
             .items_center()
@@ -1953,111 +1885,86 @@ impl SettingsPage {
         let custom_section = div()
             .flex()
             .flex_col()
-            .child(Self::section_header(
+            .child(Self::heading(
                 "Custom Agent Profiles",
                 (!self.ai_agents.custom_profiles.is_empty())
                     .then(|| format!("{}", self.ai_agents.custom_profiles.len())),
-                Some("Supports {{skill_file}}, {{mcp_config}}, {{session_dir}}, {{database}}, and {{engine}} placeholders."),
                 None,
                 p,
             ))
-            .child(Self::card(p).children(custom_rows).child(add_custom_row));
+            .child(Self::card(p).children(custom_rows).child(add_custom_row))
+            .child(Self::caption(
+                "Supports {{skill_file}}, {{mcp_config}}, {{session_dir}}, {{database}}, and {{engine}} placeholders.",
+                p,
+            ));
 
         div()
             .flex()
             .flex_col()
             .gap(ui_rem(26.))
-            .child(Self::page_hero(
-                "AI Agents",
-                "Manage embedded CLI coding agents, isolated provider accounts, and launch defaults.",
-                None,
-                p,
-            ))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::section_header(
-                        "New agents",
-                        None,
-                        Some("Defaults applied when opening new agent tabs."),
-                        None,
-                        p,
-                    ))
-                    .child(defaults_card),
+                    .child(Self::heading("New agents", None, None, p))
+                    .child(defaults_card)
+                    .child(Self::caption("Defaults applied when opening new agent tabs.", p)),
             )
             .child(installed_section)
             .child(available_section)
             .child(custom_section)
     }
 
-    fn render_agent_detail(&self, agent: BuiltInAgent, p: &Palette, cx: &mut Context<Self>) -> Div {
+    /// Settings of the expanded agent, shown under its row.
+    fn render_agent_expanded(&self, agent: BuiltInAgent, p: &Palette, cx: &mut Context<Self>) -> Div {
         let mono = mono_font(cx);
         let is_default = self.ai_agents.default_agent == Some(AgentId::BuiltIn(agent));
-        let enabled = self.ai_agents.is_builtin_enabled(agent);
-        let detected = self.detected_agents.get(&agent).and_then(Option::as_ref);
-        let env_caption = match isolation_env_label(agent) {
-            Some(env_name) => format!("Isolated multi-account support via {env_name}"),
-            None => "Uses native OS profile (single account)".to_string(),
+        let detected = self.detected_agents.get(&agent).and_then(Option::as_ref).cloned();
+        let field = |input: &Entity<InputState>| {
+            div()
+                .w(ui_rem(260.))
+                .child(Input::new(input).manta_input(InputSize::Regular))
         };
-
-        let header = div()
+        let (scroll, reveal) = (self.page_scroll.clone(), self.reveal_agent.clone());
+        div()
+            .relative()
+            .pl(ui_rem(44.))
+            .border_t_1()
+            .border_color(rgb(dialog_border(p)))
+            .bg(rgb(dialog_fill(p)))
             .flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
+            .flex_col()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(agent_icon_tile(agent, 40., 20.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .type_role(TypeRole::ModalTitle)
-                                            .text_color(rgb(p.text))
-                                            .child(agent.display_name()),
-                                    )
-                                    .when(is_default, |d| {
-                                        d.child(pill(
-                                            "Default",
-                                            None,
-                                            p.accent,
-                                            with_alpha(p.accent, 0.14),
-                                        ))
-                                    })
-                                    .child(if detected.is_some() {
-                                        pill("Detected", None, p.success, with_alpha(p.success, 0.14))
-                                    } else {
-                                        pill("Not found", None, p.muted, with_alpha(p.muted, 0.14))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .type_role(TypeRole::Secondary)
-                                    .text_color(rgb(p.muted))
-                                    .child(env_caption),
-                            ),
-                    ),
+                canvas(
+                    move |bounds, window, _| {
+                        if !reveal.replace(false) {
+                            return;
+                        }
+                        // GPUI scroll offsets are negative going down.
+                        let view = scroll.bounds();
+                        let mut offset = scroll.offset();
+                        if bounds.top() < view.top() {
+                            offset.y += view.top() - bounds.top();
+                        } else if bounds.bottom() > view.bottom() {
+                            let below = bounds.bottom() - view.bottom() + px(16.);
+                            offset.y -= below.min(bounds.top() - view.top());
+                        } else {
+                            return;
+                        }
+                        scroll.set_offset(offset);
+                        window.refresh();
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
             )
-            .child(
+            .child(Self::card_row(
+                "Default agent",
+                Some("Opens first from + and when launching an agent tab.".into()),
                 ghost_button(
                     "settings-detail-default",
-                    if is_default {
-                        "Default Agent"
-                    } else {
-                        "Set as Default"
-                    },
+                    if is_default { "Default" } else { "Set as default" },
                     Some(IconName::Star),
                 )
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2070,30 +1977,12 @@ impl SettingsPage {
                         };
                     this.emit_ai_agents(cx);
                 })),
-            );
-
-        let accounts_section = self.render_provider_accounts_block(agent, true, p, cx);
-
-        let cli_card = Self::card(p)
-            .child(Self::card_row(
-                "Show in + menu and Command Palette",
-                Some("Include this agent in workspace launch pickers.".into()),
-                MantaSwitch::new("settings-detail-enabled")
-                    .checked(enabled)
-                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                        this.ai_agents
-                            .builtin_overrides
-                            .entry(agent)
-                            .or_default()
-                            .enabled = *checked;
-                        this.emit_ai_agents(cx);
-                    })),
                 false,
                 p,
             ))
-            .when_some(detected.cloned(), |d, path| {
+            .when_some(detected, |d, path| {
                 d.child(Self::card_row(
-                    "Detected Binary",
+                    "Found at",
                     None,
                     div()
                         .font_family(mono.clone())
@@ -2104,94 +1993,47 @@ impl SettingsPage {
                     p,
                 ))
             })
-            .child(
-                div()
-                    .px_4()
-                    .py_3()
-                    .border_t_1()
-                    .border_color(rgb(p.border))
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .type_role(TypeRole::Secondary)
-                                    .text_color(rgb(p.muted))
-                                    .child("Binary Path Override"),
-                            )
-                            .child(
-                                Input::new(&self.builtin_bin_input).manta_input(InputSize::Regular),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .type_role(TypeRole::Secondary)
-                                    .text_color(rgb(p.muted))
-                                    .child("Extra CLI Arguments"),
-                            )
-                            .child(
-                                Input::new(&self.builtin_args_input)
-                                    .manta_input(InputSize::Regular),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                ghost_button("settings-detail-reset", "Reset defaults", None)
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                        this.reset_builtin_override(agent, window, cx);
-                                    })),
-                            )
-                            .child(
-                                primary_button(
-                                    "settings-detail-save",
-                                    "Save CLI Config",
-                                    Some(IconName::Check),
-                                )
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.save_builtin_override(agent, cx);
-                                })),
-                            ),
+            .child(Self::card_row("Program", None, field(&self.builtin_bin_input), true, p))
+            .child(Self::card_row(
+                "Extra arguments",
+                None,
+                field(&self.builtin_args_input),
+                true,
+                p,
+            ))
+            .when(supports_multi_account(agent), |d| {
+                d.child(Self::card_row(
+                    "Accounts",
+                    Some(format!("Using {}", self.ai_agents.active_account_label(agent)).into()),
+                    ghost_button("settings-detail-accounts", "Manage accounts", None).on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.navigate(SettingsRoute::section(SettingsSection::Accounts), window, cx);
+                        }),
                     ),
-            );
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(ui_rem(26.))
-            .child(header)
-            .child(accounts_section)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(Self::section_header("CLI & Launch", None, None, None, p))
-                    .child(cli_card),
-            )
+                    true,
+                    p,
+                ))
+            })
+            .child(Self::card_row(
+                "Defaults",
+                Some("Program and arguments save when you press Enter or leave the field.".into()),
+                ghost_button("settings-detail-reset", "Reset defaults", None).on_click(
+                    cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.reset_builtin_override(agent, window, cx);
+                    }),
+                ),
+                true,
+                p,
+            ))
     }
 
+    /// One provider's accounts: a row each with its quota, and "Add account" on the heading.
     fn render_provider_accounts_block(
         &self,
         provider: BuiltInAgent,
-        show_heading: bool,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mono = mono_font(cx);
         let user_home = current_user_home();
         let accounts = resolve_provider_accounts(
             provider,
@@ -2200,45 +2042,124 @@ impl SettingsPage {
             user_home.as_deref(),
         );
         let active_id = self.ai_agents.active_account_id(provider);
-        let can_add = supports_multi_account(provider);
-        let adding_here = self.adding_account_for == Some(provider);
 
+        let login = self.account_login.as_ref().filter(|l| l.provider == provider);
         let rows = accounts.iter().enumerate().map(|(idx, acct)| {
             let is_active = acct.id == active_id;
-            let acct_id_switch = acct.id.clone();
-            let acct_id_login = acct.id.clone();
-            let acct_id_remove = acct.id.clone();
-
+            let signing_in = login.is_some_and(|l| !l.is_new && l.account_id == acct.id);
+            let renaming = self.renaming.as_ref() == Some(&(provider, acct.id.clone()));
             let snap = self.usage_store.get(provider, &acct.id);
-            let meta_line = match (&acct.email, &acct.organization) {
-                (Some(e), Some(o)) => Some(format!("{e} · {o}")),
-                (Some(e), None) => Some(e.clone()),
-                (None, Some(o)) => Some(o.clone()),
-                (None, None) => acct
-                    .home_dir
-                    .as_ref()
-                    .map(|d| d.display().to_string()),
+            let key = |what: &str| SharedString::from(format!("acct-{what}-{}-{}", provider.slug(), acct.id));
+            // The name already is the email when no one renamed the account.
+            let mut sub: Vec<String> = Vec::new();
+            sub.extend(acct.email.clone().filter(|e| *e != acct.label));
+            sub.extend(acct.organization.clone());
+            sub.extend(acct.plan_type.clone());
+            let sub = if signing_in {
+                "Signing in… finish in your browser.".to_string()
+            } else if !sub.is_empty() {
+                sub.join(" · ")
+            } else if acct.is_system {
+                acct.home_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default()
+            } else {
+                "Not signed in yet".to_string()
             };
+
+            let id_switch = acct.id.clone();
             let radio = div()
+                .id(key("use"))
                 .w(px(14.))
                 .h(px(14.))
+                .mt(px(3.))
+                .flex_none()
                 .rounded_full()
                 .border_1()
-                .border_color(rgb(if is_active { p.success } else { p.muted }))
+                .border_color(rgb(if is_active { p.accent } else { p.muted }))
                 .flex()
                 .items_center()
                 .justify_center()
-                .flex_none()
-                .mt(px(3.))
                 .when(is_active, |d| {
-                    d.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(p.success)))
+                    d.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(p.accent)))
+                })
+                .when(!is_active, |d| {
+                    d.cursor_pointer().on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.emit(SettingsEvent::SwitchAccount {
+                            provider,
+                            account_id: id_switch.clone(),
+                        });
+                    }))
                 });
+
+            let name = if renaming {
+                div()
+                    .w(ui_rem(240.))
+                    .child(Input::new(&self.rename_input).manta_input(InputSize::Regular))
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_role(TypeRole::Body)
+                            .text_color(rgb(p.text))
+                            .truncate()
+                            .child(acct.label.clone()),
+                    )
+                    .when(is_active, |d| {
+                        d.child(pill("In use", None, p.success, with_alpha(p.success, 0.14)))
+                    })
+                    .into_any_element()
+            };
+
+            let (id_rename, id_login, id_remove) = (acct.id.clone(), acct.id.clone(), acct.id.clone());
+            let actions = if signing_in {
+                Self::login_actions(login.and_then(|l| l.link.clone()), cx)
+            } else {
+                div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1()
+                .when(!acct.is_system && !renaming, |d| {
+                    d.child(ghost_button(key("rename"), "Rename", Some(IconName::Pencil)).on_click(
+                        cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.begin_rename(provider, id_rename.clone(), window, cx);
+                        }),
+                    ))
+                })
+                .child(
+                    ghost_button(key("login"), "Sign in", Some(IconName::Terminal)).on_click(
+                        cx.listener(move |_, _: &ClickEvent, _, cx| {
+                            cx.emit(SettingsEvent::LaunchAccountLogin {
+                                provider,
+                                account_id: id_login.clone(),
+                            });
+                        }),
+                    ),
+                )
+                .when(!acct.is_system, |d| {
+                    d.child(
+                        MantaButton::new(key("del"))
+                            .icon(IconName::Trash)
+                            .size(ButtonSize::Icon)
+                            .ghost()
+                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                cx.emit(SettingsEvent::RemoveAccount {
+                                    provider,
+                                    account_id: id_remove.clone(),
+                                });
+                            })),
+                    )
+                })
+            };
 
             div()
                 .px_4()
-                .py_3p5()
-                .when(idx > 0, |d| d.border_t_1().border_color(rgb(p.border)))
-                .when(is_active, |d| d.bg(with_alpha(p.selected, 0.45)))
+                .py_3()
+                .when(idx > 0, |d| d.border_t_1().border_color(rgb(dialog_border(p))))
                 .flex()
                 .flex_col()
                 .gap_2p5()
@@ -2246,256 +2167,166 @@ impl SettingsPage {
                     div()
                         .flex()
                         .items_start()
-                        .justify_between()
-                        .gap_3()
+                        .gap_2p5()
+                        .child(radio)
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .flex()
-                                .items_start()
-                                .gap_2p5()
-                                .child(radio)
+                                .flex_col()
+                                .gap_0p5()
+                                .child(name)
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_0p5()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .text_role(TypeRole::Body)
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(p.text))
-                                                        .child(acct.label.clone()),
-                                                )
-                                                .when_some(acct.plan_type.clone(), |d, plan| {
-                                                    d.child(pill(
-                                                        plan,
-                                                        None,
-                                                        p.muted,
-                                                        with_alpha(p.muted, 0.16),
-                                                    ))
-                                                })
-                                                .when(is_active, |d| {
-                                                    d.child(pill(
-                                                        "Active",
-                                                        None,
-                                                        p.success,
-                                                        with_alpha(p.success, 0.14),
-                                                    ))
-                                                }),
-                                        )
-                                        .when_some(meta_line, |d, meta| {
-                                            d.child(
-                                                div()
-                                                    .font_family(mono.clone())
-                                                    .type_role(TypeRole::Micro)
-                                                    .text_color(rgb(p.muted))
-                                                    .truncate()
-                                                    .child(meta),
-                                            )
-                                        }),
+                                        .type_role(TypeRole::Secondary)
+                                        .text_color(rgb(p.muted))
+                                        .truncate()
+                                        .child(sub),
                                 ),
                         )
-                        .child(
-                            div()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .when(!is_active, |d| {
-                                    d.child(
-                                        primary_button(
-                                            SharedString::from(format!(
-                                                "acct-use-{}-{}",
-                                                provider.slug(),
-                                                acct.id
-                                            )),
-                                            "Use",
-                                            None,
-                                        )
-                                        .on_click(cx.listener(
-                                            move |_, _: &ClickEvent, _, cx| {
-                                                cx.emit(SettingsEvent::SwitchAccount {
-                                                    provider,
-                                                    account_id: acct_id_switch.clone(),
-                                                });
-                                            },
-                                        )),
-                                    )
-                                })
-                                .child(
-                                    ghost_button(
-                                        SharedString::from(format!(
-                                            "acct-login-{}-{}",
-                                            provider.slug(),
-                                            acct.id
-                                        )),
-                                        "Sign in",
-                                        Some(IconName::Terminal),
-                                    )
-                                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                        cx.emit(SettingsEvent::LaunchAccountLogin {
-                                            provider,
-                                            account_id: acct_id_login.clone(),
-                                        });
-                                    })),
-                                )
-                                .when(!acct.is_system, |d| {
-                                    d.child(
-                                        MantaButton::new(SharedString::from(format!(
-                                            "acct-del-{}-{}",
-                                            provider.slug(),
-                                            acct.id
-                                        )))
-                                        .icon(IconName::Trash)
-                                        .size(ButtonSize::Icon)
-                                        .ghost()
-                                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                            cx.emit(SettingsEvent::RemoveAccount {
-                                                provider,
-                                                account_id: acct_id_remove.clone(),
-                                            });
-                                        })),
-                                    )
-                                }),
-                        ),
+                        .child(actions),
                 )
                 .when_some(snap, |d, s| {
-                    if !s.windows.is_empty() {
-                        d.child(
-                            div().pl(px(24.)).child(render_stacked_progress_rows(
-                                &s.windows,
-                                self.ai_usage.display_mode,
-                                5.,
-                                p,
-                            )),
-                        )
+                    d.child(div().pl(px(24.)).child(if s.windows.is_empty() {
+                        div()
+                            .type_role(TypeRole::Secondary)
+                            .text_color(rgb(p.muted))
+                            .child(format_snapshot_compact(s, self.ai_usage.display_mode))
                     } else {
-                        d.child(
-                            div()
-                                .pl(px(24.))
-                                .type_role(TypeRole::Secondary)
-                                .text_color(rgb(p.muted))
-                                .child(format_snapshot_compact(s, self.ai_usage.display_mode)),
-                        )
-                    }
+                        render_stacked_progress_rows(&s.windows, self.ai_usage.display_mode, 5., p)
+                    }))
                 })
-        });
+        })
+        .collect::<Vec<_>>();
 
-        let add_form = adding_here.then(|| {
+        // A new account's sign-in shows as a row of its own until it finishes.
+        let new_login_row = login.filter(|l| l.is_new).map(|l| {
             div()
                 .px_4()
                 .py_3()
                 .border_t_1()
-                .border_color(rgb(p.border))
-                .bg(rgb(p.bg))
+                .border_color(rgb(dialog_border(p)))
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap_2p5()
+                .child(
+                    Icon::new(IconName::LoaderCircle)
+                        .size_3p5()
+                        .text_color(rgb(p.muted)),
+                )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&self.new_account_label).manta_input(InputSize::Regular)),
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(div().text_role(TypeRole::Body).text_color(rgb(p.text)).child("Signing in…"))
+                        .child(
+                            div()
+                                .type_role(TypeRole::Secondary)
+                                .text_color(rgb(p.muted))
+                                .child(if l.link.is_some() {
+                                    "Finish in the browser tab that just opened."
+                                } else {
+                                    "Starting the sign-in…"
+                                }),
+                        ),
                 )
-                .child(
-                    ghost_button("acct-add-cancel", "Cancel", None).on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
-                            this.adding_account_for = None;
-                            cx.notify();
-                        },
-                    )),
-                )
-                .child(
-                    primary_button("acct-add-submit", "Create & Sign in", Some(IconName::Plus))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.submit_add_account(provider, window, cx);
-                        })),
-                )
+                .child(Self::login_actions(l.link.clone(), cx))
+        });
+        let error = self
+            .account_login_error
+            .as_ref()
+            .filter(|(prov, _)| *prov == provider)
+            .map(|(_, err)| warning_banner(p.danger, err.clone()));
+
+        let add = supports_multi_account(provider).then(|| {
+            ghost_button(
+                SharedString::from(format!("acct-add-btn-{}", provider.slug())),
+                "Add account",
+                Some(IconName::Plus),
+            )
+            .disabled(self.account_login.is_some())
+            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                cx.emit(SettingsEvent::AddAccount {
+                    provider,
+                    label: String::new(),
+                });
+            }))
+            .into_any_element()
         });
 
-        let header = if show_heading {
-            let cnt = if accounts.len() == 1 {
-                "1 profile".to_string()
-            } else {
-                format!("{} profiles", accounts.len())
-            };
-            Some(Self::section_header(
-                "Accounts & Quota",
-                Some(cnt),
-                None,
-                can_add.then(|| {
-                    primary_button(
-                        SharedString::from(format!("acct-add-btn-{}", provider.slug())),
-                        "+ Add Account",
-                        None,
-                    )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.begin_add_account(provider, window, cx);
-                    }))
-                    .into_any_element()
-                }),
-                p,
-            ))
-        } else {
-            let cnt = if accounts.len() == 1 {
-                "1 account".to_string()
-            } else {
-                format!("{} accounts", accounts.len())
-            };
-            Some(Self::section_header(
-                provider.display_name(),
-                Some(cnt),
-                isolation_env_label(provider),
-                can_add.then(|| {
-                    ghost_button(
-                        SharedString::from(format!("acct-add-btn-{}", provider.slug())),
-                        "+ Add Account",
-                        None,
-                    )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.begin_add_account(provider, window, cx);
-                    }))
-                    .into_any_element()
-                }),
-                p,
-            ))
-        };
-
+        let mut caption = isolation_env_label(provider)
+            .map(|env| {
+                format!(
+                    "Added accounts sign in in a new tab and take their email as the name. Each runs in its own folder ({env}), so several subscriptions work side by side. Your system account is never changed or deleted."
+                )
+            })
+            .unwrap_or_default();
+        if provider == BuiltInAgent::ClaudeCode {
+            caption.push_str(" 5h and weekly percentages are exact only after Claude has run inside Manta.");
+        }
         div()
             .flex()
             .flex_col()
-            .children(header)
-            .child(Self::card(p).children(rows).children(add_form))
+            .child(Self::heading(
+                provider.display_name(),
+                Some(accounts.len().to_string()),
+                add,
+                p,
+            ))
+            .child(Self::card(p).children(rows).children(new_login_row))
+            .children(error.map(|e| div().pt_2().child(e)))
+            .when(!caption.is_empty(), |d| d.child(Self::caption(caption.trim_start().to_string(), p)))
     }
 
-    // ─── Section 2: AI Provider Accounts ──────────────────────────────────────
+    /// "Copy link" (once the CLI has produced it) and "Cancel" for a sign-in in progress.
+    fn login_actions(link: Option<String>, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1()
+            .when_some(link, |d, link| {
+                d.child(
+                    ghost_button("acct-login-copy", "Copy link", Some(IconName::Copy)).on_click(
+                        cx.listener(move |_, _: &ClickEvent, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
+                        }),
+                    ),
+                )
+            })
+            .child(ghost_button("acct-login-cancel", "Cancel", None).on_click(cx.listener(
+                |_, _: &ClickEvent, _, cx| cx.emit(SettingsEvent::CancelAccountLogin),
+            )))
+    }
+
+    // ─── Accounts ─────────────────────────────────────────────────────────────
+
+    /// Accounts page: one group per provider (each account with its quota), then status-bar
+    /// options.
+    fn render_accounts_page(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(ui_rem(26.))
+            .child(self.render_accounts_section(p, cx))
+            .child(self.render_usage_section(p, cx))
+    }
 
     fn render_accounts_section(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let providers: Vec<BuiltInAgent> = BuiltInAgent::ALL
             .into_iter()
             .filter(|a| {
-                supports_multi_account(*a)
+                // The usage-tracked providers always; others once found or given accounts.
+                matches!(
+                    a,
+                    BuiltInAgent::ClaudeCode | BuiltInAgent::Antigravity | BuiltInAgent::Codex
+                ) || (supports_multi_account(*a)
                     && (self.detected_agents.get(a).and_then(Option::as_ref).is_some()
-                        || self
-                            .ai_agents
-                            .managed_accounts
-                            .iter()
-                            .any(|m| m.provider == *a)
-                        || matches!(
-                            a,
-                            BuiltInAgent::ClaudeCode
-                                | BuiltInAgent::Antigravity
-                                | BuiltInAgent::Codex
-                        ))
+                        || self.ai_agents.managed_accounts.iter().any(|m| m.provider == *a)))
             })
             .collect();
 
@@ -2503,76 +2334,48 @@ impl SettingsPage {
             .flex()
             .flex_col()
             .gap(ui_rem(26.))
-            .child(Self::page_hero(
-                "AI Provider Accounts",
-                "Run multiple subscriptions side-by-side with isolated profile directories. Your System account is never modified or deleted.",
-                None,
-                p,
-            ))
             .children(
                 providers
                     .into_iter()
-                    .map(|prov| self.render_provider_accounts_block(prov, false, p, cx)),
+                    .map(|prov| self.render_provider_accounts_block(prov, p, cx)),
             )
     }
 
-    // ─── Section 3: Usage & Limits ────────────────────────────────────────────
+    // ─── Accounts: limits and status bar ──────────────────────────────────────
 
     fn render_usage_section(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let mode_switch = segmented_switch(
+        let mode_switch = Self::segmented(
+            "usage-mode",
+            vec![
+                (UsageDisplayMode::Used, "Used".into()),
+                (UsageDisplayMode::Remaining, "Left".into()),
+            ],
+            self.ai_usage.display_mode,
+            Rc::new(cx.listener(|this, mode: &UsageDisplayMode, _, cx| {
+                this.ai_usage.display_mode = *mode;
+                this.emit_usage_prefs(cx);
+            })),
             p,
-            [
-                (UsageDisplayMode::Used, "usage-mode-used", "Used"),
-                (
-                    UsageDisplayMode::Remaining,
-                    "usage-mode-remaining",
-                    "Remaining",
-                ),
-            ]
-            .into_iter()
-            .map(|(mode, id, label)| {
-                MantaButton::new(id)
-                    .label(label)
-                    .ghost()
-                    .selected(self.ai_usage.display_mode == mode)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.ai_usage.display_mode = mode;
-                        this.emit_usage_prefs(cx);
-                    }))
-            }),
         );
 
-        let density_switch = segmented_switch(
+        let density_switch = Self::segmented(
+            "usage-density",
+            vec![
+                (UsagePopoverDensity::Detailed, "Detailed".into()),
+                (UsagePopoverDensity::Compact, "Compact".into()),
+            ],
+            self.ai_usage.popover_density,
+            Rc::new(cx.listener(|this, dens: &UsagePopoverDensity, _, cx| {
+                this.ai_usage.popover_density = *dens;
+                this.emit_usage_prefs(cx);
+            })),
             p,
-            [
-                (
-                    UsagePopoverDensity::Detailed,
-                    "usage-dens-detailed",
-                    "Detailed",
-                ),
-                (
-                    UsagePopoverDensity::Compact,
-                    "usage-dens-compact",
-                    "Compact",
-                ),
-            ]
-            .into_iter()
-            .map(|(dens, id, label)| {
-                MantaButton::new(id)
-                    .label(label)
-                    .ghost()
-                    .selected(self.ai_usage.popover_density == dens)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.ai_usage.popover_density = dens;
-                        this.emit_usage_prefs(cx);
-                    }))
-            }),
         );
 
         let display_card = Self::card(p)
             .child(Self::card_row(
-                "Show usage meters in status bar",
-                Some("Display live quota meters in the status bar.".into()),
+                "Show usage meters",
+                Some("Live 5h and weekly quota in the status bar.".into()),
                 MantaSwitch::new("settings-usage-show-bar")
                     .checked(self.ai_usage.show_bottom_bar)
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
@@ -2583,212 +2386,32 @@ impl SettingsPage {
                 p,
             ))
             .child(Self::card_row(
-                "Percentage display mode",
-                Some("Show percentage used or percentage remaining before window reset.".into()),
+                "Show as",
+                Some("Percent used, or percent left before the window resets.".into()),
                 mode_switch,
                 true,
                 p,
             ))
             .child(Self::card_row(
-                "Usage popover density",
-                Some("Choose Detailed (inline progress tracks) or Compact view.".into()),
+                "Usage popover",
+                Some("Detailed shows a progress track per window.".into()),
                 density_switch,
                 true,
                 p,
             ));
 
-        let tracked_providers: Vec<BuiltInAgent> = BuiltInAgent::ALL
-            .into_iter()
-            .filter(|a| {
-                self.detected_agents.get(a).and_then(Option::as_ref).is_some()
-                    || matches!(
-                        a,
-                        BuiltInAgent::ClaudeCode
-                            | BuiltInAgent::Antigravity
-                            | BuiltInAgent::Codex
-                    )
-            })
-            .collect();
-
-        let detected_count = self
-            .detected_agents
-            .values()
-            .filter(|v| v.is_some())
-            .count();
-        let managed_count = self.ai_agents.managed_accounts.len();
-
-        let kpi_card = |label: &'static str, value: String, sub: &'static str| {
-            div()
-                .flex_1()
-                .min_w_0()
-                .p_3p5()
-                .corner_lg()
-                .border_1()
-                .border_color(rgb(p.border))
-                .bg(rgb(p.panel))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(div().type_role(TypeRole::Secondary).text_color(rgb(p.muted)).child(label))
-                .child(
-                    div()
-                        .type_role(TypeRole::PageTitle)
-                        .text_color(rgb(p.text))
-                        .child(value),
-                )
-                .child(div().type_role(TypeRole::Micro).text_color(rgb(p.muted)).child(sub))
-        };
-
-        let kpi_strip = div()
-            .flex()
-            .items_stretch()
-            .gap_3()
-            .child(kpi_card(
-                "Detected CLIs",
-                format!("{detected_count} / {}", BuiltInAgent::ALL.len()),
-                "Available on PATH",
-            ))
-            .child(kpi_card(
-                "Isolated Profiles",
-                format!("{}", managed_count + tracked_providers.len()),
-                "System + managed accounts",
-            ))
-            .child(kpi_card(
-                "Meter Mode",
-                match self.ai_usage.display_mode {
-                    UsageDisplayMode::Used => "Used %".to_string(),
-                    UsageDisplayMode::Remaining => "Remaining %".to_string(),
-                },
-                "Applied to bar & popover",
-            ));
-
-        let provider_cards = tracked_providers.into_iter().map(|agent| {
-            let acct_id = self.ai_agents.active_account_id(agent).to_string();
-            let acct_label = self.ai_agents.active_account_label(agent);
-            let snap = self.usage_store.get(agent, &acct_id);
-            let reset_cap = snap.and_then(snapshot_reset_caption);
-
-            let meter_grid = match snap {
-                Some(s) if !s.windows.is_empty() => {
-                    let sync_note = (agent == BuiltInAgent::ClaudeCode
-                        && s.status == manta_core::agent_usage::UsageStatus::LocalActivityOnly)
-                        .then_some("Run Claude inside Manta to sync exact 5h & Weekly %.");
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2p5()
-                        .child(render_stacked_progress_rows(
-                            &s.windows,
-                            self.ai_usage.display_mode,
-                            6.,
-                            p,
-                        ))
-                        .when_some(sync_note, |d, note| {
-                            d.child(div().type_role(TypeRole::Secondary).text_color(rgb(p.muted)).child(note))
-                        })
-                        .into_any_element()
-                }
-                Some(s) => div()
-                    .type_role(TypeRole::Secondary)
-                    .text_color(rgb(p.muted))
-                    .child(format_snapshot_compact(s, self.ai_usage.display_mode))
-                    .into_any_element(),
-                None => div()
-                    .type_role(TypeRole::Secondary)
-                    .text_color(rgb(p.muted))
-                    .child("Not fetched yet — click Refresh Now.")
-                    .into_any_element(),
-            };
-
-            Self::card(p)
-                .child(
-                    div()
-                        .id(("settings-usage-prov", agent as usize))
-                        .px_4()
-                        .py_3()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(p.hover)))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.navigate(SettingsRoute::agent_detail(agent), window, cx);
-                        }))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_3()
-                                .child(agent_icon_tile(agent, 32., 16.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_0p5()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .type_role(TypeRole::SectionTitle)
-                                                        .text_color(rgb(p.text))
-                                                        .child(agent.display_name()),
-                                                )
-                                                .child(pill(
-                                                    acct_label,
-                                                    None,
-                                                    p.muted,
-                                                    with_alpha(p.muted, 0.15),
-                                                )),
-                                        )
-                                        .when_some(reset_cap, |d, r| {
-                                            d.child(
-                                                div()
-                                                    .type_role(TypeRole::Micro)
-                                                    .text_color(rgb(p.muted))
-                                                    .child(r),
-                                            )
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .type_role(TypeRole::Secondary)
-                                .text_color(rgb(p.muted))
-                                .child("Accounts")
-                                .child(Icon::new(IconName::ChevronRight).size_3p5()),
-                        ),
-                )
-                .child(
-                    div()
-                        .px_4()
-                        .pb_4()
-                        .pt_2()
-                        .border_t_1()
-                        .border_color(rgb(p.border))
-                        .child(meter_grid),
-                )
-        });
-
         div()
             .flex()
             .flex_col()
-            .gap(ui_rem(26.))
-            .child(Self::page_hero(
-                "Usage & Limits",
-                "Track 5-hour and weekly rate limits, model groups, and local CLI activity across accounts.",
+            .child(Self::heading(
+                "Status bar",
+                None,
                 Some(
                     MantaButton::new("settings-usage-refresh")
                         .label(if self.usage_store.refreshing {
                             "Refreshing…"
                         } else {
-                            "Refresh Now"
+                            "Refresh now"
                         })
                         .icon(IconName::RefreshCw)
                         .ghost()
@@ -2801,31 +2424,10 @@ impl SettingsPage {
                 ),
                 p,
             ))
-            .child(kpi_strip)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(Self::section_header(
-                        "Live Rate Limits & Activity",
-                        None,
-                        Some("Click any provider header to compare or switch accounts."),
-                        None,
-                        p,
-                    ))
-                    .children(provider_cards),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(Self::section_header("Display & Telemetry", None, None, None, p))
-                    .child(display_card),
-            )
+            .child(display_card)
     }
 
-    // ─── Section 4: MCP Server (Unified from McpDialog) ───────────────────────
+    // ─── MCP ──────────────────────────────────────────────────────────────────
 
     fn render_mcp_section(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let mono = mono_font(cx);
@@ -2866,7 +2468,7 @@ impl SettingsPage {
             ))
             .when_some(self.mcp.socket_path.clone(), |d, sock| {
                 d.child(Self::card_row(
-                    "Bridge Endpoint",
+                    "Endpoint",
                     None,
                     div()
                         .font_family(mono.clone())
@@ -2913,7 +2515,7 @@ impl SettingsPage {
                         .p_3()
                         .corner_md()
                         .border_1()
-                        .border_color(rgb(p.border))
+                        .border_color(rgb(dialog_border(p)))
                         .bg(rgb(p.bg))
                         .font_family(mono.clone())
                         .type_role(TypeRole::Secondary)
@@ -3010,7 +2612,7 @@ impl SettingsPage {
                     .id(("settings-mcp-conn", idx))
                     .px_4()
                     .py_2p5()
-                    .when(idx > 0, |d| d.border_t_1().border_color(rgb(p.border)))
+                    .when(idx > 0, |d| d.border_t_1().border_color(rgb(dialog_border(p))))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -3049,12 +2651,6 @@ impl SettingsPage {
             .flex()
             .flex_col()
             .gap(ui_rem(26.))
-            .child(Self::page_hero(
-                "MCP Server",
-                "Connect external coding agents and IDEs to Manta over local IPC without sharing database credentials.",
-                None,
-                p,
-            ))
             .when_some(self.mcp.bridge_error.clone(), |d, err| {
                 d.child(warning_banner(
                     p.danger,
@@ -3080,17 +2676,16 @@ impl SettingsPage {
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::section_header("Built-in MCP Server", None, None, None, p))
+                    .child(Self::heading("Bridge", None, None, p))
                     .child(server_card),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::section_header(
-                        "Client Configuration",
-                        Some(format!("{} presets", McpClientPreset::ALL.len())),
-                        None,
+                    .child(Self::heading(
+                        "Clients",
+                        Some(McpClientPreset::ALL.len().to_string()),
                         None,
                         p,
                     ))
@@ -3100,18 +2695,21 @@ impl SettingsPage {
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::section_header(
-                        "Allowed Connections",
-                        Some(format!("{enabled_count} / {} enabled", self.mcp.connections.len())),
-                        Some("Writes always follow each connection's Access Mode and appear in Approvals."),
+                    .child(Self::heading(
+                        "Allowed connections",
+                        Some(format!("{enabled_count} of {}", self.mcp.connections.len())),
                         None,
                         p,
                     ))
-                    .child(conns_card),
+                    .child(conns_card)
+                    .child(Self::caption(
+                        "Writes always follow each connection's Access Mode and appear in Approvals.",
+                        p,
+                    )),
             )
     }
 
-    // ─── Section 5: Appearance & General + Live Theme Editor ──────────────────
+    // ─── Appearance and theme editor ──────────────────────────────────────────
 
     fn render_appearance_section(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let prefs = current_ui_prefs(cx);
@@ -3119,473 +2717,92 @@ impl SettingsPage {
         let themes = all_themes(cx);
         let current_scale = ui_scale(cx);
         let current_mono = mono_font_size(cx);
-        let mono = mono_font(cx);
 
-        let all_count = themes.len();
-        let dark_count = themes.iter().filter(|t| t.kind == ThemeKind::Dark).count();
-        let light_count = themes.iter().filter(|t| t.kind == ThemeKind::Light).count();
-        let custom_count = themes.iter().filter(|t| !t.built_in).count();
-
-        let mode_switch = segmented_switch(
+        let mode_switch = Self::segmented(
+            "settings-theme",
+            vec![
+                (ThemePref::System, "System".into()),
+                (ThemePref::Light, "Light".into()),
+                (ThemePref::Dark, "Dark".into()),
+            ],
+            prefs.theme,
+            Rc::new(cx.listener(|_, pref: &ThemePref, _, cx| {
+                cx.emit(SettingsEvent::SetTheme(*pref));
+            })),
             p,
-            [
-                (ThemePref::System, "settings-theme-system", "System"),
-                (ThemePref::Light, "settings-theme-light", "Light"),
-                (ThemePref::Dark, "settings-theme-dark", "Dark"),
-            ]
-            .into_iter()
-            .map(|(pref, id, label)| {
-                MantaButton::new(id)
-                    .label(label)
-                    .ghost()
-                    .selected(prefs.theme == pref)
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        cx.emit(SettingsEvent::SetTheme(pref));
-                    }))
-            }),
         );
 
-        let active_for_new = active_def.clone();
-        let gallery_top_row = div()
-            .px_4()
-            .py_3()
+        let edit_active = active_def.clone();
+        let your_themes = div()
             .flex()
-            .flex_wrap()
             .items_center()
-            .justify_between()
-            .gap_3()
+            .gap_2()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2p5()
-                    .child(
-                        div()
-                            .text_role(TypeRole::Body)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(p.text))
-                            .child("Mode"),
-                    )
-                    .child(mode_switch),
+                outline_button("settings-import-theme", "Import VS Code theme", Some(IconName::Import))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.trigger_import_theme(window, cx);
+                    })),
             )
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        outline_button("settings-import-theme", "Import Theme…", Some(IconName::Import))
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.trigger_import_theme(window, cx);
-                            })),
-                    )
-                    .child(
-                        primary_button("settings-new-theme", "New Theme", Some(IconName::Plus))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.open_theme_editor(&active_for_new, true, window, cx);
-                            })),
-                    ),
+                outline_button("settings-edit-theme", "Edit theme", Some(IconName::Pencil))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.open_theme_editor(&edit_active, false, window, cx);
+                    })),
             );
 
-        let filter_switch = segmented_switch(
-            p,
-            ThemeGalleryFilter::ALL.into_iter().map(|filter| {
-                let count = match filter {
-                    ThemeGalleryFilter::All => all_count,
-                    ThemeGalleryFilter::Dark => dark_count,
-                    ThemeGalleryFilter::Light => light_count,
-                    ThemeGalleryFilter::Custom => custom_count,
-                };
-                MantaButton::new(SharedString::from(format!("settings-theme-filter-{filter:?}")))
-                    .label(format!("{} ({count})", filter.label()))
-                    .ghost()
-                    .selected(self.theme_filter == filter)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.theme_filter = filter;
-                        this.confirm_delete_theme = None;
-                        cx.notify();
-                    }))
-            }),
-        );
+        let theme_card = Self::card(p)
+            .child(Self::card_row(
+                "Mode",
+                Some("Follow the system, or stay light or dark.".into()),
+                mode_switch,
+                false,
+                p,
+            ))
+            .child(Self::card_row(
+                "Dark",
+                None,
+                self.theme_tiles(&themes, ThemeKind::Dark, &prefs.dark_theme_id, p, cx),
+                true,
+                p,
+            ))
+            .child(Self::card_row(
+                "Light",
+                None,
+                self.theme_tiles(&themes, ThemeKind::Light, &prefs.light_theme_id, p, cx),
+                true,
+                p,
+            ))
+            .child(Self::card_row(
+                "Your themes",
+                Some("Import one from VS Code, or change the colors of the one you use.".into()),
+                your_themes,
+                true,
+                p,
+            ));
 
-        let filter_row = div()
-            .px_4()
-            .py_2p5()
-            .border_t_1()
-            .border_color(rgb(p.border))
+        let scale_switch = div()
             .flex()
-            .flex_wrap()
             .items_center()
-            .justify_between()
             .gap_2()
-            .child(filter_switch)
-            .when(prefs.theme == ThemePref::System, |d| {
-                d.child(
-                    div()
-                        .type_role(TypeRole::Micro)
-                        .text_color(rgb(p.muted))
-                        .child("System switches between System Dark and System Light."),
-                )
-            });
-
-        let filtered: Vec<(usize, ThemeDefinition)> = themes
-            .into_iter()
-            .filter(|def| self.theme_filter.matches(def))
-            .enumerate()
-            .collect();
-
-        let gallery_grid = if filtered.is_empty() {
-            div()
-                .p_6()
-                .border_t_1()
-                .border_color(rgb(p.border))
-                .flex()
-                .items_center()
-                .justify_center()
-                .type_role(TypeRole::Secondary)
-                .text_color(rgb(p.muted))
-                .child("No custom themes yet. Click New Theme or Import Theme… to create one.")
-        } else {
-            let rows = filtered.chunks(3).map(|chunk| {
-                let mut row_div = div().flex().items_stretch().gap_3();
-                for (idx, def) in chunk {
-                    let idx = *idx;
-                    let card_p = derive_palette(def);
-                    let is_active = def.id == active_def.id;
-                    let is_sys_dark =
-                        prefs.theme == ThemePref::System && def.id == prefs.dark_theme_id;
-                    let is_sys_light =
-                        prefs.theme == ThemePref::System && def.id == prefs.light_theme_id;
-                    let highlighted = is_active || is_sys_dark || is_sys_light;
-                    let confirming_del =
-                        self.confirm_delete_theme.as_deref() == Some(def.id.as_str());
-
-                    let select_id = def.id.clone();
-                    let select_kind = def.kind;
-                    let edit_def = def.clone();
-                    let del_prompt_id = def.id.clone();
-                    let del_confirm_id = def.id.clone();
-
-                    let preview_strip = div()
-                        .h(ui_rem(42.))
-                        .corner_md()
-                        .border_1()
-                        .border_color(rgb(card_p.border))
-                        .bg(rgb(card_p.bg))
-                        .overflow_hidden()
-                        .flex()
-                        .child(
-                            div()
-                                .w(ui_rem(28.))
-                                .h_full()
-                                .bg(rgb(card_p.sidebar))
-                                .border_r_1()
-                                .border_color(rgb(card_p.border))
-                                .p_1p5()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(div().h(px(3.)).w_full().corner_sm().bg(rgb(card_p.accent)))
-                                .child(
-                                    div()
-                                        .h(px(2.))
-                                        .w(px(12.))
-                                        .corner_sm()
-                                        .bg(with_alpha(card_p.muted, 0.5)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .h_full()
-                                .bg(rgb(card_p.panel))
-                                .px_2()
-                                .py_1p5()
-                                .flex()
-                                .flex_col()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .h(px(3.))
-                                                .w(px(18.))
-                                                .corner_sm()
-                                                .bg(rgb(def.core.sql_keyword)),
-                                        )
-                                        .child(
-                                            div()
-                                                .h(px(3.))
-                                                .w(px(22.))
-                                                .corner_sm()
-                                                .bg(rgb(def.core.sql_string)),
-                                        )
-                                        .child(
-                                            div()
-                                                .h(px(3.))
-                                                .w(px(14.))
-                                                .corner_sm()
-                                                .bg(with_alpha(card_p.text, 0.7)),
-                                        ),
-                                )
-                                .child(
-                                    div().flex().items_center().gap_1().children(
-                                        [
-                                            def.core.sidebar,
-                                            def.core.panel,
-                                            def.core.accent,
-                                            def.core.sql_keyword,
-                                            def.core.sql_string,
-                                        ]
-                                        .into_iter()
-                                        .map(|dot| {
-                                            div()
-                                                .w(px(8.))
-                                                .h(px(8.))
-                                                .rounded_full()
-                                                .bg(rgb(dot))
-                                                .border_1()
-                                                .border_color(rgb(card_p.border))
-                                        }),
-                                    ),
-                                ),
-                        );
-
-                    let kind_chip = div()
-                        .px_1p5()
-                        .py(px(1.))
-                        .corner_sm()
-                        .bg(rgb(p.hover))
-                        .type_role(TypeRole::Micro)
-                        .text_color(rgb(p.muted))
-                        .child(match def.kind {
-                            ThemeKind::Dark => "Dark",
-                            ThemeKind::Light => "Light",
-                        });
-
-                    let badges = div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1()
-                        .child(kind_chip)
-                        .when(!def.built_in, |d| {
-                            d.child(
-                                div()
-                                    .px_1p5()
-                                    .py(px(1.))
-                                    .corner_sm()
-                                    .bg(with_alpha(p.muted, 0.14))
-                                    .type_role(TypeRole::Micro)
-                                    .text_color(rgb(p.muted))
-                                    .child("Custom"),
-                            )
-                        })
-                        .when(is_active, |d| {
-                            d.child(pill(
-                                "Active",
-                                None,
-                                p.accent,
-                                with_alpha(p.accent, 0.16),
-                            ))
-                        })
-                        .when(is_sys_dark, |d| {
-                            d.child(pill(
-                                "System Dark",
-                                None,
-                                p.text,
-                                with_alpha(p.muted, 0.16),
-                            ))
-                        })
-                        .when(is_sys_light, |d| {
-                            d.child(pill(
-                                "System Light",
-                                None,
-                                p.text,
-                                with_alpha(p.muted, 0.16),
-                            ))
-                        });
-
-                    let actions = div()
-                        .pt_1()
-                        .border_t_1()
-                        .border_color(rgb(p.border))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_1()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(if confirming_del {
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_1()
-                                .child(
-                                    danger_button(
-                                        SharedString::from(format!("theme-del-yes-{idx}")),
-                                        "Delete",
-                                        None,
-                                    )
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                        if let Err(err) = delete_custom_theme_and_fallback(
-                                            &del_confirm_id,
-                                            window,
-                                            cx,
-                                        ) {
-                                            this.theme_import_error = Some(err);
-                                        } else {
-                                            this.theme_import_error = None;
-                                            if this
-                                                .theme_imported_banner
-                                                .as_ref()
-                                                .is_some_and(|(id, _)| id == &del_confirm_id)
-                                            {
-                                                this.theme_imported_banner = None;
-                                            }
-                                            cx.emit(SettingsEvent::ThemeCatalogChanged);
-                                        }
-                                        this.confirm_delete_theme = None;
-                                        cx.notify();
-                                    })),
-                                )
-                                .child(
-                                    MantaButton::new(SharedString::from(format!("theme-del-no-{idx}")))
-                                        .label("Cancel")
-                                        .ghost()
-                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                            this.confirm_delete_theme = None;
-                                            cx.notify();
-                                        })),
-                                )
-                                .into_any_element()
-                        } else {
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_1()
-                                .child(
-                                    MantaButton::new(SharedString::from(format!("theme-customize-{idx}")))
-                                        .label("Customize")
-                                        .ghost()
-                                        .on_click(cx.listener(
-                                            move |this, _: &ClickEvent, window, cx| {
-                                                this.open_theme_editor(&edit_def, false, window, cx);
-                                            },
-                                        )),
-                                )
-                                .when(!def.built_in, |d| {
-                                    d.child(
-                                        MantaButton::new(SharedString::from(format!("theme-delete-{idx}")))
-                                            .icon(IconName::Trash)
-                                            .size(ButtonSize::Icon)
-                                            .ghost()
-                                            .tooltip("Delete custom theme")
-                                            .on_click(cx.listener(
-                                                move |this, _: &ClickEvent, _, cx| {
-                                                    this.confirm_delete_theme =
-                                                        Some(del_prompt_id.clone());
-                                                    cx.notify();
-                                                },
-                                            )),
-                                    )
-                                })
-                                .into_any_element()
-                        });
-
-                    let card = div()
-                        .id(("settings-theme-card", idx))
-                        .flex_1()
-                        .min_w_0()
-                        .p_2p5()
-                        .corner_md()
-                        .border_1()
-                        .border_color(if highlighted {
-                            rgb(p.accent)
-                        } else {
-                            rgb(p.border)
-                        })
-                        .bg(if highlighted {
-                            with_alpha(p.accent, 0.06)
-                        } else {
-                            rgb(p.bg)
-                        })
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(p.hover)))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.confirm_delete_theme = None;
-                            this.theme_import_error = None;
-                            cx.emit(SettingsEvent::SetThemeSelection {
-                                id: select_id.clone(),
-                                kind: select_kind,
-                            });
-                            cx.notify();
-                        }))
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(preview_strip)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_role(TypeRole::Body)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(p.text))
-                                        .truncate()
-                                        .child(def.name.clone()),
-                                )
-                                .child(badges),
-                        )
-                        .child(actions);
-
-                    row_div = row_div.child(card);
-                }
-                for _ in chunk.len()..3 {
-                    row_div = row_div.child(div().flex_1().min_w_0());
-                }
-                row_div
-            });
-
-            div()
-                .p_4()
-                .border_t_1()
-                .border_color(rgb(p.border))
-                .flex()
-                .flex_col()
-                .gap_3()
-                .children(rows)
-        };
-
-        let gallery_card = Self::card(p)
-            .child(gallery_top_row)
-            .child(filter_row)
-            .child(gallery_grid);
-
-        let scale_switch = segmented_switch(
-            p,
-            UiScale::ALL.into_iter().map(|scale| {
-                MantaButton::new(SharedString::from(format!("settings-ui-scale-{}", scale.percent())))
-                    .label(scale.label())
-                    .ghost()
-                    .selected(current_scale == scale)
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        cx.emit(SettingsEvent::SetUiScale(scale));
-                    }))
-            }),
-        );
+            .child(Self::stepper(
+                "settings-ui-scale",
+                format!("{}%", current_scale.percent()),
+                (current_scale != UiScale::ALL[0], current_scale != UiScale::ALL[UiScale::ALL.len() - 1]),
+                cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    cx.emit(SettingsEvent::SetUiScale(step_ui_scale(current_scale, -1)));
+                }),
+                cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    cx.emit(SettingsEvent::SetUiScale(step_ui_scale(current_scale, 1)));
+                }),
+                p,
+            ))
+            .child(
+                outline_button("settings-ui-scale-reset", "Reset", None)
+                    .disabled(current_scale == UiScale::default())
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                        cx.emit(SettingsEvent::SetUiScale(UiScale::default()));
+                    })),
+            );
 
         let mono_is_default = (current_mono - DEFAULT_MONO_FONT_SIZE).abs() < 0.05;
         let mono_label = if current_mono.fract().abs() < 0.05 {
@@ -3598,109 +2815,66 @@ impl SettingsPage {
             .flex()
             .items_center()
             .gap_2()
-            .when(!mono_is_default, |d| {
-                d.child(
-                    ghost_button("settings-mono-reset", "Reset", None).on_click(cx.listener(
-                        |_, _: &ClickEvent, _, cx| {
-                            cx.emit(SettingsEvent::SetMonoFontSize(DEFAULT_MONO_FONT_SIZE));
-                        },
-                    )),
-                )
-            })
+            .child(Self::stepper(
+                "settings-mono",
+                mono_label,
+                (
+                    current_mono > MIN_MONO_FONT_SIZE + 0.01,
+                    current_mono < MAX_MONO_FONT_SIZE - 0.01,
+                ),
+                cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    cx.emit(SettingsEvent::SetMonoFontSize(step_mono_font_size(current_mono, -1)));
+                }),
+                cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    cx.emit(SettingsEvent::SetMonoFontSize(step_mono_font_size(current_mono, 1)));
+                }),
+                p,
+            ))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .p(px(2.))
-                    .corner_md()
-                    .bg(rgb(p.bg))
-                    .border_1()
-                    .border_color(rgb(p.border))
-                    .child(
-                        MantaButton::new("settings-mono-dec")
-                            .label("−")
-                            .ghost()
-                            .size(ButtonSize::Icon)
-                            .w(ui_rem(28.))
-                            .h(ui_rem(28.))
-                            .disabled(current_mono <= MIN_MONO_FONT_SIZE + 0.01)
-                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                cx.emit(SettingsEvent::SetMonoFontSize(step_mono_font_size(
-                                    current_mono,
-                                    -1,
-                                )));
-                            })),
-                    )
-                    .child(
-                        div()
-                            .min_w(ui_rem(46.))
-                            .text_center()
-                            .font_family(mono)
-                            .text_role(TypeRole::Body)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(p.text))
-                            .child(mono_label),
-                    )
-                    .child(
-                        MantaButton::new("settings-mono-inc")
-                            .label("+")
-                            .ghost()
-                            .size(ButtonSize::Icon)
-                            .w(ui_rem(28.))
-                            .h(ui_rem(28.))
-                            .disabled(current_mono >= MAX_MONO_FONT_SIZE - 0.01)
-                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                cx.emit(SettingsEvent::SetMonoFontSize(step_mono_font_size(
-                                    current_mono,
-                                    1,
-                                )));
-                            })),
-                    ),
+                outline_button("settings-mono-reset", "Reset", None)
+                    .disabled(mono_is_default)
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                        cx.emit(SettingsEvent::SetMonoFontSize(DEFAULT_MONO_FONT_SIZE));
+                    })),
             );
 
-        let density_switch = segmented_switch(
+        let density_switch = Self::segmented(
+            "settings-density",
+            vec![
+                (GridDensity::Standard, "Standard".into()),
+                (GridDensity::Compact, "Compact".into()),
+            ],
+            prefs.grid_density,
+            Rc::new(cx.listener(|_, density: &GridDensity, _, cx| {
+                cx.emit(SettingsEvent::SetGridDensity(*density));
+            })),
             p,
-            [
-                (GridDensity::Standard, "settings-density-standard", "Standard"),
-                (GridDensity::Compact, "settings-density-compact", "Compact"),
-            ]
-            .into_iter()
-            .map(|(density, id, label)| {
-                MantaButton::new(id)
-                    .label(label)
-                    .ghost()
-                    .selected(prefs.grid_density == density)
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        cx.emit(SettingsEvent::SetGridDensity(density));
-                    }))
-            }),
         );
 
         let scale_hint = if cfg!(target_os = "macos") {
-            "Scales interface text, chrome toolbars, and dialog widths (⌘= / ⌘- / ⌘0)."
+            "Sidebar, tabs, dialogs and menus (⌘= / ⌘- / ⌘0)."
         } else {
-            "Scales interface text, chrome toolbars, and dialog widths (Ctrl+= / Ctrl+- / Ctrl+0)."
+            "Sidebar, tabs, dialogs and menus (Ctrl+= / Ctrl+- / Ctrl+0)."
         };
 
         let typography_card = Self::card(p)
             .child(Self::card_row(
-                "UI Scale",
+                "UI scale",
                 Some(scale_hint.into()),
                 scale_switch,
                 false,
                 p,
             ))
             .child(Self::card_row(
-                "Data & Code Font Size",
-                Some("Applies to Data Grid, SQL Editor, Cell Inspector, and Agent Terminal.".into()),
+                "Data and code font size",
+                Some("Data grid, SQL editor, cell inspector, agent terminal.".into()),
                 mono_stepper,
                 true,
                 p,
             ))
             .child(Self::card_row(
-                "Grid Density",
-                Some("Row height in data tables and query result grids.".into()),
+                "Grid density",
+                Some("Row height in tables and query results.".into()),
                 density_switch,
                 true,
                 p,
@@ -3787,40 +2961,96 @@ impl SettingsPage {
             .flex()
             .flex_col()
             .gap(ui_rem(26.))
-            .child(Self::page_hero(
-                "Appearance & General",
-                "Personalize color themes, import VS Code themes, and tune typography scaling.",
-                None,
-                p,
-            ))
-            .children(error_banner)
-            .children(imported_banner)
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::section_header(
-                        "Theme Gallery",
-                        Some(format!("{all_count} themes")),
-                        Some("Click a theme to preview and activate it across chrome, SQL editor, and terminals."),
-                        None,
+                    .child(Self::heading("Theme", None, None, p))
+                    .child(theme_card)
+                    .child(Self::caption(
+                        "In System mode Manta swaps between your light and dark pick.",
                         p,
                     ))
-                    .child(gallery_card),
+                    .children(error_banner.map(|b| b.mt_2()))
+                    .children(imported_banner.map(|b| b.mt_2())),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::section_header(
-                        "Typography & Scaling",
-                        None,
-                        None,
-                        None,
-                        p,
-                    ))
+                    .child(Self::heading("Text and density", None, None, p))
                     .child(typography_card),
             )
+    }
+
+    /// Theme tiles of one `kind` (built-ins first, then custom); `selected_id` gets the accent
+    /// border and a click makes a tile that slot's pick.
+    fn theme_tiles(
+        &self,
+        themes: &[ThemeDefinition],
+        kind: ThemeKind,
+        selected_id: &str,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(ui_rem(8.))
+            .children(themes.iter().filter(|t| t.kind == kind).map(|def| {
+                let card_p = derive_palette(def);
+                let selected = def.id == selected_id;
+                let id = def.id.clone();
+                div()
+                    .id(SharedString::from(format!("settings-theme-tile-{}", def.id)))
+                    .w(ui_rem(92.))
+                    .p(ui_rem(4.))
+                    .corner_md()
+                    .border(px(1.5))
+                    .border_color(gpui_kit::transparent_black())
+                    .when(selected, |d| d.border_color(rgb(p.accent)))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(dialog_hover(p))))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.theme_import_error = None;
+                        cx.emit(SettingsEvent::SetThemeSelection { id: id.clone(), kind });
+                        cx.notify();
+                    }))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(ui_rem(5.))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(ui_rem(34.))
+                            .corner_sm()
+                            .border_1()
+                            .border_color(rgb(card_p.border))
+                            .bg(rgb(card_p.bg))
+                            .p(ui_rem(7.))
+                            .flex()
+                            .flex_col()
+                            .gap(ui_rem(4.))
+                            .child(div().h(px(3.)).w(relative(0.6)).corner_sm().bg(rgb(card_p.accent)))
+                            .child(
+                                div()
+                                    .h(px(3.))
+                                    .w(relative(0.4))
+                                    .corner_sm()
+                                    .bg(rgb(def.core.sql_keyword)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .text_center()
+                            .truncate()
+                            .type_role(TypeRole::Micro)
+                            .text_color(rgb(if selected { p.text } else { p.muted }))
+                            .child(def.name.clone()),
+                    )
+            }))
     }
 
     fn render_theme_editor(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
@@ -3829,115 +3059,105 @@ impl SettingsPage {
         };
         let mono = mono_font(cx);
         let preview_p = derive_palette(&draft.state.current);
-        let is_dirty = draft.state.is_dirty();
-        let is_existing_custom = draft.state.existing_id.is_some();
+        let can_revert = draft.state.revert_action() != RevertAction::Nothing
+            || draft.state.is_dirty();
+        let saved_id = draft.state.existing_id.clone();
+        let confirming_delete = saved_id.is_some() && self.confirm_delete_theme == saved_id;
 
-        let header = div()
+        let actions = div()
             .flex()
             .flex_wrap()
             .items_center()
-            .justify_between()
-            .gap_3()
+            .gap_2()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        ghost_button("theme-editor-back", "Appearance", Some(IconName::ArrowLeft))
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.navigate(
-                                    SettingsRoute::section(SettingsSection::Appearance),
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        div()
-                            .type_role(TypeRole::ModalTitle)
-                            .text_color(rgb(p.text))
-                            .child(if is_existing_custom {
-                                "Edit Theme"
-                            } else {
-                                "New Theme"
-                            }),
-                    )
-                    .when(is_dirty, |d| {
-                        d.child(pill(
-                            "Unsaved",
-                            None,
-                            p.warning,
-                            with_alpha(p.warning, 0.14),
-                        ))
-                    }),
+                ghost_button("theme-editor-revert", "Revert to when opened", Some(IconName::RotateCcw))
+                    .disabled(!can_revert)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.revert_theme_editor(window, cx);
+                    })),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        ghost_button("theme-editor-revert", "Revert", Some(IconName::RotateCcw))
-                            .disabled(!is_dirty)
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.revert_theme_editor(window, cx);
-                            })),
-                    )
-                    .child(
-                        outline_button("theme-editor-export", "Export JSON", Some(IconName::Download))
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.export_theme_editor(window, cx);
-                            })),
-                    )
-                    .child(
-                        outline_button("theme-editor-save-copy", "Save as Copy", Some(IconName::Copy))
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.save_theme_editor(true, window, cx);
-                            })),
-                    )
-                    .child(
-                        primary_button("theme-editor-save", "Save", Some(IconName::Check))
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.save_theme_editor(false, window, cx);
-                            })),
-                    ),
-            );
-
-        let kind_switch = segmented_switch(
-            p,
-            [
-                (ThemeKind::Dark, "theme-editor-kind-dark", "Dark"),
-                (ThemeKind::Light, "theme-editor-kind-light", "Light"),
-            ]
-            .into_iter()
-            .map(|(kind, id, label)| {
-                MantaButton::new(id)
-                    .label(label)
-                    .ghost()
-                    .selected(draft.state.current.kind == kind)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        let preview = if let Some(draft) = &mut this.theme_editor_draft {
-                            draft.state.set_kind(kind);
-                            Some(draft.state.current.clone())
-                        } else {
-                            None
-                        };
-                        if let Some(def) = preview {
-                            this.theme_editor_notice = None;
-                            this.theme_editor_error = None;
-                            apply_preview_theme(def, window, cx);
+                outline_button("theme-editor-duplicate", "Duplicate", Some(IconName::Copy))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.duplicate_theme_editor(window, cx);
+                    })),
+            )
+            .child(
+                outline_button("theme-editor-export", "Export…", Some(IconName::Download))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.export_theme_editor(window, cx);
+                    })),
+            )
+            .when_some(saved_id.clone().filter(|_| !confirming_delete), |d, id| {
+                d.child(
+                    ghost_button("theme-editor-delete", "Delete theme", Some(IconName::Trash))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.confirm_delete_theme = Some(id.clone());
                             cx.notify();
-                        }
-                    }))
-            }),
+                        })),
+                )
+            });
+
+        let header = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(actions)
+            .child(Self::caption("Changes save as you make them.", p))
+            .when_some(saved_id.filter(|_| confirming_delete), |d, id| {
+                d.child(
+                    div()
+                        .mt_2()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .type_role(TypeRole::Secondary)
+                        .text_color(rgb(p.text))
+                        .child(format!("Delete \"{}\"? This removes its file.", draft.state.current.name))
+                        .child(
+                            ghost_button("theme-editor-delete-cancel", "Cancel", None).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.confirm_delete_theme = None;
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            danger_button("theme-editor-delete-yes", "Delete", None).on_click(
+                                cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.delete_theme_editor(id.clone(), window, cx);
+                                }),
+                            ),
+                        ),
+                )
+            });
+
+        let kind_switch = Self::segmented(
+            "theme-editor-kind",
+            vec![(ThemeKind::Dark, "Dark".into()), (ThemeKind::Light, "Light".into())],
+            draft.state.current.kind,
+            Rc::new(cx.listener(|this, kind: &ThemeKind, window, cx| {
+                let preview = if let Some(draft) = &mut this.theme_editor_draft {
+                    draft.state.set_kind(*kind);
+                    Some(draft.state.current.clone())
+                } else {
+                    None
+                };
+                if let Some(def) = preview {
+                    this.theme_editor_notice = None;
+                    this.theme_editor_error = None;
+                    apply_preview_theme(def, window, cx);
+                    this.schedule_theme_autosave(window, cx);
+                    cx.notify();
+                }
+            })),
+            p,
         );
 
         let identity_card = Self::card(p)
             .child(Self::card_row(
-                "Theme Name",
-                Some("Displayed in the Theme Gallery and saved as a JSON filename slug.".into()),
+                "Name",
+                Some("Editing a built-in theme saves your changes as a copy.".into()),
                 div()
                     .w(ui_rem(240.))
                     .child(Input::new(&draft.name_input).manta_input(InputSize::Regular)),
@@ -3945,8 +3165,8 @@ impl SettingsPage {
                 p,
             ))
             .child(Self::card_row(
-                "Base Mode",
-                Some("Determines dark/light derivation defaults and System slot pairing.".into()),
+                "Base",
+                Some("Dark themes fill the Dark slot, light themes the Light slot.".into()),
                 kind_switch,
                 true,
                 p,
@@ -3977,7 +3197,7 @@ impl SettingsPage {
                     .px_4()
                     .py_2p5()
                     .border_b_1()
-                    .border_color(rgb(p.border))
+                    .border_color(rgb(dialog_border(p)))
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -4209,7 +3429,7 @@ impl SettingsPage {
                 div()
                     .px_4()
                     .py_2p5()
-                    .when(idx > 0, |d| d.border_t_1().border_color(rgb(p.border)))
+                    .when(idx > 0, |d| d.border_t_1().border_color(rgb(dialog_border(p))))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -4226,7 +3446,7 @@ impl SettingsPage {
                                     .corner_sm()
                                     .bg(rgb(rgb_val))
                                     .border_1()
-                                    .border_color(rgb(p.border)),
+                                    .border_color(rgb(dialog_border(p))),
                             )
                             .child(
                                 div()
@@ -4260,7 +3480,7 @@ impl SettingsPage {
             div()
                 .flex()
                 .flex_col()
-                .child(Self::section_header(group_title, None, None, None, p))
+                .child(Self::heading(group_title, None, None, p))
                 .child(Self::card(p).children(rows))
         });
 
@@ -4280,143 +3500,125 @@ impl SettingsPage {
             .children(group_sections)
     }
 
-    // ─── Section 6: Data Grid & Explorer ──────────────────────────────────────
+    // ─── Data: grid ───────────────────────────────────────────────────────────
 
-    fn render_grid_section(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let page_size_switch = segmented_switch(
+    /// Data page: grid, history, table layouts and storage paths.
+    fn render_data_page(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(ui_rem(26.))
+            .child(self.render_grid_group(p, cx))
+            .child(self.render_history_group(p, cx))
+            .child(self.render_storage_groups(p, cx))
+    }
+
+    fn render_grid_group(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let page_size_switch = Self::segmented(
+            "settings-pagesize",
+            PageSize::ALL
+                .into_iter()
+                .map(|ps| (ps, ps.as_usize().to_string().into()))
+                .collect(),
+            self.default_page_size,
+            Rc::new(cx.listener(|this, ps: &PageSize, _, cx| {
+                this.default_page_size = *ps;
+                cx.emit(SettingsEvent::SetDefaultPageSize(*ps));
+                cx.notify();
+            })),
             p,
-            PageSize::ALL.into_iter().map(|ps| {
-                let id = SharedString::from(format!("settings-pagesize-{}", ps.as_usize()));
-                let label = SharedString::from(ps.as_usize().to_string());
-                MantaButton::new(id)
-                    .label(label)
-                    .ghost()
-                    .selected(self.default_page_size == ps)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.default_page_size = ps;
-                        cx.emit(SettingsEvent::SetDefaultPageSize(ps));
-                        cx.notify();
-                    }))
-            }),
         );
 
-        let query_limit_switch = segmented_switch(
+        let query_limit_switch = Self::segmented(
+            "settings-query-limit",
+            QueryRowLimit::ALL
+                .into_iter()
+                .map(|limit| (limit, limit.label().into()))
+                .collect(),
+            self.query_row_limit,
+            Rc::new(cx.listener(|this, limit: &QueryRowLimit, _, cx| {
+                this.query_row_limit = *limit;
+                cx.emit(SettingsEvent::SetQueryRowLimit(*limit));
+                cx.notify();
+            })),
             p,
-            QueryRowLimit::ALL.into_iter().map(|limit| {
-                let id = SharedString::from(format!("settings-query-limit-{}", limit.as_usize()));
-                MantaButton::new(id)
-                    .label(limit.label())
-                    .ghost()
-                    .selected(self.query_row_limit == limit)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.query_row_limit = limit;
-                        cx.emit(SettingsEvent::SetQueryRowLimit(limit));
-                        cx.notify();
-                    }))
-            }),
         );
 
         div()
             .flex()
             .flex_col()
-            .gap(ui_rem(26.))
-            .child(Self::page_hero(
-                "Data Grid & Explorer",
-                "Control pagination and SQL query row caps.",
-                None,
-                p,
-            ))
+            .child(Self::heading("Grid", None, None, p))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(Self::section_header("Data Grid & Explorer", None, None, None, p))
-                .child(
-                    Self::card(p)
-                        .child(Self::card_row(
-                            "Default Page Size",
-                            Some("Rows fetched per page when opening a table.".into()),
-                            page_size_switch,
-                            false,
-                            p,
-                        ))
-                        .child(Self::card_row(
-                            "Query Result Row Limit",
-                            Some("Maximum rows fetched per SQL query run (up to 500K).".into()),
-                            query_limit_switch,
-                            true,
-                            p,
-                        )),
-                ),
-        )
+                Self::card(p)
+                    .child(Self::card_row(
+                        "Rows per page",
+                        Some("Fetched when you open a table.".into()),
+                        page_size_switch,
+                        false,
+                        p,
+                    ))
+                    .child(Self::card_row(
+                        "Query row limit",
+                        Some("Most rows one SQL run fetches (up to 500,000).".into()),
+                        query_limit_switch,
+                        true,
+                        p,
+                    )),
+            )
     }
 
-    // ─── Section 7: Query History ─────────────────────────────────────────────
+    // ─── Data: history ────────────────────────────────────────────────────────
 
-    fn render_history_section(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let paused_switch = MantaSwitch::new("settings-history-paused")
-            .checked(self.history_paused)
+    fn render_history_group(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let record_switch = MantaSwitch::new("settings-history-record")
+            .checked(!self.history_paused)
             .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                this.history_paused = *checked;
-                cx.emit(SettingsEvent::SetHistoryPaused(*checked));
+                this.history_paused = !*checked;
+                cx.emit(SettingsEvent::SetHistoryPaused(!*checked));
                 cx.notify();
             }));
 
-        let retention_switch = segmented_switch(
+        let retention_switch = Self::segmented(
+            "settings-retention",
+            HistoryRetentionDays::ALL
+                .into_iter()
+                .map(|days| (days, format!("{} days", days.days()).into()))
+                .collect(),
+            self.history_retention_days,
+            Rc::new(cx.listener(|this, days: &HistoryRetentionDays, _, cx| {
+                this.history_retention_days = *days;
+                cx.emit(SettingsEvent::SetHistoryRetentionDays(*days));
+                cx.notify();
+            })),
             p,
-            HistoryRetentionDays::ALL.into_iter().map(|days| {
-                let id = SharedString::from(format!("settings-retention-{}", days.days()));
-                let label = SharedString::from(format!("{} days", days.days()));
-                MantaButton::new(id)
-                    .label(label)
-                    .ghost()
-                    .selected(self.history_retention_days == days)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.history_retention_days = days;
-                        cx.emit(SettingsEvent::SetHistoryRetentionDays(days));
-                        cx.notify();
-                    }))
-            }),
         );
 
         div()
             .flex()
             .flex_col()
-            .gap(ui_rem(26.))
-            .child(Self::page_hero(
-                "Query History",
-                "Manage local SQL execution recording and automatic retention pruning.",
-                None,
-                p,
-            ))
+            .child(Self::heading("History", None, None, p))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(Self::section_header("Query History", None, None, None, p))
-                .child(
-                    Self::card(p)
-                        .child(Self::card_row(
-                            "Pause Query History",
-                            Some("Stop recording executed queries into local history.".into()),
-                            paused_switch,
-                            false,
-                            p,
-                        ))
-                        .child(Self::card_row(
-                            "History Retention",
-                            Some("Retention window before older query runs are pruned.".into()),
-                            retention_switch,
-                            true,
-                            p,
-                        )),
-                ),
-        )
+                Self::card(p)
+                    .child(Self::card_row(
+                        "Record queries",
+                        Some("Keep every query you run in local history.".into()),
+                        record_switch,
+                        false,
+                        p,
+                    ))
+                    .child(Self::card_row(
+                        "Keep for",
+                        Some("Older runs are pruned after this.".into()),
+                        retention_switch,
+                        true,
+                        p,
+                    )),
+            )
     }
 
-    // ─── Section 8: Storage & Layouts ─────────────────────────────────────────
+    // ─── Data: storage and layouts ────────────────────────────────────────────
 
-    fn render_storage_section(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+    fn render_storage_groups(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let mono = mono_font(cx);
 
         let reset_control = if self.confirm_reset_layouts {
@@ -4506,20 +3708,14 @@ impl SettingsPage {
             .flex()
             .flex_col()
             .gap(ui_rem(26.))
-            .child(Self::page_hero(
-                "Storage & Layouts",
-                "Inspect local configuration, data, session, and isolated account directories.",
-                None,
-                p,
-            ))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::section_header("Table Layouts", None, None, None, p))
+                    .child(Self::heading("Table layouts", None, None, p))
                     .child(Self::card(p).child(Self::card_row(
-                        "Reset All Table Column Layouts",
-                        Some("Clears saved column widths, order, visibility, and pins. Filters and highlights are preserved.".into()),
+                        "Reset column layouts",
+                        Some("Clears saved widths, order, hidden and pinned columns. Filters and highlights stay.".into()),
                         reset_control,
                         false,
                         p,
@@ -4529,7 +3725,7 @@ impl SettingsPage {
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::section_header("Storage Paths", None, None, None, p))
+                    .child(Self::heading("Where Manta keeps things", None, None, p))
                     .child(Self::card(p).children(path_rows.into_iter().enumerate().map(
                         |(idx, (label, path))| {
                             let path_for_copy = path.clone();
@@ -4537,7 +3733,7 @@ impl SettingsPage {
                             div()
                                 .px_4()
                                 .py_3()
-                                .when(idx > 0, |d| d.border_t_1().border_color(rgb(p.border)))
+                                .when(idx > 0, |d| d.border_t_1().border_color(rgb(dialog_border(p))))
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -4589,6 +3785,57 @@ impl SettingsPage {
     }
 }
 
+impl SettingsPage {
+    /// Updates page. Update checks are not built yet: the controls show, dimmed and inert.
+    fn render_updates_page(&self, p: &Palette) -> Div {
+        let version = Self::card(p).child(Self::card_row(
+            format!("Version {}", env!("CARGO_PKG_VERSION")),
+            Some(format!("{} {}", std::env::consts::OS, std::env::consts::ARCH).into()),
+            outline_button("settings-whats-new", "What's new", None).disabled(true),
+            false,
+            p,
+        ));
+        let checks = Self::card(p)
+            .opacity(0.55)
+            .child(Self::card_row(
+                "Check automatically",
+                Some("Once a day.".into()),
+                MantaSwitch::new("settings-update-auto").checked(false).disabled(true),
+                false,
+                p,
+            ))
+            .child(Self::card_row(
+                "Check now",
+                None,
+                outline_button("settings-update-check", "Check now", None).disabled(true),
+                true,
+                p,
+            ));
+        div()
+            .flex()
+            .flex_col()
+            .gap(ui_rem(26.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(Self::heading("Manta", None, None, p))
+                    .child(version),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(Self::heading("Checking for updates", None, None, p))
+                    .child(checks)
+                    .child(Self::caption(
+                        "Update checks are not in this build yet. New versions are on the Releases page.",
+                        p,
+                    )),
+            )
+    }
+}
+
 fn warning_banner(color: u32, text: String) -> Div {
     div()
         .px_3()
@@ -4608,28 +3855,19 @@ impl Render for SettingsPage {
         let corners = window_frame::chrome(window).corners;
         let viewport = window.viewport_size();
 
-        let body_content = if !self.search_query.trim().is_empty() {
-            self.render_search_results(&p, cx)
-        } else {
-            match self.route.section {
-                SettingsSection::Agents => match self.route.agent_detail {
-                    Some(agent) => self.render_agent_detail(agent, &p, cx),
-                    None => self.render_agents_master(&p, cx),
-                },
-                SettingsSection::Accounts => self.render_accounts_section(&p, cx),
-                SettingsSection::Usage => self.render_usage_section(&p, cx),
-                SettingsSection::McpServer => self.render_mcp_section(&p, cx),
-                SettingsSection::Appearance => {
-                    if self.route.theme_editor && self.theme_editor_draft.is_some() {
-                        self.render_theme_editor(&p, cx)
-                    } else {
-                        self.render_appearance_section(&p, cx)
-                    }
+        let body_content = match self.route.section {
+            SettingsSection::Appearance => {
+                if self.route.theme_editor && self.theme_editor_draft.is_some() {
+                    self.render_theme_editor(&p, cx)
+                } else {
+                    self.render_appearance_section(&p, cx)
                 }
-                SettingsSection::DataGrid => self.render_grid_section(&p, cx),
-                SettingsSection::QueryHistory => self.render_history_section(&p, cx),
-                SettingsSection::Storage => self.render_storage_section(&p, cx),
             }
+            SettingsSection::Agents => self.render_agents_page(&p, cx),
+            SettingsSection::Accounts => self.render_accounts_page(&p, cx),
+            SettingsSection::Mcp => self.render_mcp_section(&p, cx),
+            SettingsSection::Data => self.render_data_page(&p, cx),
+            SettingsSection::Updates => self.render_updates_page(&p),
         };
 
         div()
@@ -4644,14 +3882,6 @@ impl Render for SettingsPage {
             }))
             .on_action(cx.listener(|this, _: &Cancel, window, cx| {
                 this.handle_escape_action(window, cx);
-            }))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                let is_find = ev.keystroke.key == "f"
-                    && (ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform);
-                if is_find {
-                    this.search_input.focus_handle(cx).focus(window, cx);
-                    cx.stop_propagation();
-                }
             }))
             .absolute()
             .top(px(0.))
@@ -4688,8 +3918,8 @@ impl Render for SettingsPage {
                     .max_h(viewport.height - px(80.))
                     .corner_lg()
                     .border_1()
-                    .border_color(rgb(p.popover_border))
-                    .bg(rgb(p.panel))
+                    .border_color(rgb(dialog_border(&p)))
+                    .bg(rgb(dialog_fill(&p)))
                     .shadow_lg()
                     .text_color(rgb(p.text))
                     .flex()
@@ -4703,24 +3933,39 @@ impl Render for SettingsPage {
                             .h_full()
                             .flex()
                             .flex_col()
-                            .children(self.render_breadcrumb(&p, cx))
                             .child(
                                 div()
                                     .id("settings-page-scroll")
                                     .flex_1()
                                     .min_h_0()
                                     .overflow_y_scroll()
+                                    .track_scroll(&self.page_scroll)
                                     .px(ui_rem(28.))
                                     .py(ui_rem(22.))
-                                    .child(div().w_full().pb_4().child(body_content)),
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .pb_4()
+                                            .children(self.render_back_link(&p, cx))
+                                            .child(body_content),
+                                    ),
                             ),
                     ),
             )
     }
 }
 
-/// The CLI inputs hold text that differs from the saved override, as "Save CLI Config" would
-/// store it (trimmed).
+/// Built-in agents split into (found on PATH, not found), each in `BuiltInAgent::ALL` order.
+fn agent_groups(
+    detected: &HashMap<BuiltInAgent, Option<PathBuf>>,
+) -> (Vec<BuiltInAgent>, Vec<BuiltInAgent>) {
+    BuiltInAgent::ALL
+        .into_iter()
+        .partition(|a| detected.get(a).and_then(Option::as_ref).is_some())
+}
+
+/// The CLI inputs hold text that differs from the saved override, as committing would store
+/// it (trimmed).
 fn cli_inputs_differ(saved: &BuiltInAgentOverride, bin: &str, args: &str) -> bool {
     let saved_bin = saved.binary_path.as_ref().map(|p| p.to_string_lossy()).unwrap_or_default();
     bin.trim() != saved_bin.trim() || args.trim() != saved.extra_args.trim()
@@ -4728,7 +3973,10 @@ fn cli_inputs_differ(saved: &BuiltInAgentOverride, bin: &str, args: &str) -> boo
 
 #[cfg(test)]
 mod tests {
-    use super::cli_inputs_differ;
+    use super::{agent_groups, cli_inputs_differ};
+    use manta_core::agent::BuiltInAgent;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
     use manta_core::agent::BuiltInAgentOverride;
     use manta_app::settings_state::{
         SettingsRoute, SettingsSection, ThemeEditorDraftState, escape_settings_route,
@@ -4741,9 +3989,10 @@ mod tests {
         let dracula = find_built_in("dracula").expect("dracula built-in preset exists");
         let draft = ThemeEditorDraftState::from_customize(&dracula, &[]);
 
+        // Opening a built-in writes nothing; the first change makes the copy.
         assert_eq!(draft.existing_id, None);
-        assert_eq!(draft.current.name, "Dracula Copy");
-        assert!(!draft.current.built_in);
+        assert_eq!(draft.origin_built_in.as_deref(), Some("dracula"));
+        assert_eq!(draft.current.name, "Dracula");
         assert_eq!(draft.initial, draft.current);
     }
 
@@ -4770,37 +4019,37 @@ mod tests {
 
         // Leaving via section switch clears draft and signals clear_preview_theme.
         let mut route = SettingsRoute::theme_editor();
-        let mut query = "bg".to_string();
         let mut draft = Some(ThemeEditorDraftState::from_customize(&dracula, &[]));
         let clear_preview = navigate_settings_route(
             &mut route,
-            &mut query,
             &mut draft,
-            SettingsRoute::section(SettingsSection::DataGrid),
+            SettingsRoute::section(SettingsSection::Data),
         );
         assert!(clear_preview);
         assert!(!route.theme_editor);
-        assert_eq!(route.section, SettingsSection::DataGrid);
+        assert_eq!(route.section, SettingsSection::Data);
         assert!(draft.is_none());
 
-        // Leaving via Esc (after clearing active search query first) resets route.theme_editor = false
-        // and signals clear_preview_theme.
+        // Leaving via Esc resets route.theme_editor = false and signals clear_preview_theme.
         let mut route = SettingsRoute::theme_editor();
-        let mut query = "accent".to_string();
         let mut draft = Some(ThemeEditorDraftState::from_customize(&dracula, &[]));
-
-        let (consumed, clear_preview) = escape_settings_route(&mut query, &mut route, &mut draft);
-        assert!(consumed);
-        assert!(!clear_preview);
-        assert!(route.theme_editor);
-        assert!(draft.is_some());
-
-        let (consumed, clear_preview) = escape_settings_route(&mut query, &mut route, &mut draft);
+        let (consumed, clear_preview) = escape_settings_route(&mut route, &mut draft);
         assert!(consumed);
         assert!(clear_preview);
         assert!(!route.theme_editor);
         assert_eq!(route.section, SettingsSection::Appearance);
         assert!(draft.is_none());
+    }
+
+    #[test]
+    fn agents_split_into_installed_and_not_installed() {
+        let mut d = HashMap::new();
+        d.insert(BuiltInAgent::Codex, Some(PathBuf::from("/usr/bin/codex")));
+        d.insert(BuiltInAgent::ClaudeCode, None);
+        let (inst, not) = agent_groups(&d);
+        assert_eq!(inst, vec![BuiltInAgent::Codex]);
+        assert!(not.contains(&BuiltInAgent::ClaudeCode) && not.contains(&BuiltInAgent::Pi));
+        assert!(!not.contains(&BuiltInAgent::Codex));
     }
 
     #[test]

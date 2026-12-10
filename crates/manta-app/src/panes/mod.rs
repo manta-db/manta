@@ -58,7 +58,7 @@ use manta_app::sql_complete::CompletionSchema;
 use manta_app::query_library::QueryLibrary;
 use manta_app::state::{
     Direction, DropAnchor, DropTarget, LayoutId, PaneDrop, RightDockState, RightDockTab, SplitSide, TabId, TabKind,
-    Wake, WorkspaceState, notification_body, now_ms, waiting_count,
+    Wake, WorkspaceState, notification_body, now_ms,
 };
 use manta_app::table_ops::{TableOpKind, TableOpState};
 use manta_app::table_prefs::default_table_prefs_path;
@@ -92,8 +92,10 @@ use manta_app::ui::tokens::{
     canvas_color,
 };
 use manta_core::agent::{AgentId, BuiltInAgent, SessionBundle};
+use manta_app::account_login::{LOGIN_CANCELLED, LoginRun, LoginView, login_command};
 use manta_core::agent_account::{
-    ManagedAccount, create_managed_account_dir, current_user_home, remove_managed_account_dir,
+    ManagedAccount, SYSTEM_ACCOUNT_ID, create_managed_account_dir, current_user_home,
+    managed_account_dir, read_local_account_metadata, remove_managed_account_dir,
     resolve_account_env, resolve_provider_accounts, sanitize_account_id, supports_multi_account,
 };
 use manta_core::agent_detect::parse_command_line;
@@ -437,6 +439,8 @@ pub struct Shell {
     pub(crate) focus: FocusHandle,
     /// Why the last agent launch failed, shown above the workspace.
     agent_error: Option<String>,
+    /// The account sign-in running in the background (Claude Code, Codex), if any.
+    account_login: Option<(LoginView, LoginRun)>,
     /// Active Full-Page Settings view, when open.
     settings_page: Option<(Entity<SettingsPage>, Subscription)>,
     /// Where keyboard focus returns when `settings_page` closes.
@@ -700,6 +704,7 @@ impl Shell {
             palette,
             focus,
             agent_error: workspace_notice,
+            account_login: None,
             settings_page: None,
             settings_restore_focus: None,
             usage_store: UsageStore::default(),
@@ -8718,7 +8723,7 @@ impl Shell {
 
     pub(crate) fn open_mcp_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings_route(
-            SettingsRoute::section(SettingsSection::McpServer),
+            SettingsRoute::section(SettingsSection::Mcp),
             window,
             cx,
         );
@@ -8726,7 +8731,7 @@ impl Shell {
 
     pub(crate) fn open_settings_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings_route(
-            SettingsRoute::section(SettingsSection::Agents),
+            SettingsRoute::section(SettingsSection::Appearance),
             window,
             cx,
         );
@@ -8790,6 +8795,7 @@ impl Shell {
         self.settings_restore_focus = window.focused(cx);
         page.update(cx, |p, cx| p.focus_initial(window, cx));
         self.settings_page = Some((page, sub));
+        self.sync_login_to_settings(None, cx);
         cx.notify();
     }
 
@@ -8901,11 +8907,15 @@ impl Shell {
             let now = now_unix_secs();
             let user_home = current_user_home();
             let mut snaps = Vec::new();
+            let mut emails = Vec::new();
             for provider in providers {
                 let bin = detected.get(&provider).and_then(Option::as_ref).cloned();
                 let accounts =
                     resolve_provider_accounts(provider, &managed, &data_dir, user_home.as_deref());
                 for acct in accounts {
+                    if let (false, Some(email)) = (acct.is_system, acct.email.clone()) {
+                        emails.push((provider, acct.id.clone(), email));
+                    }
                     let iso_env = resolve_account_env(&data_dir, provider, &acct.id);
                     snaps.push(collect_account_usage(
                         provider,
@@ -8918,12 +8928,12 @@ impl Shell {
                     ));
                 }
             }
-            (snaps, now)
+            (snaps, now, emails)
         });
 
         let started = std::time::Instant::now();
         cx.spawn_in(window, async move |this, cx| {
-            let Ok((snaps, now)) = job.await else {
+            let Ok((snaps, now, emails)) = job.await else {
                 this.update(cx, |shell, cx| {
                     shell.usage_store.refreshing = false;
                     if let Some((page, _)) = &shell.settings_page {
@@ -8943,6 +8953,15 @@ impl Shell {
             }
             this.update(cx, |shell, cx| {
                 shell.usage_store.replace_all(snaps, now);
+                // A newly added account takes its email as its name once it has signed in.
+                if shell.ui_prefs.ai_agents.name_unnamed_accounts(&emails) {
+                    let updated = shell.ui_prefs.ai_agents.clone();
+                    save_ui_prefs(cx, move |prefs| prefs.ai_agents = updated);
+                    if let Some((page, _)) = &shell.settings_page {
+                        let synced = shell.ui_prefs.ai_agents.clone();
+                        page.update(cx, |p, cx| p.sync_ai_agents(synced, cx));
+                    }
+                }
                 if let Some((page, _)) = &shell.settings_page {
                     let snap = shell.usage_store.clone();
                     page.update(cx, |p, cx| p.sync_usage_store(snap, cx));
@@ -9013,6 +9032,168 @@ impl Shell {
             page.update(cx, |p, cx| p.sync_ai_agents(synced, cx));
         }
         self.launch_account_login(provider, id, window, cx);
+    }
+
+    /// Signs `account_id` in without a terminal when its CLI can (Claude Code, Codex): the CLI
+    /// runs hidden, Manta opens the link it produces, and a new account is listed only once
+    /// signed in. Returns `false` when the provider needs the terminal sign-in instead.
+    fn start_account_login(
+        &mut self,
+        provider: BuiltInAgent,
+        account_id: String,
+        is_new: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let bin = self
+            .ui_prefs
+            .ai_agents
+            .builtin_override(provider)
+            .binary_path
+            .or_else(|| {
+                let cache = self.services.agent_cache.read().ok()?;
+                cache.path_for(provider).cloned()
+            });
+        let data_dir = self.services.data_dir.clone();
+        let dir = if is_new {
+            create_managed_account_dir(&data_dir, provider, &account_id)
+        } else {
+            managed_account_dir(&data_dir, provider, &account_id)
+        };
+        let (Some(bin), Ok(dir)) = (bin, dir) else {
+            return false;
+        };
+        let Some(command) = login_command(provider, &bin, &dir) else {
+            return false;
+        };
+        if let Some((_, run)) = self.account_login.take() {
+            run.cancel();
+        }
+        let run = match LoginRun::start(command) {
+            Ok(run) => run,
+            Err(err) => {
+                if is_new {
+                    let _ = remove_managed_account_dir(&data_dir, provider, &account_id);
+                }
+                self.sync_login_to_settings(Some((provider, format!("Could not start sign-in: {err}"))), cx);
+                return true;
+            }
+        };
+        let view = LoginView { provider, account_id, is_new, link: None };
+        self.account_login = Some((view, run.clone()));
+        self.sync_login_to_settings(None, cx);
+
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                let link = run.link();
+                let outcome = run.outcome();
+                let alive = this
+                    .update_in(cx, |shell, window, cx| {
+                        // A newer sign-in replaced this one.
+                        let Some((view, current)) = &mut shell.account_login else {
+                            return false;
+                        };
+                        if !current.same(&run) {
+                            return false;
+                        }
+                        if view.link.is_none() && link.is_some() {
+                            view.link = link.clone();
+                            if let Some(link) = link.as_ref().filter(|_| run.opens_link()) {
+                                cx.open_url(link);
+                            }
+                            shell.sync_login_to_settings(None, cx);
+                        }
+                        if let Some(outcome) = outcome.clone() {
+                            shell.finish_account_login(outcome, window, cx);
+                            return false;
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+        true
+    }
+
+    /// Lists, names or drops the account once its sign-in has ended.
+    fn finish_account_login(
+        &mut self,
+        outcome: Result<(), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((view, _)) = self.account_login.take() else {
+            return;
+        };
+        let (provider, id) = (view.provider, view.account_id.clone());
+        let data_dir = self.services.data_dir.clone();
+        let result = outcome.and_then(|()| {
+            let dir = managed_account_dir(&data_dir, provider, &id).map_err(|e| e.to_string())?;
+            let email = read_local_account_metadata(provider, Some(&dir), false, None)
+                .email
+                .ok_or("Signed in, but Manta could not read the account's email.")?;
+            let user_home = current_user_home();
+            let taken = resolve_provider_accounts(
+                provider,
+                &self.ui_prefs.ai_agents.managed_accounts,
+                &data_dir,
+                user_home.as_deref(),
+            )
+            .into_iter()
+            .any(|a| a.id != id && a.email.as_deref() == Some(email.as_str()));
+            if taken {
+                return Err(if view.is_new {
+                    "This account is already added.".to_string()
+                } else {
+                    format!("You signed in as {email}, which another account already uses.")
+                });
+            }
+            Ok(email)
+        });
+        let error = match result {
+            Ok(email) => {
+                let prefs = &mut self.ui_prefs.ai_agents;
+                if view.is_new {
+                    prefs.add_managed_account(ManagedAccount {
+                        id: id.clone(),
+                        provider,
+                        label: email,
+                        created_at_ms: (now_unix_secs().max(0) as u64) * 1000,
+                    });
+                    prefs.set_active_account(provider, id);
+                } else {
+                    prefs.name_unnamed_accounts(&[(provider, id, email)]);
+                }
+                let updated = prefs.clone();
+                save_ui_prefs(cx, move |p| p.ai_agents = updated);
+                if let Some((page, _)) = &self.settings_page {
+                    let synced = self.ui_prefs.ai_agents.clone();
+                    page.update(cx, |p, cx| p.sync_ai_agents(synced, cx));
+                }
+                self.refresh_ai_usage(window, cx);
+                None
+            }
+            Err(err) => {
+                if view.is_new {
+                    let _ = remove_managed_account_dir(&data_dir, provider, &id);
+                }
+                (err != LOGIN_CANCELLED).then_some((provider, err))
+            }
+        };
+        self.sync_login_to_settings(error, cx);
+        cx.notify();
+    }
+
+    fn sync_login_to_settings(&self, error: Option<(BuiltInAgent, String)>, cx: &mut Context<Self>) {
+        if let Some((page, _)) = &self.settings_page {
+            let view = self.account_login.as_ref().map(|(v, _)| v.clone());
+            page.update(cx, |p, cx| p.sync_account_login(view, error, cx));
+        }
     }
 
     fn remove_ai_account(
@@ -9165,13 +9346,25 @@ impl Shell {
                 self.switch_ai_account(*provider, account_id.clone(), window, cx);
             }
             SettingsEvent::AddAccount { provider, label } => {
-                self.add_ai_account(*provider, label.clone(), window, cx);
+                let id = sanitize_account_id(label);
+                if !self.start_account_login(*provider, id, true, window, cx) {
+                    self.add_ai_account(*provider, label.clone(), window, cx);
+                }
             }
             SettingsEvent::LaunchAccountLogin {
                 provider,
                 account_id,
             } => {
-                self.launch_account_login(*provider, account_id.clone(), window, cx);
+                let background = account_id != SYSTEM_ACCOUNT_ID
+                    && self.start_account_login(*provider, account_id.clone(), false, window, cx);
+                if !background {
+                    self.launch_account_login(*provider, account_id.clone(), window, cx);
+                }
+            }
+            SettingsEvent::CancelAccountLogin => {
+                if let Some((_, run)) = &self.account_login {
+                    run.cancel();
+                }
             }
             SettingsEvent::RemoveAccount {
                 provider,
@@ -9182,9 +9375,6 @@ impl Shell {
             SettingsEvent::ToggleMcpEnabled(on) => self.set_mcp_enabled(*on, cx),
             SettingsEvent::ToggleMcpConnection(id) => self.toggle_mcp_connection(id.clone(), cx),
             SettingsEvent::RegenerateMcpToken => self.regenerate_mcp_token_now(cx),
-            SettingsEvent::OpenApprovals => {
-                self.open_right_dock_tab(RightDockTab::Approvals, cx)
-            }
             SettingsEvent::Closed => self.close_settings_page(window, cx),
         }
     }
@@ -9481,12 +9671,6 @@ impl Render for Shell {
             .and_then(|c| prod_safety_strip(c.env_tag));
         let chrome = window_frame::chrome(window);
         let corners = chrome.corners;
-        // The settings page covers the tab row's Approvals badge, so it shows its own chip. No
-        // notify: the page renders as an uncached child of this frame, after this update.
-        if let Some((page, _)) = &self.settings_page {
-            let waiting = waiting_count(self.state.ordered_cards());
-            page.update(cx, |page, _| page.pending_approvals = waiting);
-        }
         // Surfaces that touch a window corner follow the frame's rounding (GPUI clips to
         // rectangles, so each one rounds its own corner). The status bar owns the main column's
         // bottom edge; the sidebar owns the bottom-left corner while it is visible.

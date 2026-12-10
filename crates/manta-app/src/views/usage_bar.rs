@@ -21,7 +21,7 @@ use manta_app::usage_state::{
 };
 use manta_core::agent::{AgentId, BuiltInAgent};
 use manta_core::agent_account::{
-    current_user_home, resolve_provider_accounts, supports_multi_account,
+    SYSTEM_ACCOUNT_LABEL, current_user_home, resolve_provider_accounts, supports_multi_account,
 };
 use manta_core::agent_usage::{UsageStatus, UsageWindow, now_unix_secs};
 
@@ -468,22 +468,27 @@ fn render_left_overview_card(
                     .gap_1p5()
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .child(agent_icon_tile(agent, 20., 11.))
+                            .child(agent_icon_tile(agent, 20., 11.).flex_none())
                             .child(
                                 div()
+                                    .flex_none()
                                     .type_role(TypeRole::Body)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(p.text))
                                     .child(agent.display_name()),
                             )
-                            .when(acct_label != "System", |d| {
+                            // Account names are emails now; long ones end in "…" inside the row.
+                            .when(acct_label != SYSTEM_ACCOUNT_LABEL, |d| {
                                 d.child(
                                     div()
+                                        .min_w_0()
                                         .type_role(TypeRole::Secondary)
                                         .text_color(rgb(p.muted))
+                                        .truncate()
                                         .child(format!("· {acct_label}")),
                                 )
                             })
@@ -535,7 +540,7 @@ fn render_left_overview_card(
                     p,
                     cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.open_settings_route(
-                            SettingsRoute::section(SettingsSection::Usage),
+                            SettingsRoute::section(SettingsSection::Accounts),
                             window,
                             cx,
                         );

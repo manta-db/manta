@@ -486,6 +486,50 @@ pub fn field_hover_fill(p: &Palette) -> u32 {
     }
 }
 
+/// Settings dialog and nav fill: a step lighter than `bg` in dark themes, `bg` in light ones.
+pub fn dialog_fill(p: &Palette) -> u32 {
+    if p.is_dark() {
+        blend_rgb(0xffffff, p.bg, 0.06)
+    } else {
+        p.bg
+    }
+}
+
+/// Fill of buttons, steppers, selects, the active nav item and the active segment in Settings.
+pub fn control_fill(p: &Palette) -> u32 {
+    if p.is_dark() {
+        blend_rgb(0xffffff, p.bg, 0.09)
+    } else {
+        blend_rgb(0x000000, p.bg, 0.035)
+    }
+}
+
+/// Hover fill on the Settings dialog, eased off until muted text keeps AA (4.5:1) on it.
+pub fn dialog_hover(p: &Palette) -> u32 {
+    let (mut dark, mut light) = (0.055_f32, 0.047_f32);
+    let mut fill = dialog_tint(p, dark, light);
+    while contrast(p.muted, fill) < 4.5 && dark > 0.02 {
+        dark -= 0.005;
+        light -= 0.005;
+        fill = dialog_tint(p, dark, light);
+    }
+    fill
+}
+
+/// Card, divider and dialog borders in Settings.
+pub fn dialog_border(p: &Palette) -> u32 {
+    dialog_tint(p, 0.094, 0.09)
+}
+
+/// White at `dark` (dark themes) or black at `light` (light themes) over `dialog_fill`.
+fn dialog_tint(p: &Palette, dark: f32, light: f32) -> u32 {
+    if p.is_dark() {
+        blend_rgb(0xffffff, dialog_fill(p), dark)
+    } else {
+        blend_rgb(0x000000, dialog_fill(p), light)
+    }
+}
+
 /// Composite `fg` at `alpha` (`0.0..=1.0`) over opaque `bg` (`0xRRGGBB`).
 pub fn blend_rgb(fg: u32, bg: u32, alpha: f32) -> u32 {
     let alpha = alpha.clamp(0.0, 1.0);

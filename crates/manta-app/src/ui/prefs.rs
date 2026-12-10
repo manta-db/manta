@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use manta_core::agent::{AgentId, BuiltInAgent, BuiltInAgentOverride, CustomAgentProfile};
-use manta_core::agent_account::{ManagedAccount, SYSTEM_ACCOUNT_ID};
+use manta_core::agent_account::{
+    ManagedAccount, SYSTEM_ACCOUNT_ID, SYSTEM_ACCOUNT_LABEL, numbered_account_label,
+    supports_multi_account,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::connection_org::{GroupBy, GroupOrder, SortBy};
@@ -274,30 +277,52 @@ impl AiAgentPrefs {
         }
     }
 
-    /// True for `"system"` and for a managed account of `agent` that still exists.
+    /// True for `"system"` and for a managed account of `agent` that still exists, while `agent`
+    /// can have several (accounts left from before it could not are ignored).
     pub fn has_account(&self, agent: BuiltInAgent, id: &str) -> bool {
         id == SYSTEM_ACCOUNT_ID
-            || self
-                .managed_accounts
-                .iter()
-                .any(|a| a.provider == agent && a.id == id)
+            || supports_multi_account(agent)
+                && self
+                    .managed_accounts
+                    .iter()
+                    .any(|a| a.provider == agent && a.id == id)
     }
 
-    /// Human-readable label for the active account (`"System"` or managed account label).
+    /// Names each unnamed managed account after the email found for it (`(provider, id, email)`).
+    /// Returns whether any name changed.
+    pub fn name_unnamed_accounts(&mut self, found: &[(BuiltInAgent, String, String)]) -> bool {
+        let mut changed = false;
+        for (provider, id, email) in found {
+            if let Some(acct) = self
+                .managed_accounts
+                .iter_mut()
+                .find(|a| a.provider == *provider && a.id == *id && a.label.trim().is_empty())
+            {
+                acct.label = email.clone();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Human-readable label for the active account.
     pub fn active_account_label(&self, agent: BuiltInAgent) -> String {
         self.account_label(agent, self.active_account_id(agent))
     }
 
-    /// Human-readable label for account `id` of `agent` (`"System"` when it is not managed).
+    /// Human-readable label for account `id` of `agent`: `"System default"` when it is not
+    /// managed, `"Account N"` when it has no name yet (the shell names it after its email).
     pub fn account_label(&self, agent: BuiltInAgent, id: &str) -> String {
-        if id == SYSTEM_ACCOUNT_ID {
-            return "System".to_string();
-        }
         self.managed_accounts
             .iter()
-            .find(|a| a.provider == agent && a.id == id)
-            .map(|a| a.label.clone())
-            .unwrap_or_else(|| "System".to_string())
+            .filter(|a| a.provider == agent)
+            .enumerate()
+            .find(|(_, a)| a.id == id)
+            .map(|(i, a)| match a.label.trim() {
+                "" => numbered_account_label(i + 2),
+                named => named.to_string(),
+            })
+            .unwrap_or_else(|| SYSTEM_ACCOUNT_LABEL.to_string())
     }
 
     pub fn set_active_account(&mut self, agent: BuiltInAgent, id: impl Into<String>) {
@@ -899,6 +924,49 @@ impl PrefsWriter {
 mod tests {
     use super::*;
     use crate::export::{Delimiter, ExportFormat, ExportSettings};
+
+    #[test]
+    fn stale_accounts_of_a_single_account_provider_fall_back_to_system() {
+        use manta_core::agent::BuiltInAgent;
+        use manta_core::agent_account::ManagedAccount;
+        let mut a = AiAgentPrefs::default();
+        a.add_managed_account(ManagedAccount {
+            id: "old".into(),
+            provider: BuiltInAgent::Antigravity,
+            label: String::new(),
+            created_at_ms: 0,
+        });
+        a.set_active_account(BuiltInAgent::Antigravity, "old".to_string());
+        assert_eq!(a.active_account_id(BuiltInAgent::Antigravity), "system");
+        assert_eq!(a.active_account_label(BuiltInAgent::Antigravity), "System default");
+    }
+
+    #[test]
+    fn account_labels_name_the_system_account_and_number_unnamed_ones() {
+        use manta_core::agent::BuiltInAgent;
+        use manta_core::agent_account::ManagedAccount;
+        let mut a = AiAgentPrefs::default();
+        for (id, label) in [("x", ""), ("y", "Work")] {
+            a.add_managed_account(ManagedAccount {
+                id: id.into(),
+                provider: BuiltInAgent::Codex,
+                label: label.into(),
+                created_at_ms: 0,
+            });
+        }
+        assert_eq!(a.account_label(BuiltInAgent::Codex, "system"), "System default");
+        assert_eq!(a.account_label(BuiltInAgent::Codex, "x"), "Account 2");
+        assert_eq!(a.account_label(BuiltInAgent::Codex, "y"), "Work");
+
+        let found = [
+            (BuiltInAgent::Codex, "x".to_string(), "x@example.com".to_string()),
+            (BuiltInAgent::Codex, "y".to_string(), "y@example.com".to_string()),
+        ];
+        assert!(a.name_unnamed_accounts(&found));
+        assert_eq!(a.account_label(BuiltInAgent::Codex, "x"), "x@example.com");
+        assert_eq!(a.account_label(BuiltInAgent::Codex, "y"), "Work", "a chosen name stays");
+        assert!(!a.name_unnamed_accounts(&found), "nothing left to name");
+    }
 
     #[test]
     fn is_default_view_ignores_hidden_group_order() {

@@ -1,89 +1,46 @@
-//! Pure routing and instant-search state for Full-Page Settings (GPUI-free for unit testing).
+//! Pure routing and theme-editor state for Settings (GPUI-free for unit testing).
 
 use manta_core::agent::BuiltInAgent;
 
 use crate::ui::theme_catalog::{CoreColorField, ThemeDefinition, ThemeKind, apply_core_edit};
 use crate::ui::theme_store::slugify_theme_id;
-use crate::ui::tokens::{MAX_MONO_FONT_SIZE, MIN_MONO_FONT_SIZE, clamp_mono_font_size};
+use crate::ui::tokens::{MAX_MONO_FONT_SIZE, MIN_MONO_FONT_SIZE, UiScale, clamp_mono_font_size};
 
-/// Sidebar section groups in Orca-style Full-Page Settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SettingsGroup {
-    AiCapabilities,
-    Workspace,
-    DataAndStorage,
-}
-
-impl SettingsGroup {
-    pub const ALL: [Self; 3] = [Self::AiCapabilities, Self::Workspace, Self::DataAndStorage];
-
-    pub const fn title(self) -> &'static str {
-        match self {
-            Self::AiCapabilities => "AI CAPABILITIES",
-            Self::Workspace => "WORKSPACE",
-            Self::DataAndStorage => "DATA & STORAGE",
-        }
-    }
-}
-
-/// Top-level pages inside Full-Page Settings.
+/// Top-level pages of Settings, in nav order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsSection {
+    Appearance,
     Agents,
     Accounts,
-    Usage,
-    McpServer,
-    Appearance,
-    DataGrid,
-    QueryHistory,
-    Storage,
+    Mcp,
+    Data,
+    Updates,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 6] = [
+        Self::Appearance,
         Self::Agents,
         Self::Accounts,
-        Self::Usage,
-        Self::McpServer,
-        Self::Appearance,
-        Self::DataGrid,
-        Self::QueryHistory,
-        Self::Storage,
+        Self::Mcp,
+        Self::Data,
+        Self::Updates,
     ];
-
-    pub const fn group(self) -> SettingsGroup {
-        match self {
-            Self::Agents | Self::Accounts | Self::Usage | Self::McpServer => {
-                SettingsGroup::AiCapabilities
-            }
-            Self::Appearance | Self::DataGrid => SettingsGroup::Workspace,
-            Self::QueryHistory | Self::Storage => SettingsGroup::DataAndStorage,
-        }
-    }
 
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Appearance => "Appearance",
             Self::Agents => "Agents",
-            Self::Accounts => "AI Provider Accounts",
-            Self::Usage => "Usage & Limits",
-            Self::McpServer => "MCP Server",
-            Self::Appearance => "Appearance & General",
-            Self::DataGrid => "Data Grid & Explorer",
-            Self::QueryHistory => "Query History",
-            Self::Storage => "Storage & Layouts",
-        }
-    }
-
-    pub const fn optional_badge(self) -> Option<&'static str> {
-        match self {
-            Self::Accounts => Some("OPTIONAL"),
-            _ => None,
+            Self::Accounts => "Accounts",
+            Self::Mcp => "MCP",
+            Self::Data => "Data",
+            Self::Updates => "Updates",
         }
     }
 }
 
-/// Active route inside Full-Page Settings, including optional drill-in to one agent's detail view
-/// or the inline Live Theme Editor.
+/// Active route inside Settings: the page, the agent whose row is expanded on Agents, and
+/// whether the theme editor is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SettingsRoute {
     pub section: SettingsSection,
@@ -117,131 +74,14 @@ impl SettingsRoute {
     }
 }
 
-/// One searchable setting entry shown when the user types in `Search settings`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SettingsSearchItem {
-    pub section: SettingsSection,
-    pub agent_detail: Option<BuiltInAgent>,
-    pub title: &'static str,
-    pub description: &'static str,
-    pub keywords: &'static str,
+/// The expanded agent whose program and arguments must be committed before moving to `next`.
+pub fn agent_to_commit(current: &SettingsRoute, next: &SettingsRoute) -> Option<BuiltInAgent> {
+    current.agent_detail.filter(|a| next.agent_detail != Some(*a))
 }
 
-pub const SETTINGS_SEARCH_INDEX: &[SettingsSearchItem] = &[
-    SettingsSearchItem {
-        section: SettingsSection::Agents,
-        agent_detail: None,
-        title: "Default Agent & Installed CLI Agents",
-        description: "Choose default CLI agent, toggle + menu visibility, binary overrides",
-        keywords: "claude codex gemini opencode antigravity agy cursor aider goose devin pi custom cli",
-    },
-    SettingsSearchItem {
-        section: SettingsSection::Agents,
-        agent_detail: Some(BuiltInAgent::ClaudeCode),
-        title: "Claude Code CLI & Accounts",
-        description: "Configure claude binary path, extra args, and isolated CLAUDE_CONFIG_DIR profiles",
-        keywords: "claude anthropic CLAUDE_CONFIG_DIR",
-    },
-    SettingsSearchItem {
-        section: SettingsSection::Agents,
-        agent_detail: Some(BuiltInAgent::Antigravity),
-        title: "Antigravity (agy) CLI & Accounts",
-        description: "Configure agy binary, isolated XDG profiles, and Gemini / Claude+GPT usage",
-        keywords: "antigravity agy gemini quota",
-    },
-    SettingsSearchItem {
-        section: SettingsSection::Agents,
-        agent_detail: Some(BuiltInAgent::Codex),
-        title: "Codex CLI & Accounts",
-        description: "Configure codex binary, extra args, and CODEX_HOME profiles",
-        keywords: "codex openai CODEX_HOME",
-    },
-    SettingsSearchItem {
-        section: SettingsSection::Accounts,
-        agent_detail: None,
-        title: "AI Provider Accounts",
-        description: "Add, switch, re-authenticate, or remove isolated provider accounts",
-        keywords: "account profile multi-account login auth switch system work personal",
-    },
-    SettingsSearchItem {
-        section: SettingsSection::Usage,
-        agent_detail: None,
-        title: "Usage & Rate Limits",
-        description: "Status bar usage meters, Used/Remaining display mode, 5h & weekly windows",
-        keywords: "usage quota rate limit 5h weekly bottom bar status bar popover tokens",
-    },
-    SettingsSearchItem {
-        section: SettingsSection::McpServer,
-        agent_detail: None,
-        title: "Built-in MCP Server & External Clients",
-        description: "Enable local bridge, copy client JSON presets, regenerate token, expose connections",
-        keywords: "mcp server bridge token claude desktop cursor windsurf vscode zed",
-    },
-    SettingsSearchItem {
-        section: SettingsSection::Appearance,
-        agent_detail: None,
-        title: "Themes, Typography & Grid Density",
-        description: "Theme gallery, live theme editor, VS Code JSONC import, UI scale (90%–130%), mono font size (12–18px), and grid density",
-        keywords: "theme dark light system catppuccin tokyo night dracula one dark nord gruvbox rose pine github solarized custom vscode json jsonc import export live editor ui scale zoom typography mono font jetbrains density appearance color",
-    },
-    SettingsSearchItem {
-        section: SettingsSection::DataGrid,
-        agent_detail: None,
-        title: "Data Grid & Explorer Defaults",
-        description: "Default page size (100/500/1000), SQL row limit (up to 500K), pin connections",
-        keywords: "page size row limit query grid explorer pin connections",
-    },
-    SettingsSearchItem {
-        section: SettingsSection::QueryHistory,
-        agent_detail: None,
-        title: "Query History & Retention",
-        description: "Pause recording, retention days (30/90/365), clear saved SQL history",
-        keywords: "history retention pause clear sql",
-    },
-    SettingsSearchItem {
-        section: SettingsSection::Storage,
-        agent_detail: None,
-        title: "Storage Paths & Table Layouts",
-        description: "Reset saved column layouts and inspect config, data, session, and account folders",
-        keywords: "storage path config data layouts reset folder directory",
-    },
-];
-
-/// Filters [`SETTINGS_SEARCH_INDEX`] by whitespace-separated case-insensitive tokens.
-pub fn search_settings(query: &str) -> Vec<&'static SettingsSearchItem> {
-    let tokens: Vec<String> = query
-        .split_whitespace()
-        .map(|t| t.to_ascii_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
-    if tokens.is_empty() {
-        return Vec::new();
-    }
-    SETTINGS_SEARCH_INDEX
-        .iter()
-        .filter(|item| {
-            let haystack = format!(
-                "{} {} {} {}",
-                item.section.label(),
-                item.title,
-                item.description,
-                item.keywords
-            )
-            .to_ascii_lowercase();
-            tokens.iter().all(|tok| haystack.contains(tok.as_str()))
-        })
-        .collect()
-}
-
-/// Handles `Esc` inside Full-Page Settings:
-/// 1. Clears active search text first.
-/// 2. Steps up from agent drill-in or theme editor to its parent section.
-/// 3. Returns `false` when already at top-level so the caller closes Full-Page Settings.
-pub fn step_back_on_escape(search_query: &mut String, route: &mut SettingsRoute) -> bool {
-    if !search_query.is_empty() {
-        search_query.clear();
-        return true;
-    }
+/// Handles `Esc` inside Settings: collapses an expanded agent, or leaves the theme editor for
+/// Appearance. Returns `false` at the top level so the caller closes Settings.
+pub fn step_back_on_escape(route: &mut SettingsRoute) -> bool {
     if route.agent_detail.is_some() {
         route.agent_detail = None;
         return true;
@@ -254,13 +94,26 @@ pub fn step_back_on_escape(search_query: &mut String, route: &mut SettingsRoute)
     false
 }
 
-/// In-memory Live Theme Editor snapshot and edit state. Nothing is written to disk
-/// until [`Self::prepared_for_save`] is persisted explicitly.
+/// Theme editor state. Every change is saved as it is made: [`Self::autosave_def`] gives the
+/// definition to write, and the first one on a built-in names its copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThemeEditorDraftState {
+    /// Id of the custom theme being edited; `None` until a built-in's copy is first written.
     pub existing_id: Option<String>,
+    /// Id of the built-in this draft started from, if any.
+    pub origin_built_in: Option<String>,
     pub initial: ThemeDefinition,
     pub current: ThemeDefinition,
+}
+
+/// What "Revert to when opened" does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevertAction {
+    Nothing,
+    /// Write `initial` back (a custom theme edited since it was opened).
+    Restore,
+    /// Delete the copy made from a built-in and select the built-in again.
+    DeleteCopy { copy_id: String, restore_id: String, kind: ThemeKind },
 }
 
 impl ThemeEditorDraftState {
@@ -274,21 +127,71 @@ impl ThemeEditorDraftState {
         cloned.built_in = false;
         Self {
             existing_id: None,
+            origin_built_in: None,
             initial: cloned.clone(),
             current: cloned,
         }
     }
 
-    /// Opens an existing custom theme in place (`existing_id = Some(id)`), or clones a built-in
-    /// preset into a fresh in-memory copy (`existing_id = None`).
-    pub fn from_customize(source: &ThemeDefinition, existing_ids: &[String]) -> Self {
+    /// Opens a custom theme in place (`existing_id = Some(id)`), or a built-in unchanged
+    /// (`existing_id = None`, `origin_built_in = Some(id)`) until the first change copies it.
+    pub fn from_customize(source: &ThemeDefinition, _existing_ids: &[String]) -> Self {
         if source.built_in {
-            return Self::clone_as_new(source, existing_ids);
+            return Self {
+                existing_id: None,
+                origin_built_in: Some(source.id.clone()),
+                initial: source.clone(),
+                current: source.clone(),
+            };
         }
         Self {
             existing_id: Some(source.id.clone()),
+            origin_built_in: None,
             initial: source.clone(),
             current: source.clone(),
+        }
+    }
+
+    /// The definition to write now. The first call names a built-in's copy "<Name> (custom)"
+    /// and fixes its id (unique among `existing_ids`); later calls keep that id whatever the
+    /// name becomes, so the file is never renamed.
+    pub fn autosave_def(&mut self, existing_ids: &[String]) -> ThemeDefinition {
+        let mut out = self.current.clone();
+        out.built_in = false;
+        let trimmed = out.name.trim();
+        out.name = if trimmed.is_empty() {
+            self.initial.name.clone()
+        } else {
+            trimmed.to_string()
+        };
+        match &self.existing_id {
+            Some(id) => out.id = id.clone(),
+            None => {
+                if self.origin_built_in.is_some() && out.name == self.initial.name {
+                    out.name = format!("{} (custom)", out.name);
+                }
+                out.id = slugify_theme_id(&out.name, existing_ids);
+                self.existing_id = Some(out.id.clone());
+                self.current.name = out.name.clone();
+            }
+        }
+        out
+    }
+
+    /// A custom theme writes on every change; a built-in only once the draft differs from it.
+    pub fn should_autosave(&self) -> bool {
+        self.existing_id.is_some() || self.is_dirty()
+    }
+
+    pub fn revert_action(&self) -> RevertAction {
+        match (&self.origin_built_in, &self.existing_id) {
+            (Some(origin), Some(copy)) => RevertAction::DeleteCopy {
+                copy_id: copy.clone(),
+                restore_id: origin.clone(),
+                kind: self.initial.kind,
+            },
+            (None, Some(_)) if self.is_dirty() => RevertAction::Restore,
+            _ => RevertAction::Nothing,
         }
     }
 
@@ -336,32 +239,28 @@ impl ThemeEditorDraftState {
     }
 }
 
-/// Navigates to `next`, clears active search text, and drops any active theme editor draft
-/// when leaving the editor. Returns `true` when `clear_preview_theme` must be called.
+/// Navigates to `next` and drops any theme editor draft when leaving the editor. Returns `true`
+/// when `clear_preview_theme` must be called.
 pub fn navigate_settings_route(
     route: &mut SettingsRoute,
-    search_query: &mut String,
     draft: &mut Option<ThemeEditorDraftState>,
     next: SettingsRoute,
 ) -> bool {
     let exited_editor = (route.theme_editor || draft.is_some()) && !next.theme_editor;
     *route = next;
-    search_query.clear();
     if exited_editor {
         *draft = None;
     }
     exited_editor
 }
 
-/// Applies `Esc` step-back to `(search_query, route, draft)` and returns
-/// `(consumed, should_clear_preview)`.
+/// Applies `Esc` step-back to `(route, draft)` and returns `(consumed, should_clear_preview)`.
 pub fn escape_settings_route(
-    search_query: &mut String,
     route: &mut SettingsRoute,
     draft: &mut Option<ThemeEditorDraftState>,
 ) -> (bool, bool) {
     let was_editor = route.theme_editor;
-    let consumed = step_back_on_escape(search_query, route);
+    let consumed = step_back_on_escape(route);
     let should_clear_preview = was_editor && !route.theme_editor;
     if should_clear_preview {
         *draft = None;
@@ -389,6 +288,13 @@ pub fn step_mono_font_size(current: f32, delta: i8) -> f32 {
         current
     };
     stepped.clamp(MIN_MONO_FONT_SIZE, MAX_MONO_FONT_SIZE)
+}
+
+/// The next `UiScale` notch up (`delta > 0`) or down (`delta < 0`), staying at the ends.
+pub fn step_ui_scale(current: UiScale, delta: i8) -> UiScale {
+    let i = UiScale::ALL.iter().position(|s| *s == current).unwrap_or(1);
+    let next = (i as i32 + i32::from(delta.signum())).clamp(0, UiScale::ALL.len() as i32 - 1);
+    UiScale::ALL[next as usize]
 }
 
 pub fn format_hex_rgb(rgb: u32) -> String {
@@ -419,63 +325,108 @@ mod tests {
     use super::*;
 
     #[test]
-    fn search_matches_multi_token_queries_across_sections() {
-        let hits = search_settings("claude account");
-        assert!(!hits.is_empty());
-        assert!(hits
-            .iter()
-            .any(|h| h.section == SettingsSection::Agents && h.agent_detail == Some(BuiltInAgent::ClaudeCode)));
-
-        let mcp_hits = search_settings("windsurf token");
-        assert_eq!(mcp_hits.len(), 1);
-        assert_eq!(mcp_hits[0].section, SettingsSection::McpServer);
-
-        assert!(search_settings("   ").is_empty());
+    fn ui_scale_steps_one_notch_and_stops_at_the_ends() {
+        assert_eq!(step_ui_scale(UiScale::S100, 1), UiScale::S110);
+        assert_eq!(step_ui_scale(UiScale::S100, -1), UiScale::S90);
+        assert_eq!(step_ui_scale(UiScale::S90, -1), UiScale::S90);
+        assert_eq!(step_ui_scale(UiScale::S130, 1), UiScale::S130);
     }
 
     #[test]
-    fn escape_steps_back_from_search_then_detail_then_closes() {
-        let mut q = "claude".to_string();
-        let mut route = SettingsRoute::agent_detail(BuiltInAgent::ClaudeCode);
-        assert!(step_back_on_escape(&mut q, &mut route));
-        assert!(q.is_empty());
-        assert_eq!(route.agent_detail, Some(BuiltInAgent::ClaudeCode));
-
-        assert!(step_back_on_escape(&mut q, &mut route));
-        assert_eq!(route.agent_detail, None);
-        assert_eq!(route.section, SettingsSection::Agents);
-
-        assert!(!step_back_on_escape(&mut q, &mut route));
+    fn six_flat_sections_in_order() {
+        use SettingsSection::*;
+        assert_eq!(SettingsSection::ALL, [Appearance, Agents, Accounts, Mcp, Data, Updates]);
+        let labels: Vec<_> = SettingsSection::ALL.iter().map(|s| s.label()).collect();
+        assert_eq!(labels, ["Appearance", "Agents", "Accounts", "MCP", "Data", "Updates"]);
     }
 
     #[test]
-    fn escape_steps_back_from_theme_editor_before_closing() {
-        let mut q = "dracula".to_string();
-        let mut route = SettingsRoute::theme_editor();
-        assert_eq!(route.section, SettingsSection::Appearance);
-        assert!(route.theme_editor);
-        assert_eq!(route.agent_detail, None);
-
-        assert!(step_back_on_escape(&mut q, &mut route));
-        assert!(q.is_empty());
-        assert!(route.theme_editor);
-
-        assert!(step_back_on_escape(&mut q, &mut route));
-        assert!(!route.theme_editor);
-        assert_eq!(route.section, SettingsSection::Appearance);
-
-        assert!(!step_back_on_escape(&mut q, &mut route));
+    fn escape_collapses_agent_then_closes() {
+        let mut r = SettingsRoute::agent_detail(BuiltInAgent::Codex);
+        assert!(step_back_on_escape(&mut r));
+        assert_eq!(r, SettingsRoute::section(SettingsSection::Agents));
+        assert!(!step_back_on_escape(&mut r));
     }
 
     #[test]
-    fn search_finds_appearance_for_theme_and_font_keywords() {
-        for query in ["dracula", "vscode import", "font scale zoom"] {
-            let hits = search_settings(query);
-            assert!(
-                hits.iter().any(|h| h.section == SettingsSection::Appearance),
-                "expected query `{query}` to hit SettingsSection::Appearance, got {hits:?}"
-            );
-        }
+    fn escape_leaves_theme_editor_to_appearance_and_drops_draft() {
+        let dracula = crate::ui::theme_catalog::find_built_in("dracula").unwrap();
+        let mut r = SettingsRoute::theme_editor();
+        let mut draft = Some(ThemeEditorDraftState::from_customize(&dracula, &[]));
+        assert_eq!(escape_settings_route(&mut r, &mut draft), (true, true));
+        assert_eq!(r, SettingsRoute::section(SettingsSection::Appearance));
+        assert!(draft.is_none());
+    }
+
+    #[test]
+    fn first_autosave_of_builtin_makes_named_copy_with_stable_id() {
+        let builtin = crate::ui::theme_catalog::find_built_in("manta-dark").unwrap();
+        let mut d = ThemeEditorDraftState::from_customize(&builtin, &[]);
+        d.set_core_color(CoreColorField::Accent, 0x112233);
+        let first = d.autosave_def(&[]);
+        assert_eq!(first.name, format!("{} (custom)", builtin.name));
+        assert!(!first.built_in);
+        d.set_name("Renamed");
+        let second = d.autosave_def(std::slice::from_ref(&first.id));
+        assert_eq!(second.id, first.id);
+        assert_eq!(second.name, "Renamed");
+    }
+
+    #[test]
+    fn copy_id_avoids_taken_ids() {
+        let builtin = crate::ui::theme_catalog::find_built_in("manta-dark").unwrap();
+        let mut d = ThemeEditorDraftState::from_customize(&builtin, &[]);
+        let taken = vec![slugify_theme_id(&format!("{} (custom)", builtin.name), &[])];
+        assert_ne!(d.autosave_def(&taken).id, taken[0]);
+    }
+
+    #[test]
+    fn revert_deletes_copy_of_builtin_but_restores_custom() {
+        let builtin = crate::ui::theme_catalog::find_built_in("manta-dark").unwrap();
+        let mut d = ThemeEditorDraftState::from_customize(&builtin, &[]);
+        assert_eq!(d.revert_action(), RevertAction::Nothing);
+        d.set_core_color(CoreColorField::Accent, 0x112233);
+        let saved = d.autosave_def(&[]);
+        assert_eq!(
+            d.revert_action(),
+            RevertAction::DeleteCopy {
+                copy_id: saved.id.clone(),
+                restore_id: builtin.id.clone(),
+                kind: builtin.kind,
+            }
+        );
+
+        let mut c = ThemeEditorDraftState::from_customize(&saved, std::slice::from_ref(&saved.id));
+        c.set_core_color(CoreColorField::Accent, 0x445566);
+        assert_eq!(c.revert_action(), RevertAction::Restore);
+    }
+
+    #[test]
+    fn leaving_an_expanded_agent_commits_it() {
+        let open = SettingsRoute::agent_detail(BuiltInAgent::Codex);
+        let accounts = SettingsRoute::section(SettingsSection::Accounts);
+        assert_eq!(agent_to_commit(&open, &accounts), Some(BuiltInAgent::Codex));
+        assert_eq!(
+            agent_to_commit(&open, &SettingsRoute::agent_detail(BuiltInAgent::ClaudeCode)),
+            Some(BuiltInAgent::Codex)
+        );
+        assert_eq!(agent_to_commit(&open, &open), None);
+        assert_eq!(agent_to_commit(&accounts, &open), None);
+    }
+
+    #[test]
+    fn built_in_draft_saves_only_once_it_differs() {
+        let builtin = crate::ui::theme_catalog::find_built_in("manta-dark").unwrap();
+        let mut d = ThemeEditorDraftState::from_customize(&builtin, &[]);
+        d.set_kind(ThemeKind::Light);
+        d.set_kind(ThemeKind::Dark);
+        assert!(!d.should_autosave(), "toggled back: nothing to save");
+        d.set_name("Renamed");
+        assert!(d.should_autosave(), "a typed name is a change");
+
+        let custom = d.autosave_def(&[]);
+        let c = ThemeEditorDraftState::from_customize(&custom, &[]);
+        assert!(c.should_autosave(), "a custom theme always writes in place");
     }
 
     #[test]
