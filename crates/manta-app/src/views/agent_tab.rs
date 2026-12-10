@@ -140,6 +140,7 @@ impl AgentTab {
             .items_center()
             .gap_1()
             .min_w_0()
+            .overflow_hidden()
             .px_1p5()
             .corner_md()
             .border_1()
@@ -178,7 +179,7 @@ impl AgentTab {
             })
             .child(cwd)
             .when_some(s.account_label.clone(), |d, acct| {
-                d.child(pill(acct, None, p.muted, with_alpha(p.muted, 0.16)))
+                d.child(pill(acct, None, p.muted, with_alpha(p.muted, 0.16)).min_w_0().truncate())
             })
             .child(access_pill(s.access_mode, cx))
             .child(env_dot(s.env_tag, cx).flex_none())
