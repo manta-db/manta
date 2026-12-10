@@ -1231,13 +1231,6 @@ impl SettingsPage {
             }
         }
 
-        let bar_switch = MantaSwitch::new("settings-agents-bottom-bar")
-            .checked(self.ai_usage.show_bottom_bar)
-            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                this.ai_usage.show_bottom_bar = *checked;
-                this.emit_usage_prefs(cx);
-            }));
-
         let defaults_card = Self::card(p)
             .child(Self::card_row(
                 "Default Agent",
@@ -1253,13 +1246,6 @@ impl SettingsPage {
                     .text_color(rgb(p.text))
                     .child(default_label),
                 false,
-                p,
-            ))
-            .child(Self::card_row(
-                "Usage meters in status bar",
-                Some("Show live 5h/weekly quota meters in the status bar.".into()),
-                bar_switch,
-                true,
                 p,
             ));
 
@@ -2124,7 +2110,7 @@ impl SettingsPage {
             ))
         } else {
             Some(Self::heading(
-                provider.display_name(),
+                format!("{} accounts", provider.display_name()),
                 Some(accounts.len().to_string()),
                 can_add.then(|| {
                     ghost_button(
@@ -2144,7 +2130,14 @@ impl SettingsPage {
         let caption = (!show_heading)
             .then(|| isolation_env_label(provider))
             .flatten()
-            .map(|env| Self::caption(env, p));
+            .map(|env| {
+                Self::caption(
+                    format!(
+                        "Each added account runs in its own folder ({env}), so several subscriptions work side by side. Your system account is never changed or deleted."
+                    ),
+                    p,
+                )
+            });
         div()
             .flex()
             .flex_col()
@@ -2154,6 +2147,16 @@ impl SettingsPage {
     }
 
     // ─── Section 2: AI Provider Accounts ──────────────────────────────────────
+
+    /// Accounts page: one group per provider, then limits, then status-bar options.
+    fn render_accounts_page(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(ui_rem(26.))
+            .child(self.render_accounts_section(p, cx))
+            .child(self.render_usage_section(p, cx))
+    }
 
     fn render_accounts_section(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let providers: Vec<BuiltInAgent> = BuiltInAgent::ALL
@@ -2193,7 +2196,7 @@ impl SettingsPage {
             "usage-mode",
             vec![
                 (UsageDisplayMode::Used, "Used".into()),
-                (UsageDisplayMode::Remaining, "Remaining".into()),
+                (UsageDisplayMode::Remaining, "Left".into()),
             ],
             self.ai_usage.display_mode,
             Rc::new(cx.listener(|this, mode: &UsageDisplayMode, _, cx| {
@@ -2219,8 +2222,8 @@ impl SettingsPage {
 
         let display_card = Self::card(p)
             .child(Self::card_row(
-                "Show usage meters in status bar",
-                Some("Display live quota meters in the status bar.".into()),
+                "Show usage meters",
+                Some("Live 5h and weekly quota in the status bar.".into()),
                 MantaSwitch::new("settings-usage-show-bar")
                     .checked(self.ai_usage.show_bottom_bar)
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
@@ -2231,15 +2234,15 @@ impl SettingsPage {
                 p,
             ))
             .child(Self::card_row(
-                "Percentage display mode",
-                Some("Show percentage used or percentage remaining before window reset.".into()),
+                "Show as",
+                Some("Percent used, or percent left before the window resets.".into()),
                 mode_switch,
                 true,
                 p,
             ))
             .child(Self::card_row(
-                "Usage popover density",
-                Some("Choose Detailed (inline progress tracks) or Compact view.".into()),
+                "Usage popover",
+                Some("Detailed shows a progress track per window.".into()),
                 density_switch,
                 true,
                 p,
@@ -2257,58 +2260,6 @@ impl SettingsPage {
                     )
             })
             .collect();
-
-        let detected_count = self
-            .detected_agents
-            .values()
-            .filter(|v| v.is_some())
-            .count();
-        let managed_count = self.ai_agents.managed_accounts.len();
-
-        let kpi_card = |label: &'static str, value: String, sub: &'static str| {
-            div()
-                .flex_1()
-                .min_w_0()
-                .p_3p5()
-                .corner_lg()
-                .border_1()
-                .border_color(rgb(dialog_border(p)))
-                .bg(rgb(dialog_fill(p)))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(div().type_role(TypeRole::Secondary).text_color(rgb(p.muted)).child(label))
-                .child(
-                    div()
-                        .type_role(TypeRole::PageTitle)
-                        .text_color(rgb(p.text))
-                        .child(value),
-                )
-                .child(div().type_role(TypeRole::Micro).text_color(rgb(p.muted)).child(sub))
-        };
-
-        let kpi_strip = div()
-            .flex()
-            .items_stretch()
-            .gap_3()
-            .child(kpi_card(
-                "Detected CLIs",
-                format!("{detected_count} / {}", BuiltInAgent::ALL.len()),
-                "Available on PATH",
-            ))
-            .child(kpi_card(
-                "Isolated Profiles",
-                format!("{}", managed_count + tracked_providers.len()),
-                "System + managed accounts",
-            ))
-            .child(kpi_card(
-                "Meter Mode",
-                match self.ai_usage.display_mode {
-                    UsageDisplayMode::Used => "Used %".to_string(),
-                    UsageDisplayMode::Remaining => "Remaining %".to_string(),
-                },
-                "Applied to bar & popover",
-            ));
 
         let provider_cards = tracked_providers.into_iter().map(|agent| {
             let acct_id = self.ai_agents.active_account_id(agent).to_string();
@@ -2344,7 +2295,7 @@ impl SettingsPage {
                 None => div()
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
-                    .child("Not fetched yet — click Refresh Now.")
+                    .child("Not fetched yet. Click Refresh Now.")
                     .into_any_element(),
             };
 
@@ -2428,14 +2379,13 @@ impl SettingsPage {
             .flex()
             .flex_col()
             .gap(ui_rem(26.))
-            .child(kpi_strip)
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_3()
                     .child(Self::heading(
-                        "Live Rate Limits & Activity",
+                        "Limits",
                         None,
                         Some(
                     MantaButton::new("settings-usage-refresh")
@@ -2457,7 +2407,7 @@ impl SettingsPage {
                     ))
                     .children(provider_cards)
                     .child(Self::caption(
-                        "Click any provider header to compare or switch accounts.",
+                        "Click a provider to see its agent settings.",
                         p,
                     )),
             )
@@ -2465,7 +2415,7 @@ impl SettingsPage {
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::heading("Display & Telemetry", None, None, p))
+                    .child(Self::heading("Status bar", None, None, p))
                     .child(display_card),
             )
     }
@@ -3912,12 +3862,7 @@ impl Render for SettingsPage {
                 Some(agent) => self.render_agent_detail(agent, &p, cx),
                 None => self.render_agents_master(&p, cx),
             },
-            SettingsSection::Accounts => div()
-                .flex()
-                .flex_col()
-                .gap(ui_rem(26.))
-                .child(self.render_accounts_section(&p, cx))
-                .child(self.render_usage_section(&p, cx)),
+            SettingsSection::Accounts => self.render_accounts_page(&p, cx),
             SettingsSection::Mcp => self.render_mcp_section(&p, cx),
             SettingsSection::Data => self.render_data_page(&p, cx),
             SettingsSection::Updates => self.render_updates_page(&p),
