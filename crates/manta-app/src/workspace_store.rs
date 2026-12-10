@@ -2,6 +2,7 @@
 
 use std::io::Write as _;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::state::SavedWorkspace;
 
@@ -11,6 +12,9 @@ const WORKSPACE_VERSION: u32 = 1;
 pub struct WorkspaceStore {
     path: PathBuf,
     _lock: std::fs::File,
+    /// Cleared by [`Self::load`] when the file on disk can be neither read nor moved aside,
+    /// so saving would overwrite tabs a later run could still restore.
+    saving: AtomicBool,
 }
 
 impl WorkspaceStore {
@@ -28,11 +32,16 @@ impl WorkspaceStore {
             .open(PathBuf::from(lock_name))
             .ok()?;
         lock.try_lock().ok()?;
-        Some(Self { path, _lock: lock })
+        Some(Self {
+            path,
+            _lock: lock,
+            saving: AtomicBool::new(true),
+        })
     }
 
     /// Missing file -> empty. Unparsable or newer-version file -> renamed to
-    /// `workspace.json.bad`, logged, empty. Other read errors -> logged, empty, file kept.
+    /// `workspace.json.bad`, logged, empty. Other read errors, or a failed move -> logged,
+    /// empty, file kept, and saving is off for this run.
     pub fn load(&self) -> SavedWorkspace {
         let text = match std::fs::read(&self.path) {
             Ok(t) => t,
@@ -40,7 +49,11 @@ impl WorkspaceStore {
                 return SavedWorkspace::default();
             }
             Err(e) => {
-                log::warn!("cannot read {}: {e}", self.path.display());
+                log::warn!(
+                    "cannot read {}: {e}; tabs will not be saved this run",
+                    self.path.display()
+                );
+                self.saving.store(false, Ordering::Relaxed);
                 return SavedWorkspace::default();
             }
         };
@@ -58,14 +71,19 @@ impl WorkspaceStore {
                     bad.display()
                 );
                 if let Err(e) = std::fs::rename(&self.path, &bad) {
-                    log::warn!("cannot move {}: {e}", self.path.display());
+                    log::warn!(
+                        "cannot move {}: {e}; tabs will not be saved this run",
+                        self.path.display()
+                    );
+                    self.saving.store(false, Ordering::Relaxed);
                 }
                 SavedWorkspace::default()
             }
         }
     }
 
-    /// Atomic write: temp file in the same directory, then rename.
+    /// Atomic write: temp file in the same directory, then rename. Does nothing when
+    /// [`Self::load`] turned saving off.
     pub fn save(&self, saved: &SavedWorkspace) -> std::io::Result<()> {
         let json = serde_json::to_string_pretty(saved).map_err(std::io::Error::other)?;
         self.write(&json)
@@ -88,6 +106,9 @@ impl WorkspaceStore {
     }
 
     fn write(&self, json: &str) -> std::io::Result<()> {
+        if !self.saving.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -224,6 +245,43 @@ mod tests {
             bytes
         );
         assert!(!p.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_file_disables_saving() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let p = path(&dir);
+        std::fs::write(&p, "{}").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&p).is_ok() {
+            return; // Root reads any file.
+        }
+        let s = WorkspaceStore::open(p.clone()).unwrap();
+        assert_eq!(s.load(), SavedWorkspace::default());
+        s.save(&SavedWorkspace::default()).unwrap();
+        s.save_if_changed(&SavedWorkspace::default(), &mut String::new())
+            .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{}");
+    }
+
+    #[test]
+    fn failed_move_to_bad_disables_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = path(&dir);
+        std::fs::write(&p, "{").unwrap();
+        // A non-empty directory where the `.bad` file goes makes the rename fail.
+        let bad = dir.path().join("workspace.json.bad");
+        std::fs::create_dir(&bad).unwrap();
+        std::fs::write(bad.join("x"), "").unwrap();
+        let s = WorkspaceStore::open(p.clone()).unwrap();
+        assert_eq!(s.load(), SavedWorkspace::default());
+        s.save(&SavedWorkspace::default()).unwrap();
+        s.save_if_changed(&SavedWorkspace::default(), &mut String::new())
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{");
     }
 
     #[cfg(unix)]
