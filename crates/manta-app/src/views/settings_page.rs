@@ -12,6 +12,7 @@
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _, tooltip_sized};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
@@ -29,6 +30,7 @@ use manta_app::mcp::{McpClientPreset, client_snippet};
 use manta_app::settings_state::{
     SettingsGroup, SettingsRoute, SettingsSection, ThemeEditorDraftState, escape_settings_route,
     format_hex_rgb, navigate_settings_route, parse_hex_rgb, search_settings, step_mono_font_size,
+    step_ui_scale,
 };
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::{BACKDROP_RGBA, TypeStyleExt as _, segmented_switch, ui_rem};
@@ -70,6 +72,9 @@ use crate::views::usage_bar::{
     agent_icon_tile, meter_color, progress_track, render_stacked_progress_rows,
 };
 use crate::views::window_frame;
+
+/// Called with the segment a `segmented` picker was clicked on.
+type OnPick<T> = Rc<dyn Fn(&T, &mut Window, &mut App)>;
 
 const SIDEBAR_WIDTH: f32 = 190.;
 const HEADER_HEIGHT: f32 = 44.;
@@ -1059,61 +1064,143 @@ impl SettingsPage {
             .child(div().flex_none().max_w_full().child(control))
     }
 
-    fn section_header(
+    /// A group's heading: semibold title, an optional plain muted count, an optional control at
+    /// the far right.
+    fn heading(
         title: impl Into<SharedString>,
-        count_pill: Option<String>,
-        subtitle: Option<&'static str>,
+        count: Option<String>,
         trailing: Option<AnyElement>,
         p: &Palette,
     ) -> Div {
         div()
             .flex()
             .items_center()
-            .justify_between()
-            .gap_3()
+            .gap(ui_rem(6.))
+            .px(ui_rem(2.))
             .pb(ui_rem(8.))
+            .text_role(TypeRole::Body)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(p.text))
+            .child(title.into())
+            .when_some(count, |d, cnt| {
+                d.child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(p.muted))
+                        .child(cnt),
+                )
+            })
+            .when_some(trailing, |d, t| {
+                d.child(
+                    div()
+                        .ml_auto()
+                        .font_weight(FontWeight::NORMAL)
+                        .child(t),
+                )
+            })
+    }
+
+    /// Muted note under a group's card.
+    fn caption(text: impl Into<SharedString>, p: &Palette) -> Div {
+        div()
+            .px(ui_rem(2.))
+            .pt(ui_rem(8.))
+            .type_role(TypeRole::Secondary)
+            .line_height(ui_rem(17.))
+            .text_color(rgb(p.muted))
+            .child(text.into())
+    }
+
+    /// `− value +` with 28px buttons on the control fill.
+    fn stepper(
+        id: &'static str,
+        value: impl Into<SharedString>,
+        can_step: (bool, bool),
+        on_minus: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        on_plus: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        p: &Palette,
+    ) -> Div {
+        let button = |suffix: &'static str, label: &'static str, enabled: bool| {
+            div()
+                .id(SharedString::from(format!("{id}-{suffix}")))
+                .w(ui_rem(28.))
+                .h(ui_rem(28.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(p.muted))
+                .when(enabled, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(rgb(dialog_hover(p))).text_color(rgb(p.text)))
+                })
+                .when(!enabled, |d| d.opacity(0.4))
+                .child(label)
+        };
+        let (can_minus, can_plus) = can_step;
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .corner_md()
+            .overflow_hidden()
+            .bg(rgb(control_fill(p)))
+            .border_1()
+            .border_color(rgb(dialog_border(p)))
+            .child(button("minus", "−", can_minus).when(can_minus, |d| d.on_click(on_minus)))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_role(TypeRole::Body)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(p.text))
-                                    .child(title.into()),
-                            )
-                            .when_some(count_pill, |d, cnt| {
-                                d.child(
-                                    div()
-                                        .px_2()
-                                        .py(px(1.))
-                                        .rounded_full()
-                                        .bg(rgb(dialog_hover(p)))
-                                        .border_1()
-                                        .border_color(rgb(dialog_border(p)))
-                                        .type_role(TypeRole::Micro)
-                                        .text_color(rgb(p.muted))
-                                        .child(cnt),
-                                )
-                            }),
-                    )
-                    .when_some(subtitle, |d, sub| {
-                        d.child(
-                            div()
-                                .type_role(TypeRole::Secondary)
-                                .text_color(rgb(p.muted))
-                                .child(sub),
-                        )
-                    }),
+                    .w(ui_rem(54.))
+                    .text_center()
+                    .text_role(TypeRole::Body)
+                    .text_color(rgb(p.text))
+                    .child(value.into()),
             )
-            .children(trailing)
+            .child(button("plus", "+", can_plus).when(can_plus, |d| d.on_click(on_plus)))
+    }
+
+    /// One-of-several picker: inset track, the chosen segment on the control fill.
+    fn segmented<T: Copy + PartialEq + 'static>(
+        id: &'static str,
+        items: Vec<(T, SharedString)>,
+        selected: T,
+        on_pick: OnPick<T>,
+        p: &Palette,
+    ) -> Div {
+        let border = dialog_border(p);
+        let control = control_fill(p);
+        let (text, muted) = (p.text, p.muted);
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.))
+            .p(px(2.))
+            .corner_md()
+            .bg(rgb(p.bg))
+            .border_1()
+            .border_color(rgb(border))
+            .children(items.into_iter().enumerate().map(|(i, (value, label))| {
+                let on_pick = on_pick.clone();
+                let active = value == selected;
+                div()
+                    .id(SharedString::from(format!("{id}-{i}")))
+                    .px(ui_rem(10.))
+                    .py(ui_rem(4.))
+                    .corner_sm()
+                    .border_1()
+                    .type_role(TypeRole::Secondary)
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.bg(rgb(control)).border_color(rgb(border)).text_color(rgb(text))
+                    })
+                    .when(!active, |d| {
+                        d.border_color(gpui_kit::transparent_black())
+                            .text_color(rgb(muted))
+                            .hover(|s| s.text_color(rgb(text)))
+                    })
+                    .on_click(move |_, window, cx| on_pick(&value, window, cx))
+                    .child(label)
+            }))
     }
 
     // ─── Nav & Breadcrumb ─────────────────────────────────────────────────────
@@ -1509,10 +1596,9 @@ impl SettingsPage {
         div()
             .flex()
             .flex_col()
-            .child(Self::section_header(
+            .child(Self::heading(
                 "Search results",
-                Some(format!("{} matches", search_settings(&self.search_query).len())),
-                None,
+                Some(search_settings(&self.search_query).len().to_string()),
                 None,
                 p,
             ))
@@ -1760,10 +1846,9 @@ impl SettingsPage {
         let installed_section = div()
             .flex()
             .flex_col()
-            .child(Self::section_header(
+            .child(Self::heading(
                 "Installed",
-                Some(format!("{} detected", installed.len())),
-                None,
+                Some(installed.len().to_string()),
                 Some(
                     ghost_button("settings-agents-refresh", "Refresh", Some(IconName::RefreshCw))
                         .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
@@ -1794,10 +1879,9 @@ impl SettingsPage {
         let available_section = div()
             .flex()
             .flex_col()
-            .child(Self::section_header(
+            .child(Self::heading(
                 "Available to Install",
-                Some(format!("{} agents", available.len())),
-                Some("Click any provider to configure a custom binary path or launch arguments."),
+                Some(available.len().to_string()),
                 None,
                 p,
             ))
@@ -1806,6 +1890,10 @@ impl SettingsPage {
                     .iter()
                     .enumerate()
                     .map(|(i, a)| render_agent_row(i, *a, true, cx)),
+            ))
+            .child(Self::caption(
+                "Click any provider to configure a custom binary path or launch arguments.",
+                p,
             ));
 
         // Custom Agent Profiles card
@@ -1954,15 +2042,18 @@ impl SettingsPage {
         let custom_section = div()
             .flex()
             .flex_col()
-            .child(Self::section_header(
+            .child(Self::heading(
                 "Custom Agent Profiles",
                 (!self.ai_agents.custom_profiles.is_empty())
                     .then(|| format!("{}", self.ai_agents.custom_profiles.len())),
-                Some("Supports {{skill_file}}, {{mcp_config}}, {{session_dir}}, {{database}}, and {{engine}} placeholders."),
                 None,
                 p,
             ))
-            .child(Self::card(p).children(custom_rows).child(add_custom_row));
+            .child(Self::card(p).children(custom_rows).child(add_custom_row))
+            .child(Self::caption(
+                "Supports {{skill_file}}, {{mcp_config}}, {{session_dir}}, {{database}}, and {{engine}} placeholders.",
+                p,
+            ));
 
         div()
             .flex()
@@ -1978,14 +2069,9 @@ impl SettingsPage {
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::section_header(
-                        "New agents",
-                        None,
-                        Some("Defaults applied when opening new agent tabs."),
-                        None,
-                        p,
-                    ))
-                    .child(defaults_card),
+                    .child(Self::heading("New agents", None, None, p))
+                    .child(defaults_card)
+                    .child(Self::caption("Defaults applied when opening new agent tabs.", p)),
             )
             .child(installed_section)
             .child(available_section)
@@ -2180,7 +2266,7 @@ impl SettingsPage {
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::section_header("CLI & Launch", None, None, None, p))
+                    .child(Self::heading("CLI & Launch", None, None, p))
                     .child(cli_card),
             )
     }
@@ -2424,15 +2510,9 @@ impl SettingsPage {
         });
 
         let header = if show_heading {
-            let cnt = if accounts.len() == 1 {
-                "1 profile".to_string()
-            } else {
-                format!("{} profiles", accounts.len())
-            };
-            Some(Self::section_header(
+            Some(Self::heading(
                 "Accounts & Quota",
-                Some(cnt),
-                None,
+                Some(accounts.len().to_string()),
                 can_add.then(|| {
                     primary_button(
                         SharedString::from(format!("acct-add-btn-{}", provider.slug())),
@@ -2447,15 +2527,9 @@ impl SettingsPage {
                 p,
             ))
         } else {
-            let cnt = if accounts.len() == 1 {
-                "1 account".to_string()
-            } else {
-                format!("{} accounts", accounts.len())
-            };
-            Some(Self::section_header(
+            Some(Self::heading(
                 provider.display_name(),
-                Some(cnt),
-                isolation_env_label(provider),
+                Some(accounts.len().to_string()),
                 can_add.then(|| {
                     ghost_button(
                         SharedString::from(format!("acct-add-btn-{}", provider.slug())),
@@ -2471,11 +2545,16 @@ impl SettingsPage {
             ))
         };
 
+        let caption = (!show_heading)
+            .then(|| isolation_env_label(provider))
+            .flatten()
+            .map(|env| Self::caption(env, p));
         div()
             .flex()
             .flex_col()
             .children(header)
             .child(Self::card(p).children(rows).children(add_form))
+            .children(caption)
     }
 
     // ─── Section 2: AI Provider Accounts ──────────────────────────────────────
@@ -2520,54 +2599,32 @@ impl SettingsPage {
     // ─── Section 3: Usage & Limits ────────────────────────────────────────────
 
     fn render_usage_section(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let mode_switch = segmented_switch(
+        let mode_switch = Self::segmented(
+            "usage-mode",
+            vec![
+                (UsageDisplayMode::Used, "Used".into()),
+                (UsageDisplayMode::Remaining, "Remaining".into()),
+            ],
+            self.ai_usage.display_mode,
+            Rc::new(cx.listener(|this, mode: &UsageDisplayMode, _, cx| {
+                this.ai_usage.display_mode = *mode;
+                this.emit_usage_prefs(cx);
+            })),
             p,
-            [
-                (UsageDisplayMode::Used, "usage-mode-used", "Used"),
-                (
-                    UsageDisplayMode::Remaining,
-                    "usage-mode-remaining",
-                    "Remaining",
-                ),
-            ]
-            .into_iter()
-            .map(|(mode, id, label)| {
-                MantaButton::new(id)
-                    .label(label)
-                    .ghost()
-                    .selected(self.ai_usage.display_mode == mode)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.ai_usage.display_mode = mode;
-                        this.emit_usage_prefs(cx);
-                    }))
-            }),
         );
 
-        let density_switch = segmented_switch(
+        let density_switch = Self::segmented(
+            "usage-density",
+            vec![
+                (UsagePopoverDensity::Detailed, "Detailed".into()),
+                (UsagePopoverDensity::Compact, "Compact".into()),
+            ],
+            self.ai_usage.popover_density,
+            Rc::new(cx.listener(|this, dens: &UsagePopoverDensity, _, cx| {
+                this.ai_usage.popover_density = *dens;
+                this.emit_usage_prefs(cx);
+            })),
             p,
-            [
-                (
-                    UsagePopoverDensity::Detailed,
-                    "usage-dens-detailed",
-                    "Detailed",
-                ),
-                (
-                    UsagePopoverDensity::Compact,
-                    "usage-dens-compact",
-                    "Compact",
-                ),
-            ]
-            .into_iter()
-            .map(|(dens, id, label)| {
-                MantaButton::new(id)
-                    .label(label)
-                    .ghost()
-                    .selected(self.ai_usage.popover_density == dens)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.ai_usage.popover_density = dens;
-                        this.emit_usage_prefs(cx);
-                    }))
-            }),
         );
 
         let display_card = Self::card(p)
@@ -2808,20 +2865,18 @@ impl SettingsPage {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(Self::section_header(
-                        "Live Rate Limits & Activity",
-                        None,
-                        Some("Click any provider header to compare or switch accounts."),
-                        None,
+                    .child(Self::heading("Live Rate Limits & Activity", None, None, p))
+                    .children(provider_cards)
+                    .child(Self::caption(
+                        "Click any provider header to compare or switch accounts.",
                         p,
-                    ))
-                    .children(provider_cards),
+                    )),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::section_header("Display & Telemetry", None, None, None, p))
+                    .child(Self::heading("Display & Telemetry", None, None, p))
                     .child(display_card),
             )
     }
@@ -3081,17 +3136,16 @@ impl SettingsPage {
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::section_header("Built-in MCP Server", None, None, None, p))
+                    .child(Self::heading("Built-in MCP Server", None, None, p))
                     .child(server_card),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::section_header(
+                    .child(Self::heading(
                         "Client Configuration",
-                        Some(format!("{} presets", McpClientPreset::ALL.len())),
-                        None,
+                        Some(McpClientPreset::ALL.len().to_string()),
                         None,
                         p,
                     ))
@@ -3101,14 +3155,17 @@ impl SettingsPage {
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::section_header(
+                    .child(Self::heading(
                         "Allowed Connections",
-                        Some(format!("{enabled_count} / {} enabled", self.mcp.connections.len())),
-                        Some("Writes always follow each connection's Access Mode and appear in Approvals."),
+                        Some(format!("{enabled_count} of {}", self.mcp.connections.len())),
                         None,
                         p,
                     ))
-                    .child(conns_card),
+                    .child(conns_card)
+                    .child(Self::caption(
+                        "Writes always follow each connection's Access Mode and appear in Approvals.",
+                        p,
+                    )),
             )
     }
 
@@ -3120,30 +3177,24 @@ impl SettingsPage {
         let themes = all_themes(cx);
         let current_scale = ui_scale(cx);
         let current_mono = mono_font_size(cx);
-        let mono = mono_font(cx);
 
         let all_count = themes.len();
         let dark_count = themes.iter().filter(|t| t.kind == ThemeKind::Dark).count();
         let light_count = themes.iter().filter(|t| t.kind == ThemeKind::Light).count();
         let custom_count = themes.iter().filter(|t| !t.built_in).count();
 
-        let mode_switch = segmented_switch(
+        let mode_switch = Self::segmented(
+            "settings-theme",
+            vec![
+                (ThemePref::System, "System".into()),
+                (ThemePref::Light, "Light".into()),
+                (ThemePref::Dark, "Dark".into()),
+            ],
+            prefs.theme,
+            Rc::new(cx.listener(|_, pref: &ThemePref, _, cx| {
+                cx.emit(SettingsEvent::SetTheme(*pref));
+            })),
             p,
-            [
-                (ThemePref::System, "settings-theme-system", "System"),
-                (ThemePref::Light, "settings-theme-light", "Light"),
-                (ThemePref::Dark, "settings-theme-dark", "Dark"),
-            ]
-            .into_iter()
-            .map(|(pref, id, label)| {
-                MantaButton::new(id)
-                    .label(label)
-                    .ghost()
-                    .selected(prefs.theme == pref)
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        cx.emit(SettingsEvent::SetTheme(pref));
-                    }))
-            }),
         );
 
         let active_for_new = active_def.clone();
@@ -3575,18 +3626,29 @@ impl SettingsPage {
             .child(filter_row)
             .child(gallery_grid);
 
-        let scale_switch = segmented_switch(
-            p,
-            UiScale::ALL.into_iter().map(|scale| {
-                MantaButton::new(SharedString::from(format!("settings-ui-scale-{}", scale.percent())))
-                    .label(scale.label())
-                    .ghost()
-                    .selected(current_scale == scale)
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        cx.emit(SettingsEvent::SetUiScale(scale));
-                    }))
-            }),
-        );
+        let scale_switch = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(Self::stepper(
+                "settings-ui-scale",
+                format!("{}%", current_scale.percent()),
+                (current_scale != UiScale::ALL[0], current_scale != UiScale::ALL[UiScale::ALL.len() - 1]),
+                cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    cx.emit(SettingsEvent::SetUiScale(step_ui_scale(current_scale, -1)));
+                }),
+                cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    cx.emit(SettingsEvent::SetUiScale(step_ui_scale(current_scale, 1)));
+                }),
+                p,
+            ))
+            .child(
+                outline_button("settings-ui-scale-reset", "Reset", None)
+                    .disabled(current_scale == UiScale::default())
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                        cx.emit(SettingsEvent::SetUiScale(UiScale::default()));
+                    })),
+            );
 
         let mono_is_default = (current_mono - DEFAULT_MONO_FONT_SIZE).abs() < 0.05;
         let mono_label = if current_mono.fract().abs() < 0.05 {
@@ -3599,83 +3661,40 @@ impl SettingsPage {
             .flex()
             .items_center()
             .gap_2()
-            .when(!mono_is_default, |d| {
-                d.child(
-                    ghost_button("settings-mono-reset", "Reset", None).on_click(cx.listener(
-                        |_, _: &ClickEvent, _, cx| {
-                            cx.emit(SettingsEvent::SetMonoFontSize(DEFAULT_MONO_FONT_SIZE));
-                        },
-                    )),
-                )
-            })
+            .child(Self::stepper(
+                "settings-mono",
+                mono_label,
+                (
+                    current_mono > MIN_MONO_FONT_SIZE + 0.01,
+                    current_mono < MAX_MONO_FONT_SIZE - 0.01,
+                ),
+                cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    cx.emit(SettingsEvent::SetMonoFontSize(step_mono_font_size(current_mono, -1)));
+                }),
+                cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    cx.emit(SettingsEvent::SetMonoFontSize(step_mono_font_size(current_mono, 1)));
+                }),
+                p,
+            ))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .p(px(2.))
-                    .corner_md()
-                    .bg(rgb(p.bg))
-                    .border_1()
-                    .border_color(rgb(dialog_border(p)))
-                    .child(
-                        MantaButton::new("settings-mono-dec")
-                            .label("−")
-                            .ghost()
-                            .size(ButtonSize::Icon)
-                            .w(ui_rem(28.))
-                            .h(ui_rem(28.))
-                            .disabled(current_mono <= MIN_MONO_FONT_SIZE + 0.01)
-                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                cx.emit(SettingsEvent::SetMonoFontSize(step_mono_font_size(
-                                    current_mono,
-                                    -1,
-                                )));
-                            })),
-                    )
-                    .child(
-                        div()
-                            .min_w(ui_rem(46.))
-                            .text_center()
-                            .font_family(mono)
-                            .text_role(TypeRole::Body)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(p.text))
-                            .child(mono_label),
-                    )
-                    .child(
-                        MantaButton::new("settings-mono-inc")
-                            .label("+")
-                            .ghost()
-                            .size(ButtonSize::Icon)
-                            .w(ui_rem(28.))
-                            .h(ui_rem(28.))
-                            .disabled(current_mono >= MAX_MONO_FONT_SIZE - 0.01)
-                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                cx.emit(SettingsEvent::SetMonoFontSize(step_mono_font_size(
-                                    current_mono,
-                                    1,
-                                )));
-                            })),
-                    ),
+                outline_button("settings-mono-reset", "Reset", None)
+                    .disabled(mono_is_default)
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                        cx.emit(SettingsEvent::SetMonoFontSize(DEFAULT_MONO_FONT_SIZE));
+                    })),
             );
 
-        let density_switch = segmented_switch(
+        let density_switch = Self::segmented(
+            "settings-density",
+            vec![
+                (GridDensity::Standard, "Standard".into()),
+                (GridDensity::Compact, "Compact".into()),
+            ],
+            prefs.grid_density,
+            Rc::new(cx.listener(|_, density: &GridDensity, _, cx| {
+                cx.emit(SettingsEvent::SetGridDensity(*density));
+            })),
             p,
-            [
-                (GridDensity::Standard, "settings-density-standard", "Standard"),
-                (GridDensity::Compact, "settings-density-compact", "Compact"),
-            ]
-            .into_iter()
-            .map(|(density, id, label)| {
-                MantaButton::new(id)
-                    .label(label)
-                    .ghost()
-                    .selected(prefs.grid_density == density)
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        cx.emit(SettingsEvent::SetGridDensity(density));
-                    }))
-            }),
         );
 
         let scale_hint = if cfg!(target_os = "macos") {
@@ -3800,26 +3819,18 @@ impl SettingsPage {
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::section_header(
-                        "Theme Gallery",
-                        Some(format!("{all_count} themes")),
-                        Some("Click a theme to preview and activate it across chrome, SQL editor, and terminals."),
-                        None,
+                    .child(Self::heading("Theme Gallery", Some(all_count.to_string()), None, p))
+                    .child(gallery_card)
+                    .child(Self::caption(
+                        "Click a theme to preview and activate it across chrome, SQL editor, and terminals.",
                         p,
-                    ))
-                    .child(gallery_card),
+                    )),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::section_header(
-                        "Typography & Scaling",
-                        None,
-                        None,
-                        None,
-                        p,
-                    ))
+                    .child(Self::heading("Typography & Scaling", None, None, p))
                     .child(typography_card),
             )
     }
@@ -3906,33 +3917,25 @@ impl SettingsPage {
                     ),
             );
 
-        let kind_switch = segmented_switch(
+        let kind_switch = Self::segmented(
+            "theme-editor-kind",
+            vec![(ThemeKind::Dark, "Dark".into()), (ThemeKind::Light, "Light".into())],
+            draft.state.current.kind,
+            Rc::new(cx.listener(|this, kind: &ThemeKind, window, cx| {
+                let preview = if let Some(draft) = &mut this.theme_editor_draft {
+                    draft.state.set_kind(*kind);
+                    Some(draft.state.current.clone())
+                } else {
+                    None
+                };
+                if let Some(def) = preview {
+                    this.theme_editor_notice = None;
+                    this.theme_editor_error = None;
+                    apply_preview_theme(def, window, cx);
+                    cx.notify();
+                }
+            })),
             p,
-            [
-                (ThemeKind::Dark, "theme-editor-kind-dark", "Dark"),
-                (ThemeKind::Light, "theme-editor-kind-light", "Light"),
-            ]
-            .into_iter()
-            .map(|(kind, id, label)| {
-                MantaButton::new(id)
-                    .label(label)
-                    .ghost()
-                    .selected(draft.state.current.kind == kind)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        let preview = if let Some(draft) = &mut this.theme_editor_draft {
-                            draft.state.set_kind(kind);
-                            Some(draft.state.current.clone())
-                        } else {
-                            None
-                        };
-                        if let Some(def) = preview {
-                            this.theme_editor_notice = None;
-                            this.theme_editor_error = None;
-                            apply_preview_theme(def, window, cx);
-                            cx.notify();
-                        }
-                    }))
-            }),
         );
 
         let identity_card = Self::card(p)
@@ -4261,7 +4264,7 @@ impl SettingsPage {
             div()
                 .flex()
                 .flex_col()
-                .child(Self::section_header(group_title, None, None, None, p))
+                .child(Self::heading(group_title, None, None, p))
                 .child(Self::card(p).children(rows))
         });
 
@@ -4284,37 +4287,34 @@ impl SettingsPage {
     // ─── Section 6: Data Grid & Explorer ──────────────────────────────────────
 
     fn render_grid_section(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let page_size_switch = segmented_switch(
+        let page_size_switch = Self::segmented(
+            "settings-pagesize",
+            PageSize::ALL
+                .into_iter()
+                .map(|ps| (ps, ps.as_usize().to_string().into()))
+                .collect(),
+            self.default_page_size,
+            Rc::new(cx.listener(|this, ps: &PageSize, _, cx| {
+                this.default_page_size = *ps;
+                cx.emit(SettingsEvent::SetDefaultPageSize(*ps));
+                cx.notify();
+            })),
             p,
-            PageSize::ALL.into_iter().map(|ps| {
-                let id = SharedString::from(format!("settings-pagesize-{}", ps.as_usize()));
-                let label = SharedString::from(ps.as_usize().to_string());
-                MantaButton::new(id)
-                    .label(label)
-                    .ghost()
-                    .selected(self.default_page_size == ps)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.default_page_size = ps;
-                        cx.emit(SettingsEvent::SetDefaultPageSize(ps));
-                        cx.notify();
-                    }))
-            }),
         );
 
-        let query_limit_switch = segmented_switch(
+        let query_limit_switch = Self::segmented(
+            "settings-query-limit",
+            QueryRowLimit::ALL
+                .into_iter()
+                .map(|limit| (limit, limit.label().into()))
+                .collect(),
+            self.query_row_limit,
+            Rc::new(cx.listener(|this, limit: &QueryRowLimit, _, cx| {
+                this.query_row_limit = *limit;
+                cx.emit(SettingsEvent::SetQueryRowLimit(*limit));
+                cx.notify();
+            })),
             p,
-            QueryRowLimit::ALL.into_iter().map(|limit| {
-                let id = SharedString::from(format!("settings-query-limit-{}", limit.as_usize()));
-                MantaButton::new(id)
-                    .label(limit.label())
-                    .ghost()
-                    .selected(self.query_row_limit == limit)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.query_row_limit = limit;
-                        cx.emit(SettingsEvent::SetQueryRowLimit(limit));
-                        cx.notify();
-                    }))
-            }),
         );
 
         div()
@@ -4331,7 +4331,7 @@ impl SettingsPage {
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::section_header("Data Grid & Explorer", None, None, None, p))
+                    .child(Self::heading("Data Grid & Explorer", None, None, p))
                 .child(
                     Self::card(p)
                         .child(Self::card_row(
@@ -4363,21 +4363,19 @@ impl SettingsPage {
                 cx.notify();
             }));
 
-        let retention_switch = segmented_switch(
+        let retention_switch = Self::segmented(
+            "settings-retention",
+            HistoryRetentionDays::ALL
+                .into_iter()
+                .map(|days| (days, format!("{} days", days.days()).into()))
+                .collect(),
+            self.history_retention_days,
+            Rc::new(cx.listener(|this, days: &HistoryRetentionDays, _, cx| {
+                this.history_retention_days = *days;
+                cx.emit(SettingsEvent::SetHistoryRetentionDays(*days));
+                cx.notify();
+            })),
             p,
-            HistoryRetentionDays::ALL.into_iter().map(|days| {
-                let id = SharedString::from(format!("settings-retention-{}", days.days()));
-                let label = SharedString::from(format!("{} days", days.days()));
-                MantaButton::new(id)
-                    .label(label)
-                    .ghost()
-                    .selected(self.history_retention_days == days)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.history_retention_days = days;
-                        cx.emit(SettingsEvent::SetHistoryRetentionDays(days));
-                        cx.notify();
-                    }))
-            }),
         );
 
         div()
@@ -4394,7 +4392,7 @@ impl SettingsPage {
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::section_header("Query History", None, None, None, p))
+                    .child(Self::heading("Query History", None, None, p))
                 .child(
                     Self::card(p)
                         .child(Self::card_row(
@@ -4517,7 +4515,7 @@ impl SettingsPage {
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::section_header("Table Layouts", None, None, None, p))
+                    .child(Self::heading("Table Layouts", None, None, p))
                     .child(Self::card(p).child(Self::card_row(
                         "Reset All Table Column Layouts",
                         Some("Clears saved column widths, order, visibility, and pins. Filters and highlights are preserved.".into()),
@@ -4530,7 +4528,7 @@ impl SettingsPage {
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::section_header("Storage Paths", None, None, None, p))
+                    .child(Self::heading("Storage Paths", None, None, p))
                     .child(Self::card(p).children(path_rows.into_iter().enumerate().map(
                         |(idx, (label, path))| {
                             let path_for_copy = path.clone();

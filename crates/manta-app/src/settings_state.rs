@@ -4,7 +4,7 @@ use manta_core::agent::BuiltInAgent;
 
 use crate::ui::theme_catalog::{CoreColorField, ThemeDefinition, ThemeKind, apply_core_edit};
 use crate::ui::theme_store::slugify_theme_id;
-use crate::ui::tokens::{MAX_MONO_FONT_SIZE, MIN_MONO_FONT_SIZE, clamp_mono_font_size};
+use crate::ui::tokens::{MAX_MONO_FONT_SIZE, MIN_MONO_FONT_SIZE, UiScale, clamp_mono_font_size};
 
 /// Sidebar section groups in Orca-style Full-Page Settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -391,6 +391,13 @@ pub fn step_mono_font_size(current: f32, delta: i8) -> f32 {
     stepped.clamp(MIN_MONO_FONT_SIZE, MAX_MONO_FONT_SIZE)
 }
 
+/// The next `UiScale` notch up (`delta > 0`) or down (`delta < 0`), staying at the ends.
+pub fn step_ui_scale(current: UiScale, delta: i8) -> UiScale {
+    let i = UiScale::ALL.iter().position(|s| *s == current).unwrap_or(1);
+    let next = (i as i32 + i32::from(delta.signum())).clamp(0, UiScale::ALL.len() as i32 - 1);
+    UiScale::ALL[next as usize]
+}
+
 pub fn format_hex_rgb(rgb: u32) -> String {
     format!("#{:06X}", rgb & 0x00ff_ffff)
 }
@@ -417,6 +424,14 @@ pub fn parse_hex_rgb(raw: &str, allow_short: bool) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_scale_steps_one_notch_and_stops_at_the_ends() {
+        assert_eq!(step_ui_scale(UiScale::S100, 1), UiScale::S110);
+        assert_eq!(step_ui_scale(UiScale::S100, -1), UiScale::S90);
+        assert_eq!(step_ui_scale(UiScale::S90, -1), UiScale::S90);
+        assert_eq!(step_ui_scale(UiScale::S130, 1), UiScale::S130);
+    }
 
     #[test]
     fn search_matches_multi_token_queries_across_sections() {
