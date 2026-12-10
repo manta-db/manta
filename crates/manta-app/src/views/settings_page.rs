@@ -1602,7 +1602,7 @@ impl SettingsPage {
                                     .gap_1p5()
                                     .type_role(TypeRole::Micro)
                                     .text_color(rgb(p.muted))
-                                    .child(acct_label)
+                                    .child(div().max_w(ui_rem(160.)).truncate().child(acct_label))
                                     .when_some(headline_bar, |c, (fill, col)| {
                                         c.child(
                                             div()

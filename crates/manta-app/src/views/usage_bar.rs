@@ -468,22 +468,27 @@ fn render_left_overview_card(
                     .gap_1p5()
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .child(agent_icon_tile(agent, 20., 11.))
+                            .child(agent_icon_tile(agent, 20., 11.).flex_none())
                             .child(
                                 div()
+                                    .flex_none()
                                     .type_role(TypeRole::Body)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(p.text))
                                     .child(agent.display_name()),
                             )
+                            // Account names are emails now; long ones end in "…" inside the row.
                             .when(acct_label != SYSTEM_ACCOUNT_LABEL, |d| {
                                 d.child(
                                     div()
+                                        .min_w_0()
                                         .type_role(TypeRole::Secondary)
                                         .text_color(rgb(p.muted))
+                                        .truncate()
                                         .child(format!("· {acct_label}")),
                                 )
                             })
