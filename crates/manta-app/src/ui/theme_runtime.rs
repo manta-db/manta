@@ -516,7 +516,13 @@ pub fn delete_custom_theme_and_fallback(
     let dir = themes_dir(cx).ok_or_else(|| "Custom themes directory is unavailable".to_string())?;
     delete_custom_theme(&dir, id)
         .map_err(|err| format!("Failed to delete theme '{id}': {err}"))?;
+    forget_custom_theme(id, window, cx);
+    Ok(())
+}
 
+/// The in-memory half of a delete: drops custom theme `id` from the loaded list and resets any
+/// slot that selected it to `"manta-dark"` / `"manta-light"`. The caller deletes the file.
+pub fn forget_custom_theme(id: &str, window: &mut Window, cx: &mut App) {
     if let Some(settings) = try_theme_settings_mut(cx) {
         settings.custom_themes.retain(|t| t.id != id);
         if settings.preview.as_ref().is_some_and(|p| p.id == id) {
@@ -539,7 +545,6 @@ pub fn delete_custom_theme_and_fallback(
     }
 
     apply(window, cx);
-    Ok(())
 }
 
 /// The persisted prefs including unwritten changes; the defaults before the theme is initialized.

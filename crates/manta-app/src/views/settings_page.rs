@@ -26,7 +26,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::mcp::{McpClientPreset, client_snippet};
 use manta_app::settings_state::{
-    RevertAction, SettingsRoute, SettingsSection, ThemeEditorDraftState, escape_settings_route,
+    RevertAction, SettingsRoute, SettingsSection, ThemeEditorDraftState, agent_to_commit,
+    escape_settings_route,
     format_hex_rgb, navigate_settings_route, parse_hex_rgb, step_mono_font_size,
     step_ui_scale,
 };
@@ -46,11 +47,13 @@ use manta_app::ui::theme_catalog::{
 };
 use manta_app::ui::theme_runtime::{
     active_theme_def, adopt_custom_theme, all_themes, apply_preview_theme, clear_preview_theme,
-    current_ui_prefs, delete_custom_theme_and_fallback, hsla_from_rgb, mono_font,
+    current_ui_prefs, forget_custom_theme, hsla_from_rgb, mono_font,
     mono_font_size, palette, save_custom_theme_and_activate, set_theme_selection, themes_dir,
     ui_scale, with_alpha,
 };
-use manta_app::ui::theme_store::{export_theme_json, save_custom_theme, slugify_theme_id};
+use manta_app::ui::theme_store::{
+    delete_custom_theme, export_theme_json, save_custom_theme, slugify_theme_id,
+};
 use manta_app::ui::theme_vscode::import_theme_json;
 use manta_app::ui::tokens::{
     DEFAULT_MONO_FONT_SIZE, GridDensity, MAX_MONO_FONT_SIZE, MIN_MONO_FONT_SIZE, Palette,
@@ -181,6 +184,8 @@ pub struct SettingsPage {
     /// The theme editor has a change not yet written; `theme_save_task` writes it 300ms later.
     theme_save_pending: bool,
     theme_save_task: Option<Task<()>>,
+    /// Last queued theme-file write or delete; each new one waits for it, so they land in order.
+    theme_io: Option<Task<()>>,
     confirm_delete_theme: Option<String>,
     theme_import_error: Option<String>,
     theme_imported_banner: Option<(String, String)>,
@@ -263,6 +268,7 @@ impl SettingsPage {
             confirm_delete_theme: None,
             theme_save_pending: false,
             theme_save_task: None,
+            theme_io: None,
             theme_import_error: None,
             theme_imported_banner: None,
             theme_editor_draft: None,
@@ -311,6 +317,9 @@ impl SettingsPage {
     }
 
     pub fn navigate(&mut self, route: SettingsRoute, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(agent) = agent_to_commit(&self.route, &route) {
+            self.commit_cli_inputs(agent, cx);
+        }
         let exited_editor = {
             let mut draft_state = self.theme_editor_draft.as_ref().map(|d| d.state.clone());
             let mut next_route = self.route;
@@ -323,7 +332,7 @@ impl SettingsPage {
             exited
         };
         if exited_editor {
-            self.flush_theme_autosave(false, window, cx);
+            self.flush_theme_autosave(window, cx);
             self.theme_editor_draft = None;
             self.theme_editor_error = None;
             self.theme_editor_notice = None;
@@ -362,7 +371,11 @@ impl SettingsPage {
         if let Some(agent) = self.route.agent_detail {
             self.commit_cli_inputs(agent, cx);
         }
-        self.flush_theme_autosave(true, window, cx);
+        self.flush_theme_autosave(window, cx);
+        // Writes still queued finish after the dialog is gone.
+        if let Some(io) = self.theme_io.take() {
+            io.detach();
+        }
         if self.theme_editor_draft.take().is_some() || self.route.theme_editor {
             self.route.theme_editor = false;
             self.theme_editor_error = None;
@@ -481,20 +494,12 @@ impl SettingsPage {
                 let Some(draft) = &mut this.theme_editor_draft else {
                     return;
                 };
-                match ev {
-                    InputEvent::Change => {
-                        draft.state.set_name(input.read(cx).value().to_string());
-                        this.theme_editor_notice = None;
-                        this.theme_editor_error = None;
-                        cx.notify();
-                    }
-                    InputEvent::PressEnter { .. } | InputEvent::Blur
-                        if draft.state.current.name != draft.state.initial.name
-                            || draft.state.existing_id.is_some() =>
-                    {
-                        this.schedule_theme_autosave(window, cx);
-                    }
-                    _ => {}
+                if matches!(ev, InputEvent::Change) {
+                    draft.state.set_name(input.read(cx).value().to_string());
+                    this.theme_editor_notice = None;
+                    this.theme_editor_error = None;
+                    this.schedule_theme_autosave(window, cx);
+                    cx.notify();
                 }
             },
         );
@@ -630,14 +635,14 @@ impl SettingsPage {
         self.theme_save_pending = true;
         self.theme_save_task = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(300)).await;
-            this.update_in(cx, |this, window, cx| this.flush_theme_autosave(false, window, cx))
+            this.update_in(cx, |this, window, cx| this.flush_theme_autosave(window, cx))
                 .ok();
         }));
     }
 
-    /// Writes a pending theme change now and makes it the active theme. The file is written on
-    /// a background thread, or on this one when `block` (the dialog is closing).
-    fn flush_theme_autosave(&mut self, block: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Writes a pending theme change and makes it the active theme. A built-in is copied only
+    /// once the draft differs from it.
+    fn flush_theme_autosave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !std::mem::take(&mut self.theme_save_pending) {
             return;
         }
@@ -647,45 +652,65 @@ impl SettingsPage {
         let Some(draft) = &mut self.theme_editor_draft else {
             return;
         };
+        if !draft.state.should_autosave() {
+            return;
+        }
         let def = draft.state.autosave_def(&taken);
-        if draft.name_input.read(cx).value().trim() != def.name {
+        let typed = draft.name_input.read(cx).value().trim().to_string();
+        // Show the "(custom)" name the first save gave; leave a field being cleared alone.
+        if !typed.is_empty() && typed != def.name {
             let name = def.name.clone();
             draft
                 .name_input
                 .update(cx, |inp, cx| inp.set_value(name, window, cx));
         }
-        self.write_theme_file(def.clone(), block, cx);
+        self.write_theme_file(def.clone(), cx);
         adopt_custom_theme(def, window, cx);
         cx.emit(SettingsEvent::ThemeCatalogChanged);
         cx.notify();
     }
 
-    fn write_theme_file(&mut self, def: ThemeDefinition, block: bool, cx: &mut Context<Self>) {
+    fn write_theme_file(&mut self, def: ThemeDefinition, cx: &mut Context<Self>) {
         let Some(dir) = themes_dir(cx) else {
             self.theme_editor_error = Some("Custom themes directory is unavailable".into());
             return;
         };
-        if block {
-            if let Err(err) = save_custom_theme(&dir, &def) {
-                self.theme_editor_error = Some(format!("Failed to save theme '{}': {err}", def.name));
+        let what = format!("Failed to save theme '{}'", def.name);
+        self.queue_theme_io(what, move || save_custom_theme(&dir, &def).map(|_| ()), cx);
+    }
+
+    /// Runs `op` on a background thread after every earlier queued theme write or delete.
+    fn queue_theme_io(
+        &mut self,
+        what: String,
+        op: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let prev = self.theme_io.take();
+        self.theme_io = Some(cx.spawn(async move |this, cx| {
+            if let Some(prev) = prev {
+                prev.await;
             }
-            return;
-        }
-        // shortcut: two writes in flight could land out of order; the 300ms debounce makes that
-        // unlikely, queue writes per theme if it ever shows up.
-        let write = cx
-            .background_executor()
-            .spawn(async move { save_custom_theme(&dir, &def).map_err(|e| (def.name, e)) });
-        cx.spawn(async move |this, cx| {
-            if let Err((name, err)) = write.await {
+            let res = cx.background_executor().spawn(async move { op() }).await;
+            if let Err(err) = res {
                 this.update(cx, |this, cx| {
-                    this.theme_editor_error = Some(format!("Failed to save theme '{name}': {err}"));
+                    this.theme_editor_error = Some(format!("{what}: {err}"));
                     cx.notify();
                 })
                 .ok();
             }
-        })
-        .detach();
+        }));
+    }
+
+    /// Deletes custom theme `id`: from memory now, from disk after queued writes.
+    fn delete_custom_theme_queued(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dir) = themes_dir(cx) else {
+            self.theme_editor_error = Some("Custom themes directory is unavailable".into());
+            return;
+        };
+        forget_custom_theme(&id, window, cx);
+        let what = format!("Failed to delete theme '{id}'");
+        self.queue_theme_io(what, move || delete_custom_theme(&dir, &id), cx);
     }
 
     /// Puts the theme back as it was when the editor opened. A copy made from a built-in is
@@ -702,14 +727,12 @@ impl SettingsPage {
             RevertAction::Nothing => {}
             RevertAction::Restore => {
                 let def = draft.state.current.clone();
-                self.write_theme_file(def.clone(), false, cx);
+                self.write_theme_file(def.clone(), cx);
                 adopt_custom_theme(def, window, cx);
             }
             RevertAction::DeleteCopy { copy_id, restore_id, kind } => {
                 draft.state = ThemeEditorDraftState::from_customize(&draft.state.initial, &[]);
-                if let Err(err) = delete_custom_theme_and_fallback(&copy_id, window, cx) {
-                    self.theme_editor_error = Some(err);
-                }
+                self.delete_custom_theme_queued(copy_id, window, cx);
                 set_theme_selection(&restore_id, kind, window, cx);
             }
         }
@@ -736,13 +759,13 @@ impl SettingsPage {
 
     /// Saves the edited theme, then opens and saves a copy of it ("<Name> Copy").
     fn duplicate_theme_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.flush_theme_autosave(false, window, cx);
+        self.flush_theme_autosave(window, cx);
         let Some(source) = self.theme_editor_draft.as_ref().map(|d| d.state.current.clone()) else {
             return;
         };
         self.open_theme_editor(&source, true, window, cx);
         self.theme_save_pending = true;
-        self.flush_theme_autosave(false, window, cx);
+        self.flush_theme_autosave(window, cx);
         if let Some(draft) = &self.theme_editor_draft {
             self.theme_editor_notice = Some(format!("Duplicated as \"{}\"", draft.state.current.name));
         }
@@ -753,16 +776,9 @@ impl SettingsPage {
         self.theme_save_pending = false;
         self.theme_save_task = None;
         self.confirm_delete_theme = None;
-        match delete_custom_theme_and_fallback(&id, window, cx) {
-            Ok(()) => {
-                cx.emit(SettingsEvent::ThemeCatalogChanged);
-                self.navigate(SettingsRoute::section(SettingsSection::Appearance), window, cx);
-            }
-            Err(err) => {
-                self.theme_editor_error = Some(err);
-                cx.notify();
-            }
-        }
+        self.delete_custom_theme_queued(id, window, cx);
+        cx.emit(SettingsEvent::ThemeCatalogChanged);
+        self.navigate(SettingsRoute::section(SettingsSection::Appearance), window, cx);
     }
 
     fn export_theme_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -899,7 +915,7 @@ impl SettingsPage {
         };
         if consumed {
             if clear_preview {
-                self.flush_theme_autosave(false, window, cx);
+                self.flush_theme_autosave(window, cx);
                 self.theme_editor_draft = None;
                 self.theme_editor_error = None;
                 self.theme_editor_notice = None;
@@ -1872,7 +1888,7 @@ impl SettingsPage {
             .pl(ui_rem(44.))
             .border_t_1()
             .border_color(rgb(dialog_border(p)))
-            .bg(with_alpha(0x000000, 0.12))
+            .bg(rgb(dialog_fill(p)))
             .flex()
             .flex_col()
             .child(
@@ -3265,7 +3281,7 @@ impl SettingsPage {
         let identity_card = Self::card(p)
             .child(Self::card_row(
                 "Name",
-                Some("Saved when you press Enter or leave the field.".into()),
+                Some("Editing a built-in theme saves your changes as a copy.".into()),
                 div()
                     .w(ui_rem(240.))
                     .child(Input::new(&draft.name_input).manta_input(InputSize::Regular)),

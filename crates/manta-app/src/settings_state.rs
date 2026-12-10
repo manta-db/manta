@@ -74,6 +74,11 @@ impl SettingsRoute {
     }
 }
 
+/// The expanded agent whose program and arguments must be committed before moving to `next`.
+pub fn agent_to_commit(current: &SettingsRoute, next: &SettingsRoute) -> Option<BuiltInAgent> {
+    current.agent_detail.filter(|a| next.agent_detail != Some(*a))
+}
+
 /// Handles `Esc` inside Settings: collapses an expanded agent, or leaves the theme editor for
 /// Appearance. Returns `false` at the top level so the caller closes Settings.
 pub fn step_back_on_escape(route: &mut SettingsRoute) -> bool {
@@ -171,6 +176,11 @@ impl ThemeEditorDraftState {
             }
         }
         out
+    }
+
+    /// A custom theme writes on every change; a built-in only once the draft differs from it.
+    pub fn should_autosave(&self) -> bool {
+        self.existing_id.is_some() || self.is_dirty()
     }
 
     pub fn revert_action(&self) -> RevertAction {
@@ -389,6 +399,34 @@ mod tests {
         let mut c = ThemeEditorDraftState::from_customize(&saved, std::slice::from_ref(&saved.id));
         c.set_core_color(CoreColorField::Accent, 0x445566);
         assert_eq!(c.revert_action(), RevertAction::Restore);
+    }
+
+    #[test]
+    fn leaving_an_expanded_agent_commits_it() {
+        let open = SettingsRoute::agent_detail(BuiltInAgent::Codex);
+        let accounts = SettingsRoute::section(SettingsSection::Accounts);
+        assert_eq!(agent_to_commit(&open, &accounts), Some(BuiltInAgent::Codex));
+        assert_eq!(
+            agent_to_commit(&open, &SettingsRoute::agent_detail(BuiltInAgent::ClaudeCode)),
+            Some(BuiltInAgent::Codex)
+        );
+        assert_eq!(agent_to_commit(&open, &open), None);
+        assert_eq!(agent_to_commit(&accounts, &open), None);
+    }
+
+    #[test]
+    fn built_in_draft_saves_only_once_it_differs() {
+        let builtin = crate::ui::theme_catalog::find_built_in("manta-dark").unwrap();
+        let mut d = ThemeEditorDraftState::from_customize(&builtin, &[]);
+        d.set_kind(ThemeKind::Light);
+        d.set_kind(ThemeKind::Dark);
+        assert!(!d.should_autosave(), "toggled back: nothing to save");
+        d.set_name("Renamed");
+        assert!(d.should_autosave(), "a typed name is a change");
+
+        let custom = d.autosave_def(&[]);
+        let c = ThemeEditorDraftState::from_customize(&custom, &[]);
+        assert!(c.should_autosave(), "a custom theme always writes in place");
     }
 
     #[test]
