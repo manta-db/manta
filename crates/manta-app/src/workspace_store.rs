@@ -72,8 +72,7 @@ impl WorkspaceStore {
     }
 
     /// Like [`Self::save`], but only when the JSON differs from `last` (the last JSON
-    /// handed in). `last` moves on even when the write fails, so a failing disk is retried
-    /// on the next change, not on every call.
+    /// written). `last` moves on only after a successful write, so a failed one is retried.
     pub fn save_if_changed(
         &self,
         saved: &SavedWorkspace,
@@ -83,8 +82,9 @@ impl WorkspaceStore {
         if json == *last {
             return Ok(());
         }
+        self.write(&json)?;
         *last = json;
-        self.write(last)
+        Ok(())
     }
 
     fn write(&self, json: &str) -> std::io::Result<()> {
@@ -162,6 +162,24 @@ mod tests {
             .insert("c".into(), "db".into());
         s.save_if_changed(&w, &mut last).unwrap();
         assert_eq!(s.load(), w);
+    }
+
+    #[test]
+    fn save_if_changed_retries_after_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = path(&dir);
+        let s = WorkspaceStore::open(p.clone()).unwrap();
+        // A directory where the temp file goes makes the write fail.
+        let tmp = dir.path().join("workspace.json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let mut last = String::new();
+        let w = SavedWorkspace::default();
+        assert!(s.save_if_changed(&w, &mut last).is_err());
+        assert_eq!(last, "");
+        std::fs::remove_dir(&tmp).unwrap();
+        s.save_if_changed(&w, &mut last).unwrap();
+        assert_eq!(s.load(), w);
+        assert_ne!(last, "");
     }
 
     #[test]

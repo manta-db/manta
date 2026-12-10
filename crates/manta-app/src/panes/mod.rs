@@ -365,8 +365,12 @@ pub struct Shell {
     pub(crate) agents: HashMap<String, AgentTab>,
     /// Restored Agent and Cli tabs not started yet, with what starts them.
     asleep: HashMap<(WorktreeKey, TabId), Wake>,
-    /// The workspace JSON last handed to `services.workspace`, so unchanged ticks skip the disk.
+    /// The workspace JSON last written to `services.workspace`, so unchanged ticks skip the disk.
     saved_workspace_json: String,
+    /// The last workspace save error logged, so a failing disk logs once, not every second.
+    save_error: Option<String>,
+    /// Saved worktrees of missing connections were dropped (once, on the first connection list).
+    pruned_saved_worktrees: bool,
     /// Interactive native DB CLI terminal tabs (`psql`, `mysql`, `sqlite3`, `duckdb`).
     cli_tabs: HashMap<(WorktreeKey, TabId), CliTab>,
     /// Views of Table and Schema tabs, with subscriptions for FK jumps, schema changes,
@@ -641,6 +645,8 @@ impl Shell {
             agents: HashMap::new(),
             asleep,
             saved_workspace_json: String::new(),
+            save_error: None,
+            pruned_saved_worktrees: false,
             cli_tabs: HashMap::new(),
             tables: HashMap::new(),
             imports: HashMap::new(),
@@ -697,8 +703,8 @@ impl Shell {
         shell
     }
 
-    /// Saves the workspace every second when it changed, and once more on quit. A second
-    /// instance (no workspace lock) never saves.
+    /// Saves the workspace every second when it changed, and once more on quit or when the
+    /// shell is dropped. A second instance (no workspace lock) never saves.
     fn start_workspace_saving(&mut self, cx: &mut Context<Self>) {
         if self.services.workspace.is_none() {
             return;
@@ -718,6 +724,10 @@ impl Shell {
             shell.save_workspace(true);
             async {}
         }));
+        // Closing the last window (Linux, Windows) drops the shell before quit observers run.
+        // Saving twice writes the same file twice.
+        self._watches
+            .push(cx.on_release(|shell, _| shell.save_workspace(true)));
     }
 
     /// Captures the workspace (running agents only) and writes it; unless `force`, only when
@@ -741,8 +751,15 @@ impl Shell {
         } else {
             store.save_if_changed(&saved, &mut self.saved_workspace_json)
         };
-        if let Err(e) = result {
-            log::warn!("cannot save the workspace: {e}");
+        match result {
+            Ok(()) => self.save_error = None,
+            Err(e) => {
+                let error = e.to_string();
+                if self.save_error.as_ref() != Some(&error) {
+                    log::warn!("cannot save the workspace: {error}");
+                }
+                self.save_error = Some(error);
+            }
         }
     }
 
@@ -1413,8 +1430,12 @@ impl Shell {
             });
         Self::on_done(cx, job, |shell, result, cx| {
             // Only a list that loaded proves a saved worktree's connection is gone.
-            if let Ok((list, _)) = &result {
-                let ids: HashSet<String> = list.iter().map(|c| c.id.clone()).collect();
+            if let Ok((list, _)) = &result
+                && let Some(ids) = first_prune_ids(
+                    &mut shell.pruned_saved_worktrees,
+                    list.iter().map(|c| c.id.clone()),
+                )
+            {
                 let dropped = shell.state.retain_connections(&ids);
                 shell.asleep.retain(|(key, _), _| !dropped.contains(key));
             }
@@ -9588,6 +9609,44 @@ fn parse_function_ref(s: &str) -> (Option<String>, String) {
     }
     let name = parts.pop().unwrap_or_default();
     (parts.pop(), name)
+}
+
+/// Connection ids to drop restored worktrees by: only the first loaded list, and only when it
+/// is not empty (a missing connections file loads empty and must not wipe saved tabs). Later
+/// reloads never prune: a connection deleted while running is handled by its delete.
+fn first_prune_ids(
+    pruned: &mut bool,
+    ids: impl Iterator<Item = String>,
+) -> Option<HashSet<String>> {
+    if std::mem::replace(pruned, true) {
+        return None;
+    }
+    let ids: HashSet<String> = ids.collect();
+    (!ids.is_empty()).then_some(ids)
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use super::first_prune_ids;
+
+    #[test]
+    fn prunes_only_on_the_first_non_empty_list() {
+        let mut pruned = false;
+        let got = first_prune_ids(&mut pruned, ["a".to_string()].into_iter());
+        assert_eq!(got, Some(["a".to_string()].into()));
+        assert_eq!(
+            first_prune_ids(&mut pruned, ["b".to_string()].into_iter()),
+            None
+        );
+
+        let mut pruned = false;
+        assert_eq!(first_prune_ids(&mut pruned, std::iter::empty()), None);
+        assert!(pruned, "an empty first list still counts as the one load");
+        assert_eq!(
+            first_prune_ids(&mut pruned, ["a".to_string()].into_iter()),
+            None
+        );
+    }
 }
 
 #[cfg(test)]
