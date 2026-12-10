@@ -14,11 +14,12 @@
 //! approval cards, their status line ([`card_status`]) and each worktree's session history
 //! live here too.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use manta_core::agent_resume::AgentSessionRecord;
 use manta_core::approval::{ApprovalEvent, ApprovalRecord, ApprovalRequest, ApprovalState};
 use manta_core::classifier::StatementKind;
 use manta_core::connection::{EngineKind, WorktreeKey};
@@ -38,11 +39,11 @@ pub fn now_ms() -> u64 {
 }
 
 /// Identifier of a tab, unique within its worktree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TabId(pub u64);
 
 /// What a tab shows.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TabKind {
     Table {
         object: String,
@@ -932,6 +933,49 @@ impl RightDockState {
     }
 }
 
+/// Saved form of [`WorkspaceState`]: every worktree's tabs and layouts, no live state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedWorkspace {
+    pub version: u32,
+    pub last_database_for_connection: HashMap<String, String>,
+    pub worktrees: Vec<SavedWorktree>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedWorktree {
+    pub key: WorktreeKey,
+    pub tabs: Vec<SavedTab>,
+    pub layouts: Layouts,
+    pub next_tab_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedTab {
+    pub id: TabId,
+    pub title: String,
+    pub kind: SavedTabKind,
+}
+
+/// Adjacent tagging: a newtype over `TabKind` (which has unit variants) cannot be internally
+/// tagged.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum SavedTabKind {
+    /// Every kind except Agent, Cli, Result and NewTable.
+    Plain(TabKind),
+    Agent(AgentSessionRecord),
+    Cli {
+        label: String,
+    },
+}
+
+/// How a restored tab starts again once the user opens it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Wake {
+    Agent(AgentSessionRecord),
+    Cli,
+}
+
 /// All worktrees plus the current selection in the connections and worktree panes.
 #[derive(Debug, Default)]
 pub struct WorkspaceState {
@@ -1414,6 +1458,119 @@ fn sql_literal(value: &Value) -> String {
     }
 }
 
+impl WorkspaceState {
+    /// Saved form of every worktree. `agent_record(key, tab, session_id)` gives a live agent
+    /// tab's record; `None` drops the tab (exited or unknown). Tabs still asleep in `asleep`
+    /// keep their record. Result and New Table tabs are dropped, closing panes as a user would.
+    pub fn capture(
+        &self,
+        agent_record: impl Fn(&WorktreeKey, TabId, &str) -> Option<AgentSessionRecord>,
+        asleep: &HashMap<(WorktreeKey, TabId), Wake>,
+    ) -> SavedWorkspace {
+        let mut keys: Vec<_> = self.worktrees.keys().collect();
+        keys.sort_by_key(|k| (&k.connection_id, &k.database));
+        let worktrees = keys
+            .into_iter()
+            .map(|key| {
+                let mut wt = self.worktrees[key].clone();
+                let mut saved = Vec::new();
+                for tab in wt.tabs.clone() {
+                    let kind = match &tab.kind {
+                        TabKind::Result { .. } | TabKind::NewTable { .. } => None,
+                        TabKind::Cli { label } => Some(SavedTabKind::Cli {
+                            label: label.clone(),
+                        }),
+                        TabKind::Agent { agent_session_id } => {
+                            match asleep.get(&(key.clone(), tab.id)) {
+                                Some(Wake::Agent(rec)) => Some(rec.clone()),
+                                _ => agent_record(key, tab.id, agent_session_id),
+                            }
+                            .map(SavedTabKind::Agent)
+                        }
+                        other => Some(SavedTabKind::Plain(other.clone())),
+                    };
+                    match kind {
+                        Some(kind) => saved.push(SavedTab {
+                            id: tab.id,
+                            title: tab.title,
+                            kind,
+                        }),
+                        None => {
+                            wt.close_tab(tab.id);
+                        }
+                    }
+                }
+                SavedWorktree {
+                    key: key.clone(),
+                    tabs: saved,
+                    layouts: wt.layouts,
+                    next_tab_id: wt.next_tab_id,
+                }
+            })
+            .collect();
+        SavedWorkspace {
+            version: 1,
+            last_database_for_connection: self.last_database_for_connection.clone(),
+            worktrees,
+        }
+    }
+
+    /// Rebuilds the workspace without selecting a worktree. Agent tabs get a placeholder
+    /// session id (uuid v4); each Agent and Cli tab gets a [`Wake`].
+    pub fn restore(saved: SavedWorkspace) -> (WorkspaceState, HashMap<(WorktreeKey, TabId), Wake>) {
+        let mut ws = WorkspaceState {
+            last_database_for_connection: saved.last_database_for_connection,
+            ..Default::default()
+        };
+        let mut wakes = HashMap::new();
+        for sw in saved.worktrees {
+            let mut wt = WorktreeState {
+                layouts: sw.layouts,
+                next_tab_id: sw.next_tab_id,
+                ..Default::default()
+            };
+            for tab in sw.tabs {
+                let kind = match tab.kind {
+                    SavedTabKind::Plain(kind) => kind,
+                    SavedTabKind::Cli { label } => {
+                        wakes.insert((sw.key.clone(), tab.id), Wake::Cli);
+                        TabKind::Cli { label }
+                    }
+                    SavedTabKind::Agent(rec) => {
+                        let id = uuid::Uuid::new_v4().to_string();
+                        wt.live_agents.push(id.clone());
+                        wakes.insert((sw.key.clone(), tab.id), Wake::Agent(rec));
+                        TabKind::Agent {
+                            agent_session_id: id,
+                        }
+                    }
+                };
+                wt.tabs.push(TabState {
+                    id: tab.id,
+                    kind,
+                    title: tab.title,
+                });
+            }
+            ws.worktrees.insert(sw.key, wt);
+        }
+        (ws, wakes)
+    }
+
+    /// Drops worktrees whose connection id is not in `keep`; returns their keys.
+    pub fn retain_connections(&mut self, keep: &HashSet<String>) -> Vec<WorktreeKey> {
+        let dropped: Vec<_> = self
+            .worktrees
+            .keys()
+            .filter(|k| !keep.contains(&k.connection_id))
+            .cloned()
+            .collect();
+        for k in &dropped {
+            self.worktrees.remove(k);
+        }
+        dropped
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1506,5 +1663,213 @@ mod tests {
         assert_eq!(wt.tabs[0].kind, TabKind::ServerDashboard);
         assert_eq!(wt.open_server_dashboard(), id);
         assert_eq!(wt.tabs.len(), 1);
+    }
+
+    fn rec() -> AgentSessionRecord {
+        AgentSessionRecord {
+            agent: manta_core::agent::AgentId::AdHocCustom,
+            custom_command: Some(vec!["sh".into()]),
+            account: None,
+            provider_session: None,
+            cwd: "/tmp".into(),
+        }
+    }
+
+    fn key(c: &str) -> WorktreeKey {
+        WorktreeKey::new(c, "db")
+    }
+
+    fn no_agents(_: &WorktreeKey, _: TabId, _: &str) -> Option<AgentSessionRecord> {
+        None
+    }
+
+    fn query(draft: &str, saved: Option<&str>) -> TabKind {
+        TabKind::Query {
+            draft: draft.into(),
+            saved: saved.map(Into::into),
+        }
+    }
+
+    fn workspace_with(k: &WorktreeKey, f: impl FnOnce(&mut WorktreeState)) -> WorkspaceState {
+        let mut ws = WorkspaceState::default();
+        f(ws.worktree_mut(k));
+        ws
+    }
+
+    fn round_trip(ws: &WorkspaceState) -> (WorkspaceState, HashMap<(WorktreeKey, TabId), Wake>) {
+        let saved = ws.capture(no_agents, &HashMap::new());
+        let json = serde_json::to_string(&saved).unwrap();
+        WorkspaceState::restore(serde_json::from_str(&json).unwrap())
+    }
+
+    #[test]
+    fn capture_restore_round_trip() {
+        let k = key("c1");
+        let ws = workspace_with(&k, |wt| {
+            let t = wt.open_tab(TabKind::Table {
+                object: "users".into(),
+                jump: None,
+            });
+            let q = wt.open_tab(query("select 1", Some("q1")));
+            let s = wt.open_tab(TabKind::Schema {
+                object: "users".into(),
+            });
+            wt.open_tab_beside(t, TabKind::ServerDashboard, SplitSide::Right);
+            assert!(wt.split_tab(s, q, SplitSide::Down));
+            let l = wt.layouts().active().unwrap();
+            wt.rename_layout(l, Some("work".into()));
+        });
+        let (back, _) = round_trip(&ws);
+        let (a, b) = (ws.worktree(&k).unwrap(), back.worktree(&k).unwrap());
+        assert_eq!(a.tabs, b.tabs);
+        assert_eq!(a.layouts(), b.layouts());
+        assert_eq!(a.active_tab(), b.active_tab());
+        assert_eq!(a.layouts().active(), b.layouts().active());
+        assert!(a.layouts().tabs().iter().any(|l| l.name.is_some()));
+    }
+
+    #[test]
+    fn capture_drops_result_and_new_table() {
+        let k = key("c1");
+        let mut dropped = vec![];
+        let ws = workspace_with(&k, |wt| {
+            wt.open_tab(TabKind::ServerDashboard);
+            dropped.push(wt.open_tab(TabKind::Result { title: "r".into() }));
+            dropped.push(wt.open_tab(TabKind::NewTable { schema: None }));
+        });
+        let (back, _) = round_trip(&ws);
+        let wt = back.worktree(&k).unwrap();
+        assert_eq!(wt.tabs.len(), 1);
+        for id in dropped {
+            assert!(wt.layouts().layout_of(id).is_none());
+        }
+        assert_eq!(wt.layouts().tabs().len(), 1);
+    }
+
+    #[test]
+    fn capture_drops_exited_agent_tabs() {
+        let k = key("c1");
+        let (mut live, mut gone) = (None, None);
+        let ws = workspace_with(&k, |wt| {
+            live = Some(wt.open_tab(TabKind::Agent {
+                agent_session_id: "live".into(),
+            }));
+            gone = Some(wt.open_tab(TabKind::Agent {
+                agent_session_id: "gone".into(),
+            }));
+        });
+        let saved = ws.capture(|_, _, s| (s == "live").then(rec), &HashMap::new());
+        let tabs = &saved.worktrees[0].tabs;
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].id, live.unwrap());
+        assert_eq!(tabs[0].kind, SavedTabKind::Agent(rec()));
+        assert_ne!(tabs[0].id, gone.unwrap());
+    }
+
+    #[test]
+    fn restore_creates_wakes() {
+        let k = key("c1");
+        let ws = workspace_with(&k, |wt| {
+            wt.open_tab(TabKind::Agent {
+                agent_session_id: "a".into(),
+            });
+            wt.open_tab(TabKind::Cli {
+                label: "psql".into(),
+            });
+        });
+        let saved = ws.capture(|_, _, _| Some(rec()), &HashMap::new());
+        let (back, wakes) = WorkspaceState::restore(saved);
+        let wt = back.worktree(&k).unwrap();
+        let (a, c) = (wt.tabs[0].id, wt.tabs[1].id);
+        let TabKind::Agent { agent_session_id } = &wt.tabs[0].kind else {
+            panic!("not agent")
+        };
+        assert!(uuid::Uuid::parse_str(agent_session_id).is_ok());
+        assert_eq!(wt.live_agents, vec![agent_session_id.clone()]);
+        assert_eq!(
+            wt.tabs[1].kind,
+            TabKind::Cli {
+                label: "psql".into()
+            }
+        );
+        assert_eq!(wakes.get(&(k.clone(), a)), Some(&Wake::Agent(rec())));
+        assert_eq!(wakes.get(&(k, c)), Some(&Wake::Cli));
+    }
+
+    #[test]
+    fn capture_keeps_asleep_tabs() {
+        let k = key("c1");
+        let ws = workspace_with(&k, |wt| {
+            wt.open_tab(TabKind::Agent {
+                agent_session_id: "a".into(),
+            });
+        });
+        let (back, wakes) =
+            WorkspaceState::restore(ws.capture(|_, _, _| Some(rec()), &HashMap::new()));
+        let saved = back.capture(no_agents, &wakes);
+        assert_eq!(saved.worktrees[0].tabs.len(), 1);
+        assert_eq!(saved.worktrees[0].tabs[0].kind, SavedTabKind::Agent(rec()));
+    }
+
+    #[test]
+    fn restore_keeps_draft_when_saved_query_missing() {
+        let k = key("c1");
+        let ws = workspace_with(&k, |wt| {
+            wt.open_tab(query("select 1", Some("q1")));
+        });
+        let (mut back, _) = round_trip(&ws);
+        let wt = back.worktree_mut(&k);
+        wt.unlink_saved("q1");
+        assert_eq!(wt.tabs[0].kind, query("select 1", None));
+    }
+
+    #[test]
+    fn retain_connections_drops_others() {
+        let (a, b) = (key("a"), key("b"));
+        let mut ws = workspace_with(&a, |wt| {
+            wt.open_tab(TabKind::ServerDashboard);
+        });
+        ws.worktree_mut(&b);
+        let dropped = ws.retain_connections(&HashSet::from(["a".to_string()]));
+        assert_eq!(dropped, vec![b.clone()]);
+        assert!(ws.worktree(&a).is_some());
+        assert!(ws.worktree(&b).is_none());
+    }
+
+    #[test]
+    fn selected_and_active_not_restored() {
+        let k = key("c1");
+        let mut ws = WorkspaceState::default();
+        ws.select_worktree(k.clone());
+        ws.worktree_mut(&k).open_tab(TabKind::ServerDashboard);
+        let (back, _) = round_trip(&ws);
+        assert_eq!(back.active_worktree_key(), None);
+        assert_eq!(back.selected_connection(), None);
+        assert_eq!(
+            back.resolve_initial_worktree("c1", None, &["other".into(), "db".into()]),
+            Some(k)
+        );
+    }
+
+    #[test]
+    fn restored_new_tab_ids_do_not_collide() {
+        let k = key("c1");
+        let ws = workspace_with(&k, |wt| {
+            wt.open_tab(TabKind::ServerDashboard);
+            let r = wt.open_tab(TabKind::Result { title: "r".into() });
+            wt.open_tab(TabKind::CompareSync);
+            wt.close_tab(r);
+        });
+        let max = ws
+            .worktree(&k)
+            .unwrap()
+            .tabs
+            .iter()
+            .map(|t| t.id.0)
+            .max()
+            .unwrap();
+        let (mut back, _) = round_trip(&ws);
+        let id = back.worktree_mut(&k).open_tab(query("", None));
+        assert!(id.0 > max);
     }
 }

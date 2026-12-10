@@ -1,9 +1,11 @@
 //! Pure tab-layout model: one tab row of [`LayoutTab`]s, each a split tree of single panes
 //! (leaves are [`TabId`]s). No GPUI types, so it can be unit-tested.
 
+use serde::{Deserialize, Serialize};
+
 use crate::state::TabId;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SplitAxis {
     Horizontal,
     Vertical,
@@ -77,12 +79,12 @@ pub fn pane_drop_zone(x: f32, y: f32, width: f32, height: f32) -> PaneDrop {
 pub const MIN_PANE_RATIO: f32 = 0.1;
 
 /// Identifier of a layout (a tab of the tab row), unique within its worktree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct LayoutId(pub u64);
 
 /// A split tree of panes. Non-root splits always have at least two children; `sizes` holds
 /// one ratio per child, summing to 1.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SplitNode {
     Leaf(TabId),
     Split {
@@ -238,7 +240,7 @@ impl SplitNode {
 
 /// One tab of the tab row: a split tree of panes and the pane that has focus.
 /// `focused` is always one of the tree's panes.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LayoutTab {
     pub id: LayoutId,
     pub root: SplitNode,
@@ -281,7 +283,7 @@ impl DropTarget {
 
 /// The tab row of a worktree. Every placed pane is in exactly one layout; whenever any layout
 /// exists, one is active.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Layouts {
     tabs: Vec<LayoutTab>,
     active: Option<LayoutId>,
