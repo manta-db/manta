@@ -591,6 +591,7 @@ async fn agent_status_emits_ui_event_for_agent_token() {
         &t,
         BridgeMethod::AgentStatus {
             status: ReportedStatus::Working,
+            provider_session_id: Some("t1".into()),
         },
     )
     .await;
@@ -601,9 +602,11 @@ async fn agent_status_emits_ui_event_for_agent_token() {
             worktree,
             agent_session_id,
             status,
+            provider_session_id,
         } => {
             assert_eq!(worktree, WorktreeKey::new("c1", "db"));
             assert_eq!(agent_session_id, "s1");
+            assert_eq!(provider_session_id.as_deref(), Some("t1"));
             assert_eq!(status, ReportedStatus::Working);
         }
         other => panic!("unexpected {other:?}"),
@@ -621,6 +624,7 @@ async fn agent_status_rejects_workspace_token() {
         &ws_token,
         BridgeMethod::AgentStatus {
             status: ReportedStatus::Idle,
+            provider_session_id: None,
         },
     )
     .await;

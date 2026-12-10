@@ -357,12 +357,16 @@ async fn dispatch(
             });
             Ok(Value::Null)
         }
-        BridgeMethod::AgentStatus { status } => match auth {
+        BridgeMethod::AgentStatus {
+            status,
+            provider_session_id,
+        } => match auth {
             AuthContext::Worktree(scope) => {
                 let _ = shared.events.send(UiEvent::AgentStatus {
                     worktree: worktree(scope),
                     agent_session_id: scope.agent_session_id.clone(),
                     status,
+                    provider_session_id,
                 });
                 Ok(Value::Null)
             }

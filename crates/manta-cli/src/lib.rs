@@ -292,32 +292,47 @@ mod imp {
         Ok(code)
     }
 
+    /// Codex appends its JSON payload as the last argv element; other providers don't.
+    fn agent_status_method(rest: &[String]) -> Option<BridgeMethod> {
+        let status_arg = match rest.iter().position(|a| a == "--then") {
+            Some(i) => &rest[..i],
+            None => rest,
+        };
+        let status = status_arg.first().and_then(|w| {
+            serde_json::from_value::<manta_core::ipc::ReportedStatus>(Value::String(w.clone())).ok()
+        })?;
+        Some(BridgeMethod::AgentStatus {
+            status,
+            provider_session_id: rest
+                .last()
+                .and_then(|p| manta_core::agent_resume::codex_thread_id(p)),
+        })
+    }
+
     /// Hook entry point: reports status, optionally runs `--then <argv>...`, always exits 0.
     fn run_agent_status(
         rest: &[String],
         env: &HashMap<String, String>,
         err: &mut dyn Write,
     ) -> i32 {
-        let (status_arg, then) = match rest.iter().position(|a| a == "--then") {
-            Some(i) => (&rest[..i], &rest[i + 1..]),
-            None => (rest, &rest[..0]),
+        let then = match rest.iter().position(|a| a == "--then") {
+            Some(i) => &rest[i + 1..],
+            None => &rest[..0],
         };
-        let status = status_arg.first().and_then(|w| {
-            serde_json::from_value::<manta_core::ipc::ReportedStatus>(Value::String(w.clone())).ok()
-        });
-        match (status, env.get("MANTA_SOCKET"), env.get("MANTA_TOKEN")) {
+        let method = agent_status_method(rest);
+        match (method, env.get("MANTA_SOCKET"), env.get("MANTA_TOKEN")) {
             (None, ..) => {
                 let _ = writeln!(
                     err,
                     "usage: manta agent-status <working|needs-you|idle> [--then <argv>...]"
                 );
             }
-            (Some(status), Some(socket), Some(token)) => {
+            (Some(method), Some(socket), Some(token)) => {
                 let r = client::call_with_timeout(
                     socket,
                     token,
                     std::time::Duration::from_secs(1),
-                    BridgeMethod::AgentStatus { status },
+                    method,
                 );
                 let failure = match r {
                     Ok(resp) if !resp.ok => resp.error.map(|e| e.message),
@@ -383,7 +398,34 @@ mod imp {
 
     #[cfg(test)]
     mod tests {
-        use super::{error_message, format_and_cache_claude_statusline};
+        use super::{agent_status_method, error_message, format_and_cache_claude_statusline};
+        use manta_core::ipc::{BridgeMethod, ReportedStatus};
+
+        #[test]
+        fn agent_status_forwards_codex_thread_id() {
+            let argv: Vec<String> = [
+                "idle",
+                "--then",
+                "notify-send",
+                r#"{"type":"agent-turn-complete","thread-id":"abc"}"#,
+            ]
+            .map(String::from)
+            .to_vec();
+            assert_eq!(
+                agent_status_method(&argv),
+                Some(BridgeMethod::AgentStatus {
+                    status: ReportedStatus::Idle,
+                    provider_session_id: Some("abc".into()),
+                })
+            );
+            assert_eq!(
+                agent_status_method(&["idle".to_string()]),
+                Some(BridgeMethod::AgentStatus {
+                    status: ReportedStatus::Idle,
+                    provider_session_id: None,
+                })
+            );
+        }
 
         #[test]
         fn claude_statusline_caches_rate_limits_and_formats_summary() {

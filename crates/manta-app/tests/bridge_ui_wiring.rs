@@ -769,6 +769,7 @@ fn apply_ui_event_ignores_agent_status() {
         worktree: key.clone(),
         agent_session_id: "s".into(),
         status: ReportedStatus::NeedsYou,
+        provider_session_id: None,
     });
     assert_eq!(ws.0.active_worktree_key(), Some(&key));
 }

@@ -107,6 +107,8 @@ pub enum BridgeMethod {
     },
     AgentStatus {
         status: ReportedStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_session_id: Option<String>,
     },
 }
 
@@ -228,6 +230,7 @@ pub enum UiEvent {
         worktree: WorktreeKey,
         agent_session_id: String,
         status: ReportedStatus,
+        provider_session_id: Option<String>,
     },
 }
 
@@ -242,7 +245,26 @@ mod tests {
         assert_eq!(
             m,
             BridgeMethod::AgentStatus {
-                status: ReportedStatus::NeedsYou
+                status: ReportedStatus::NeedsYou,
+                provider_session_id: None,
+            }
+        );
+        let back: serde_json::Value = serde_json::to_value(&m).unwrap();
+        assert_eq!(
+            back,
+            serde_json::from_str::<serde_json::Value>(json).unwrap()
+        );
+    }
+
+    #[test]
+    fn agent_status_carries_provider_session_id() {
+        let json = r#"{"method":"agent_status","params":{"status":"idle","provider_session_id":"abc"}}"#;
+        let m: BridgeMethod = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            m,
+            BridgeMethod::AgentStatus {
+                status: ReportedStatus::Idle,
+                provider_session_id: Some("abc".into()),
             }
         );
         let back: serde_json::Value = serde_json::to_value(&m).unwrap();

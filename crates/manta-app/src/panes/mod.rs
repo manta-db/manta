@@ -703,6 +703,7 @@ impl Shell {
                                 worktree,
                                 agent_session_id,
                                 status,
+                                ..
                             } = event
                             {
                                 shell.apply_agent_status(&worktree, &agent_session_id, status, cx);
