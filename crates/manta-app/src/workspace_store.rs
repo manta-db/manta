@@ -34,7 +34,7 @@ impl WorkspaceStore {
     /// Missing file -> empty. Unparsable or newer-version file -> renamed to
     /// `workspace.json.bad`, logged, empty. Other read errors -> logged, empty, file kept.
     pub fn load(&self) -> SavedWorkspace {
-        let text = match std::fs::read_to_string(&self.path) {
+        let text = match std::fs::read(&self.path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return SavedWorkspace::default();
@@ -44,7 +44,7 @@ impl WorkspaceStore {
                 return SavedWorkspace::default();
             }
         };
-        match serde_json::from_str::<SavedWorkspace>(&text) {
+        match serde_json::from_slice::<SavedWorkspace>(&text) {
             Ok(w) if w.version <= WORKSPACE_VERSION => w,
             parsed => {
                 let why = match parsed {
@@ -151,6 +151,21 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.path().join("workspace.json.bad")).unwrap(),
             text
+        );
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn non_utf8_file_moves_to_bad() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = path(&dir);
+        let bytes = [0xff, 0xfe, 0x00];
+        std::fs::write(&p, bytes).unwrap();
+        let s = WorkspaceStore::open(p.clone()).unwrap();
+        assert_eq!(s.load(), SavedWorkspace::default());
+        assert_eq!(
+            std::fs::read(dir.path().join("workspace.json.bad")).unwrap(),
+            bytes
         );
         assert!(!p.exists());
     }
