@@ -8901,11 +8901,15 @@ impl Shell {
             let now = now_unix_secs();
             let user_home = current_user_home();
             let mut snaps = Vec::new();
+            let mut emails = Vec::new();
             for provider in providers {
                 let bin = detected.get(&provider).and_then(Option::as_ref).cloned();
                 let accounts =
                     resolve_provider_accounts(provider, &managed, &data_dir, user_home.as_deref());
                 for acct in accounts {
+                    if let (false, Some(email)) = (acct.is_system, acct.email.clone()) {
+                        emails.push((provider, acct.id.clone(), email));
+                    }
                     let iso_env = resolve_account_env(&data_dir, provider, &acct.id);
                     snaps.push(collect_account_usage(
                         provider,
@@ -8918,12 +8922,12 @@ impl Shell {
                     ));
                 }
             }
-            (snaps, now)
+            (snaps, now, emails)
         });
 
         let started = std::time::Instant::now();
         cx.spawn_in(window, async move |this, cx| {
-            let Ok((snaps, now)) = job.await else {
+            let Ok((snaps, now, emails)) = job.await else {
                 this.update(cx, |shell, cx| {
                     shell.usage_store.refreshing = false;
                     if let Some((page, _)) = &shell.settings_page {
@@ -8943,6 +8947,15 @@ impl Shell {
             }
             this.update(cx, |shell, cx| {
                 shell.usage_store.replace_all(snaps, now);
+                // A newly added account takes its email as its name once it has signed in.
+                if shell.ui_prefs.ai_agents.name_unnamed_accounts(&emails) {
+                    let updated = shell.ui_prefs.ai_agents.clone();
+                    save_ui_prefs(cx, move |prefs| prefs.ai_agents = updated);
+                    if let Some((page, _)) = &shell.settings_page {
+                        let synced = shell.ui_prefs.ai_agents.clone();
+                        page.update(cx, |p, cx| p.sync_ai_agents(synced, cx));
+                    }
+                }
                 if let Some((page, _)) = &shell.settings_page {
                     let snap = shell.usage_store.clone();
                     page.update(cx, |p, cx| p.sync_usage_store(snap, cx));

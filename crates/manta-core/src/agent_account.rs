@@ -14,6 +14,14 @@ use crate::{MantaError, Result};
 
 /// Reserved account identifier representing the user's default OS profile (never deletable).
 pub const SYSTEM_ACCOUNT_ID: &str = "system";
+/// Display name of the system account.
+pub const SYSTEM_ACCOUNT_LABEL: &str = "System default";
+
+/// Name of the `n`-th added account of a provider (the system account is 1) when it has no
+/// label and no email is known yet.
+pub fn numbered_account_label(n: usize) -> String {
+    format!("Account {n}")
+}
 
 /// A user-managed isolated profile persisted in `ui.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,7 +251,7 @@ pub fn resolve_provider_accounts(
     out.push(ResolvedAccount {
         id: SYSTEM_ACCOUNT_ID.to_string(),
         provider,
-        label: "System".to_string(),
+        label: SYSTEM_ACCOUNT_LABEL.to_string(),
         is_system: true,
         home_dir: sys_dir,
         email: sys_meta.email,
@@ -252,13 +260,18 @@ pub fn resolve_provider_accounts(
     });
 
     if supports_multi_account(provider) {
-        for acct in managed.iter().filter(|a| a.provider == provider) {
+        for (i, acct) in managed.iter().filter(|a| a.provider == provider).enumerate() {
             let dir = managed_account_dir(data_dir, provider, &acct.id).ok();
             let meta = read_local_account_metadata(provider, dir.as_deref(), false, user_home);
+            // An unnamed account shows its email, or a number until one is known.
+            let label = match acct.label.trim() {
+                "" => meta.email.clone().unwrap_or_else(|| numbered_account_label(i + 2)),
+                named => named.to_string(),
+            };
             out.push(ResolvedAccount {
                 id: acct.id.clone(),
                 provider,
-                label: acct.label.clone(),
+                label,
                 is_system: false,
                 home_dir: dir,
                 email: meta.email,
@@ -281,8 +294,58 @@ pub fn read_local_account_metadata(
 ) -> LocalAccountMetadata {
     match provider {
         BuiltInAgent::ClaudeCode => read_claude_local_metadata(account_dir, is_system, user_home),
+        BuiltInAgent::Codex => account_dir.map(read_codex_local_metadata).unwrap_or_default(),
         _ => LocalAccountMetadata::default(),
     }
+}
+
+/// Email and plan from the `id_token` claims in Codex's `auth.json`. The token is only decoded
+/// for display, never verified or sent anywhere.
+fn read_codex_local_metadata(account_dir: &Path) -> LocalAccountMetadata {
+    let claims = std::fs::read_to_string(account_dir.join("auth.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|doc| {
+            let token = doc.get("tokens")?.get("id_token")?.as_str()?.to_string();
+            let payload = decode_base64url(token.split('.').nth(1)?)?;
+            serde_json::from_slice::<serde_json::Value>(&payload).ok()
+        });
+    let Some(claims) = claims else {
+        return LocalAccountMetadata::default();
+    };
+    let text = |v: Option<&serde_json::Value>| v.and_then(|v| v.as_str()).map(str::to_string);
+    LocalAccountMetadata {
+        email: text(claims.get("email")),
+        organization: None,
+        plan_type: text(
+            claims
+                .get("https://api.openai.com/auth")
+                .and_then(|a| a.get("chatgpt_plan_type")),
+        ),
+    }
+}
+
+/// Unpadded base64url (RFC 4648 §5), as used in JWTs. `None` on any invalid character.
+fn decode_base64url(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in input.trim_end_matches('=').bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
 }
 
 fn read_claude_local_metadata(
@@ -432,6 +495,51 @@ mod tests {
             false,
             None,
         );
+        assert_eq!(empty, LocalAccountMetadata::default());
+    }
+
+    #[test]
+    fn unnamed_accounts_show_their_email_or_a_number() {
+        let data = tempfile::tempdir().unwrap();
+        let acct = |id: &str, label: &str| ManagedAccount {
+            id: id.into(),
+            provider: BuiltInAgent::ClaudeCode,
+            label: label.into(),
+            created_at_ms: 0,
+        };
+        let managed = [acct("a", ""), acct("b", ""), acct("c", "Work")];
+        let dir = managed_account_dir(data.path(), BuiltInAgent::ClaudeCode, "a").unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(".claude.json"),
+            r#"{"oauthAccount":{"emailAddress":"a@example.com"}}"#,
+        )
+        .unwrap();
+
+        let labels: Vec<String> =
+            resolve_provider_accounts(BuiltInAgent::ClaudeCode, &managed, data.path(), None)
+                .into_iter()
+                .map(|a| a.label)
+                .collect();
+        assert_eq!(labels, ["System default", "a@example.com", "Account 3", "Work"]);
+    }
+
+    #[test]
+    fn reads_codex_email_and_plan_from_id_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Unsigned JWT: {"email":"dev@example.com","https://api.openai.com/auth":{"chatgpt_plan_type":"plus"}}
+        let token = "eyJhbGciOiJub25lIn0.eyJlbWFpbCI6ImRldkBleGFtcGxlLmNvbSIsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X3BsYW5fdHlwZSI6InBsdXMifX0.sig";
+        std::fs::write(
+            tmp.path().join("auth.json"),
+            format!(r#"{{"tokens":{{"id_token":"{token}"}}}}"#),
+        )
+        .unwrap();
+        let meta = read_local_account_metadata(BuiltInAgent::Codex, Some(tmp.path()), false, None);
+        assert_eq!(meta.email.as_deref(), Some("dev@example.com"));
+        assert_eq!(meta.plan_type.as_deref(), Some("plus"));
+
+        std::fs::write(tmp.path().join("auth.json"), r#"{"tokens":{"id_token":"x.!!.y"}}"#).unwrap();
+        let empty = read_local_account_metadata(BuiltInAgent::Codex, Some(tmp.path()), false, None);
         assert_eq!(empty, LocalAccountMetadata::default());
     }
 }

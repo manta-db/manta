@@ -62,7 +62,7 @@ use manta_app::ui::tokens::{
 };
 use manta_app::usage_state::{
     UsageStore, format_snapshot_compact, headline_metric_badge, meter_tone,
-    snapshot_reset_caption, visual_fill_fraction,
+    visual_fill_fraction,
 };
 use manta_core::agent::{AgentId, BuiltInAgent, BuiltInAgentOverride, CustomAgentProfile};
 use manta_core::agent_account::{
@@ -211,8 +211,10 @@ pub struct SettingsPage {
     reveal_agent: Rc<Cell<bool>>,
     new_profile_name: Entity<InputState>,
     new_profile_cmd: Entity<InputState>,
-    adding_account_for: Option<BuiltInAgent>,
-    new_account_label: Entity<InputState>,
+    /// The account whose name is being edited, and its input (Enter or leaving it saves).
+    renaming: Option<(BuiltInAgent, String)>,
+    rename_input: Entity<InputState>,
+    _rename_sub: Subscription,
     mcp: McpSectionProps,
     mcp_preset: McpClientPreset,
     mcp_copied: bool,
@@ -258,8 +260,12 @@ impl SettingsPage {
             InputState::new(window, cx)
                 .placeholder(r#"Command (e.g. amp --context "{{skill_file}}")"#)
         });
-        let new_account_label = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Account label (e.g. Work, Personal)")
+        let rename_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Leave empty to use the email"));
+        let _rename_sub = cx.subscribe(&rename_input, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                this.commit_rename(cx);
+            }
         });
 
         let active_def = active_theme_def(cx);
@@ -290,8 +296,9 @@ impl SettingsPage {
             reveal_agent: Rc::new(Cell::new(initial_route.agent_detail.is_some())),
             new_profile_name,
             new_profile_cmd,
-            adding_account_for: None,
-            new_account_label,
+            renaming: None,
+            rename_input,
+            _rename_sub,
             mcp,
             mcp_preset: McpClientPreset::ClaudeDesktop,
             mcp_copied: false,
@@ -338,7 +345,7 @@ impl SettingsPage {
             self.theme_editor_notice = None;
             clear_preview_theme(window, cx);
         }
-        self.adding_account_for = None;
+        self.commit_rename(cx);
         self.confirm_reset_layouts = false;
         self.confirm_delete_theme = None;
         self.mcp_confirm_regen = false;
@@ -354,10 +361,10 @@ impl SettingsPage {
         cx.notify();
     }
 
-    /// Input a scrim click would throw away: an account being added, or agent CLI edits not
-    /// yet committed (Enter or leaving the field commits them). Theme edits save on close.
+    /// Input a scrim click would throw away: an account name being edited, or agent CLI edits
+    /// not yet committed (Enter or leaving the field commits them). Theme edits save on close.
     fn has_unsaved(&self, cx: &App) -> bool {
-        self.adding_account_for.is_some()
+        self.renaming.is_some()
             || self.route.agent_detail.is_some_and(|agent| {
                 cli_inputs_differ(
                     &self.ai_agents.builtin_override(agent),
@@ -896,8 +903,7 @@ impl SettingsPage {
                 return true;
             }
         }
-        if self.adding_account_for.is_some() {
-            self.adding_account_for = None;
+        if self.renaming.take().is_some() {
             cx.notify();
             return true;
         }
@@ -1024,33 +1030,45 @@ impl SettingsPage {
         self.emit_ai_agents(cx);
     }
 
-    fn begin_add_account(
+    /// Starts editing the name of managed account `id`.
+    fn begin_rename(
         &mut self,
         provider: BuiltInAgent,
+        id: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.adding_account_for = Some(provider);
-        self.new_account_label
-            .update(cx, |inp, cx| inp.set_value("", window, cx));
-        self.new_account_label.focus_handle(cx).focus(window, cx);
+        self.commit_rename(cx);
+        let current = self
+            .ai_agents
+            .managed_accounts
+            .iter()
+            .find(|a| a.provider == provider && a.id == id)
+            .map(|a| a.label.clone())
+            .unwrap_or_default();
+        self.rename_input
+            .update(cx, |inp, cx| inp.set_value(current, window, cx));
+        self.rename_input.focus_handle(cx).focus(window, cx);
+        self.renaming = Some((provider, id));
         cx.notify();
     }
 
-    fn submit_add_account(
-        &mut self,
-        provider: BuiltInAgent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let label = self.new_account_label.read(cx).value().trim().to_string();
-        if label.is_empty() {
+    /// Saves the name being edited; an empty name goes back to showing the email.
+    fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        let Some((provider, id)) = self.renaming.take() else {
             return;
+        };
+        let label = self.rename_input.read(cx).value().trim().to_string();
+        if let Some(acct) = self
+            .ai_agents
+            .managed_accounts
+            .iter_mut()
+            .find(|a| a.provider == provider && a.id == id)
+            && acct.label != label
+        {
+            acct.label = label;
+            self.emit_ai_agents(cx);
         }
-        self.adding_account_for = None;
-        self.new_account_label
-            .update(cx, |inp, cx| inp.set_value("", window, cx));
-        cx.emit(SettingsEvent::AddAccount { provider, label });
         cx.notify();
     }
 
@@ -1984,14 +2002,13 @@ impl SettingsPage {
             ))
     }
 
+    /// One provider's accounts: a row each with its quota, and "Add account" on the heading.
     fn render_provider_accounts_block(
         &self,
         provider: BuiltInAgent,
-        show_heading: bool,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mono = mono_font(cx);
         let user_home = current_user_home();
         let accounts = resolve_provider_accounts(
             provider,
@@ -2000,45 +2017,116 @@ impl SettingsPage {
             user_home.as_deref(),
         );
         let active_id = self.ai_agents.active_account_id(provider);
-        let can_add = supports_multi_account(provider);
-        let adding_here = self.adding_account_for == Some(provider);
 
         let rows = accounts.iter().enumerate().map(|(idx, acct)| {
             let is_active = acct.id == active_id;
-            let acct_id_switch = acct.id.clone();
-            let acct_id_login = acct.id.clone();
-            let acct_id_remove = acct.id.clone();
-
+            let renaming = self.renaming.as_ref() == Some(&(provider, acct.id.clone()));
             let snap = self.usage_store.get(provider, &acct.id);
-            let meta_line = match (&acct.email, &acct.organization) {
-                (Some(e), Some(o)) => Some(format!("{e} · {o}")),
-                (Some(e), None) => Some(e.clone()),
-                (None, Some(o)) => Some(o.clone()),
-                (None, None) => acct
-                    .home_dir
-                    .as_ref()
-                    .map(|d| d.display().to_string()),
+            let key = |what: &str| SharedString::from(format!("acct-{what}-{}-{}", provider.slug(), acct.id));
+            // The name already is the email when no one renamed the account.
+            let mut sub: Vec<String> = Vec::new();
+            sub.extend(acct.email.clone().filter(|e| *e != acct.label));
+            sub.extend(acct.organization.clone());
+            sub.extend(acct.plan_type.clone());
+            let sub = if !sub.is_empty() {
+                sub.join(" · ")
+            } else if acct.is_system {
+                acct.home_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default()
+            } else {
+                "Not signed in yet".to_string()
             };
+
+            let id_switch = acct.id.clone();
             let radio = div()
+                .id(key("use"))
                 .w(px(14.))
                 .h(px(14.))
+                .mt(px(3.))
+                .flex_none()
                 .rounded_full()
                 .border_1()
-                .border_color(rgb(if is_active { p.success } else { p.muted }))
+                .border_color(rgb(if is_active { p.accent } else { p.muted }))
                 .flex()
                 .items_center()
                 .justify_center()
-                .flex_none()
-                .mt(px(3.))
                 .when(is_active, |d| {
-                    d.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(p.success)))
+                    d.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(p.accent)))
+                })
+                .when(!is_active, |d| {
+                    d.cursor_pointer().on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.emit(SettingsEvent::SwitchAccount {
+                            provider,
+                            account_id: id_switch.clone(),
+                        });
+                    }))
+                });
+
+            let name = if renaming {
+                div()
+                    .w(ui_rem(240.))
+                    .child(Input::new(&self.rename_input).manta_input(InputSize::Regular))
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_role(TypeRole::Body)
+                            .text_color(rgb(p.text))
+                            .truncate()
+                            .child(acct.label.clone()),
+                    )
+                    .when(is_active, |d| {
+                        d.child(pill("In use", None, p.success, with_alpha(p.success, 0.14)))
+                    })
+                    .into_any_element()
+            };
+
+            let (id_rename, id_login, id_remove) = (acct.id.clone(), acct.id.clone(), acct.id.clone());
+            let actions = div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1()
+                .when(!acct.is_system && !renaming, |d| {
+                    d.child(ghost_button(key("rename"), "Rename", Some(IconName::Pencil)).on_click(
+                        cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.begin_rename(provider, id_rename.clone(), window, cx);
+                        }),
+                    ))
+                })
+                .child(
+                    ghost_button(key("login"), "Sign in", Some(IconName::Terminal)).on_click(
+                        cx.listener(move |_, _: &ClickEvent, _, cx| {
+                            cx.emit(SettingsEvent::LaunchAccountLogin {
+                                provider,
+                                account_id: id_login.clone(),
+                            });
+                        }),
+                    ),
+                )
+                .when(!acct.is_system, |d| {
+                    d.child(
+                        MantaButton::new(key("del"))
+                            .icon(IconName::Trash)
+                            .size(ButtonSize::Icon)
+                            .ghost()
+                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                cx.emit(SettingsEvent::RemoveAccount {
+                                    provider,
+                                    account_id: id_remove.clone(),
+                                });
+                            })),
+                    )
                 });
 
             div()
                 .px_4()
-                .py_3p5()
+                .py_3()
                 .when(idx > 0, |d| d.border_t_1().border_color(rgb(dialog_border(p))))
-                .when(is_active, |d| d.bg(with_alpha(p.selected, 0.45)))
                 .flex()
                 .flex_col()
                 .gap_2p5()
@@ -2046,240 +2134,80 @@ impl SettingsPage {
                     div()
                         .flex()
                         .items_start()
-                        .justify_between()
-                        .gap_3()
+                        .gap_2p5()
+                        .child(radio)
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .flex()
-                                .items_start()
-                                .gap_2p5()
-                                .child(radio)
+                                .flex_col()
+                                .gap_0p5()
+                                .child(name)
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_0p5()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .text_role(TypeRole::Body)
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(p.text))
-                                                        .child(acct.label.clone()),
-                                                )
-                                                .when_some(acct.plan_type.clone(), |d, plan| {
-                                                    d.child(pill(
-                                                        plan,
-                                                        None,
-                                                        p.muted,
-                                                        with_alpha(p.muted, 0.16),
-                                                    ))
-                                                })
-                                                .when(is_active, |d| {
-                                                    d.child(pill(
-                                                        "Active",
-                                                        None,
-                                                        p.success,
-                                                        with_alpha(p.success, 0.14),
-                                                    ))
-                                                }),
-                                        )
-                                        .when_some(meta_line, |d, meta| {
-                                            d.child(
-                                                div()
-                                                    .font_family(mono.clone())
-                                                    .type_role(TypeRole::Micro)
-                                                    .text_color(rgb(p.muted))
-                                                    .truncate()
-                                                    .child(meta),
-                                            )
-                                        }),
+                                        .type_role(TypeRole::Secondary)
+                                        .text_color(rgb(p.muted))
+                                        .truncate()
+                                        .child(sub),
                                 ),
                         )
-                        .child(
-                            div()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .when(!is_active, |d| {
-                                    d.child(
-                                        primary_button(
-                                            SharedString::from(format!(
-                                                "acct-use-{}-{}",
-                                                provider.slug(),
-                                                acct.id
-                                            )),
-                                            "Use",
-                                            None,
-                                        )
-                                        .on_click(cx.listener(
-                                            move |_, _: &ClickEvent, _, cx| {
-                                                cx.emit(SettingsEvent::SwitchAccount {
-                                                    provider,
-                                                    account_id: acct_id_switch.clone(),
-                                                });
-                                            },
-                                        )),
-                                    )
-                                })
-                                .child(
-                                    ghost_button(
-                                        SharedString::from(format!(
-                                            "acct-login-{}-{}",
-                                            provider.slug(),
-                                            acct.id
-                                        )),
-                                        "Sign in",
-                                        Some(IconName::Terminal),
-                                    )
-                                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                        cx.emit(SettingsEvent::LaunchAccountLogin {
-                                            provider,
-                                            account_id: acct_id_login.clone(),
-                                        });
-                                    })),
-                                )
-                                .when(!acct.is_system, |d| {
-                                    d.child(
-                                        MantaButton::new(SharedString::from(format!(
-                                            "acct-del-{}-{}",
-                                            provider.slug(),
-                                            acct.id
-                                        )))
-                                        .icon(IconName::Trash)
-                                        .size(ButtonSize::Icon)
-                                        .ghost()
-                                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                            cx.emit(SettingsEvent::RemoveAccount {
-                                                provider,
-                                                account_id: acct_id_remove.clone(),
-                                            });
-                                        })),
-                                    )
-                                }),
-                        ),
+                        .child(actions),
                 )
                 .when_some(snap, |d, s| {
-                    if !s.windows.is_empty() {
-                        d.child(
-                            div().pl(px(24.)).child(render_stacked_progress_rows(
-                                &s.windows,
-                                self.ai_usage.display_mode,
-                                5.,
-                                p,
-                            )),
-                        )
+                    d.child(div().pl(px(24.)).child(if s.windows.is_empty() {
+                        div()
+                            .type_role(TypeRole::Secondary)
+                            .text_color(rgb(p.muted))
+                            .child(format_snapshot_compact(s, self.ai_usage.display_mode))
                     } else {
-                        d.child(
-                            div()
-                                .pl(px(24.))
-                                .type_role(TypeRole::Secondary)
-                                .text_color(rgb(p.muted))
-                                .child(format_snapshot_compact(s, self.ai_usage.display_mode)),
-                        )
-                    }
+                        render_stacked_progress_rows(&s.windows, self.ai_usage.display_mode, 5., p)
+                    }))
                 })
         });
 
-        let add_form = adding_here.then(|| {
-            div()
-                .px_4()
-                .py_3()
-                .border_t_1()
-                .border_color(rgb(dialog_border(p)))
-                .bg(rgb(p.bg))
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&self.new_account_label).manta_input(InputSize::Regular)),
-                )
-                .child(
-                    ghost_button("acct-add-cancel", "Cancel", None).on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
-                            this.adding_account_for = None;
-                            cx.notify();
-                        },
-                    )),
-                )
-                .child(
-                    primary_button("acct-add-submit", "Create & Sign in", Some(IconName::Plus))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.submit_add_account(provider, window, cx);
-                        })),
-                )
+        let add = supports_multi_account(provider).then(|| {
+            ghost_button(
+                SharedString::from(format!("acct-add-btn-{}", provider.slug())),
+                "Add account",
+                Some(IconName::Plus),
+            )
+            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                cx.emit(SettingsEvent::AddAccount {
+                    provider,
+                    label: String::new(),
+                });
+            }))
+            .into_any_element()
         });
 
-        let header = if show_heading {
-            Some(Self::heading(
-                "Accounts & Quota",
-                Some(accounts.len().to_string()),
-                can_add.then(|| {
-                    primary_button(
-                        SharedString::from(format!("acct-add-btn-{}", provider.slug())),
-                        "+ Add Account",
-                        None,
-                    )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.begin_add_account(provider, window, cx);
-                    }))
-                    .into_any_element()
-                }),
-                p,
-            ))
-        } else {
-            Some(Self::heading(
-                format!("{} accounts", provider.display_name()),
-                Some(accounts.len().to_string()),
-                can_add.then(|| {
-                    ghost_button(
-                        SharedString::from(format!("acct-add-btn-{}", provider.slug())),
-                        "+ Add Account",
-                        None,
-                    )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.begin_add_account(provider, window, cx);
-                    }))
-                    .into_any_element()
-                }),
-                p,
-            ))
-        };
-
-        let caption = (!show_heading)
-            .then(|| isolation_env_label(provider))
-            .flatten()
+        let mut caption = isolation_env_label(provider)
             .map(|env| {
-                Self::caption(
-                    format!(
-                        "Each added account runs in its own folder ({env}), so several subscriptions work side by side. Your system account is never changed or deleted."
-                    ),
-                    p,
+                format!(
+                    "Added accounts sign in in a new tab and take their email as the name. Each runs in its own folder ({env}), so several subscriptions work side by side. Your system account is never changed or deleted."
                 )
-            });
+            })
+            .unwrap_or_default();
+        if provider == BuiltInAgent::ClaudeCode {
+            caption.push_str(" 5h and weekly percentages are exact only after Claude has run inside Manta.");
+        }
         div()
             .flex()
             .flex_col()
-            .children(header)
-            .child(Self::card(p).children(rows).children(add_form))
-            .children(caption)
+            .child(Self::heading(
+                provider.display_name(),
+                Some(accounts.len().to_string()),
+                add,
+                p,
+            ))
+            .child(Self::card(p).children(rows))
+            .when(!caption.is_empty(), |d| d.child(Self::caption(caption.trim_start().to_string(), p)))
     }
 
     // ─── Accounts ─────────────────────────────────────────────────────────────
 
-    /// Accounts page: one group per provider, then limits, then status-bar options.
+    /// Accounts page: one group per provider (each account with its quota), then status-bar
+    /// options.
     fn render_accounts_page(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
@@ -2316,7 +2244,7 @@ impl SettingsPage {
             .children(
                 providers
                     .into_iter()
-                    .map(|prov| self.render_provider_accounts_block(prov, false, p, cx)),
+                    .map(|prov| self.render_provider_accounts_block(prov, p, cx)),
             )
     }
 
@@ -2379,151 +2307,18 @@ impl SettingsPage {
                 p,
             ));
 
-        let tracked_providers: Vec<BuiltInAgent> = BuiltInAgent::ALL
-            .into_iter()
-            .filter(|a| {
-                self.detected_agents.get(a).and_then(Option::as_ref).is_some()
-                    || matches!(
-                        a,
-                        BuiltInAgent::ClaudeCode
-                            | BuiltInAgent::Antigravity
-                            | BuiltInAgent::Codex
-                    )
-            })
-            .collect();
-
-        let provider_cards = tracked_providers.into_iter().map(|agent| {
-            let acct_id = self.ai_agents.active_account_id(agent).to_string();
-            let acct_label = self.ai_agents.active_account_label(agent);
-            let snap = self.usage_store.get(agent, &acct_id);
-            let reset_cap = snap.and_then(snapshot_reset_caption);
-
-            let meter_grid = match snap {
-                Some(s) if !s.windows.is_empty() => {
-                    let sync_note = (agent == BuiltInAgent::ClaudeCode
-                        && s.status == manta_core::agent_usage::UsageStatus::LocalActivityOnly)
-                        .then_some("Run Claude inside Manta to sync exact 5h & Weekly %.");
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2p5()
-                        .child(render_stacked_progress_rows(
-                            &s.windows,
-                            self.ai_usage.display_mode,
-                            6.,
-                            p,
-                        ))
-                        .when_some(sync_note, |d, note| {
-                            d.child(div().type_role(TypeRole::Secondary).text_color(rgb(p.muted)).child(note))
-                        })
-                        .into_any_element()
-                }
-                Some(s) => div()
-                    .type_role(TypeRole::Secondary)
-                    .text_color(rgb(p.muted))
-                    .child(format_snapshot_compact(s, self.ai_usage.display_mode))
-                    .into_any_element(),
-                None => div()
-                    .type_role(TypeRole::Secondary)
-                    .text_color(rgb(p.muted))
-                    .child("Not fetched yet. Click Refresh Now.")
-                    .into_any_element(),
-            };
-
-            Self::card(p)
-                .child(
-                    div()
-                        .id(("settings-usage-prov", agent as usize))
-                        .px_4()
-                        .py_3()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(dialog_hover(p))))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.navigate(SettingsRoute::agent_detail(agent), window, cx);
-                        }))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_3()
-                                .child(agent_icon_tile(agent, 32., 16.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_0p5()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .type_role(TypeRole::SectionTitle)
-                                                        .text_color(rgb(p.text))
-                                                        .child(agent.display_name()),
-                                                )
-                                                .child(pill(
-                                                    acct_label,
-                                                    None,
-                                                    p.muted,
-                                                    with_alpha(p.muted, 0.15),
-                                                )),
-                                        )
-                                        .when_some(reset_cap, |d, r| {
-                                            d.child(
-                                                div()
-                                                    .type_role(TypeRole::Micro)
-                                                    .text_color(rgb(p.muted))
-                                                    .child(r),
-                                            )
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .type_role(TypeRole::Secondary)
-                                .text_color(rgb(p.muted))
-                                .child("Accounts")
-                                .child(Icon::new(IconName::ChevronRight).size_3p5()),
-                        ),
-                )
-                .child(
-                    div()
-                        .px_4()
-                        .pb_4()
-                        .pt_2()
-                        .border_t_1()
-                        .border_color(rgb(dialog_border(p)))
-                        .child(meter_grid),
-                )
-        });
-
         div()
             .flex()
             .flex_col()
-            .gap(ui_rem(26.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(Self::heading(
-                        "Limits",
-                        None,
-                        Some(
+            .child(Self::heading(
+                "Status bar",
+                None,
+                Some(
                     MantaButton::new("settings-usage-refresh")
                         .label(if self.usage_store.refreshing {
                             "Refreshing…"
                         } else {
-                            "Refresh Now"
+                            "Refresh now"
                         })
                         .icon(IconName::RefreshCw)
                         .ghost()
@@ -2533,22 +2328,10 @@ impl SettingsPage {
                             cx.emit(SettingsEvent::RefreshUsage);
                         }))
                         .into_any_element(),
-                        ),
-                        p,
-                    ))
-                    .children(provider_cards)
-                    .child(Self::caption(
-                        "Click a provider to see its agent settings.",
-                        p,
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(Self::heading("Status bar", None, None, p))
-                    .child(display_card),
-            )
+                ),
+                p,
+            ))
+            .child(display_card)
     }
 
     // ─── MCP ──────────────────────────────────────────────────────────────────

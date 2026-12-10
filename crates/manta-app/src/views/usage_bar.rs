@@ -21,7 +21,7 @@ use manta_app::usage_state::{
 };
 use manta_core::agent::{AgentId, BuiltInAgent};
 use manta_core::agent_account::{
-    current_user_home, resolve_provider_accounts, supports_multi_account,
+    SYSTEM_ACCOUNT_LABEL, current_user_home, resolve_provider_accounts, supports_multi_account,
 };
 use manta_core::agent_usage::{UsageStatus, UsageWindow, now_unix_secs};
 
@@ -479,7 +479,7 @@ fn render_left_overview_card(
                                     .text_color(rgb(p.text))
                                     .child(agent.display_name()),
                             )
-                            .when(acct_label != "System", |d| {
+                            .when(acct_label != SYSTEM_ACCOUNT_LABEL, |d| {
                                 d.child(
                                     div()
                                         .type_role(TypeRole::Secondary)
