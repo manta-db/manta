@@ -28,8 +28,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::mcp::{McpClientPreset, client_snippet};
 use manta_app::settings_state::{
-    SettingsGroup, SettingsRoute, SettingsSection, ThemeEditorDraftState, escape_settings_route,
-    format_hex_rgb, navigate_settings_route, parse_hex_rgb, search_settings, step_mono_font_size,
+    SettingsRoute, SettingsSection, ThemeEditorDraftState, escape_settings_route,
+    format_hex_rgb, navigate_settings_route, parse_hex_rgb, step_mono_font_size,
     step_ui_scale,
 };
 use manta_app::ui::brand::agent_icon;
@@ -212,9 +212,6 @@ impl EventEmitter<SettingsEvent> for SettingsPage {}
 
 pub struct SettingsPage {
     route: SettingsRoute,
-    search_input: Entity<InputState>,
-    search_query: String,
-    _search_sub: Subscription,
     theme_filter: ThemeGalleryFilter,
     confirm_delete_theme: Option<String>,
     theme_import_error: Option<String>,
@@ -262,14 +259,6 @@ impl SettingsPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
-        let _search_sub = cx.subscribe(&search_input, |this, input, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change) {
-                this.search_query = input.read(cx).value().to_string();
-                cx.notify();
-            }
-        });
         let builtin_bin_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Optional custom binary path…")
         });
@@ -290,9 +279,6 @@ impl SettingsPage {
         let active_def = active_theme_def(cx);
         let mut page = Self {
             route: initial_route,
-            search_input,
-            search_query: String::new(),
-            _search_sub,
             theme_filter: ThemeGalleryFilter::All,
             confirm_delete_theme: None,
             theme_import_error: None,
@@ -345,7 +331,6 @@ impl SettingsPage {
             let mut next_route = self.route;
             let exited = navigate_settings_route(
                 &mut next_route,
-                &mut self.search_query,
                 &mut draft_state,
                 route,
             );
@@ -358,8 +343,6 @@ impl SettingsPage {
             self.theme_editor_notice = None;
             clear_preview_theme(window, cx);
         }
-        self.search_input
-            .update(cx, |inp, cx| inp.set_value("", window, cx));
         self.adding_account_for = None;
         self.confirm_reset_layouts = false;
         self.confirm_delete_theme = None;
@@ -628,9 +611,6 @@ impl SettingsPage {
             swatches,
         });
         self.route = SettingsRoute::theme_editor();
-        self.search_query.clear();
-        self.search_input
-            .update(cx, |inp, cx| inp.set_value("", window, cx));
         self.confirm_delete_theme = None;
         self.theme_imported_banner = None;
         self.theme_editor_error = None;
@@ -820,14 +800,9 @@ impl SettingsPage {
             cx.notify();
             return true;
         }
-        let had_search = !self.search_query.is_empty();
         let (consumed, clear_preview) = {
             let mut draft_state = self.theme_editor_draft.as_ref().map(|d| d.state.clone());
-            escape_settings_route(
-                &mut self.search_query,
-                &mut self.route,
-                &mut draft_state,
-            )
+            escape_settings_route(&mut self.route, &mut draft_state)
         };
         if consumed {
             if clear_preview {
@@ -835,10 +810,6 @@ impl SettingsPage {
                 self.theme_editor_error = None;
                 self.theme_editor_notice = None;
                 clear_preview_theme(window, cx);
-            }
-            if had_search {
-                self.search_input
-                    .update(cx, |inp, cx| inp.set_value("", window, cx));
             }
             self.focus.focus(window, cx);
             cx.notify();
@@ -959,14 +930,12 @@ impl SettingsPage {
 
     fn section_icon(section: SettingsSection) -> IconName {
         match section {
+            SettingsSection::Appearance => IconName::Palette,
             SettingsSection::Agents => IconName::Bot,
             SettingsSection::Accounts => IconName::Shield,
-            SettingsSection::Usage => IconName::Sparkles,
-            SettingsSection::McpServer => IconName::Plug,
-            SettingsSection::Appearance => IconName::Palette,
-            SettingsSection::DataGrid => IconName::Table,
-            SettingsSection::QueryHistory => IconName::ScrollText,
-            SettingsSection::Storage => IconName::Database,
+            SettingsSection::Mcp => IconName::Plug,
+            SettingsSection::Data => IconName::Database,
+            SettingsSection::Updates => IconName::RefreshCw,
         }
     }
 
@@ -1259,125 +1228,33 @@ impl SettingsPage {
             )
             .when_some(approvals_chip, |d, chip| d.child(div().flex().px(ui_rem(10.)).pb_2().child(chip)));
 
-        let search_box = div()
-            .px(ui_rem(10.))
-            .pb_2p5()
-            .pt_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .px_2()
-                    .h(ui_rem(32.))
-                    .corner_md()
-                    .bg(rgb(p.bg))
-                    .border_1()
-                    .border_color(rgb(dialog_border(p)))
-                    .child(
-                        Icon::new(IconName::Search)
-                            .size_3p5()
-                            .text_color(rgb(p.muted))
-                            .flex_none(),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                Input::new(&self.search_input)
-                                    .appearance(false)
-                                    .manta_input(InputSize::Regular)
-                                    .h_full(),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px_1p5()
-                            .py(px(1.))
-                            .corner_sm()
-                            .bg(rgb(dialog_hover(p)))
-                            .type_role(TypeRole::Micro)
-                            .text_color(rgb(p.muted))
-                            .child(if cfg!(target_os = "macos") {
-                                "⌘F"
-                            } else {
-                                "Ctrl+F"
-                            }),
-                    ),
-            );
-
-        let nav_groups = SettingsGroup::ALL.into_iter().map(|group| {
-            let items = SettingsSection::ALL
-                .into_iter()
-                .filter(|s| s.group() == group)
-                .map(|section| {
-                    let active =
-                        self.search_query.trim().is_empty() && self.route.section == section;
-                    div()
-                        .id(SharedString::from(format!("settings-nav-{section:?}")))
-                        .px(ui_rem(10.))
-                        .py(ui_rem(7.))
-                        .corner_md()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(ui_rem(10.))
-                        .text_role(TypeRole::SectionTitle)
-                        .cursor_pointer()
-                        .when(active, |d| {
-                            d.bg(rgb(control_fill(p))).text_color(rgb(p.text))
-                        })
-                        .when(!active, |d| {
-                            d.text_color(rgb(p.muted))
-                                .hover(|s| s.bg(rgb(dialog_hover(p))).text_color(rgb(p.text)))
-                        })
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.navigate(SettingsRoute::section(section), window, cx);
-                        }))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(ui_rem(10.))
-                                .min_w_0()
-                                .child(
-                                    Icon::new(Self::section_icon(section))
-                                        .size(ui_rem(15.))
-                                        .flex_none()
-                                        .when(active, |i| i.text_color(rgb(p.accent))),
-                                )
-                                .child(div().truncate().child(section.label())),
-                        )
-                        .when_some(section.optional_badge(), |d, badge| {
-                            d.child(
-                                div()
-                                    .px_1()
-                                    .py(px(1.))
-                                    .corner_sm()
-                                    .bg(with_alpha(p.muted, 0.14))
-                                    .text_role(TypeRole::Micro)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(p.muted))
-                                    .child(badge),
-                            )
-                        })
-                });
-
+        let nav_items = SettingsSection::ALL.into_iter().map(|section| {
+            let active = self.route.section == section;
             div()
+                .id(SharedString::from(format!("settings-nav-{section:?}")))
+                .px(ui_rem(10.))
+                .py(ui_rem(7.))
+                .corner_md()
                 .flex()
-                .flex_col()
-                .gap_0p5()
+                .items_center()
+                .gap(ui_rem(10.))
+                .text_role(TypeRole::SectionTitle)
+                .cursor_pointer()
+                .when(active, |d| d.bg(rgb(control_fill(p))).text_color(rgb(p.text)))
+                .when(!active, |d| {
+                    d.text_color(rgb(p.muted))
+                        .hover(|s| s.bg(rgb(dialog_hover(p))).text_color(rgb(p.text)))
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.navigate(SettingsRoute::section(section), window, cx);
+                }))
                 .child(
-                    div()
-                        .px_2p5()
-                        .pt_2()
-                        .pb_1()
-                        .type_role(TypeRole::GroupLabel)
-                        .text_color(rgb(p.muted))
-                        .child(group.title()),
+                    Icon::new(Self::section_icon(section))
+                        .size(ui_rem(15.))
+                        .flex_none()
+                        .when(active, |i| i.text_color(rgb(p.accent))),
                 )
-                .children(items)
+                .child(div().truncate().child(section.label()))
         });
 
         div()
@@ -1389,7 +1266,6 @@ impl SettingsPage {
             .flex()
             .flex_col()
             .child(header)
-            .child(search_box)
             .child(
                 div()
                     .id("settings-nav-scroll")
@@ -1401,29 +1277,13 @@ impl SettingsPage {
                     .flex()
                     .flex_col()
                     .gap(ui_rem(2.))
-                    .children(nav_groups),
+                    .children(nav_items),
             )
     }
 
     /// Breadcrumb bar above sub-pages and search results; plain sections show none.
     fn render_breadcrumb(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
-        let crumb = if !self.search_query.trim().is_empty() {
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_role(TypeRole::Body)
-                .child(div().text_color(rgb(p.muted)).child("Settings"))
-                .child(div().text_color(rgb(p.muted)).child("/"))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(rgb(p.text))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(format!("Search \"{}\"", self.search_query.trim())),
-                )
-        } else if let Some(agent) = self.route.agent_detail {
+        let crumb = if let Some(agent) = self.route.agent_detail {
             div()
                 .flex()
                 .items_center()
@@ -1512,100 +1372,6 @@ impl SettingsPage {
     }
 
     // ─── Search Results ───────────────────────────────────────────────────────
-
-    fn render_search_results(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let hits = search_settings(&self.search_query);
-        if hits.is_empty() {
-            return div()
-                .py_10()
-                .flex()
-                .items_center()
-                .justify_center()
-                .type_role(TypeRole::Body)
-                .text_color(rgb(p.muted))
-                .child(format!(
-                    "No settings matching \"{}\"",
-                    self.search_query.trim()
-                ));
-        }
-
-        let rows = hits.into_iter().enumerate().map(|(idx, item)| {
-            let route = SettingsRoute {
-                section: item.section,
-                agent_detail: item.agent_detail,
-                theme_editor: false,
-            };
-            div()
-                .id(("settings-search-hit", idx))
-                .px_4()
-                .py_3()
-                .when(idx > 0, |d| d.border_t_1().border_color(rgb(dialog_border(p))))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(dialog_hover(p))))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.navigate(route, window, cx);
-                }))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_role(TypeRole::Body)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(p.text))
-                                        .child(item.title),
-                                )
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .py(px(1.))
-                                        .corner_sm()
-                                        .bg(rgb(dialog_hover(p)))
-                                        .type_role(TypeRole::Micro)
-                                        .text_color(rgb(p.muted))
-                                        .child(item.section.label()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .type_role(TypeRole::Secondary)
-                                .text_color(rgb(p.muted))
-                                .child(item.description),
-                        ),
-                )
-                .child(
-                    Icon::new(IconName::ChevronRight)
-                        .size_4()
-                        .text_color(rgb(p.muted)),
-                )
-        });
-
-        div()
-            .flex()
-            .flex_col()
-            .child(Self::heading(
-                "Search results",
-                Some(search_settings(&self.search_query).len().to_string()),
-                None,
-                p,
-            ))
-            .child(Self::card(p).children(rows))
-    }
-
-    // ─── Section 1: Agents (Master List ↔ Detail Drill-In) ───────────────────
 
     fn render_agents_master(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let mono = mono_font(cx);
@@ -4607,28 +4373,33 @@ impl Render for SettingsPage {
         let corners = window_frame::chrome(window).corners;
         let viewport = window.viewport_size();
 
-        let body_content = if !self.search_query.trim().is_empty() {
-            self.render_search_results(&p, cx)
-        } else {
-            match self.route.section {
-                SettingsSection::Agents => match self.route.agent_detail {
-                    Some(agent) => self.render_agent_detail(agent, &p, cx),
-                    None => self.render_agents_master(&p, cx),
-                },
-                SettingsSection::Accounts => self.render_accounts_section(&p, cx),
-                SettingsSection::Usage => self.render_usage_section(&p, cx),
-                SettingsSection::McpServer => self.render_mcp_section(&p, cx),
-                SettingsSection::Appearance => {
-                    if self.route.theme_editor && self.theme_editor_draft.is_some() {
-                        self.render_theme_editor(&p, cx)
-                    } else {
-                        self.render_appearance_section(&p, cx)
-                    }
+        let body_content = match self.route.section {
+            SettingsSection::Appearance => {
+                if self.route.theme_editor && self.theme_editor_draft.is_some() {
+                    self.render_theme_editor(&p, cx)
+                } else {
+                    self.render_appearance_section(&p, cx)
                 }
-                SettingsSection::DataGrid => self.render_grid_section(&p, cx),
-                SettingsSection::QueryHistory => self.render_history_section(&p, cx),
-                SettingsSection::Storage => self.render_storage_section(&p, cx),
             }
+            SettingsSection::Agents => match self.route.agent_detail {
+                Some(agent) => self.render_agent_detail(agent, &p, cx),
+                None => self.render_agents_master(&p, cx),
+            },
+            SettingsSection::Accounts => div()
+                .flex()
+                .flex_col()
+                .gap(ui_rem(26.))
+                .child(self.render_accounts_section(&p, cx))
+                .child(self.render_usage_section(&p, cx)),
+            SettingsSection::Mcp => self.render_mcp_section(&p, cx),
+            SettingsSection::Data => div()
+                .flex()
+                .flex_col()
+                .gap(ui_rem(26.))
+                .child(self.render_grid_section(&p, cx))
+                .child(self.render_history_section(&p, cx))
+                .child(self.render_storage_section(&p, cx)),
+            SettingsSection::Updates => div(),
         };
 
         div()
@@ -4643,14 +4414,6 @@ impl Render for SettingsPage {
             }))
             .on_action(cx.listener(|this, _: &Cancel, window, cx| {
                 this.handle_escape_action(window, cx);
-            }))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                let is_find = ev.keystroke.key == "f"
-                    && (ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform);
-                if is_find {
-                    this.search_input.focus_handle(cx).focus(window, cx);
-                    cx.stop_propagation();
-                }
             }))
             .absolute()
             .top(px(0.))
@@ -4769,32 +4532,21 @@ mod tests {
 
         // Leaving via section switch clears draft and signals clear_preview_theme.
         let mut route = SettingsRoute::theme_editor();
-        let mut query = "bg".to_string();
         let mut draft = Some(ThemeEditorDraftState::from_customize(&dracula, &[]));
         let clear_preview = navigate_settings_route(
             &mut route,
-            &mut query,
             &mut draft,
-            SettingsRoute::section(SettingsSection::DataGrid),
+            SettingsRoute::section(SettingsSection::Data),
         );
         assert!(clear_preview);
         assert!(!route.theme_editor);
-        assert_eq!(route.section, SettingsSection::DataGrid);
+        assert_eq!(route.section, SettingsSection::Data);
         assert!(draft.is_none());
 
-        // Leaving via Esc (after clearing active search query first) resets route.theme_editor = false
-        // and signals clear_preview_theme.
+        // Leaving via Esc resets route.theme_editor = false and signals clear_preview_theme.
         let mut route = SettingsRoute::theme_editor();
-        let mut query = "accent".to_string();
         let mut draft = Some(ThemeEditorDraftState::from_customize(&dracula, &[]));
-
-        let (consumed, clear_preview) = escape_settings_route(&mut query, &mut route, &mut draft);
-        assert!(consumed);
-        assert!(!clear_preview);
-        assert!(route.theme_editor);
-        assert!(draft.is_some());
-
-        let (consumed, clear_preview) = escape_settings_route(&mut query, &mut route, &mut draft);
+        let (consumed, clear_preview) = escape_settings_route(&mut route, &mut draft);
         assert!(consumed);
         assert!(clear_preview);
         assert!(!route.theme_editor);

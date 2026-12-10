@@ -8718,7 +8718,7 @@ impl Shell {
 
     pub(crate) fn open_mcp_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings_route(
-            SettingsRoute::section(SettingsSection::McpServer),
+            SettingsRoute::section(SettingsSection::Mcp),
             window,
             cx,
         );
@@ -8726,7 +8726,7 @@ impl Shell {
 
     pub(crate) fn open_settings_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings_route(
-            SettingsRoute::section(SettingsSection::Agents),
+            SettingsRoute::section(SettingsSection::Appearance),
             window,
             cx,
         );

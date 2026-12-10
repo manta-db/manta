@@ -535,7 +535,7 @@ fn render_left_overview_card(
                     p,
                     cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.open_settings_route(
-                            SettingsRoute::section(SettingsSection::Usage),
+                            SettingsRoute::section(SettingsSection::Accounts),
                             window,
                             cx,
                         );
