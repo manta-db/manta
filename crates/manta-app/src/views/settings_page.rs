@@ -1,16 +1,12 @@
-//! Settings dialog (herdr-style), centered over a dimmed, click-to-close backdrop:
+//! Settings dialog, centered over a dimmed, click-to-close backdrop:
 //! - Dialog `min(880, window − 80)` × `min(640, window − 80)`.
-//! - 190px left nav: `Settings` title with a close button (and the `{n} needs approval` chip
-//!   under it while approvals wait), live `Search settings` (`Ctrl+F`), and 3 navigation groups
-//!   (`AI CAPABILITIES`, `WORKSPACE`, `DATA & STORAGE`).
-//! - Scrolling content: section titles above rounded grouped cards; each row is title + muted
-//!   description on the left, the control on the right, hairlines between rows. A breadcrumb
-//!   bar (`Settings / Agents / Claude`) shows only for sub-pages and search results.
-//! - Unifies AI Agents (Master → Detail), AI Provider Accounts, Usage & Limits, Built-in MCP
-//!   Server, Appearance, Data Grid, Query History, and Storage & Layouts.
-
+//! - 190px left nav: `Settings` title with a close button, then six flat sections
+//!   (Appearance, Agents, Accounts, MCP, Data, Updates).
+//! - Scrolling page: a stack of groups (heading, rounded card of rows, optional caption); each
+//!   row is title + muted description on the left, the control on the right. Sub-pages (agent
+//!   detail, theme editor) start with a "← Parent" link.
 use manta_app::ui::chrome::CornerExt as _;
-use manta_app::ui::components::{InputSize, MantaInputExt as _, tooltip_sized};
+use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::path::PathBuf;
@@ -22,7 +18,6 @@ use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use manta_app::ui::switch::MantaSwitch;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -77,7 +72,6 @@ use crate::views::window_frame;
 type OnPick<T> = Rc<dyn Fn(&T, &mut Window, &mut App)>;
 
 const SIDEBAR_WIDTH: f32 = 190.;
-const HEADER_HEIGHT: f32 = 44.;
 const DIALOG_WIDTH: f32 = 880.;
 const DIALOG_HEIGHT: f32 = 640.;
 
@@ -174,8 +168,6 @@ pub enum SettingsEvent {
     SetUiScale(UiScale),
     SetMonoFontSize(f32),
     ThemeCatalogChanged,
-    /// The top bar's "{n} needs approval" chip: open the Approvals panel (the page closes next).
-    OpenApprovals,
     SetGridDensity(GridDensity),
     SetDefaultPageSize(PageSize),
     SetQueryRowLimit(QueryRowLimit),
@@ -242,9 +234,6 @@ pub struct SettingsPage {
     confirm_reset_layouts: bool,
     layouts_reset_done: bool,
     focus: FocusHandle,
-    /// Approvals waiting across every worktree, set by `Shell::render` each frame (the page is an
-    /// uncached child of the shell, so it renders right after).
-    pub(crate) pending_approvals: usize,
 }
 
 impl SettingsPage {
@@ -286,7 +275,6 @@ impl SettingsPage {
             theme_editor_draft: None,
             theme_editor_error: None,
             theme_editor_notice: None,
-            pending_approvals: 0,
             default_page_size: prefs.default_page_size,
             query_row_limit: prefs.query_row_limit,
             history_paused: prefs.history_paused,
@@ -941,39 +929,6 @@ impl SettingsPage {
 
     // ─── Orca Card Primitives ─────────────────────────────────────────────────
 
-    fn page_hero(
-        title: &'static str,
-        subtitle: &'static str,
-        trailing: Option<AnyElement>,
-        p: &Palette,
-    ) -> Div {
-        div()
-            .flex()
-            .items_start()
-            .justify_between()
-            .gap_4()
-            .pb_1()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .type_role(TypeRole::PageTitle)
-                            .text_color(rgb(p.text))
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .type_role(TypeRole::Secondary)
-                            .text_color(rgb(p.muted))
-                            .child(subtitle),
-                    ),
-            )
-            .children(trailing)
-    }
-
     fn card(p: &Palette) -> Div {
         div()
             .corner_lg()
@@ -1175,27 +1130,6 @@ impl SettingsPage {
     // ─── Nav & Breadcrumb ─────────────────────────────────────────────────────
 
     fn render_sidebar(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let pending = self.pending_approvals;
-        // Same look as the tab row's Approvals badge, which the backdrop covers while open.
-        let approvals_chip = (pending > 0).then(|| {
-            div()
-                .id("settings-approvals-chip")
-                .flex_none()
-                .px_1p5()
-                .rounded_full()
-                .bg(rgb(p.accent_fill))
-                .text_color(rgb(p.on_accent))
-                .type_role(TypeRole::Micro)
-                .cursor_pointer()
-                .tooltip(|w, cx| tooltip_sized(Tooltip::new("Open Approvals")).build(w, cx))
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    // Emitted before `Closed` so the shell still holds the subscription.
-                    cx.emit(SettingsEvent::OpenApprovals);
-                    this.close_settings(window, cx);
-                }))
-                .child(format!("{pending} needs approval"))
-        });
-        // The chip sits on its own line: beside the title it would not fit 190px.
         let header = div()
             .flex_none()
             .px(ui_rem(10.))
@@ -1225,8 +1159,7 @@ impl SettingsPage {
                                 this.close_settings(window, cx);
                             })),
                     ),
-            )
-            .when_some(approvals_chip, |d, chip| d.child(div().flex().px(ui_rem(10.)).pb_2().child(chip)));
+            );
 
         let nav_items = SettingsSection::ALL.into_iter().map(|section| {
             let active = self.route.section == section;
@@ -1281,97 +1214,33 @@ impl SettingsPage {
             )
     }
 
-    /// Breadcrumb bar above sub-pages and search results; plain sections show none.
-    fn render_breadcrumb(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
-        let crumb = if let Some(agent) = self.route.agent_detail {
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_role(TypeRole::Body)
-                .child(div().text_color(rgb(p.muted)).child("Settings"))
-                .child(div().text_color(rgb(p.muted)).child("/"))
-                .child(
-                    div()
-                        .id("settings-crumb-agents")
-                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                        .px_1()
-                        .corner_sm()
-                        .text_color(rgb(p.muted))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(dialog_hover(p))).text_color(rgb(p.text)))
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.navigate(SettingsRoute::section(SettingsSection::Agents), window, cx);
-                        }))
-                        .child("Agents"),
-                )
-                .child(div().text_color(rgb(p.muted)).child("/"))
-                .child(
-                    div()
-                        .text_color(rgb(p.text))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(agent.display_name()),
-                )
+    /// "← Parent" link at the top of a sub-page (agent detail, theme editor); none elsewhere.
+    fn render_back_link(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let (label, parent) = if self.route.agent_detail.is_some() {
+            ("← Agents", SettingsSection::Agents)
         } else if self.route.theme_editor {
-            let editor_crumb = if self
-                .theme_editor_draft
-                .as_ref()
-                .is_some_and(|d| d.state.existing_id.is_some())
-            {
-                "Edit Theme"
-            } else {
-                "New Theme"
-            };
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_role(TypeRole::Body)
-                .child(div().text_color(rgb(p.muted)).child("Settings"))
-                .child(div().text_color(rgb(p.muted)).child("/"))
-                .child(
-                    div()
-                        .id("settings-crumb-appearance")
-                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                        .px_1()
-                        .corner_sm()
-                        .text_color(rgb(p.muted))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(dialog_hover(p))).text_color(rgb(p.text)))
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.navigate(
-                                SettingsRoute::section(SettingsSection::Appearance),
-                                window,
-                                cx,
-                            );
-                        }))
-                        .child("Appearance & General"),
-                )
-                .child(div().text_color(rgb(p.muted)).child("/"))
-                .child(
-                    div()
-                        .text_color(rgb(p.text))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(editor_crumb),
-                )
+            ("← Appearance", SettingsSection::Appearance)
         } else {
             return None;
         };
-
         Some(
-            div()
-                .h(ui_rem(HEADER_HEIGHT))
-                .flex_none()
-                .px_6()
-                .border_b_1()
-                .border_color(rgb(dialog_border(p)))
-                .flex()
-                .items_center()
-                .child(crumb.min_w_0()),
+            div().flex().pb(ui_rem(12.)).child(
+                div()
+                    .id("settings-back-link")
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .type_role(TypeRole::Secondary)
+                    .text_color(rgb(p.muted))
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(rgb(p.text)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.navigate(SettingsRoute::section(parent), window, cx);
+                    }))
+                    .child(label),
+            ),
         )
     }
 
-    // ─── Search Results ───────────────────────────────────────────────────────
+    // ─── Agents ───────────────────────────────────────────────────────────────
 
     fn render_agents_master(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let mono = mono_font(cx);
@@ -1825,12 +1694,6 @@ impl SettingsPage {
             .flex()
             .flex_col()
             .gap(ui_rem(26.))
-            .child(Self::page_hero(
-                "AI Agents",
-                "Manage embedded CLI coding agents, isolated provider accounts, and launch defaults.",
-                None,
-                p,
-            ))
             .child(
                 div()
                     .flex()
@@ -2349,12 +2212,6 @@ impl SettingsPage {
             .flex()
             .flex_col()
             .gap(ui_rem(26.))
-            .child(Self::page_hero(
-                "AI Provider Accounts",
-                "Run multiple subscriptions side-by-side with isolated profile directories. Your System account is never modified or deleted.",
-                None,
-                p,
-            ))
             .children(
                 providers
                     .into_iter()
@@ -2604,10 +2461,16 @@ impl SettingsPage {
             .flex()
             .flex_col()
             .gap(ui_rem(26.))
-            .child(Self::page_hero(
-                "Usage & Limits",
-                "Track 5-hour and weekly rate limits, model groups, and local CLI activity across accounts.",
-                Some(
+            .child(kpi_strip)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(Self::heading(
+                        "Live Rate Limits & Activity",
+                        None,
+                        Some(
                     MantaButton::new("settings-usage-refresh")
                         .label(if self.usage_store.refreshing {
                             "Refreshing…"
@@ -2622,16 +2485,9 @@ impl SettingsPage {
                             cx.emit(SettingsEvent::RefreshUsage);
                         }))
                         .into_any_element(),
-                ),
-                p,
-            ))
-            .child(kpi_strip)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(Self::heading("Live Rate Limits & Activity", None, None, p))
+                        ),
+                        p,
+                    ))
                     .children(provider_cards)
                     .child(Self::caption(
                         "Click any provider header to compare or switch accounts.",
@@ -2688,7 +2544,7 @@ impl SettingsPage {
             ))
             .when_some(self.mcp.socket_path.clone(), |d, sock| {
                 d.child(Self::card_row(
-                    "Bridge Endpoint",
+                    "Endpoint",
                     None,
                     div()
                         .font_family(mono.clone())
@@ -2871,12 +2727,6 @@ impl SettingsPage {
             .flex()
             .flex_col()
             .gap(ui_rem(26.))
-            .child(Self::page_hero(
-                "MCP Server",
-                "Connect external coding agents and IDEs to Manta over local IPC without sharing database credentials.",
-                None,
-                p,
-            ))
             .when_some(self.mcp.bridge_error.clone(), |d, err| {
                 d.child(warning_banner(
                     p.danger,
@@ -2902,7 +2752,7 @@ impl SettingsPage {
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::heading("Built-in MCP Server", None, None, p))
+                    .child(Self::heading("Bridge", None, None, p))
                     .child(server_card),
             )
             .child(
@@ -2910,7 +2760,7 @@ impl SettingsPage {
                     .flex()
                     .flex_col()
                     .child(Self::heading(
-                        "Client Configuration",
+                        "Clients",
                         Some(McpClientPreset::ALL.len().to_string()),
                         None,
                         p,
@@ -2922,7 +2772,7 @@ impl SettingsPage {
                     .flex()
                     .flex_col()
                     .child(Self::heading(
-                        "Allowed Connections",
+                        "Allowed connections",
                         Some(format!("{enabled_count} of {}", self.mcp.connections.len())),
                         None,
                         p,
@@ -3573,12 +3423,6 @@ impl SettingsPage {
             .flex()
             .flex_col()
             .gap(ui_rem(26.))
-            .child(Self::page_hero(
-                "Appearance & General",
-                "Personalize color themes, import VS Code themes, and tune typography scaling.",
-                None,
-                p,
-            ))
             .children(error_banner)
             .children(imported_banner)
             .child(
@@ -4052,7 +3896,18 @@ impl SettingsPage {
 
     // ─── Section 6: Data Grid & Explorer ──────────────────────────────────────
 
-    fn render_grid_section(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+    /// Data page: grid, history, table layouts and storage paths.
+    fn render_data_page(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(ui_rem(26.))
+            .child(self.render_grid_group(p, cx))
+            .child(self.render_history_group(p, cx))
+            .child(self.render_storage_groups(p, cx))
+    }
+
+    fn render_grid_group(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let page_size_switch = Self::segmented(
             "settings-pagesize",
             PageSize::ALL
@@ -4086,46 +3941,34 @@ impl SettingsPage {
         div()
             .flex()
             .flex_col()
-            .gap(ui_rem(26.))
-            .child(Self::page_hero(
-                "Data Grid & Explorer",
-                "Control pagination and SQL query row caps.",
-                None,
-                p,
-            ))
+            .child(Self::heading("Grid", None, None, p))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(Self::heading("Data Grid & Explorer", None, None, p))
-                .child(
-                    Self::card(p)
-                        .child(Self::card_row(
-                            "Default Page Size",
-                            Some("Rows fetched per page when opening a table.".into()),
-                            page_size_switch,
-                            false,
-                            p,
-                        ))
-                        .child(Self::card_row(
-                            "Query Result Row Limit",
-                            Some("Maximum rows fetched per SQL query run (up to 500K).".into()),
-                            query_limit_switch,
-                            true,
-                            p,
-                        )),
-                ),
-        )
+                Self::card(p)
+                    .child(Self::card_row(
+                        "Rows per page",
+                        Some("Fetched when you open a table.".into()),
+                        page_size_switch,
+                        false,
+                        p,
+                    ))
+                    .child(Self::card_row(
+                        "Query row limit",
+                        Some("Most rows one SQL run fetches (up to 500,000).".into()),
+                        query_limit_switch,
+                        true,
+                        p,
+                    )),
+            )
     }
 
     // ─── Section 7: Query History ─────────────────────────────────────────────
 
-    fn render_history_section(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let paused_switch = MantaSwitch::new("settings-history-paused")
-            .checked(self.history_paused)
+    fn render_history_group(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let record_switch = MantaSwitch::new("settings-history-record")
+            .checked(!self.history_paused)
             .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                this.history_paused = *checked;
-                cx.emit(SettingsEvent::SetHistoryPaused(*checked));
+                this.history_paused = !*checked;
+                cx.emit(SettingsEvent::SetHistoryPaused(!*checked));
                 cx.notify();
             }));
 
@@ -4147,41 +3990,29 @@ impl SettingsPage {
         div()
             .flex()
             .flex_col()
-            .gap(ui_rem(26.))
-            .child(Self::page_hero(
-                "Query History",
-                "Manage local SQL execution recording and automatic retention pruning.",
-                None,
-                p,
-            ))
+            .child(Self::heading("History", None, None, p))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(Self::heading("Query History", None, None, p))
-                .child(
-                    Self::card(p)
-                        .child(Self::card_row(
-                            "Pause Query History",
-                            Some("Stop recording executed queries into local history.".into()),
-                            paused_switch,
-                            false,
-                            p,
-                        ))
-                        .child(Self::card_row(
-                            "History Retention",
-                            Some("Retention window before older query runs are pruned.".into()),
-                            retention_switch,
-                            true,
-                            p,
-                        )),
-                ),
-        )
+                Self::card(p)
+                    .child(Self::card_row(
+                        "Record queries",
+                        Some("Keep every query you run in local history.".into()),
+                        record_switch,
+                        false,
+                        p,
+                    ))
+                    .child(Self::card_row(
+                        "Keep for",
+                        Some("Older runs are pruned after this.".into()),
+                        retention_switch,
+                        true,
+                        p,
+                    )),
+            )
     }
 
     // ─── Section 8: Storage & Layouts ─────────────────────────────────────────
 
-    fn render_storage_section(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+    fn render_storage_groups(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let mono = mono_font(cx);
 
         let reset_control = if self.confirm_reset_layouts {
@@ -4271,20 +4102,14 @@ impl SettingsPage {
             .flex()
             .flex_col()
             .gap(ui_rem(26.))
-            .child(Self::page_hero(
-                "Storage & Layouts",
-                "Inspect local configuration, data, session, and isolated account directories.",
-                None,
-                p,
-            ))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::heading("Table Layouts", None, None, p))
+                    .child(Self::heading("Table layouts", None, None, p))
                     .child(Self::card(p).child(Self::card_row(
-                        "Reset All Table Column Layouts",
-                        Some("Clears saved column widths, order, visibility, and pins. Filters and highlights are preserved.".into()),
+                        "Reset column layouts",
+                        Some("Clears saved widths, order, hidden and pinned columns. Filters and highlights stay.".into()),
                         reset_control,
                         false,
                         p,
@@ -4294,7 +4119,7 @@ impl SettingsPage {
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::heading("Storage Paths", None, None, p))
+                    .child(Self::heading("Where Manta keeps things", None, None, p))
                     .child(Self::card(p).children(path_rows.into_iter().enumerate().map(
                         |(idx, (label, path))| {
                             let path_for_copy = path.clone();
@@ -4354,6 +4179,57 @@ impl SettingsPage {
     }
 }
 
+impl SettingsPage {
+    /// Updates page. Update checks are not built yet: the controls show, dimmed and inert.
+    fn render_updates_page(&self, p: &Palette) -> Div {
+        let version = Self::card(p).child(Self::card_row(
+            format!("Version {}", env!("CARGO_PKG_VERSION")),
+            Some(format!("{} {}", std::env::consts::OS, std::env::consts::ARCH).into()),
+            outline_button("settings-whats-new", "What's new", None).disabled(true),
+            false,
+            p,
+        ));
+        let checks = Self::card(p)
+            .opacity(0.55)
+            .child(Self::card_row(
+                "Check automatically",
+                Some("Once a day.".into()),
+                MantaSwitch::new("settings-update-auto").checked(false).disabled(true),
+                false,
+                p,
+            ))
+            .child(Self::card_row(
+                "Check now",
+                None,
+                outline_button("settings-update-check", "Check now", None).disabled(true),
+                true,
+                p,
+            ));
+        div()
+            .flex()
+            .flex_col()
+            .gap(ui_rem(26.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(Self::heading("Manta", None, None, p))
+                    .child(version),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(Self::heading("Checking for updates", None, None, p))
+                    .child(checks)
+                    .child(Self::caption(
+                        "Update checks are not in this build yet. New versions are on the Releases page.",
+                        p,
+                    )),
+            )
+    }
+}
+
 fn warning_banner(color: u32, text: String) -> Div {
     div()
         .px_3()
@@ -4392,14 +4268,8 @@ impl Render for SettingsPage {
                 .child(self.render_accounts_section(&p, cx))
                 .child(self.render_usage_section(&p, cx)),
             SettingsSection::Mcp => self.render_mcp_section(&p, cx),
-            SettingsSection::Data => div()
-                .flex()
-                .flex_col()
-                .gap(ui_rem(26.))
-                .child(self.render_grid_section(&p, cx))
-                .child(self.render_history_section(&p, cx))
-                .child(self.render_storage_section(&p, cx)),
-            SettingsSection::Updates => div(),
+            SettingsSection::Data => self.render_data_page(&p, cx),
+            SettingsSection::Updates => self.render_updates_page(&p),
         };
 
         div()
@@ -4465,7 +4335,6 @@ impl Render for SettingsPage {
                             .h_full()
                             .flex()
                             .flex_col()
-                            .children(self.render_breadcrumb(&p, cx))
                             .child(
                                 div()
                                     .id("settings-page-scroll")
@@ -4474,7 +4343,13 @@ impl Render for SettingsPage {
                                     .overflow_y_scroll()
                                     .px(ui_rem(28.))
                                     .py(ui_rem(22.))
-                                    .child(div().w_full().pb_4().child(body_content)),
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .pb_4()
+                                            .children(self.render_back_link(&p, cx))
+                                            .child(body_content),
+                                    ),
                             ),
                     ),
             )
