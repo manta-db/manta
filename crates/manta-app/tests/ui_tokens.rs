@@ -8,7 +8,8 @@ use manta_app::ui::tokens::{
     SUB_STRIP_HEIGHT, TypeRole, TAB_HEIGHT, SIDEBAR_FOOTER_HEIGHT, ROW_HEIGHT, SUB_ROW_HEIGHT,
     MENU_ITEM_HEIGHT, LIST_ROW_HEIGHT, INPUT_HEIGHT, INPUT_LARGE_HEIGHT, COMPACT_HEIGHT, CONTROL_HEIGHT,
     DIALOG_BUTTON_HEIGHT, ICON_BUTTON, ICON_BUTTON_SM, RADIUS_POPOVER, RADIUS_TAB, UiScale,
-    blend_rgb, clamp_mono_font_size, contrast, env_color, luminance, ui_rem_factor,
+    blend_rgb, clamp_mono_font_size, contrast, control_fill, dialog_border, dialog_fill,
+    dialog_hover, env_color, luminance, ui_rem_factor,
 };
 use manta_core::connection::EnvTag;
 
@@ -174,11 +175,38 @@ fn canvas_is_darker_than_bg_and_keeps_text_aa_on_every_builtin_theme() {
 
 #[test]
 fn text_keeps_aa_on_settings_group_fill_on_every_builtin_theme() {
-    // Settings groups fill with `bg` inside the `panel` dialog.
+    // Settings cards fill with `bg` inside the `dialog_fill` dialog.
     for def in manta_app::ui::theme_catalog::built_in_themes() {
         let p = manta_app::ui::theme_catalog::derive_palette(&def);
         let (t, m) = (contrast(p.text, p.bg), contrast(p.muted, p.bg));
         assert!(t >= 4.5 && m >= 4.5, "{}: text {t} / muted {m} on bg", def.name);
+    }
+}
+
+#[test]
+fn dialog_tokens_derive_from_bg() {
+    assert_eq!(dialog_fill(&DARK), blend_rgb(0xffffff, DARK.bg, 0.06));
+    assert_eq!(control_fill(&DARK), blend_rgb(0xffffff, DARK.bg, 0.09));
+    assert_eq!(dialog_fill(&LIGHT), LIGHT.bg);
+    assert_eq!(control_fill(&LIGHT), blend_rgb(0x000000, LIGHT.bg, 0.035));
+    for p in [&DARK, &LIGHT] {
+        assert_ne!(dialog_hover(p), dialog_fill(p));
+        assert_ne!(dialog_border(p), dialog_hover(p));
+    }
+}
+
+#[test]
+fn text_keeps_aa_on_dialog_fills_on_every_builtin_theme() {
+    for def in manta_app::ui::theme_catalog::built_in_themes() {
+        let p = manta_app::ui::theme_catalog::derive_palette(&def);
+        for (name, fill) in [
+            ("dialog", dialog_fill(&p)),
+            ("control", control_fill(&p)),
+            ("hover", dialog_hover(&p)),
+        ] {
+            let (t, m) = (contrast(p.text, fill), contrast(p.muted, fill));
+            assert!(t >= 4.5 && m >= 4.5, "{} {name}: text {t} / muted {m}", def.name);
+        }
     }
 }
 

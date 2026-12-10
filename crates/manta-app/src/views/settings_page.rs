@@ -53,7 +53,8 @@ use manta_app::ui::theme_store::{export_theme_json, slugify_theme_id};
 use manta_app::ui::theme_vscode::import_theme_json;
 use manta_app::ui::tokens::{
     DEFAULT_MONO_FONT_SIZE, GridDensity, MAX_MONO_FONT_SIZE, MIN_MONO_FONT_SIZE, Palette,
-    TypeRole, UiScale, canvas_color, contrast,
+    TypeRole, UiScale, canvas_color, contrast, control_fill, dialog_border, dialog_fill,
+    dialog_hover,
 };
 use manta_app::usage_state::{
     UsageStore, format_snapshot_compact, headline_metric_badge, meter_tone,
@@ -1003,7 +1004,7 @@ impl SettingsPage {
         div()
             .corner_lg()
             .border_1()
-            .border_color(rgb(p.border))
+            .border_color(rgb(dialog_border(p)))
             // A step off the dialog's `panel`; text/muted AA on it is guarded in ui_tokens.rs.
             .bg(rgb(p.bg))
             .overflow_hidden()
@@ -1022,7 +1023,7 @@ impl SettingsPage {
             .min_h(ui_rem(52.))
             .px(ui_rem(16.))
             .py(ui_rem(12.))
-            .when(divided, |d| d.border_t_1().border_color(rgb(p.border)))
+            .when(divided, |d| d.border_t_1().border_color(rgb(dialog_border(p))))
             .flex()
             // A control too wide for the row wraps below the title instead of clipping.
             .flex_wrap()
@@ -1094,9 +1095,9 @@ impl SettingsPage {
                                         .px_2()
                                         .py(px(1.))
                                         .rounded_full()
-                                        .bg(rgb(p.hover))
+                                        .bg(rgb(dialog_hover(p)))
                                         .border_1()
-                                        .border_color(rgb(p.border))
+                                        .border_color(rgb(dialog_border(p)))
                                         .type_role(TypeRole::Micro)
                                         .text_color(rgb(p.muted))
                                         .child(cnt),
@@ -1185,7 +1186,7 @@ impl SettingsPage {
                     .corner_md()
                     .bg(rgb(p.bg))
                     .border_1()
-                    .border_color(rgb(p.border))
+                    .border_color(rgb(dialog_border(p)))
                     .child(
                         Icon::new(IconName::Search)
                             .size_3p5()
@@ -1208,7 +1209,7 @@ impl SettingsPage {
                             .px_1p5()
                             .py(px(1.))
                             .corner_sm()
-                            .bg(rgb(p.hover))
+                            .bg(rgb(dialog_hover(p)))
                             .type_role(TypeRole::Micro)
                             .text_color(rgb(p.muted))
                             .child(if cfg!(target_os = "macos") {
@@ -1238,11 +1239,11 @@ impl SettingsPage {
                         .text_role(TypeRole::SectionTitle)
                         .cursor_pointer()
                         .when(active, |d| {
-                            d.bg(rgb(p.selected)).text_color(rgb(p.text))
+                            d.bg(rgb(control_fill(p))).text_color(rgb(p.text))
                         })
                         .when(!active, |d| {
                             d.text_color(rgb(p.muted))
-                                .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.text)))
+                                .hover(|s| s.bg(rgb(dialog_hover(p))).text_color(rgb(p.text)))
                         })
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             this.navigate(SettingsRoute::section(section), window, cx);
@@ -1297,7 +1298,7 @@ impl SettingsPage {
             .flex_none()
             .h_full()
             .border_r_1()
-            .border_color(rgb(p.border))
+            .border_color(rgb(dialog_border(p)))
             .flex()
             .flex_col()
             .child(header)
@@ -1351,7 +1352,7 @@ impl SettingsPage {
                         .corner_sm()
                         .text_color(rgb(p.muted))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.text)))
+                        .hover(|s| s.bg(rgb(dialog_hover(p))).text_color(rgb(p.text)))
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.navigate(SettingsRoute::section(SettingsSection::Agents), window, cx);
                         }))
@@ -1389,7 +1390,7 @@ impl SettingsPage {
                         .corner_sm()
                         .text_color(rgb(p.muted))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.text)))
+                        .hover(|s| s.bg(rgb(dialog_hover(p))).text_color(rgb(p.text)))
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.navigate(
                                 SettingsRoute::section(SettingsSection::Appearance),
@@ -1416,7 +1417,7 @@ impl SettingsPage {
                 .flex_none()
                 .px_6()
                 .border_b_1()
-                .border_color(rgb(p.border))
+                .border_color(rgb(dialog_border(p)))
                 .flex()
                 .items_center()
                 .child(crumb.min_w_0()),
@@ -1451,13 +1452,13 @@ impl SettingsPage {
                 .id(("settings-search-hit", idx))
                 .px_4()
                 .py_3()
-                .when(idx > 0, |d| d.border_t_1().border_color(rgb(p.border)))
+                .when(idx > 0, |d| d.border_t_1().border_color(rgb(dialog_border(p))))
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap_3()
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(p.hover)))
+                .hover(|s| s.bg(rgb(dialog_hover(p))))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.navigate(route, window, cx);
                 }))
@@ -1485,7 +1486,7 @@ impl SettingsPage {
                                         .px_1p5()
                                         .py(px(1.))
                                         .corner_sm()
-                                        .bg(rgb(p.hover))
+                                        .bg(rgb(dialog_hover(p)))
                                         .type_role(TypeRole::Micro)
                                         .text_color(rgb(p.muted))
                                         .child(item.section.label()),
@@ -1557,9 +1558,9 @@ impl SettingsPage {
                     .px_2p5()
                     .py_1()
                     .corner_md()
-                    .bg(rgb(p.hover))
+                    .bg(rgb(dialog_hover(p)))
                     .border_1()
-                    .border_color(rgb(p.border))
+                    .border_color(rgb(dialog_border(p)))
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.text))
                     .child(default_label),
@@ -1615,13 +1616,13 @@ impl SettingsPage {
                 .id(("settings-agent-row", agent as usize))
                 .px_4()
                 .py_3()
-                .when(idx > 0, |d| d.border_t_1().border_color(rgb(p.border)))
+                .when(idx > 0, |d| d.border_t_1().border_color(rgb(dialog_border(p))))
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap_3()
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(p.hover)))
+                .hover(|s| s.bg(rgb(dialog_hover(p))))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.navigate(SettingsRoute::agent_detail(agent), window, cx);
                 }))
@@ -1639,7 +1640,7 @@ impl SettingsPage {
                                 .corner_md()
                                 .bg(rgb(p.bg))
                                 .border_1()
-                                .border_color(rgb(p.border))
+                                .border_color(rgb(dialog_border(p)))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -1708,7 +1709,7 @@ impl SettingsPage {
                                     .corner_md()
                                     .bg(rgb(p.bg))
                                     .border_1()
-                                    .border_color(rgb(p.border))
+                                    .border_color(rgb(dialog_border(p)))
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
@@ -1822,7 +1823,7 @@ impl SettingsPage {
                 div()
                     .px_4()
                     .py_3()
-                    .when(idx > 0, |d| d.border_t_1().border_color(rgb(p.border)))
+                    .when(idx > 0, |d| d.border_t_1().border_color(rgb(dialog_border(p))))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1926,7 +1927,7 @@ impl SettingsPage {
             .px_4()
             .py_3()
             .when(!custom_rows.is_empty(), |d| {
-                d.border_t_1().border_color(rgb(p.border))
+                d.border_t_1().border_color(rgb(dialog_border(p)))
             })
             .flex()
             .items_center()
@@ -2109,7 +2110,7 @@ impl SettingsPage {
                     .px_4()
                     .py_3()
                     .border_t_1()
-                    .border_color(rgb(p.border))
+                    .border_color(rgb(dialog_border(p)))
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -2237,7 +2238,7 @@ impl SettingsPage {
             div()
                 .px_4()
                 .py_3p5()
-                .when(idx > 0, |d| d.border_t_1().border_color(rgb(p.border)))
+                .when(idx > 0, |d| d.border_t_1().border_color(rgb(dialog_border(p))))
                 .when(is_active, |d| d.bg(with_alpha(p.selected, 0.45)))
                 .flex()
                 .flex_col()
@@ -2395,7 +2396,7 @@ impl SettingsPage {
                 .px_4()
                 .py_3()
                 .border_t_1()
-                .border_color(rgb(p.border))
+                .border_color(rgb(dialog_border(p)))
                 .bg(rgb(p.bg))
                 .flex()
                 .items_center()
@@ -2624,8 +2625,8 @@ impl SettingsPage {
                 .p_3p5()
                 .corner_lg()
                 .border_1()
-                .border_color(rgb(p.border))
-                .bg(rgb(p.panel))
+                .border_color(rgb(dialog_border(p)))
+                .bg(rgb(dialog_fill(p)))
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -2711,7 +2712,7 @@ impl SettingsPage {
                         .justify_between()
                         .gap_3()
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(p.hover)))
+                        .hover(|s| s.bg(rgb(dialog_hover(p))))
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             this.navigate(SettingsRoute::agent_detail(agent), window, cx);
                         }))
@@ -2771,7 +2772,7 @@ impl SettingsPage {
                         .pb_4()
                         .pt_2()
                         .border_t_1()
-                        .border_color(rgb(p.border))
+                        .border_color(rgb(dialog_border(p)))
                         .child(meter_grid),
                 )
         });
@@ -2913,7 +2914,7 @@ impl SettingsPage {
                         .p_3()
                         .corner_md()
                         .border_1()
-                        .border_color(rgb(p.border))
+                        .border_color(rgb(dialog_border(p)))
                         .bg(rgb(p.bg))
                         .font_family(mono.clone())
                         .type_role(TypeRole::Secondary)
@@ -3010,7 +3011,7 @@ impl SettingsPage {
                     .id(("settings-mcp-conn", idx))
                     .px_4()
                     .py_2p5()
-                    .when(idx > 0, |d| d.border_t_1().border_color(rgb(p.border)))
+                    .when(idx > 0, |d| d.border_t_1().border_color(rgb(dialog_border(p))))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -3212,7 +3213,7 @@ impl SettingsPage {
             .px_4()
             .py_2p5()
             .border_t_1()
-            .border_color(rgb(p.border))
+            .border_color(rgb(dialog_border(p)))
             .flex()
             .flex_wrap()
             .items_center()
@@ -3238,7 +3239,7 @@ impl SettingsPage {
             div()
                 .p_6()
                 .border_t_1()
-                .border_color(rgb(p.border))
+                .border_color(rgb(dialog_border(p)))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -3359,7 +3360,7 @@ impl SettingsPage {
                         .px_1p5()
                         .py(px(1.))
                         .corner_sm()
-                        .bg(rgb(p.hover))
+                        .bg(rgb(dialog_hover(p)))
                         .type_role(TypeRole::Micro)
                         .text_color(rgb(p.muted))
                         .child(match def.kind {
@@ -3413,7 +3414,7 @@ impl SettingsPage {
                     let actions = div()
                         .pt_1()
                         .border_t_1()
-                        .border_color(rgb(p.border))
+                        .border_color(rgb(dialog_border(p)))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -3510,7 +3511,7 @@ impl SettingsPage {
                         .border_color(if highlighted {
                             rgb(p.accent)
                         } else {
-                            rgb(p.border)
+                            rgb(dialog_border(p))
                         })
                         .bg(if highlighted {
                             with_alpha(p.accent, 0.06)
@@ -3518,7 +3519,7 @@ impl SettingsPage {
                             rgb(p.bg)
                         })
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(p.hover)))
+                        .hover(|s| s.bg(rgb(dialog_hover(p))))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.confirm_delete_theme = None;
                             this.theme_import_error = None;
@@ -3562,7 +3563,7 @@ impl SettingsPage {
             div()
                 .p_4()
                 .border_t_1()
-                .border_color(rgb(p.border))
+                .border_color(rgb(dialog_border(p)))
                 .flex()
                 .flex_col()
                 .gap_3()
@@ -3616,7 +3617,7 @@ impl SettingsPage {
                     .corner_md()
                     .bg(rgb(p.bg))
                     .border_1()
-                    .border_color(rgb(p.border))
+                    .border_color(rgb(dialog_border(p)))
                     .child(
                         MantaButton::new("settings-mono-dec")
                             .label("−")
@@ -3977,7 +3978,7 @@ impl SettingsPage {
                     .px_4()
                     .py_2p5()
                     .border_b_1()
-                    .border_color(rgb(p.border))
+                    .border_color(rgb(dialog_border(p)))
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -4209,7 +4210,7 @@ impl SettingsPage {
                 div()
                     .px_4()
                     .py_2p5()
-                    .when(idx > 0, |d| d.border_t_1().border_color(rgb(p.border)))
+                    .when(idx > 0, |d| d.border_t_1().border_color(rgb(dialog_border(p))))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -4226,7 +4227,7 @@ impl SettingsPage {
                                     .corner_sm()
                                     .bg(rgb(rgb_val))
                                     .border_1()
-                                    .border_color(rgb(p.border)),
+                                    .border_color(rgb(dialog_border(p))),
                             )
                             .child(
                                 div()
@@ -4537,7 +4538,7 @@ impl SettingsPage {
                             div()
                                 .px_4()
                                 .py_3()
-                                .when(idx > 0, |d| d.border_t_1().border_color(rgb(p.border)))
+                                .when(idx > 0, |d| d.border_t_1().border_color(rgb(dialog_border(p))))
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -4688,8 +4689,8 @@ impl Render for SettingsPage {
                     .max_h(viewport.height - px(80.))
                     .corner_lg()
                     .border_1()
-                    .border_color(rgb(p.popover_border))
-                    .bg(rgb(p.panel))
+                    .border_color(rgb(dialog_border(&p)))
+                    .bg(rgb(dialog_fill(&p)))
                     .shadow_lg()
                     .text_color(rgb(p.text))
                     .flex()
