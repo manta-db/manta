@@ -53,3 +53,4 @@ pub mod ui;
 pub mod usage_state;
 pub mod vim;
 pub mod workspace_folders;
+pub mod workspace_store;

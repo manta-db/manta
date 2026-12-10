@@ -941,6 +941,16 @@ pub struct SavedWorkspace {
     pub worktrees: Vec<SavedWorktree>,
 }
 
+impl Default for SavedWorkspace {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            last_database_for_connection: HashMap::new(),
+            worktrees: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedWorktree {
     pub key: WorktreeKey,
