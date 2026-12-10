@@ -32,7 +32,7 @@ use manta_app::ui::chrome::{
 };
 use manta_app::ui::button::ButtonSize;
 use manta_app::ui::components::{
-    card, empty_view, engine_badge, pill, focus_on_press, ghost_button, icon_button, tab_row_button,
+    card, empty_view, engine_badge, error_state, pill, focus_on_press, ghost_button, icon_button, tab_row_button,
     outline_button, popover_frame, primary_button,
 };
 use manta_app::ui::shortcuts::{effective_shortcut_label, shortcut_reference_entries};
@@ -2003,6 +2003,23 @@ fn pane_header(
 /// rectangles only, so a view's square corner must fall inside the card's rounded corner.
 pub(crate) const CARD_CONTENT_INSET: f32 = RADIUS_LG * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
 
+/// A restored tab that did not start: why, and Retry.
+fn wake_failed_view(text: String, key: &WorktreeKey, id: TabId, cx: &mut Context<Shell>) -> Div {
+    let key = key.clone();
+    let retry = cx.listener(move |this, _: &ClickEvent, _, cx| this.retry_wake(&key, id, cx));
+    div()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(error_state(
+            text,
+            SharedString::from(format!("retry-wake-{}", id.0)),
+            retry,
+            cx,
+        ))
+}
+
 /// A pane as a card: its header over its view, with the accent border while focused.
 fn pane_card(
     shell: &Shell,
@@ -2030,7 +2047,15 @@ fn pane_card(
                                 .map_or_else(|| "Custom".into(), |p| p.name.clone()),
                             AgentId::AdHocCustom => "Custom".into(),
                         };
-                        empty_view(IconName::Bot, format!("Resuming {name}…"), cx)
+                        match shell.wake_failed.get(&(key.clone(), id)) {
+                            Some(err) => wake_failed_view(
+                                format!("Couldn't resume {name}: {err}"),
+                                key,
+                                id,
+                                cx,
+                            ),
+                            None => empty_view(IconName::Bot, format!("Resuming {name}…"), cx),
+                        }
                     }
                     _ => empty_view(IconName::Bot, "This agent is no longer running", cx),
                 }
@@ -2084,7 +2109,13 @@ fn pane_card(
         TabKind::Cli { label } => match shell.cli_tabs.get(&(key.clone(), id)) {
             Some(cli) => cli.render(cx).into_any_element(),
             None if shell.asleep.contains_key(&(key.clone(), id)) => {
-                empty_view(IconName::Terminal, format!("Starting {label}…"), cx).into_any_element()
+                match shell.wake_failed.get(&(key.clone(), id)) {
+                    Some(err) => {
+                        wake_failed_view(format!("Couldn't start {label}: {err}"), key, id, cx)
+                    }
+                    None => empty_view(IconName::Terminal, format!("Starting {label}…"), cx),
+                }
+                .into_any_element()
             }
             None => empty_view(IconName::Terminal, "CLI session ended", cx).into_any_element(),
         },

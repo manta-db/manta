@@ -22,7 +22,7 @@ use manta_app::ui::prefs::{UiPrefs, default_ui_prefs_path};
 use manta_app::deep_link::parse_launch_args;
 use manta_app::ui::shortcuts::{bind_keys, rebind_keys};
 use manta_app::ui::theme_runtime::init_theme;
-use manta_app::workspace_store::{WorkspaceStore, default_workspace_path};
+use manta_app::workspace_store::{OpenError, WorkspaceStore, default_workspace_path};
 use manta_bridge::{BridgeConfig, BridgeHandle, BridgeServer};
 use manta_core::agent::{AgentRegistry, SessionBundle};
 use manta_core::approval::ApprovalManager;
@@ -60,8 +60,9 @@ pub struct Services {
     pub er_layouts: ErLayoutHandle,
     /// Encrypted local 7-day Data Rewind snapshot store.
     pub rewind: Arc<RewindStore>,
-    /// Saved tabs and layouts; `None` when another instance holds the lock (it never saves).
-    pub workspace: Option<WorkspaceStore>,
+    /// Saved tabs and layouts; an error when another instance holds the lock (it never
+    /// saves) or the file cannot be used.
+    pub workspace: Result<Arc<WorkspaceStore>, OpenError>,
 }
 
 pub struct Bridge {
@@ -364,7 +365,10 @@ fn main() {
         table_prefs: TablePrefsHandle::load(default_table_prefs_path()),
         er_layouts: ErLayoutHandle::load(default_er_layouts_path()),
         rewind,
-        workspace: default_workspace_path().and_then(WorkspaceStore::open),
+        workspace: default_workspace_path()
+            .ok_or(OpenError::Unavailable)
+            .and_then(WorkspaceStore::open)
+            .map(Arc::new),
     };
     gpui_kit::application()
         .with_assets(MantaAssets)

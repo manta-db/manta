@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -74,6 +74,7 @@ use manta_app::ui::prefs::{
     default_ui_prefs_path,
 };
 use manta_app::usage_state::UsageStore;
+use manta_app::workspace_store::{OpenError, Snapshot, WorkspaceStore};
 use manta_app::ui::shortcuts::{
     self, CloseOverlay, ClosePane, ExportData, ImportFile, NewQuery, OpenApprovals, OpenCompareSync,
     OpenConnectionHub, OpenErDiagram, OpenPalette, OpenSettings, OpenShortcuts, OpenTable,
@@ -96,7 +97,7 @@ use manta_core::agent_account::{
     resolve_account_env, resolve_provider_accounts, sanitize_account_id, supports_multi_account,
 };
 use manta_core::agent_detect::parse_command_line;
-use manta_core::agent_resume::{SessionStart, fresh_session};
+use manta_core::agent_resume::{SessionStart, fresh_session, is_session_file, stale_session_files};
 use manta_core::agent_usage::{collect_account_usage, now_unix_secs};
 use manta_core::approval::{ApprovalEvent, ApprovalRecord, ApprovalState};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
@@ -367,8 +368,11 @@ pub struct Shell {
     asleep: HashMap<(WorktreeKey, TabId), Wake>,
     /// Asleep tabs whose start is under way, so each starts once.
     waking: HashSet<(WorktreeKey, TabId)>,
-    /// The workspace JSON last written to `services.workspace`, so unchanged ticks skip the disk.
-    saved_workspace_json: String,
+    /// Why an asleep tab did not start, shown in its pane with Retry; it stays asleep and
+    /// waking until then.
+    wake_failed: HashMap<(WorktreeKey, TabId), String>,
+    /// A background workspace write is running; save ticks skip until it ends.
+    saving_workspace: bool,
     /// The last workspace save error logged, so a failing disk logs once, not every second.
     save_error: Option<String>,
     /// Saved worktrees of missing connections were dropped (once, on the first connection list).
@@ -583,10 +587,21 @@ impl Shell {
             open: ui_prefs.right_panel_open,
             tab: ui_prefs.right_panel_tab,
         };
-        let (state, asleep) = match &services.workspace {
-            Some(store) => WorkspaceState::restore(store.load()),
-            None => Default::default(),
-        };
+        let loaded = services
+            .workspace
+            .as_ref()
+            .ok()
+            .and_then(|store| store.load());
+        let sweep = loaded.is_some();
+        let (state, asleep) = loaded.map(WorkspaceState::restore).unwrap_or_default();
+        if sweep {
+            sweep_session_files(&services, &asleep);
+        }
+        let workspace_notice = (services.workspace.as_ref().err() == Some(&OpenError::Locked))
+            .then(|| {
+                "Another Manta window is open. Tabs in this window won't be restored next time."
+                    .to_string()
+            });
         let mut shell = Self {
             state,
             connections: Loadable::Loading,
@@ -655,7 +670,8 @@ impl Shell {
             agents: HashMap::new(),
             asleep,
             waking: HashSet::new(),
-            saved_workspace_json: String::new(),
+            wake_failed: HashMap::new(),
+            saving_workspace: false,
             save_error: None,
             pruned_saved_worktrees: false,
             cli_tabs: HashMap::new(),
@@ -683,7 +699,7 @@ impl Shell {
             object_drop: None,
             palette,
             focus,
-            agent_error: None,
+            agent_error: workspace_notice,
             settings_page: None,
             settings_restore_focus: None,
             usage_store: UsageStore::default(),
@@ -716,14 +732,14 @@ impl Shell {
     /// Saves the workspace every second when it changed, and once more on quit or when the
     /// shell is dropped. A second instance (no workspace lock) never saves.
     fn start_workspace_saving(&mut self, cx: &mut Context<Self>) {
-        if self.services.workspace.is_none() {
+        if self.services.workspace.is_err() {
             return;
         }
         self._tasks.push(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 if this
-                    .update(cx, |shell, _| shell.save_workspace(false))
+                    .update(cx, |shell, cx| shell.save_workspace(cx))
                     .is_err()
                 {
                     break;
@@ -731,21 +747,17 @@ impl Shell {
             }
         }));
         self._watches.push(cx.on_app_quit(|shell, _| {
-            shell.save_workspace(true);
+            shell.save_workspace_now();
             async {}
         }));
         // Closing the last window (Linux, Windows) drops the shell before quit observers run.
-        // Saving twice writes the same file twice.
+        // Saving twice writes the same file once.
         self._watches
-            .push(cx.on_release(|shell, _| shell.save_workspace(true)));
+            .push(cx.on_release(|shell, _| shell.save_workspace_now()));
     }
 
-    /// Captures the workspace (running agents only) and writes it; unless `force`, only when
-    /// it changed since the last call.
-    fn save_workspace(&mut self, force: bool) {
-        let Some(store) = &self.services.workspace else {
-            return;
-        };
+    /// Captures the workspace (running agents only) and serializes it for `store`.
+    fn workspace_snapshot(&self, store: &WorkspaceStore) -> std::io::Result<Snapshot> {
         let agents = &self.agents;
         let saved = self.state.capture(
             |_, _, session_id| {
@@ -756,11 +768,51 @@ impl Shell {
             },
             &self.asleep,
         );
-        let result = if force {
-            store.save(&saved)
-        } else {
-            store.save_if_changed(&saved, &mut self.saved_workspace_json)
+        store.snapshot(&saved)
+    }
+
+    /// Writes the workspace on a background thread when it changed; one write at a time,
+    /// so a tick during a write leaves the latest state to the next tick.
+    fn save_workspace(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.services.workspace.as_ref().ok().cloned() else {
+            return;
         };
+        if self.saving_workspace {
+            return;
+        }
+        let snap = match self.workspace_snapshot(&store) {
+            Ok(snap) => snap,
+            Err(e) => return self.note_save_result(Err(e)),
+        };
+        self.saving_workspace = true;
+        let write = cx
+            .background_executor()
+            .spawn(async move { store.write(&snap) });
+        cx.spawn(async move |this, cx| {
+            let result = write.await;
+            this.update(cx, |shell, _| {
+                shell.saving_workspace = false;
+                shell.note_save_result(result);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Writes the workspace before returning (quit, window release), after any background
+    /// write; the store never lets that older write replace this one.
+    fn save_workspace_now(&mut self) {
+        let Some(store) = self.services.workspace.as_ref().ok().cloned() else {
+            return;
+        };
+        let result = self
+            .workspace_snapshot(&store)
+            .and_then(|snap| store.write(&snap));
+        self.note_save_result(result);
+    }
+
+    /// Logs a failed save once per distinct error.
+    fn note_save_result(&mut self, result: std::io::Result<()>) {
         match result {
             Ok(()) => self.save_error = None,
             Err(e) => {
@@ -975,7 +1027,45 @@ impl Shell {
     fn end_wake(&mut self, key: &WorktreeKey, tab: TabId) -> bool {
         let slot = (key.clone(), tab);
         self.asleep.remove(&slot);
+        self.wake_failed.remove(&slot);
         self.waking.remove(&slot)
+    }
+
+    /// Shows in its pane why asleep tab `tab` of `key` did not start; it keeps its record
+    /// (still saved). Nothing happens for a tab closed meanwhile.
+    fn fail_wake(&mut self, key: &WorktreeKey, tab: TabId, error: String, cx: &mut Context<Self>) {
+        let slot = (key.clone(), tab);
+        if self.waking.contains(&slot) {
+            self.wake_failed.insert(slot, error);
+            cx.notify();
+        }
+    }
+
+    /// A launch failed with `cause`: shown in the pane of restored tab `into`, else as
+    /// `banner` above the workspace.
+    fn launch_failed(
+        &mut self,
+        key: &WorktreeKey,
+        into: Option<TabId>,
+        banner: String,
+        cause: String,
+        cx: &mut Context<Self>,
+    ) {
+        match into {
+            Some(tab) => self.fail_wake(key, tab, cause, cx),
+            None => {
+                self.agent_error = Some(banner);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Retry in a failed tab's pane: the next render starts it again.
+    pub(crate) fn retry_wake(&mut self, key: &WorktreeKey, tab: TabId, cx: &mut Context<Self>) {
+        let slot = (key.clone(), tab);
+        self.wake_failed.remove(&slot);
+        self.waking.remove(&slot);
+        cx.notify();
     }
 
     /// Creates the views of any worktree's approval cards that have none yet.
@@ -1486,6 +1576,9 @@ impl Shell {
                 let dropped = shell.state.retain_connections(&ids);
                 shell.asleep.retain(|(key, _), _| !dropped.contains(key));
                 shell.waking.retain(|(key, _)| !dropped.contains(key));
+                shell
+                    .wake_failed
+                    .retain(|(key, _), _| !dropped.contains(key));
             }
             shell.connections = result
                 .map(|(list, groups)| {
@@ -2102,11 +2195,13 @@ impl Shell {
             let _ = handle.update(cx, |_, window, cx| {
                 this.update(cx, |shell, cx| {
                     // A tab closed while its CLI started never gets it.
-                    if into.is_some_and(|tab| !shell.end_wake(&key, tab)) {
+                    if into.is_some_and(|tab| !shell.waking.contains(&(key.clone(), tab))) {
                         return;
                     }
-                    let prepared =
-                        prepared.map(|(l, spec, tunnel, temp)| (l, spec, tunnel, temp, into));
+                    let prepared = match prepared {
+                        Ok((l, spec, tunnel, temp)) => (l, spec, tunnel, temp, into),
+                        Err(err) => return shell.launch_failed(&key, into, err.clone(), err, cx),
+                    };
                     shell.finish_db_cli_launch(key, conn, prepared, placement, window, cx);
                 })
                 .ok();
@@ -2120,19 +2215,12 @@ impl Shell {
         &mut self,
         key: WorktreeKey,
         conn: ConnectionConfig,
-        prepared: Result<PreparedCli, String>,
+        prepared: PreparedCli,
         placement: Option<(TabId, SplitSide)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (label, cmd_spec, tunnel, temp_dir, into) = match prepared {
-            Ok(v) => v,
-            Err(err) => {
-                self.agent_error = Some(err);
-                cx.notify();
-                return;
-            }
-        };
+        let (label, cmd_spec, tunnel, temp_dir, into) = prepared;
         let cwd = conn
             .project_repo_path
             .clone()
@@ -2153,11 +2241,14 @@ impl Shell {
         ) {
             Ok(session) => session,
             Err(err) => {
-                self.agent_error = Some(format!("Could not start `{label}`: {err}"));
-                cx.notify();
+                let banner = format!("Could not start `{label}`: {err}");
+                self.launch_failed(&key, into, banner, err.to_string(), cx);
                 return;
             }
         };
+        if let Some(tab) = into {
+            self.end_wake(&key, tab);
+        }
         let terminal = cx.new(|cx| TerminalView::new(session, cx));
         style_terminal(&terminal, cx);
         let worktree = self.state.worktree_mut(&key);
@@ -2237,8 +2328,8 @@ impl Shell {
         let bridge = match &self.services.bridge {
             Ok(bridge) => bridge.handle.clone(),
             Err(err) => {
-                // A restored tab stays asleep (record kept) and waking (not retried this run).
-                self.agent_error = Some(format!("Agent bridge unavailable: {err}"));
+                let cause = format!("Agent bridge unavailable: {err}");
+                self.launch_failed(&key, into, cause.clone(), cause, cx);
                 return;
             }
         };
@@ -2250,22 +2341,19 @@ impl Shell {
             self.services.cli_bin_dir.clone(),
         );
         request.into = into;
-        let wake = into.and_then(|tab| match self.asleep.get(&(key.clone(), tab)) {
-            Some(Wake::Agent(rec)) => Some(rec.clone()),
+        // `resume` checks the disk, so it runs in the launch job, off the render path.
+        let resume = into.and_then(|tab| match self.asleep.get(&(key.clone(), tab)) {
+            Some(Wake::Agent(rec)) => {
+                let config = std::env::var_os("CLAUDE_CONFIG_DIR")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from);
+                let prefs = self.ui_prefs.ai_agents.clone();
+                Some((rec.clone(), prefs, dirs::home_dir(), config))
+            }
             _ => None,
         });
-        if let Some(rec) = &wake {
-            let home = dirs::home_dir();
-            let config = std::env::var_os("CLAUDE_CONFIG_DIR")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from);
-            let prefs = &self.ui_prefs.ai_agents;
-            if let Some(note) = request.resume(rec, prefs, home.as_deref(), config.as_deref()) {
-                self.agent_error = Some(note);
-            }
-        }
         match &id {
-            _ if wake.is_some() => {}
+            _ if resume.is_some() => {}
             AgentId::BuiltIn(b) => {
                 request.builtin_override = Some(self.ui_prefs.ai_agents.builtin_override(*b));
                 let active_id = self.ui_prefs.ai_agents.active_account_id(*b).to_string();
@@ -2298,16 +2386,28 @@ impl Shell {
             request.search_env = Some(cache.search_env.clone());
         }
         let registry = self.services.agents.clone();
+        let name = request.display_name();
         let job = self.services.runtime.spawn(async move {
+            let note = resume.and_then(|(rec, prefs, home, config)| {
+                request.resume(&rec, &prefs, home.as_deref(), config.as_deref())
+            });
             let launched = launch_agent(&bridge, &registry, &request).await;
-            (request, launched)
+            (request, note, launched)
         });
         cx.spawn_in(window, async move |this, cx| {
-            let Ok((request, launched)) = job.await else {
-                return;
-            };
-            this.update_in(cx, |shell, window, cx| {
-                shell.open_agent_tab(key, request, launched, placement, window, cx);
+            let joined = job.await;
+            this.update_in(cx, |shell, window, cx| match joined {
+                Ok((request, note, launched)) => {
+                    if note.is_some() {
+                        shell.agent_error = note;
+                    }
+                    shell.open_agent_tab(key, request, launched, placement, window, cx);
+                }
+                Err(_) => {
+                    let cause = "launch task failed".to_string();
+                    let banner = format!("Could not launch {name}: {cause}");
+                    shell.launch_failed(&key, into, banner, cause, cx);
+                }
             })
             .ok();
         })
@@ -2325,15 +2425,15 @@ impl Shell {
     ) {
         let fallback_name = request.display_name();
         // Until the PTY runs, a restored tab stays asleep (its record is still saved) and
-        // waking (not retried this run); a tab closed meanwhile is no longer waking.
+        // waking (retried only from its pane); a tab closed meanwhile is no longer waking.
         let woke = request
             .into
             .is_none_or(|tab| self.waking.contains(&(key.clone(), tab)));
         let launched = match launched {
             Ok(launched) => launched,
             Err(err) => {
-                self.agent_error = Some(format!("Could not launch {fallback_name}: {err}"));
-                cx.notify();
+                let banner = format!("Could not launch {fallback_name}: {err}");
+                self.launch_failed(&key, request.into, banner, err.to_string(), cx);
                 return;
             }
         };
@@ -2354,11 +2454,8 @@ impl Shell {
             Err(err) => {
                 self.revoke(launched.token);
                 SessionBundle::cleanup_dir(&launched.session_dir);
-                self.agent_error = Some(format!(
-                    "Could not start {}: {err}",
-                    launched.display_name
-                ));
-                cx.notify();
+                let banner = format!("Could not start {}: {err}", launched.display_name);
+                self.launch_failed(&key, request.into, banner, err.to_string(), cx);
                 return;
             }
         };
@@ -3915,13 +4012,27 @@ impl Shell {
         self.cli_tabs.remove(&(key.clone(), tab));
         self.queries.remove(&(key.clone(), tab));
         self.results.remove(&(key.clone(), tab));
+        let mut record = match self.asleep.get(&(key.clone(), tab)) {
+            Some(Wake::Agent(rec)) => Some(rec.clone()),
+            _ => None,
+        };
         self.end_wake(key, tab);
         if let Some(session_id) = self.state.worktree_mut(key).close_tab(tab)
             && let Some(agent) = self.agents.remove(&session_id)
         {
             self.revoke(agent.token.clone());
             SessionBundle::cleanup_dir(&agent.session_dir);
+            record = Some(agent.record.clone());
             drop(agent); // Kills the PTY, after the revoke was queued.
+        }
+        // The tab is gone for good, so is the session file Manta picked for it.
+        if let Some(path) = record
+            .and_then(|r| r.provider_session?.transcript_path)
+            .filter(|p| is_session_file(&self.services.data_dir, p))
+        {
+            self.services.runtime.spawn_blocking(move || {
+                let _ = std::fs::remove_file(path);
+            });
         }
         self.sync_inspector_flags(cx);
         cx.notify();
@@ -9752,6 +9863,27 @@ fn first_prune_ids(
     }
     let ids: HashSet<String> = ids.collect();
     (!ids.is_empty()).then_some(ids)
+}
+
+/// Deletes, off the UI thread, the session files no restored tab uses that were untouched
+/// for 7 days (newer ones may belong to another instance).
+fn sweep_session_files(services: &Services, asleep: &HashMap<(WorktreeKey, TabId), Wake>) {
+    let keep: HashSet<PathBuf> = asleep
+        .values()
+        .filter_map(|wake| match wake {
+            Wake::Agent(rec) => rec.provider_session.as_ref()?.transcript_path.clone(),
+            Wake::Cli => None,
+        })
+        .collect();
+    let data_dir = services.data_dir.clone();
+    services.runtime.spawn_blocking(move || {
+        let cutoff = SystemTime::now() - Duration::from_secs(7 * 24 * 60 * 60);
+        for path in stale_session_files(&data_dir, &keep, cutoff) {
+            if let Err(e) = std::fs::remove_file(&path) {
+                log::debug!("cannot remove {}: {e}", path.display());
+            }
+        }
+    });
 }
 
 #[cfg(test)]
