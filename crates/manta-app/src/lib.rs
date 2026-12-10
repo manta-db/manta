@@ -1,5 +1,6 @@
 //! Manta desktop app. The library half holds the GPUI-free models so they can be unit-tested.
 
+pub mod account_login;
 pub mod agent;
 pub mod agent_status;
 pub mod backup;

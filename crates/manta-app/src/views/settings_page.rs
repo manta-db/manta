@@ -24,6 +24,7 @@ use manta_app::ui::switch::MantaSwitch;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use manta_app::account_login::LoginView;
 use manta_app::mcp::{McpClientPreset, client_snippet};
 use manta_app::settings_state::{
     RevertAction, SettingsRoute, SettingsSection, ThemeEditorDraftState, agent_to_commit,
@@ -171,6 +172,8 @@ pub enum SettingsEvent {
         provider: BuiltInAgent,
         account_id: String,
     },
+    /// Stop the background sign-in in progress.
+    CancelAccountLogin,
     ToggleMcpEnabled(bool),
     ToggleMcpConnection(String),
     RegenerateMcpToken,
@@ -211,6 +214,9 @@ pub struct SettingsPage {
     reveal_agent: Rc<Cell<bool>>,
     new_profile_name: Entity<InputState>,
     new_profile_cmd: Entity<InputState>,
+    /// The background sign-in in progress, and the last one's error (per provider).
+    account_login: Option<LoginView>,
+    account_login_error: Option<(BuiltInAgent, String)>,
     /// The account whose name is being edited, and its input (Enter or leaving it saves).
     renaming: Option<(BuiltInAgent, String)>,
     rename_input: Entity<InputState>,
@@ -296,6 +302,8 @@ impl SettingsPage {
             reveal_agent: Rc::new(Cell::new(initial_route.agent_detail.is_some())),
             new_profile_name,
             new_profile_cmd,
+            account_login: None,
+            account_login_error: None,
             renaming: None,
             rename_input,
             _rename_sub,
@@ -862,6 +870,19 @@ impl SettingsPage {
 
     pub fn sync_usage_store(&mut self, store: UsageStore, cx: &mut Context<Self>) {
         self.usage_store = store;
+        cx.notify();
+    }
+
+    pub fn sync_account_login(
+        &mut self,
+        view: Option<LoginView>,
+        error: Option<(BuiltInAgent, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        if view.is_some() || error.is_some() {
+            self.account_login_error = error;
+        }
+        self.account_login = view;
         cx.notify();
     }
 
@@ -2022,8 +2043,10 @@ impl SettingsPage {
         );
         let active_id = self.ai_agents.active_account_id(provider);
 
+        let login = self.account_login.as_ref().filter(|l| l.provider == provider);
         let rows = accounts.iter().enumerate().map(|(idx, acct)| {
             let is_active = acct.id == active_id;
+            let signing_in = login.is_some_and(|l| !l.is_new && l.account_id == acct.id);
             let renaming = self.renaming.as_ref() == Some(&(provider, acct.id.clone()));
             let snap = self.usage_store.get(provider, &acct.id);
             let key = |what: &str| SharedString::from(format!("acct-{what}-{}-{}", provider.slug(), acct.id));
@@ -2032,7 +2055,9 @@ impl SettingsPage {
             sub.extend(acct.email.clone().filter(|e| *e != acct.label));
             sub.extend(acct.organization.clone());
             sub.extend(acct.plan_type.clone());
-            let sub = if !sub.is_empty() {
+            let sub = if signing_in {
+                "Signing in… finish in your browser.".to_string()
+            } else if !sub.is_empty() {
                 sub.join(" · ")
             } else if acct.is_system {
                 acct.home_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default()
@@ -2090,7 +2115,10 @@ impl SettingsPage {
             };
 
             let (id_rename, id_login, id_remove) = (acct.id.clone(), acct.id.clone(), acct.id.clone());
-            let actions = div()
+            let actions = if signing_in {
+                Self::login_actions(login.and_then(|l| l.link.clone()), cx)
+            } else {
+                div()
                 .flex_none()
                 .flex()
                 .items_center()
@@ -2125,7 +2153,8 @@ impl SettingsPage {
                                 });
                             })),
                     )
-                });
+                })
+            };
 
             div()
                 .px_4()
@@ -2168,7 +2197,50 @@ impl SettingsPage {
                         render_stacked_progress_rows(&s.windows, self.ai_usage.display_mode, 5., p)
                     }))
                 })
+        })
+        .collect::<Vec<_>>();
+
+        // A new account's sign-in shows as a row of its own until it finishes.
+        let new_login_row = login.filter(|l| l.is_new).map(|l| {
+            div()
+                .px_4()
+                .py_3()
+                .border_t_1()
+                .border_color(rgb(dialog_border(p)))
+                .flex()
+                .items_center()
+                .gap_2p5()
+                .child(
+                    Icon::new(IconName::LoaderCircle)
+                        .size_3p5()
+                        .text_color(rgb(p.muted)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(div().text_role(TypeRole::Body).text_color(rgb(p.text)).child("Signing in…"))
+                        .child(
+                            div()
+                                .type_role(TypeRole::Secondary)
+                                .text_color(rgb(p.muted))
+                                .child(if l.link.is_some() {
+                                    "Finish in the browser tab that just opened."
+                                } else {
+                                    "Starting the sign-in…"
+                                }),
+                        ),
+                )
+                .child(Self::login_actions(l.link.clone(), cx))
         });
+        let error = self
+            .account_login_error
+            .as_ref()
+            .filter(|(prov, _)| *prov == provider)
+            .map(|(_, err)| warning_banner(p.danger, err.clone()));
 
         let add = supports_multi_account(provider).then(|| {
             ghost_button(
@@ -2176,6 +2248,7 @@ impl SettingsPage {
                 "Add account",
                 Some(IconName::Plus),
             )
+            .disabled(self.account_login.is_some())
             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                 cx.emit(SettingsEvent::AddAccount {
                     provider,
@@ -2204,8 +2277,30 @@ impl SettingsPage {
                 add,
                 p,
             ))
-            .child(Self::card(p).children(rows))
+            .child(Self::card(p).children(rows).children(new_login_row))
+            .children(error.map(|e| div().pt_2().child(e)))
             .when(!caption.is_empty(), |d| d.child(Self::caption(caption.trim_start().to_string(), p)))
+    }
+
+    /// "Copy link" (once the CLI has produced it) and "Cancel" for a sign-in in progress.
+    fn login_actions(link: Option<String>, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1()
+            .when_some(link, |d, link| {
+                d.child(
+                    ghost_button("acct-login-copy", "Copy link", Some(IconName::Copy)).on_click(
+                        cx.listener(move |_, _: &ClickEvent, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
+                        }),
+                    ),
+                )
+            })
+            .child(ghost_button("acct-login-cancel", "Cancel", None).on_click(cx.listener(
+                |_, _: &ClickEvent, _, cx| cx.emit(SettingsEvent::CancelAccountLogin),
+            )))
     }
 
     // ─── Accounts ─────────────────────────────────────────────────────────────
