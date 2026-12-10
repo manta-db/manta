@@ -1,0 +1,239 @@
+{
+  "version": 1,
+  "last_database_for_connection": {
+    "conn-1": "appdb"
+  },
+  "worktrees": [
+    {
+      "key": {
+        "connection_id": "conn-1",
+        "database": "appdb"
+      },
+      "tabs": [
+        {
+          "id": 1,
+          "title": "public.users",
+          "kind": {
+            "kind": "plain",
+            "data": {
+              "Table": {
+                "object": "public.users",
+                "jump": "\"id\" = 42"
+              }
+            }
+          }
+        },
+        {
+          "id": 2,
+          "title": "Query",
+          "kind": {
+            "kind": "plain",
+            "data": {
+              "Query": {
+                "draft": "select * from users",
+                "saved": "saved-1",
+                "file": "/nonexistent/manta-fixture/report.sql"
+              }
+            }
+          }
+        },
+        {
+          "id": 3,
+          "title": "public.orders",
+          "kind": {
+            "kind": "plain",
+            "data": {
+              "Schema": {
+                "object": "public.orders"
+              }
+            }
+          }
+        },
+        {
+          "id": 4,
+          "title": "ER · public",
+          "kind": {
+            "kind": "plain",
+            "data": {
+              "ErDiagram": {
+                "schema": "public"
+              }
+            }
+          }
+        },
+        {
+          "id": 5,
+          "title": "add",
+          "kind": {
+            "kind": "plain",
+            "data": {
+              "Routine": {
+                "routine": {
+                  "kind": "function",
+                  "schema": "public",
+                  "name": "add",
+                  "signature": "a integer, b integer"
+                }
+              }
+            }
+          }
+        },
+        {
+          "id": 6,
+          "title": "Compare & Sync",
+          "kind": {
+            "kind": "plain",
+            "data": "CompareSync"
+          }
+        },
+        {
+          "id": 7,
+          "title": "Server Dashboard",
+          "kind": {
+            "kind": "plain",
+            "data": "ServerDashboard"
+          }
+        },
+        {
+          "id": 8,
+          "title": "Agent",
+          "kind": {
+            "kind": "agent",
+            "data": {
+              "agent": {
+                "type": "built-in",
+                "id": "claude-code"
+              },
+              "account": "system",
+              "provider_session": {
+                "id": "6f1c2b9e-1d1a-4b7e-9a51-0c1f0e2d3a4b"
+              },
+              "cwd": "/home/user/repo"
+            }
+          }
+        },
+        {
+          "id": 9,
+          "title": "psql",
+          "kind": {
+            "kind": "cli",
+            "data": {
+              "label": "psql"
+            }
+          }
+        }
+      ],
+      "layouts": {
+        "tabs": [
+          {
+            "id": 1,
+            "root": {
+              "Split": {
+                "axis": "Horizontal",
+                "sizes": [
+                  0.5,
+                  0.5
+                ],
+                "children": [
+                  {
+                    "Leaf": 1
+                  },
+                  {
+                    "Leaf": 2
+                  }
+                ]
+              }
+            },
+            "focused": 2,
+            "name": "work",
+            "zoomed": null,
+            "before": [
+              1
+            ],
+            "settled": null
+          },
+          {
+            "id": 3,
+            "root": {
+              "Leaf": 3
+            },
+            "focused": 3,
+            "name": null,
+            "zoomed": null,
+            "before": [],
+            "settled": null
+          },
+          {
+            "id": 4,
+            "root": {
+              "Leaf": 4
+            },
+            "focused": 4,
+            "name": null,
+            "zoomed": null,
+            "before": [],
+            "settled": null
+          },
+          {
+            "id": 5,
+            "root": {
+              "Leaf": 5
+            },
+            "focused": 5,
+            "name": null,
+            "zoomed": null,
+            "before": [],
+            "settled": null
+          },
+          {
+            "id": 6,
+            "root": {
+              "Leaf": 6
+            },
+            "focused": 6,
+            "name": null,
+            "zoomed": null,
+            "before": [],
+            "settled": null
+          },
+          {
+            "id": 7,
+            "root": {
+              "Leaf": 7
+            },
+            "focused": 7,
+            "name": null,
+            "zoomed": null,
+            "before": [],
+            "settled": null
+          },
+          {
+            "id": 8,
+            "root": {
+              "Leaf": 8
+            },
+            "focused": 8,
+            "name": null,
+            "zoomed": null,
+            "before": [],
+            "settled": null
+          },
+          {
+            "id": 9,
+            "root": {
+              "Leaf": 9
+            },
+            "focused": 9,
+            "name": null,
+            "zoomed": null,
+            "before": [],
+            "settled": null
+          }
+        ],
+        "active": 1,
+        "next_id": 9
+      },
+      "next_tab_id": 9
+    }
+  ]
+}

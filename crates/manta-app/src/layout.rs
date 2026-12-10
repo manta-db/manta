@@ -251,6 +251,7 @@ pub struct LayoutTab {
     /// The pane shown alone (a leaf of `root`) while zoomed.
     pub zoomed: Option<TabId>,
     /// Focus history, most recent last: no duplicates, never `focused`.
+    #[serde(default)]
     pub before: Vec<TabId>,
     /// When the tab was settled (ms); settled tabs leave the tab row.
     pub settled: Option<u64>,

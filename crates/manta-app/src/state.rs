@@ -975,6 +975,7 @@ impl RightDockState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedWorkspace {
     pub version: u32,
+    #[serde(default)]
     pub last_database_for_connection: HashMap<String, String>,
     pub worktrees: Vec<SavedWorktree>,
 }
@@ -994,6 +995,8 @@ pub struct SavedWorktree {
     pub key: WorktreeKey,
     pub tabs: Vec<SavedTab>,
     pub layouts: Layouts,
+    /// Restore raises it past every saved tab id.
+    #[serde(default)]
     pub next_tab_id: u64,
 }
 
