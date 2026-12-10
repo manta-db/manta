@@ -15,6 +15,7 @@
 //! live here too.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -49,10 +50,13 @@ pub enum TabKind {
         object: String,
         jump: Option<String>,
     },
-    /// `saved`: id of the saved query this tab edits (Save overwrites it).
+    /// `saved`: id of the saved query this tab edits (Save overwrites it). `file`: the `.sql`
+    /// file this tab saves to instead.
     Query {
         draft: String,
         saved: Option<String>,
+        #[serde(default)]
+        file: Option<PathBuf>,
     },
     Schema {
         object: String,
@@ -406,6 +410,17 @@ impl WorktreeState {
         }
     }
 
+    /// Points Query tab `id` at the `.sql` file it saves to; other tab kinds are left untouched.
+    pub fn set_query_file(&mut self, id: TabId, path: PathBuf) {
+        if let Some(TabState {
+            kind: TabKind::Query { file, .. },
+            ..
+        }) = self.tabs.iter_mut().find(|t| t.id == id)
+        {
+            *file = Some(path);
+        }
+    }
+
     /// Shows the Query tab of saved query `id`, opening one titled `name` with `sql` unless
     /// it is already open.
     pub fn open_saved_query(&mut self, id: &str, name: &str, sql: &str) -> TabId {
@@ -421,6 +436,7 @@ impl WorktreeState {
         let tab = self.open_tab(TabKind::Query {
             draft: sql.to_string(),
             saved: Some(id.to_string()),
+            file: None,
         });
         self.link_query(tab, id, name);
         tab
@@ -1573,7 +1589,13 @@ impl WorkspaceState {
                         | TabKind::Result { .. }
                         | TabKind::NewTable { .. },
                     ) => continue,
-                    SavedTabKind::Plain(kind) => kind,
+                    SavedTabKind::Plain(mut kind) => {
+                        // A `.sql` file gone since the save: keep the draft, drop the link.
+                        if let TabKind::Query { file, .. } = &mut kind {
+                            file.take_if(|p| !p.is_file());
+                        }
+                        kind
+                    }
                     SavedTabKind::Cli { label } => {
                         wakes.insert((sw.key.clone(), tab.id), Wake::Cli);
                         TabKind::Cli { label }
@@ -1740,6 +1762,7 @@ mod tests {
         TabKind::Query {
             draft: draft.into(),
             saved: saved.map(Into::into),
+            file: None,
         }
     }
 
@@ -1902,6 +1925,28 @@ mod tests {
         let wt = back.worktree_mut(&k);
         wt.unlink_saved("q1");
         assert_eq!(wt.tabs[0].kind, query("select 1", None));
+    }
+
+    #[test]
+    fn restore_keeps_sql_file_link_only_while_file_exists() {
+        let t = tempfile::tempdir().unwrap();
+        let (kept, gone) = (t.path().join("a.sql"), t.path().join("gone.sql"));
+        std::fs::write(&kept, "select 1").unwrap();
+        let file_query = |draft: &str, file: &PathBuf| TabKind::Query {
+            draft: draft.into(),
+            saved: None,
+            file: Some(file.clone()),
+        };
+        let k = key("c1");
+        let ws = workspace_with(&k, |wt| {
+            wt.open_tab(file_query("select 1", &kept));
+            let q = wt.open_tab(query("select 2", None));
+            wt.set_query_file(q, gone.clone());
+        });
+        let (back, _) = round_trip(&ws);
+        let tabs = &back.worktree(&k).unwrap().tabs;
+        assert_eq!(tabs[0].kind, file_query("select 1", &kept));
+        assert_eq!(tabs[1].kind, query("select 2", None));
     }
 
     #[test]

@@ -96,6 +96,7 @@ fn switching_databases_preserves_everything() {
     let query = wt.open_tab(TabKind::Query {
         draft: String::new(),
         saved: None,
+        file: None,
     });
     wt.set_draft(query, "SELECT * FROM orders".into());
     let agent_tab = wt.open_tab(agent("agent-1"));
@@ -123,6 +124,7 @@ fn switching_databases_preserves_everything() {
                 TabKind::Query {
                     draft: "SELECT * FROM orders".into(),
                     saved: None,
+                    file: None,
                 }
             ),
             (agent_tab, agent("agent-1")),
@@ -144,6 +146,7 @@ fn closing_agent_tab_reports_session_for_revocation() {
     let query = wt.open_tab(TabKind::Query {
         draft: String::new(),
         saved: None,
+        file: None,
     });
     let agent_tab = wt.open_tab(agent("agent-1"));
     assert_eq!(wt.live_agents, vec!["agent-1".to_string()]);
@@ -397,6 +400,7 @@ fn collapse_keeps_workspace_state() {
     let query = wt.open_tab(TabKind::Query {
         draft: String::new(),
         saved: None,
+        file: None,
     });
     wt.set_draft(query, "SELECT 1".into());
     wt.open_tab(agent("agent-1"));
@@ -426,6 +430,7 @@ fn collapse_keeps_workspace_state() {
         == TabKind::Query {
             draft: "SELECT 1".into(),
             saved: None,
+            file: None,
         }));
     assert_eq!(ws.active_worktree_key(), Some(&db_a));
 }
@@ -493,6 +498,7 @@ fn saved_query_tabs_link_and_unlink() {
     let scratch = wt.open_tab(TabKind::Query {
         draft: "SELECT 2".into(),
         saved: None,
+        file: None,
     });
     assert_eq!(wt.query_link(scratch), None);
     wt.link_query(scratch, "q2", "Totals");
@@ -507,6 +513,7 @@ fn saved_query_tabs_link_and_unlink() {
         TabKind::Query {
             draft: "SELECT 1".into(),
             saved: None,
+            file: None,
         }
     );
     assert_eq!(wt.query_link(scratch), Some("q2"));
@@ -970,6 +977,7 @@ fn rename_object_tabs_updates_matching_table_jump_and_schema_tabs() {
     let query = wt.open_tab(TabKind::Query {
         draft: "SELECT * FROM public.orders".into(),
         saved: None,
+        file: None,
     });
 
     let updated = wt.rename_object_tabs("public.orders", "public.invoices");
@@ -1360,7 +1368,11 @@ fn placed_open_lands_beside_anchor() {
     let mut wt = WorktreeState::default();
     let a = wt.open_tab(table("a"));
     wt.pending_placement = Some((a, SplitSide::Right));
-    let q = wt.open_tab(TabKind::Query { draft: String::new(), saved: None });
+    let q = wt.open_tab(TabKind::Query {
+        draft: String::new(),
+        saved: None,
+        file: None,
+    });
     assert_eq!(wt.layouts().layout_of(q), wt.layouts().layout_of(a));
     assert_eq!(wt.shown_tabs(), vec![a, q]);
     assert_eq!(wt.active_tab(), Some(q));

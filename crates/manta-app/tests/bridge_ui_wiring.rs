@@ -103,6 +103,7 @@ fn open_object_tab_reuses_existing() {
     let query = ws.worktree_mut(&a).open_tab(TabKind::Query {
         draft: String::new(),
         saved: None,
+        file: None,
     });
     assert_eq!(ws.worktree(&a).unwrap().active_tab(), Some(query));
 
@@ -364,6 +365,7 @@ fn agent_opened_tab_goes_to_a_background_tab_without_focus() {
     let other = wt.open_tab(TabKind::Query {
         draft: String::new(),
         saved: None,
+        file: None,
     });
     wt.activate_tab(agent);
     let active = wt.layouts().active();
@@ -583,6 +585,7 @@ fn agent_setup(key: &WorktreeKey) -> (WorkspaceState, manta_app::state::TabId, m
     let other = wt.open_tab(TabKind::Query {
         draft: String::new(),
         saved: None,
+        file: None,
     });
     wt.activate_tab(agent);
     (ws, agent, other)

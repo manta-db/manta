@@ -402,8 +402,6 @@ pub struct Shell {
     queries: HashMap<(WorktreeKey, TabId), (Entity<QueryView>, Vec<Subscription>)>,
     /// What a Query tab opened from the History drawer starts with, until its view exists.
     pending_starts: HashMap<(WorktreeKey, TabId), TabStart>,
-    /// `.sql` files of Query tabs whose view is not created yet.
-    pending_files: HashMap<(WorktreeKey, TabId), PathBuf>,
     /// Saved queries of every database.
     library: Entity<Library>,
     /// Runs of every Query tab (`history.db`).
@@ -672,7 +670,6 @@ impl Shell {
             server_dashboards: HashMap::new(),
             queries: HashMap::new(),
             pending_starts: HashMap::new(),
-            pending_files: HashMap::new(),
             library,
             run_history,
             saved_delete: None,
@@ -2897,13 +2894,14 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let worktree = self.state.worktree_mut(key);
+        let title = file.as_deref().map(file_label);
         let id = worktree.open_tab(TabKind::Query {
             draft: sql,
             saved: None,
+            file,
         });
-        if let Some(path) = file {
-            worktree.set_title(id, file_label(&path));
-            self.pending_files.insert((key.clone(), id), path);
+        if let Some(title) = title {
+            worktree.set_title(id, title);
         }
         if let Some(start) = start {
             self.pending_starts.insert((key.clone(), id), start);
@@ -2920,6 +2918,7 @@ impl Shell {
         self.state.worktree_mut(&key).open_tab(TabKind::Query {
             draft: String::new(),
             saved: None,
+            file: None,
         });
         self.sync_inspector_flags(cx);
         cx.notify();
@@ -3374,16 +3373,18 @@ impl Shell {
         ) else {
             return;
         };
-        let missing: Vec<(TabId, String, Option<String>)> = worktree
+        let missing: Vec<(TabId, String, Option<String>, Option<PathBuf>)> = worktree
             .tabs
             .iter()
             .filter_map(|t| match &t.kind {
-                TabKind::Query { draft, saved } => Some((t.id, draft.clone(), saved.clone())),
+                TabKind::Query { draft, saved, file } => {
+                    Some((t.id, draft.clone(), saved.clone(), file.clone()))
+                }
                 _ => None,
             })
             .filter(|(id, ..)| !self.queries.contains_key(&(key.clone(), *id)))
             .collect();
-        for (id, draft, saved) in missing {
+        for (id, draft, saved, file) in missing {
             let schema = self
                 .completion_schemas
                 .get(&key)
@@ -3401,7 +3402,7 @@ impl Shell {
                         saved,
                         schema,
                         start: self.pending_starts.remove(&(key.clone(), id)),
-                        file: self.pending_files.remove(&(key.clone(), id)),
+                        file,
                     },
                     QueryStores {
                         library: self.library.clone(),
@@ -3443,10 +3444,9 @@ impl Shell {
             });
             let target = key.clone();
             let files = cx.subscribe(&view, move |shell, _, event: &FileLinked, cx| {
-                shell
-                    .state
-                    .worktree_mut(&target)
-                    .set_title(id, file_label(&event.0));
+                let worktree = shell.state.worktree_mut(&target);
+                worktree.set_title(id, file_label(&event.0));
+                worktree.set_query_file(id, event.0.clone());
                 cx.notify();
             });
             let target = key.clone();
