@@ -359,3 +359,16 @@ fn show_settled_tabs_is_in_palette() {
         PaletteTarget::Action(AppAction::ShowSettledTabs)
     );
 }
+
+#[test]
+fn only_a_running_agent_is_focused_others_show_their_tab() {
+    let tab = manta_app::state::TabId(3);
+    assert_eq!(
+        PaletteTarget::agent_tab(true, &key(), tab, "s1"),
+        PaletteTarget::FocusAgent("s1".into())
+    );
+    assert_eq!(
+        PaletteTarget::agent_tab(false, &key(), tab, "s1"),
+        PaletteTarget::ActivateTab(key(), tab)
+    );
+}

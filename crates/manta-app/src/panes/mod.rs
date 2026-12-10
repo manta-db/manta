@@ -4876,7 +4876,12 @@ impl Shell {
                                 }
                             )),
                             kind: PaletteKind::Agent,
-                            target: PaletteTarget::FocusAgent(agent_session_id.clone()),
+                            target: PaletteTarget::agent_tab(
+                                running,
+                                key,
+                                tab.id,
+                                agent_session_id,
+                            ),
                         }
                     }
                     _ => PaletteItem {

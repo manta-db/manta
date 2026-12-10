@@ -143,6 +143,18 @@ pub enum PaletteTarget {
     Action(AppAction),
 }
 
+impl PaletteTarget {
+    /// Agent tab `tab` of `key`: a running agent gets its terminal focused; an asleep or
+    /// exited one has no terminal, so its tab is shown (which wakes an asleep one).
+    pub fn agent_tab(running: bool, key: &WorktreeKey, tab: TabId, session_id: &str) -> Self {
+        if running {
+            Self::FocusAgent(session_id.to_string())
+        } else {
+            Self::ActivateTab(key.clone(), tab)
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteItem {
     pub title: String,
