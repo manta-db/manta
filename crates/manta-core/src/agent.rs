@@ -707,9 +707,11 @@ impl AgentRegistry {
         };
         // The user's own Claude session flag wins over Manta's.
         let user_session = agent == BuiltInAgent::ClaudeCode
-            && extra
-                .iter()
-                .any(|a| ["--continue", "-c", "--resume", "-r"].contains(&a.as_str()));
+            && extra.iter().any(|a| {
+                ["--continue", "-c", "--resume", "-r", "--session-id"].contains(&a.as_str())
+                    || a.starts_with("--resume=")
+                    || a.starts_with("--session-id=")
+            });
         let session = ctx
             .session
             .as_ref()
@@ -995,7 +997,15 @@ mod tests {
     #[test]
     fn user_session_flags_win_over_manta_ones() {
         let f = fx();
-        for extra in ["--continue", "-c", "--resume", "-r x"] {
+        for extra in [
+            "--continue",
+            "-c",
+            "--resume",
+            "-r x",
+            "--resume=x",
+            "--session-id x",
+            "--session-id=x",
+        ] {
             for start in [
                 SessionStart::Fresh(sess("abc")),
                 SessionStart::Resume(sess("abc")),
