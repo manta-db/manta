@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod agent_account;
 pub mod agent_detect;
+pub mod agent_resume;
 pub mod agent_usage;
 pub mod approval;
 pub mod classifier;
