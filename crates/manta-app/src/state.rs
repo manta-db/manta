@@ -1529,8 +1529,18 @@ impl WorkspaceState {
                 next_tab_id: sw.next_tab_id,
                 ..Default::default()
             };
+            let mut seen = HashSet::new();
             for tab in sw.tabs {
+                if !seen.insert(tab.id) {
+                    continue;
+                }
                 let kind = match tab.kind {
+                    SavedTabKind::Plain(
+                        TabKind::Agent { .. }
+                        | TabKind::Cli { .. }
+                        | TabKind::Result { .. }
+                        | TabKind::NewTable { .. },
+                    ) => continue,
                     SavedTabKind::Plain(kind) => kind,
                     SavedTabKind::Cli { label } => {
                         wakes.insert((sw.key.clone(), tab.id), Wake::Cli);
@@ -1550,6 +1560,17 @@ impl WorkspaceState {
                     kind,
                     title: tab.title,
                 });
+            }
+            wt.next_tab_id = wt
+                .next_tab_id
+                .max(seen.iter().map(|t| t.0).max().unwrap_or(0));
+            let ids: HashSet<_> = wt.tabs.iter().map(|t| t.id).collect();
+            if !wt.layouts.is_consistent(&ids) {
+                // A hand-edited or corrupt file: one layout per tab keeps every draft.
+                wt.layouts = Layouts::default();
+                for tab in &wt.tabs {
+                    wt.layouts.push(tab.id, false);
+                }
             }
             ws.worktrees.insert(sw.key, wt);
         }
@@ -1871,5 +1892,123 @@ mod tests {
         let (mut back, _) = round_trip(&ws);
         let id = back.worktree_mut(&k).open_tab(query("", None));
         assert!(id.0 > max);
+    }
+
+    fn bad_saved(
+        next_tab_id: u64,
+        tabs: Vec<(u64, SavedTabKind)>,
+        layouts: serde_json::Value,
+    ) -> SavedWorkspace {
+        SavedWorkspace {
+            version: 1,
+            last_database_for_connection: HashMap::new(),
+            worktrees: vec![SavedWorktree {
+                key: key("c1"),
+                tabs: tabs
+                    .into_iter()
+                    .map(|(id, kind)| SavedTab {
+                        id: TabId(id),
+                        title: "t".into(),
+                        kind,
+                    })
+                    .collect(),
+                layouts: serde_json::from_value(layouts).unwrap(),
+                next_tab_id,
+            }],
+        }
+    }
+
+    fn layout_json(id: u64, root: serde_json::Value, focused: u64) -> serde_json::Value {
+        serde_json::json!({"id": id, "root": root, "focused": focused, "name": null,
+            "zoomed": null, "before": [], "settled": null})
+    }
+
+    fn plain(kind: TabKind) -> SavedTabKind {
+        SavedTabKind::Plain(kind)
+    }
+
+    fn assert_every_tab_in_one_layout(wt: &WorktreeState) {
+        let mut leaves: Vec<_> = wt
+            .layouts()
+            .tabs()
+            .iter()
+            .flat_map(|l| wt.layouts().panes(l.id))
+            .collect();
+        let mut tabs: Vec<_> = wt.tabs.iter().map(|t| t.id).collect();
+        leaves.sort_by_key(|t| t.0);
+        tabs.sort_by_key(|t| t.0);
+        assert_eq!(leaves, tabs);
+    }
+
+    #[test]
+    fn restore_repairs_single_child_split() {
+        let layouts = serde_json::json!({"tabs": [layout_json(1,
+            serde_json::json!({"Split": {"axis": "Horizontal", "sizes": [1.0],
+                "children": [{"Leaf": 1}]}}), 1)],
+            "active": 1, "next_id": 2});
+        let saved = bad_saved(1, vec![(1, plain(query("select 1", None)))], layouts);
+        let (mut ws, _) = WorkspaceState::restore(saved);
+        let wt = ws.worktree_mut(&key("c1"));
+        assert_eq!(wt.tabs[0].kind, query("select 1", None));
+        wt.close_tab(TabId(1));
+        assert!(wt.layouts().tabs().is_empty());
+    }
+
+    #[test]
+    fn restore_repairs_dangling_leaf_and_orphan_tab() {
+        let layouts = serde_json::json!({"tabs": [layout_json(1,
+            serde_json::json!({"Split": {"axis": "Horizontal", "sizes": [0.5, 0.5],
+                "children": [{"Leaf": 1}, {"Leaf": 9}]}}), 1)],
+            "active": 1, "next_id": 2});
+        let saved = bad_saved(
+            2,
+            vec![(1, plain(query("a", None))), (2, plain(query("b", None)))],
+            layouts,
+        );
+        let (ws, _) = WorkspaceState::restore(saved);
+        let wt = ws.worktree(&key("c1")).unwrap();
+        assert_eq!(wt.tabs.len(), 2);
+        assert_every_tab_in_one_layout(wt);
+        assert_eq!(wt.active_tab(), Some(TabId(1)));
+    }
+
+    #[test]
+    fn restore_bumps_next_tab_id() {
+        let layouts = serde_json::json!({"tabs": [], "active": null, "next_id": 0});
+        let saved = bad_saved(0, vec![(5, plain(TabKind::CompareSync))], layouts);
+        let (mut ws, _) = WorkspaceState::restore(saved);
+        let id = ws.worktree_mut(&key("c1")).open_tab(query("", None));
+        assert!(id.0 > 5);
+    }
+
+    #[test]
+    fn restore_drops_plain_live_kinds() {
+        let layouts = serde_json::json!({"tabs": [], "active": null, "next_id": 0});
+        let saved = bad_saved(
+            4,
+            vec![
+                (1, plain(TabKind::Result { title: "r".into() })),
+                (
+                    2,
+                    plain(TabKind::Agent {
+                        agent_session_id: "x".into(),
+                    }),
+                ),
+                (
+                    3,
+                    plain(TabKind::Cli {
+                        label: "psql".into(),
+                    }),
+                ),
+                (4, plain(query("keep", None))),
+            ],
+            layouts,
+        );
+        let (ws, wakes) = WorkspaceState::restore(saved);
+        let wt = ws.worktree(&key("c1")).unwrap();
+        assert_eq!(wt.tabs.len(), 1);
+        assert_eq!(wt.tabs[0].kind, query("keep", None));
+        assert!(wt.live_agents.is_empty() && wakes.is_empty());
+        assert_every_tab_in_one_layout(wt);
     }
 }
