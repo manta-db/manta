@@ -407,7 +407,7 @@ mod imp {
                 "idle",
                 "--then",
                 "notify-send",
-                r#"{"type":"agent-turn-complete","thread-id":"abc"}"#,
+                r#"{"type":"agent-turn-complete","thread-id":"0199a213-81c0-7800-8aa1-bbab2a035a53"}"#,
             ]
             .map(String::from)
             .to_vec();
@@ -415,7 +415,7 @@ mod imp {
                 agent_status_method(&argv),
                 Some(BridgeMethod::AgentStatus {
                     status: ReportedStatus::Idle,
-                    provider_session_id: Some("abc".into()),
+                    provider_session_id: Some("0199a213-81c0-7800-8aa1-bbab2a035a53".into()),
                 })
             );
             assert_eq!(

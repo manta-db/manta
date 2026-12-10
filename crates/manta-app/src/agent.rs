@@ -253,8 +253,10 @@ impl AgentLaunchRequest {
     }
 }
 
-/// Records the session id a Codex status hook reports (Codex picks its own thread id).
+/// Records the session id a Codex status hook reports (Codex picks its own thread id). Only a
+/// UUID is kept: the id reaches `codex resume`, and any token holder can report one.
 pub fn note_reported_session(record: &mut AgentSessionRecord, id: Option<String>) {
+    let id = id.filter(|id| uuid::Uuid::parse_str(id).is_ok());
     if let (AgentId::BuiltIn(BuiltInAgent::Codex), Some(id)) = (&record.agent, id) {
         record.provider_session = Some(ProviderSession {
             id,

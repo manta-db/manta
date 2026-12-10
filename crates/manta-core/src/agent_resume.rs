@@ -58,7 +58,12 @@ pub fn fresh_session(agent: BuiltInAgent, data_dir: &Path) -> Option<ProviderSes
     }
 }
 
+/// Empty when the id or the value passed looks like a flag (`-…`): it would be read as one.
 pub fn session_args(agent: BuiltInAgent, start: &SessionStart) -> SessionArgs {
+    let (SessionStart::Fresh(s) | SessionStart::Resume(s)) = start;
+    if s.id.starts_with('-') {
+        return SessionArgs::default();
+    }
     let trailing = match (agent, start) {
         (BuiltInAgent::ClaudeCode, SessionStart::Fresh(s)) => {
             vec!["--session-id".to_string(), s.id.clone()]
@@ -76,17 +81,21 @@ pub fn session_args(agent: BuiltInAgent, start: &SessionStart) -> SessionArgs {
             .unwrap_or_default(),
         _ => Vec::new(),
     };
+    if trailing.last().is_some_and(|v| v.starts_with('-')) {
+        return SessionArgs::default();
+    }
     SessionArgs {
         leading: Vec::new(),
         trailing,
     }
 }
 
-/// Extracts the thread id from a Codex `notify` JSON payload.
+/// Extracts the thread id from a Codex `notify` JSON payload; only a UUID is accepted, as
+/// it is later passed to `codex resume`.
 pub fn codex_thread_id(notify_payload: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(notify_payload).ok()?;
     let id = v.get("thread-id")?.as_str()?;
-    (!id.is_empty()).then(|| id.to_string())
+    uuid::Uuid::parse_str(id).is_ok().then(|| id.to_string())
 }
 
 /// Claude stores transcripts at `<config_dir>/projects/<slug>/<id>.jsonl`.
@@ -178,11 +187,35 @@ mod tests {
 
     #[test]
     fn codex_thread_id_parses_payload() {
-        let p = r#"{"type":"agent-turn-complete","thread-id":"abc","turn-id":"1"}"#;
-        assert_eq!(codex_thread_id(p).as_deref(), Some("abc"));
+        let id = "0199a213-81c0-7800-8aa1-bbab2a035a53";
+        let p = format!(r#"{{"type":"agent-turn-complete","thread-id":"{id}","turn-id":"1"}}"#);
+        assert_eq!(codex_thread_id(&p).as_deref(), Some(id));
         assert_eq!(codex_thread_id("not json"), None);
         assert_eq!(codex_thread_id(r#"{"type":"agent-turn-complete"}"#), None);
         assert_eq!(codex_thread_id(r#"{"thread-id":""}"#), None);
+    }
+
+    #[test]
+    fn codex_thread_id_rejects_non_uuid() {
+        let flag = r#"{"thread-id":"--dangerously-bypass-approvals-and-sandbox"}"#;
+        assert_eq!(codex_thread_id(flag), None);
+        assert_eq!(codex_thread_id(r#"{"thread-id":"abc"}"#), None);
+    }
+
+    #[test]
+    fn session_args_skip_ids_that_look_like_flags() {
+        let s = ProviderSession {
+            id: "-x".into(),
+            transcript_path: Some("/d/i.jsonl".into()),
+        };
+        for a in BuiltInAgent::ALL {
+            for start in [
+                SessionStart::Fresh(s.clone()),
+                SessionStart::Resume(s.clone()),
+            ] {
+                assert_eq!(session_args(a, &start), SessionArgs::default(), "{a:?}");
+            }
+        }
     }
 
     #[test]

@@ -428,11 +428,18 @@ fn only_codex_takes_a_reported_session_id() {
     .session_record("/w".into());
     note_reported_session(&mut codex, None);
     assert_eq!(codex.provider_session, None);
-    note_reported_session(&mut codex, Some("thread-1".into()));
+    // Only a UUID: anything else could reach `codex resume` as a flag.
+    note_reported_session(
+        &mut codex,
+        Some("--dangerously-bypass-approvals-and-sandbox".into()),
+    );
+    assert_eq!(codex.provider_session, None);
+    let thread = "0199a213-81c0-7800-8aa1-bbab2a035a53";
+    note_reported_session(&mut codex, Some(thread.into()));
     assert_eq!(
         codex.provider_session,
         Some(ProviderSession {
-            id: "thread-1".into(),
+            id: thread.into(),
             transcript_path: None,
         })
     );
@@ -445,7 +452,7 @@ fn only_codex_takes_a_reported_session_id() {
         "/bin",
     )
     .session_record("/w".into());
-    note_reported_session(&mut claude, Some("thread-1".into()));
+    note_reported_session(&mut claude, Some(thread.into()));
     assert_eq!(claude.provider_session, None);
 }
 
