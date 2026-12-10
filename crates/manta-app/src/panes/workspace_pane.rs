@@ -825,12 +825,13 @@ pub(crate) fn schema_dirty(shell: &Shell, key: &WorktreeKey, tab: &TabState, cx:
 }
 
 /// The tab row's "+" menu.
-fn plus_slot(shell: &Shell, cx: &mut Context<Shell>) -> Div {
-    // Centred on the tabs' band (bottom TAB_HEIGHT of the row), not the whole row.
+fn plus_slot(shell: &Shell, no_tabs: bool, cx: &mut Context<Shell>) -> Div {
+    // Centred on the tabs' band (bottom TAB_HEIGHT of the row); with no tabs, on the whole row
+    // so it lines up with the sidebar header.
     div()
         .flex()
         .flex_none()
-        .self_end()
+        .when(!no_tabs, |d| d.self_end())
         .h(ui_rem(TAB_HEIGHT))
         .items_center()
         .child(plus_menu(shell, &shell.plus_menu, cx))
@@ -1009,6 +1010,7 @@ pub fn tab_row(
     )
     .absolute()
     .size_full();
+    let no_tabs = items.is_empty();
     let tab_list = div()
         .id("tab-row-scroll")
         .flex()
@@ -1022,7 +1024,7 @@ pub fn tab_row(
         .track_scroll(&shell.tab_scroll)
         .children(items)
         .child(on_resize);
-    let plus = shown.map(|_| plus_slot(shell, cx));
+    let plus = shown.map(|_| plus_slot(shell, no_tabs, cx));
     let settled_chip = shown
         .and_then(|(key, worktree)| settled_chip(shell, key, worktree, cx))
         .map(|chip| {
