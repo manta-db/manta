@@ -478,6 +478,13 @@ pub fn save_custom_theme_and_activate(
     save_custom_theme(&dir, &def)
         .map_err(|err| format!("Failed to save theme '{}': {err}", def.name))?;
 
+    adopt_custom_theme(def.clone(), window, cx);
+    Ok(def)
+}
+
+/// Makes an already-written custom theme the active one: updates the loaded list, selects it
+/// for its slot and applies it. No disk I/O apart from the prefs write.
+pub fn adopt_custom_theme(def: ThemeDefinition, window: &mut Window, cx: &mut App) {
     if let Some(settings) = try_theme_settings_mut(cx) {
         if let Some(slot) = settings.custom_themes.iter_mut().find(|t| t.id == def.id) {
             *slot = def.clone();
@@ -491,7 +498,6 @@ pub fn save_custom_theme_and_activate(
     persist_theme_selection_prefs(&def.id, def.kind, cx);
 
     apply(window, cx);
-    Ok(def)
 }
 
 /// Deletes a custom theme by `id` from disk and memory, falling back to `"manta-dark"` or

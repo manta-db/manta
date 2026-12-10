@@ -89,13 +89,26 @@ pub fn step_back_on_escape(route: &mut SettingsRoute) -> bool {
     false
 }
 
-/// In-memory Live Theme Editor snapshot and edit state. Nothing is written to disk
-/// until [`Self::prepared_for_save`] is persisted explicitly.
+/// Theme editor state. Every change is saved as it is made: [`Self::autosave_def`] gives the
+/// definition to write, and the first one on a built-in names its copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThemeEditorDraftState {
+    /// Id of the custom theme being edited; `None` until a built-in's copy is first written.
     pub existing_id: Option<String>,
+    /// Id of the built-in this draft started from, if any.
+    pub origin_built_in: Option<String>,
     pub initial: ThemeDefinition,
     pub current: ThemeDefinition,
+}
+
+/// What "Revert to when opened" does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevertAction {
+    Nothing,
+    /// Write `initial` back (a custom theme edited since it was opened).
+    Restore,
+    /// Delete the copy made from a built-in and select the built-in again.
+    DeleteCopy { copy_id: String, restore_id: String, kind: ThemeKind },
 }
 
 impl ThemeEditorDraftState {
@@ -109,21 +122,66 @@ impl ThemeEditorDraftState {
         cloned.built_in = false;
         Self {
             existing_id: None,
+            origin_built_in: None,
             initial: cloned.clone(),
             current: cloned,
         }
     }
 
-    /// Opens an existing custom theme in place (`existing_id = Some(id)`), or clones a built-in
-    /// preset into a fresh in-memory copy (`existing_id = None`).
-    pub fn from_customize(source: &ThemeDefinition, existing_ids: &[String]) -> Self {
+    /// Opens a custom theme in place (`existing_id = Some(id)`), or a built-in unchanged
+    /// (`existing_id = None`, `origin_built_in = Some(id)`) until the first change copies it.
+    pub fn from_customize(source: &ThemeDefinition, _existing_ids: &[String]) -> Self {
         if source.built_in {
-            return Self::clone_as_new(source, existing_ids);
+            return Self {
+                existing_id: None,
+                origin_built_in: Some(source.id.clone()),
+                initial: source.clone(),
+                current: source.clone(),
+            };
         }
         Self {
             existing_id: Some(source.id.clone()),
+            origin_built_in: None,
             initial: source.clone(),
             current: source.clone(),
+        }
+    }
+
+    /// The definition to write now. The first call names a built-in's copy "<Name> (custom)"
+    /// and fixes its id (unique among `existing_ids`); later calls keep that id whatever the
+    /// name becomes, so the file is never renamed.
+    pub fn autosave_def(&mut self, existing_ids: &[String]) -> ThemeDefinition {
+        let mut out = self.current.clone();
+        out.built_in = false;
+        let trimmed = out.name.trim();
+        out.name = if trimmed.is_empty() {
+            self.initial.name.clone()
+        } else {
+            trimmed.to_string()
+        };
+        match &self.existing_id {
+            Some(id) => out.id = id.clone(),
+            None => {
+                if self.origin_built_in.is_some() && out.name == self.initial.name {
+                    out.name = format!("{} (custom)", out.name);
+                }
+                out.id = slugify_theme_id(&out.name, existing_ids);
+                self.existing_id = Some(out.id.clone());
+                self.current.name = out.name.clone();
+            }
+        }
+        out
+    }
+
+    pub fn revert_action(&self) -> RevertAction {
+        match (&self.origin_built_in, &self.existing_id) {
+            (Some(origin), Some(copy)) => RevertAction::DeleteCopy {
+                copy_id: copy.clone(),
+                restore_id: origin.clone(),
+                kind: self.initial.kind,
+            },
+            (None, Some(_)) if self.is_dirty() => RevertAction::Restore,
+            _ => RevertAction::Nothing,
         }
     }
 
@@ -288,6 +346,49 @@ mod tests {
         assert_eq!(escape_settings_route(&mut r, &mut draft), (true, true));
         assert_eq!(r, SettingsRoute::section(SettingsSection::Appearance));
         assert!(draft.is_none());
+    }
+
+    #[test]
+    fn first_autosave_of_builtin_makes_named_copy_with_stable_id() {
+        let builtin = crate::ui::theme_catalog::find_built_in("manta-dark").unwrap();
+        let mut d = ThemeEditorDraftState::from_customize(&builtin, &[]);
+        d.set_core_color(CoreColorField::Accent, 0x112233);
+        let first = d.autosave_def(&[]);
+        assert_eq!(first.name, format!("{} (custom)", builtin.name));
+        assert!(!first.built_in);
+        d.set_name("Renamed");
+        let second = d.autosave_def(std::slice::from_ref(&first.id));
+        assert_eq!(second.id, first.id);
+        assert_eq!(second.name, "Renamed");
+    }
+
+    #[test]
+    fn copy_id_avoids_taken_ids() {
+        let builtin = crate::ui::theme_catalog::find_built_in("manta-dark").unwrap();
+        let mut d = ThemeEditorDraftState::from_customize(&builtin, &[]);
+        let taken = vec![slugify_theme_id(&format!("{} (custom)", builtin.name), &[])];
+        assert_ne!(d.autosave_def(&taken).id, taken[0]);
+    }
+
+    #[test]
+    fn revert_deletes_copy_of_builtin_but_restores_custom() {
+        let builtin = crate::ui::theme_catalog::find_built_in("manta-dark").unwrap();
+        let mut d = ThemeEditorDraftState::from_customize(&builtin, &[]);
+        assert_eq!(d.revert_action(), RevertAction::Nothing);
+        d.set_core_color(CoreColorField::Accent, 0x112233);
+        let saved = d.autosave_def(&[]);
+        assert_eq!(
+            d.revert_action(),
+            RevertAction::DeleteCopy {
+                copy_id: saved.id.clone(),
+                restore_id: builtin.id.clone(),
+                kind: builtin.kind,
+            }
+        );
+
+        let mut c = ThemeEditorDraftState::from_customize(&saved, std::slice::from_ref(&saved.id));
+        c.set_core_color(CoreColorField::Accent, 0x445566);
+        assert_eq!(c.revert_action(), RevertAction::Restore);
     }
 
     #[test]
