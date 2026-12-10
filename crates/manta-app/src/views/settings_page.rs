@@ -8,6 +8,7 @@
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use std::collections::HashMap;
+use std::cell::Cell;
 use std::rc::Rc;
 use std::path::PathBuf;
 
@@ -190,6 +191,13 @@ pub struct SettingsPage {
     detected_agents: HashMap<BuiltInAgent, Option<PathBuf>>,
     builtin_bin_input: Entity<InputState>,
     builtin_args_input: Entity<InputState>,
+    /// Commit program/arguments on Enter or blur.
+    _cli_subs: [Subscription; 2],
+    /// Not installed shows its first rows until "more" is clicked.
+    show_all_not_installed: bool,
+    page_scroll: ScrollHandle,
+    /// Set when an agent is opened; the expanded block scrolls itself into view once.
+    reveal_agent: Rc<Cell<bool>>,
     new_profile_name: Entity<InputState>,
     new_profile_cmd: Entity<InputState>,
     adding_account_for: Option<BuiltInAgent>,
@@ -224,6 +232,15 @@ impl SettingsPage {
             InputState::new(window, cx)
                 .placeholder("Extra CLI args (supports {{skill_file}}, {{mcp_config}})")
         });
+        let _cli_subs = [&builtin_bin_input, &builtin_args_input].map(|input| {
+            cx.subscribe(input, |this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur)
+                    && let Some(agent) = this.route.agent_detail
+                {
+                    this.commit_cli_inputs(agent, cx);
+                }
+            })
+        });
         let new_profile_name =
             cx.new(|cx| InputState::new(window, cx).placeholder("Profile name"));
         let new_profile_cmd = cx.new(|cx| {
@@ -253,6 +270,10 @@ impl SettingsPage {
             detected_agents,
             builtin_bin_input,
             builtin_args_input,
+            _cli_subs,
+            show_all_not_installed: false,
+            page_scroll: ScrollHandle::new(),
+            reveal_agent: Rc::new(Cell::new(initial_route.agent_detail.is_some())),
             new_profile_name,
             new_profile_cmd,
             adding_account_for: None,
@@ -305,6 +326,7 @@ impl SettingsPage {
         self.mcp_confirm_regen = false;
         if let Some(agent) = route.agent_detail {
             self.load_agent_inputs(agent, window, cx);
+            self.reveal_agent.set(true);
         }
         if route.theme_editor && self.theme_editor_draft.is_none() {
             let active = active_theme_def(cx);
@@ -315,7 +337,7 @@ impl SettingsPage {
     }
 
     /// Input a scrim click would throw away: a dirty theme draft, an account being added, or
-    /// agent CLI edits not yet stored with "Save CLI Config".
+    /// agent CLI edits not yet committed (Enter or leaving the field commits them).
     fn has_unsaved(&self, cx: &App) -> bool {
         self.theme_editor_draft.as_ref().is_some_and(|d| d.state.is_dirty())
             || self.adding_account_for.is_some()
@@ -329,6 +351,9 @@ impl SettingsPage {
     }
 
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(agent) = self.route.agent_detail {
+            self.commit_cli_inputs(agent, cx);
+        }
         if self.theme_editor_draft.take().is_some() || self.route.theme_editor {
             self.route.theme_editor = false;
             self.theme_editor_error = None;
@@ -755,6 +780,9 @@ impl SettingsPage {
             cx.notify();
             return true;
         }
+        if let Some(agent) = self.route.agent_detail {
+            self.commit_cli_inputs(agent, cx);
+        }
         let (consumed, clear_preview) = {
             let mut draft_state = self.theme_editor_draft.as_ref().map(|d| d.state.clone());
             escape_settings_route(&mut self.route, &mut draft_state)
@@ -809,6 +837,31 @@ impl SettingsPage {
         entry.binary_path = (!bin_raw.is_empty()).then(|| PathBuf::from(bin_raw));
         entry.extra_args = args_raw;
         self.emit_ai_agents(cx);
+    }
+
+    /// Saves the expanded agent's program and arguments when they differ from what is stored.
+    fn commit_cli_inputs(&mut self, agent: BuiltInAgent, cx: &mut Context<Self>) {
+        if cli_inputs_differ(
+            &self.ai_agents.builtin_override(agent),
+            &self.builtin_bin_input.read(cx).value(),
+            &self.builtin_args_input.read(cx).value(),
+        ) {
+            self.save_builtin_override(agent, cx);
+        }
+    }
+
+    /// Expands `agent`'s row on Agents, or collapses it if it is the expanded one. The row being
+    /// left commits its inputs first.
+    fn toggle_agent(&mut self, agent: BuiltInAgent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(open) = self.route.agent_detail {
+            self.commit_cli_inputs(open, cx);
+        }
+        if self.route.agent_detail == Some(agent) {
+            self.route.agent_detail = None;
+            cx.notify();
+        } else {
+            self.navigate(SettingsRoute::agent_detail(agent), window, cx);
+        }
     }
 
     fn reset_builtin_override(
@@ -1181,11 +1234,9 @@ impl SettingsPage {
             )
     }
 
-    /// "← Parent" link at the top of a sub-page (agent detail, theme editor); none elsewhere.
+    /// "← Appearance" link at the top of the theme editor; none elsewhere.
     fn render_back_link(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
-        let (label, parent) = if self.route.agent_detail.is_some() {
-            ("← Agents", SettingsSection::Agents)
-        } else if self.route.theme_editor {
+        let (label, parent) = if self.route.theme_editor {
             ("← Appearance", SettingsSection::Appearance)
         } else {
             return None;
@@ -1209,7 +1260,7 @@ impl SettingsPage {
 
     // ─── Agents ───────────────────────────────────────────────────────────────
 
-    fn render_agents_master(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+    fn render_agents_page(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let mono = mono_font(cx);
         let default_label = match &self.ai_agents.default_agent {
             Some(AgentId::BuiltIn(b)) => b.display_name().to_string(),
@@ -1221,15 +1272,7 @@ impl SettingsPage {
             _ => "Auto (first installed)".into(),
         };
 
-        let mut installed = Vec::new();
-        let mut available = Vec::new();
-        for agent in BuiltInAgent::ALL {
-            if self.detected_agents.get(&agent).and_then(Option::as_ref).is_some() {
-                installed.push(agent);
-            } else {
-                available.push(agent);
-            }
-        }
+        let (installed, available) = agent_groups(&self.detected_agents);
 
         let defaults_card = Self::card(p)
             .child(Self::card_row(
@@ -1298,7 +1341,7 @@ impl SettingsPage {
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(dialog_hover(p))))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.navigate(SettingsRoute::agent_detail(agent), window, cx);
+                    this.toggle_agent(agent, window, cx);
                 }))
                 .child(
                     div()
@@ -1424,11 +1467,26 @@ impl SettingsPage {
                                 ),
                         )
                         .child(
-                            Icon::new(IconName::ChevronRight)
-                                .size_4()
-                                .text_color(rgb(p.muted)),
+                            Icon::new(if self.route.agent_detail == Some(agent) {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .size_4()
+                            .text_color(rgb(p.muted)),
                         ),
                 )
+        };
+        // A row, then its settings under it when it is the expanded one.
+        let agent_rows = |agents: &[BuiltInAgent], dimmed: bool, cx: &mut Context<Self>| {
+            let mut out: Vec<AnyElement> = Vec::new();
+            for (i, a) in agents.iter().enumerate() {
+                out.push(render_agent_row(i, *a, dimmed, cx).into_any_element());
+                if self.route.agent_detail == Some(*a) {
+                    out.push(self.render_agent_expanded(*a, p, cx).into_any_element());
+                }
+            }
+            out
         };
 
         let installed_section = div()
@@ -1453,34 +1511,61 @@ impl SettingsPage {
                         .py_4()
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
-                        .child("No built-in CLI agents detected on PATH. Click any provider below to set a custom binary path."),
+                        .child("No built-in CLI agents found on PATH. Click one under Not installed to set its program path."),
                 )
             } else {
-                Self::card(p).children(
-                    installed
-                        .iter()
-                        .enumerate()
-                        .map(|(i, a)| render_agent_row(i, *a, false, cx)),
-                )
+                Self::card(p).children(agent_rows(&installed, false, cx))
             });
 
+        // First 3, plus a deep-linked agent beyond them, until "more" is clicked.
+        let shown_available: Vec<BuiltInAgent> = if self.show_all_not_installed {
+            available.clone()
+        } else {
+            available
+                .iter()
+                .enumerate()
+                .filter(|(i, a)| *i < 3 || self.route.agent_detail == Some(**a))
+                .map(|(_, a)| *a)
+                .collect()
+        };
+        let hidden_available = available.len() - shown_available.len();
         let available_section = div()
             .flex()
             .flex_col()
             .child(Self::heading(
-                "Available to Install",
+                "Not installed",
                 Some(available.len().to_string()),
                 None,
                 p,
             ))
-            .child(Self::card(p).children(
-                available
-                    .iter()
-                    .enumerate()
-                    .map(|(i, a)| render_agent_row(i, *a, true, cx)),
+            .child(Self::card(p).children(agent_rows(&shown_available, true, cx)).when(
+                hidden_available > 0,
+                |d| {
+                    d.child(
+                        div()
+                            .id("settings-agents-more")
+                            .px_4()
+                            .py_3()
+                            .border_t_1()
+                            .border_color(rgb(dialog_border(p)))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(dialog_hover(p))))
+                            .type_role(TypeRole::Secondary)
+                            .text_color(rgb(p.muted))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.show_all_not_installed = true;
+                                cx.notify();
+                            }))
+                            .child(format!("{hidden_available} more"))
+                            .child(Icon::new(IconName::ChevronDown).size_4()),
+                    )
+                },
             ))
             .child(Self::caption(
-                "Click any provider to configure a custom binary path or launch arguments.",
+                "Click an agent to set its program path or launch arguments.",
                 p,
             ));
 
@@ -1660,73 +1745,56 @@ impl SettingsPage {
             .child(custom_section)
     }
 
-    fn render_agent_detail(&self, agent: BuiltInAgent, p: &Palette, cx: &mut Context<Self>) -> Div {
+    /// Settings of the expanded agent, shown under its row.
+    fn render_agent_expanded(&self, agent: BuiltInAgent, p: &Palette, cx: &mut Context<Self>) -> Div {
         let mono = mono_font(cx);
         let is_default = self.ai_agents.default_agent == Some(AgentId::BuiltIn(agent));
-        let enabled = self.ai_agents.is_builtin_enabled(agent);
-        let detected = self.detected_agents.get(&agent).and_then(Option::as_ref);
-        let env_caption = match isolation_env_label(agent) {
-            Some(env_name) => format!("Isolated multi-account support via {env_name}"),
-            None => "Uses native OS profile (single account)".to_string(),
+        let detected = self.detected_agents.get(&agent).and_then(Option::as_ref).cloned();
+        let field = |input: &Entity<InputState>| {
+            div()
+                .w(ui_rem(260.))
+                .child(Input::new(input).manta_input(InputSize::Regular))
         };
-
-        let header = div()
+        let (scroll, reveal) = (self.page_scroll.clone(), self.reveal_agent.clone());
+        div()
+            .relative()
+            .pl(ui_rem(44.))
+            .border_t_1()
+            .border_color(rgb(dialog_border(p)))
+            .bg(with_alpha(0x000000, 0.12))
             .flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
+            .flex_col()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(agent_icon_tile(agent, 40., 20.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .type_role(TypeRole::ModalTitle)
-                                            .text_color(rgb(p.text))
-                                            .child(agent.display_name()),
-                                    )
-                                    .when(is_default, |d| {
-                                        d.child(pill(
-                                            "Default",
-                                            None,
-                                            p.accent,
-                                            with_alpha(p.accent, 0.14),
-                                        ))
-                                    })
-                                    .child(if detected.is_some() {
-                                        pill("Detected", None, p.success, with_alpha(p.success, 0.14))
-                                    } else {
-                                        pill("Not found", None, p.muted, with_alpha(p.muted, 0.14))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .type_role(TypeRole::Secondary)
-                                    .text_color(rgb(p.muted))
-                                    .child(env_caption),
-                            ),
-                    ),
+                canvas(
+                    move |bounds, window, _| {
+                        if !reveal.replace(false) {
+                            return;
+                        }
+                        // GPUI scroll offsets are negative going down.
+                        let view = scroll.bounds();
+                        let mut offset = scroll.offset();
+                        if bounds.top() < view.top() {
+                            offset.y += view.top() - bounds.top();
+                        } else if bounds.bottom() > view.bottom() {
+                            let below = bounds.bottom() - view.bottom() + px(16.);
+                            offset.y -= below.min(bounds.top() - view.top());
+                        } else {
+                            return;
+                        }
+                        scroll.set_offset(offset);
+                        window.refresh();
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
             )
-            .child(
+            .child(Self::card_row(
+                "Default agent",
+                Some("Opens first from + and when launching an agent tab.".into()),
                 ghost_button(
                     "settings-detail-default",
-                    if is_default {
-                        "Default Agent"
-                    } else {
-                        "Set as Default"
-                    },
+                    if is_default { "Default" } else { "Set as default" },
                     Some(IconName::Star),
                 )
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1739,30 +1807,12 @@ impl SettingsPage {
                         };
                     this.emit_ai_agents(cx);
                 })),
-            );
-
-        let accounts_section = self.render_provider_accounts_block(agent, true, p, cx);
-
-        let cli_card = Self::card(p)
-            .child(Self::card_row(
-                "Show in + menu and Command Palette",
-                Some("Include this agent in workspace launch pickers.".into()),
-                MantaSwitch::new("settings-detail-enabled")
-                    .checked(enabled)
-                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                        this.ai_agents
-                            .builtin_overrides
-                            .entry(agent)
-                            .or_default()
-                            .enabled = *checked;
-                        this.emit_ai_agents(cx);
-                    })),
                 false,
                 p,
             ))
-            .when_some(detected.cloned(), |d, path| {
+            .when_some(detected, |d, path| {
                 d.child(Self::card_row(
-                    "Detected Binary",
+                    "Found at",
                     None,
                     div()
                         .font_family(mono.clone())
@@ -1773,84 +1823,38 @@ impl SettingsPage {
                     p,
                 ))
             })
-            .child(
-                div()
-                    .px_4()
-                    .py_3()
-                    .border_t_1()
-                    .border_color(rgb(dialog_border(p)))
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .type_role(TypeRole::Secondary)
-                                    .text_color(rgb(p.muted))
-                                    .child("Binary Path Override"),
-                            )
-                            .child(
-                                Input::new(&self.builtin_bin_input).manta_input(InputSize::Regular),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .type_role(TypeRole::Secondary)
-                                    .text_color(rgb(p.muted))
-                                    .child("Extra CLI Arguments"),
-                            )
-                            .child(
-                                Input::new(&self.builtin_args_input)
-                                    .manta_input(InputSize::Regular),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                ghost_button("settings-detail-reset", "Reset defaults", None)
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                        this.reset_builtin_override(agent, window, cx);
-                                    })),
-                            )
-                            .child(
-                                primary_button(
-                                    "settings-detail-save",
-                                    "Save CLI Config",
-                                    Some(IconName::Check),
-                                )
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.save_builtin_override(agent, cx);
-                                })),
-                            ),
+            .child(Self::card_row("Program", None, field(&self.builtin_bin_input), true, p))
+            .child(Self::card_row(
+                "Extra arguments",
+                None,
+                field(&self.builtin_args_input),
+                true,
+                p,
+            ))
+            .when(supports_multi_account(agent), |d| {
+                d.child(Self::card_row(
+                    "Accounts",
+                    Some(format!("Using {}", self.ai_agents.active_account_label(agent)).into()),
+                    ghost_button("settings-detail-accounts", "Manage accounts", None).on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.navigate(SettingsRoute::section(SettingsSection::Accounts), window, cx);
+                        }),
                     ),
-            );
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(ui_rem(26.))
-            .child(header)
-            .child(accounts_section)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(Self::heading("CLI & Launch", None, None, p))
-                    .child(cli_card),
-            )
+                    true,
+                    p,
+                ))
+            })
+            .child(Self::card_row(
+                "Defaults",
+                Some("Program and arguments save when you press Enter or leave the field.".into()),
+                ghost_button("settings-detail-reset", "Reset defaults", None).on_click(
+                    cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.reset_builtin_override(agent, window, cx);
+                    }),
+                ),
+                true,
+                p,
+            ))
     }
 
     fn render_provider_accounts_block(
@@ -3858,10 +3862,7 @@ impl Render for SettingsPage {
                     self.render_appearance_section(&p, cx)
                 }
             }
-            SettingsSection::Agents => match self.route.agent_detail {
-                Some(agent) => self.render_agent_detail(agent, &p, cx),
-                None => self.render_agents_master(&p, cx),
-            },
+            SettingsSection::Agents => self.render_agents_page(&p, cx),
             SettingsSection::Accounts => self.render_accounts_page(&p, cx),
             SettingsSection::Mcp => self.render_mcp_section(&p, cx),
             SettingsSection::Data => self.render_data_page(&p, cx),
@@ -3937,6 +3938,7 @@ impl Render for SettingsPage {
                                     .flex_1()
                                     .min_h_0()
                                     .overflow_y_scroll()
+                                    .track_scroll(&self.page_scroll)
                                     .px(ui_rem(28.))
                                     .py(ui_rem(22.))
                                     .child(
@@ -3952,6 +3954,15 @@ impl Render for SettingsPage {
     }
 }
 
+/// Built-in agents split into (found on PATH, not found), each in `BuiltInAgent::ALL` order.
+fn agent_groups(
+    detected: &HashMap<BuiltInAgent, Option<PathBuf>>,
+) -> (Vec<BuiltInAgent>, Vec<BuiltInAgent>) {
+    BuiltInAgent::ALL
+        .into_iter()
+        .partition(|a| detected.get(a).and_then(Option::as_ref).is_some())
+}
+
 /// The CLI inputs hold text that differs from the saved override, as "Save CLI Config" would
 /// store it (trimmed).
 fn cli_inputs_differ(saved: &BuiltInAgentOverride, bin: &str, args: &str) -> bool {
@@ -3961,7 +3972,10 @@ fn cli_inputs_differ(saved: &BuiltInAgentOverride, bin: &str, args: &str) -> boo
 
 #[cfg(test)]
 mod tests {
-    use super::cli_inputs_differ;
+    use super::{agent_groups, cli_inputs_differ};
+    use manta_core::agent::BuiltInAgent;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
     use manta_core::agent::BuiltInAgentOverride;
     use manta_app::settings_state::{
         SettingsRoute, SettingsSection, ThemeEditorDraftState, escape_settings_route,
@@ -4023,6 +4037,17 @@ mod tests {
         assert!(!route.theme_editor);
         assert_eq!(route.section, SettingsSection::Appearance);
         assert!(draft.is_none());
+    }
+
+    #[test]
+    fn agents_split_into_installed_and_not_installed() {
+        let mut d = HashMap::new();
+        d.insert(BuiltInAgent::Codex, Some(PathBuf::from("/usr/bin/codex")));
+        d.insert(BuiltInAgent::ClaudeCode, None);
+        let (inst, not) = agent_groups(&d);
+        assert_eq!(inst, vec![BuiltInAgent::Codex]);
+        assert!(not.contains(&BuiltInAgent::ClaudeCode) && not.contains(&BuiltInAgent::Pi));
+        assert!(!not.contains(&BuiltInAgent::Codex));
     }
 
     #[test]
