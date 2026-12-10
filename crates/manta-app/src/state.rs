@@ -1805,6 +1805,21 @@ mod tests {
     }
 
     #[test]
+    fn round_trip_keeps_newest_layout() {
+        let k = key("c1");
+        let ws = workspace_with(&k, |wt| {
+            wt.open_tab(query("select 1", None));
+            let l = wt.layouts().active().unwrap();
+            wt.rename_layout(l, Some("work".into()));
+        });
+        let (back, _) = round_trip(&ws);
+        assert_eq!(
+            ws.worktree(&k).unwrap().layouts(),
+            back.worktree(&k).unwrap().layouts()
+        );
+    }
+
+    #[test]
     fn capture_drops_result_and_new_table() {
         let k = key("c1");
         let mut dropped = vec![];

@@ -311,7 +311,8 @@ impl SplitNode {
 impl Layouts {
     /// Whether the invariants hold that the rest of the model relies on, for a model loaded
     /// from disk: the panes are exactly `tab_ids`, each in one layout; trees are well-formed;
-    /// focus and zoom point into their tree; ids are unique and below `next_id`.
+    /// focus and zoom point into their tree; ids are unique and at most `next_id` (the last
+    /// id issued).
     pub fn is_consistent(&self, tab_ids: &HashSet<TabId>) -> bool {
         let mut seen = HashSet::new();
         let mut ids = HashSet::new();
@@ -319,7 +320,7 @@ impl Layouts {
             let mut panes = Vec::new();
             l.root.collect(&mut panes);
             if !ids.insert(l.id)
-                || l.id.0 >= self.next_id
+                || l.id.0 > self.next_id
                 || !l.root.well_formed()
                 || !panes.iter().all(|p| seen.insert(*p))
                 || !panes.contains(&l.focused)
