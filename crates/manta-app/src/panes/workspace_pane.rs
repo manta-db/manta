@@ -2136,8 +2136,13 @@ fn pane_card(
             .map(|cli| cli.terminal.focus_handle(cx)),
         _ => None,
     };
+    // Only a split marks its focused pane; a lone pane needs no marker. Transparent border
+    // elsewhere keeps the content from shifting when focus moves.
+    let focused = worktree.active_tab() == Some(id) && worktree.shown_tabs().len() > 1;
     card_frame(&p)
         .size_full()
+        .border_1()
+        .border_color(if focused { rgb(p.accent).into() } else { gpui::transparent_black() })
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _: &MouseDownEvent, _, cx| {
