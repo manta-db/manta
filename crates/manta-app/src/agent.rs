@@ -11,7 +11,7 @@ use manta_core::agent::{
     BuiltInAgentOverride, CustomAgentProfile, SessionBundle, build_custom_profile_launch,
 };
 use manta_core::agent_detect::AgentSearchEnv;
-use manta_core::agent_resume::SessionStart;
+use manta_core::agent_resume::{AgentSessionRecord, ProviderSession, SessionStart};
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
 use manta_core::{MantaError, Result};
 
@@ -166,6 +166,33 @@ impl AgentLaunchRequest {
                 .unwrap_or_else(|| "Custom".into()),
             AgentId::AdHocCustom => "Custom".into(),
         }
+    }
+
+    /// What a restart needs to launch this agent again, in `cwd` (the launch's working
+    /// directory).
+    pub fn session_record(&self, cwd: PathBuf) -> AgentSessionRecord {
+        AgentSessionRecord {
+            agent: self.id.clone(),
+            custom_command: self
+                .custom_command
+                .clone()
+                .filter(|_| self.id == AgentId::AdHocCustom),
+            account: self.account_id.clone(),
+            provider_session: self.session.as_ref().map(|start| match start {
+                SessionStart::Fresh(s) | SessionStart::Resume(s) => s.clone(),
+            }),
+            cwd,
+        }
+    }
+}
+
+/// Records the session id a Codex status hook reports (Codex picks its own thread id).
+pub fn note_reported_session(record: &mut AgentSessionRecord, id: Option<String>) {
+    if let (AgentId::BuiltIn(BuiltInAgent::Codex), Some(id)) = (&record.agent, id) {
+        record.provider_session = Some(ProviderSession {
+            id,
+            transcript_path: None,
+        });
     }
 }
 

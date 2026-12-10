@@ -2,10 +2,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use manta_app::agent::{AgentLaunchRequest, launch_agent, manta_cli_present};
+use manta_app::agent::{
+    AgentLaunchRequest, launch_agent, manta_cli_present, note_reported_session,
+};
 use manta_app::state::{TabKind, WorktreeState};
 use manta_bridge::{BridgeConfig, BridgeHandle, BridgeServer};
-use manta_core::agent::{AgentId, AgentRegistry};
+use manta_core::agent::{AgentId, AgentRegistry, BuiltInAgent};
+use manta_core::agent_resume::{ProviderSession, SessionStart};
 use manta_core::approval::{ApprovalEvent, ApprovalManager, ApprovalRequest, ApprovalState};
 use manta_core::classifier::StatementKind;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
@@ -372,4 +375,74 @@ fn binary_cache_filters_disabled_and_orders_default_first() {
             .iter()
             .any(|i| i.id == AgentId::CustomProfile("p1".into()))
     );
+}
+
+#[test]
+fn session_record_keeps_what_a_restart_needs() {
+    let session = ProviderSession {
+        id: "abc".into(),
+        transcript_path: None,
+    };
+    let mut req = AgentLaunchRequest::new(
+        AgentId::BuiltIn(BuiltInAgent::ClaudeCode),
+        sqlite_connection(),
+        "main",
+        "/data",
+        "/bin",
+    );
+    req.account_id = Some("work".into());
+    req.session = Some(SessionStart::Resume(session.clone()));
+    // Only an ad-hoc command is a launch input; a stray one is not recorded.
+    req.custom_command = Some(vec!["sh".into()]);
+    let rec = req.session_record("/repo".into());
+    assert_eq!(rec.agent, AgentId::BuiltIn(BuiltInAgent::ClaudeCode));
+    assert_eq!(rec.account.as_deref(), Some("work"));
+    assert_eq!(rec.provider_session, Some(session));
+    assert_eq!(rec.custom_command, None);
+    assert_eq!(rec.cwd, Path::new("/repo"));
+
+    let mut adhoc = AgentLaunchRequest::new(
+        AgentId::AdHocCustom,
+        sqlite_connection(),
+        "main",
+        "/data",
+        "/bin",
+    );
+    adhoc.custom_command = Some(vec!["sh".into(), "-l".into()]);
+    let rec = adhoc.session_record("/scratch".into());
+    assert_eq!(rec.custom_command, Some(vec!["sh".into(), "-l".into()]));
+    assert_eq!(rec.provider_session, None);
+}
+
+#[test]
+fn only_codex_takes_a_reported_session_id() {
+    let mut codex = AgentLaunchRequest::new(
+        AgentId::BuiltIn(BuiltInAgent::Codex),
+        sqlite_connection(),
+        "main",
+        "/data",
+        "/bin",
+    )
+    .session_record("/w".into());
+    note_reported_session(&mut codex, None);
+    assert_eq!(codex.provider_session, None);
+    note_reported_session(&mut codex, Some("thread-1".into()));
+    assert_eq!(
+        codex.provider_session,
+        Some(ProviderSession {
+            id: "thread-1".into(),
+            transcript_path: None,
+        })
+    );
+
+    let mut claude = AgentLaunchRequest::new(
+        AgentId::BuiltIn(BuiltInAgent::ClaudeCode),
+        sqlite_connection(),
+        "main",
+        "/data",
+        "/bin",
+    )
+    .session_record("/w".into());
+    note_reported_session(&mut claude, Some("thread-1".into()));
+    assert_eq!(claude.provider_session, None);
 }

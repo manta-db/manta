@@ -67,11 +67,31 @@ impl WorkspaceStore {
 
     /// Atomic write: temp file in the same directory, then rename.
     pub fn save(&self, saved: &SavedWorkspace) -> std::io::Result<()> {
+        let json = serde_json::to_string_pretty(saved).map_err(std::io::Error::other)?;
+        self.write(&json)
+    }
+
+    /// Like [`Self::save`], but only when the JSON differs from `last` (the last JSON
+    /// handed in). `last` moves on even when the write fails, so a failing disk is retried
+    /// on the next change, not on every call.
+    pub fn save_if_changed(
+        &self,
+        saved: &SavedWorkspace,
+        last: &mut String,
+    ) -> std::io::Result<()> {
+        let json = serde_json::to_string_pretty(saved).map_err(std::io::Error::other)?;
+        if json == *last {
+            return Ok(());
+        }
+        *last = json;
+        self.write(last)
+    }
+
+    fn write(&self, json: &str) -> std::io::Result<()> {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = self.path.with_extension("json.tmp");
-        let json = serde_json::to_string_pretty(saved).map_err(std::io::Error::other)?;
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
         #[cfg(unix)]
@@ -123,6 +143,24 @@ mod tests {
         w.last_database_for_connection
             .insert("c".into(), "db".into());
         s.save(&w).unwrap();
+        assert_eq!(s.load(), w);
+    }
+
+    #[test]
+    fn save_if_changed_writes_only_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = path(&dir);
+        let s = WorkspaceStore::open(p.clone()).unwrap();
+        let mut last = String::new();
+        let mut w = SavedWorkspace::default();
+        s.save_if_changed(&w, &mut last).unwrap();
+        assert_eq!(s.load(), w);
+        std::fs::remove_file(&p).unwrap();
+        s.save_if_changed(&w, &mut last).unwrap();
+        assert!(!p.exists(), "unchanged workspace must not be written");
+        w.last_database_for_connection
+            .insert("c".into(), "db".into());
+        s.save_if_changed(&w, &mut last).unwrap();
         assert_eq!(s.load(), w);
     }
 

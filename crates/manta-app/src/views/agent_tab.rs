@@ -20,6 +20,7 @@ use manta_app::ui::theme_runtime::{
 };
 use manta_app::ui::tokens::{Palette, TypeRole};
 use manta_core::agent::{AgentId, BuiltInAgent};
+use manta_core::agent_resume::AgentSessionRecord;
 use manta_core::connection::{AccessMode, ConnectionConfig, EnvTag, WorktreeKey};
 use manta_drivers::ssh::ActiveTunnel;
 use manta_terminal::view::TerminalView;
@@ -45,6 +46,8 @@ pub struct AgentTab {
     pub worktree: WorktreeKey,
     pub tab: TabId,
     pub id: AgentId,
+    /// What a restart needs to launch it again; saved while the agent runs.
+    pub record: AgentSessionRecord,
     pub agent_name: String,
     /// Bridge session token; revoked when the tab closes or the agent exits. Never logged.
     pub token: String,

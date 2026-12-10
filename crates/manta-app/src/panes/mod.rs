@@ -21,7 +21,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::agent::{
     AgentBinaryCache, AgentLaunchRequest, LaunchedAgent, launch_agent, manta_cli_present,
-    numbered_agent_labels,
+    note_reported_session, numbered_agent_labels,
 };
 use manta_app::agent_status::{AgentState, StatusTracker};
 use manta_app::compare::EndpointSpec;
@@ -58,7 +58,7 @@ use manta_app::sql_complete::CompletionSchema;
 use manta_app::query_library::QueryLibrary;
 use manta_app::state::{
     Direction, DropAnchor, DropTarget, LayoutId, PaneDrop, RightDockState, RightDockTab, SplitSide, TabId, TabKind,
-    WorkspaceState, notification_body, now_ms, waiting_count,
+    Wake, WorkspaceState, notification_body, now_ms, waiting_count,
 };
 use manta_app::table_ops::{TableOpKind, TableOpState};
 use manta_app::table_prefs::default_table_prefs_path;
@@ -96,6 +96,7 @@ use manta_core::agent_account::{
     resolve_account_env, resolve_provider_accounts, sanitize_account_id, supports_multi_account,
 };
 use manta_core::agent_detect::parse_command_line;
+use manta_core::agent_resume::{SessionStart, fresh_session};
 use manta_core::agent_usage::{collect_account_usage, now_unix_secs};
 use manta_core::approval::{ApprovalEvent, ApprovalRecord, ApprovalState};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
@@ -362,6 +363,10 @@ pub struct Shell {
     /// Every agent tab, keyed by `agent_session_id` and kept outside the per-worktree views so
     /// switching databases never drops a PTY.
     pub(crate) agents: HashMap<String, AgentTab>,
+    /// Restored Agent and Cli tabs not started yet, with what starts them.
+    asleep: HashMap<(WorktreeKey, TabId), Wake>,
+    /// The workspace JSON last handed to `services.workspace`, so unchanged ticks skip the disk.
+    saved_workspace_json: String,
     /// Interactive native DB CLI terminal tabs (`psql`, `mysql`, `sqlite3`, `duckdb`).
     cli_tabs: HashMap<(WorktreeKey, TabId), CliTab>,
     /// Views of Table and Schema tabs, with subscriptions for FK jumps, schema changes,
@@ -564,8 +569,12 @@ impl Shell {
             open: ui_prefs.right_panel_open,
             tab: ui_prefs.right_panel_tab,
         };
+        let (state, asleep) = match &services.workspace {
+            Some(store) => WorkspaceState::restore(store.load()),
+            None => Default::default(),
+        };
         let mut shell = Self {
-            state: WorkspaceState::default(),
+            state,
             connections: Loadable::Loading,
             conn_filter,
             new_sql_input: None,
@@ -630,6 +639,8 @@ impl Shell {
             table_op_abort: None,
             delete_error: None,
             agents: HashMap::new(),
+            asleep,
+            saved_workspace_json: String::new(),
             cli_tabs: HashMap::new(),
             tables: HashMap::new(),
             imports: HashMap::new(),
@@ -682,7 +693,57 @@ impl Shell {
         shell.open_initial_data_file_if_requested(window, cx);
         shell.start_bridge_wiring(ui_events, window, cx);
         shell.start_usage_polling(window, cx);
+        shell.start_workspace_saving(cx);
         shell
+    }
+
+    /// Saves the workspace every second when it changed, and once more on quit. A second
+    /// instance (no workspace lock) never saves.
+    fn start_workspace_saving(&mut self, cx: &mut Context<Self>) {
+        if self.services.workspace.is_none() {
+            return;
+        }
+        self._tasks.push(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this
+                    .update(cx, |shell, _| shell.save_workspace(false))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+        self._watches.push(cx.on_app_quit(|shell, _| {
+            shell.save_workspace(true);
+            async {}
+        }));
+    }
+
+    /// Captures the workspace (running agents only) and writes it; unless `force`, only when
+    /// it changed since the last call.
+    fn save_workspace(&mut self, force: bool) {
+        let Some(store) = &self.services.workspace else {
+            return;
+        };
+        let agents = &self.agents;
+        let saved = self.state.capture(
+            |_, _, session_id| {
+                agents
+                    .get(session_id)
+                    .filter(|a| a.exit.is_none())
+                    .map(|a| a.record.clone())
+            },
+            &self.asleep,
+        );
+        let result = if force {
+            store.save(&saved)
+        } else {
+            store.save_if_changed(&saved, &mut self.saved_workspace_json)
+        };
+        if let Err(e) = result {
+            log::warn!("cannot save the workspace: {e}");
+        }
     }
 
     /// Forwards the bridge's UI events and the approval events into the workspace, seeds the
@@ -703,10 +764,17 @@ impl Shell {
                                 worktree,
                                 agent_session_id,
                                 status,
+                                provider_session_id,
                                 ..
                             } = event
                             {
-                                shell.apply_agent_status(&worktree, &agent_session_id, status, cx);
+                                shell.apply_agent_status(
+                                    &worktree,
+                                    &agent_session_id,
+                                    status,
+                                    provider_session_id,
+                                    cx,
+                                );
                                 return;
                             }
                             shell.state.apply_ui_event(event);
@@ -1231,11 +1299,17 @@ impl Shell {
         worktree: &WorktreeKey,
         session_id: &str,
         status: manta_core::ipc::ReportedStatus,
+        provider_session_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if self.agents.get(session_id).is_none_or(|a| &a.worktree != worktree) {
+        let Some(agent) = self
+            .agents
+            .get_mut(session_id)
+            .filter(|a| &a.worktree == worktree)
+        else {
             return;
-        }
+        };
+        note_reported_session(&mut agent.record, provider_session_id);
         self.track_status(session_id, |tracker| tracker.on_hook(status.into(), now_ms()));
         self.ensure_status_timer(cx);
         cx.notify();
@@ -1338,6 +1412,12 @@ impl Shell {
                 })
             });
         Self::on_done(cx, job, |shell, result, cx| {
+            // Only a list that loaded proves a saved worktree's connection is gone.
+            if let Ok((list, _)) = &result {
+                let ids: HashSet<String> = list.iter().map(|c| c.id.clone()).collect();
+                let dropped = shell.state.retain_connections(&ids);
+                shell.asleep.retain(|(key, _), _| !dropped.contains(key));
+            }
             shell.connections = result
                 .map(|(list, groups)| {
                     shell.connection_groups = groups;
@@ -2089,6 +2169,8 @@ impl Shell {
                 request.account_env =
                     resolve_account_env(&self.services.data_dir, *b, &active_id);
                 request.account_id = Some(active_id);
+                request.session =
+                    fresh_session(*b, &self.services.data_dir).map(SessionStart::Fresh);
             }
             AgentId::CustomProfile(profile_id) => {
                 request.custom_profile = self
@@ -2231,6 +2313,7 @@ impl Shell {
             AgentTab {
                 worktree: key,
                 tab,
+                record: request.session_record(launched.spec.cwd.clone()),
                 id: request.id,
                 agent_name: launched.display_name,
                 token: launched.token,
@@ -3694,6 +3777,7 @@ impl Shell {
         self.cli_tabs.remove(&(key.clone(), tab));
         self.queries.remove(&(key.clone(), tab));
         self.results.remove(&(key.clone(), tab));
+        self.asleep.remove(&(key.clone(), tab));
         if let Some(session_id) = self.state.worktree_mut(key).close_tab(tab)
             && let Some(agent) = self.agents.remove(&session_id)
         {
