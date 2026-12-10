@@ -55,12 +55,12 @@ pub struct ResolvedAccount {
 }
 
 /// Returns whether `provider` supports isolated multi-account directories via standard env vars.
+/// Not Antigravity: agy keeps its login in the OS keyring, one item per machine.
 pub const fn supports_multi_account(provider: BuiltInAgent) -> bool {
     matches!(
         provider,
         BuiltInAgent::ClaudeCode
             | BuiltInAgent::Codex
-            | BuiltInAgent::Antigravity
             | BuiltInAgent::OpenCode
             | BuiltInAgent::GeminiCli
             | BuiltInAgent::Goose
@@ -426,12 +426,12 @@ mod tests {
     #[test]
     fn create_and_remove_managed_account_dir_lifecycle() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = create_managed_account_dir(tmp.path(), BuiltInAgent::Antigravity, "work").unwrap();
+        let dir = create_managed_account_dir(tmp.path(), BuiltInAgent::OpenCode, "work").unwrap();
         assert!(dir.is_dir());
         assert!(dir.join("config").is_dir());
         assert!(dir.join("data").is_dir());
 
-        remove_managed_account_dir(tmp.path(), BuiltInAgent::Antigravity, "work").unwrap();
+        remove_managed_account_dir(tmp.path(), BuiltInAgent::OpenCode, "work").unwrap();
         assert!(!dir.exists());
 
         // Refuses to remove system account.
@@ -541,5 +541,25 @@ mod tests {
         std::fs::write(tmp.path().join("auth.json"), r#"{"tokens":{"id_token":"x.!!.y"}}"#).unwrap();
         let empty = read_local_account_metadata(BuiltInAgent::Codex, Some(tmp.path()), false, None);
         assert_eq!(empty, LocalAccountMetadata::default());
+    }
+
+    #[test]
+    fn antigravity_has_only_the_system_account() {
+        // agy keeps its login in the OS keyring, one item per machine, so folders can't split it.
+        assert!(!supports_multi_account(BuiltInAgent::Antigravity));
+        let data = tempfile::tempdir().unwrap();
+        let stale = [ManagedAccount {
+            id: "old".into(),
+            provider: BuiltInAgent::Antigravity,
+            label: "Old".into(),
+            created_at_ms: 0,
+        }];
+        let ids: Vec<String> =
+            resolve_provider_accounts(BuiltInAgent::Antigravity, &stale, data.path(), None)
+                .into_iter()
+                .map(|a| a.id)
+                .collect();
+        assert_eq!(ids, [SYSTEM_ACCOUNT_ID]);
+        assert!(resolve_account_env(data.path(), BuiltInAgent::Antigravity, "old").is_empty());
     }
 }

@@ -1563,7 +1563,11 @@ impl SettingsPage {
                         .flex()
                         .items_center()
                         .gap_2p5()
-                        .when(!dimmed && supports_multi_account(agent), |d| {
+                        .when(
+                            !dimmed
+                                && (supports_multi_account(agent)
+                                    || agent == BuiltInAgent::Antigravity),
+                            |d| {
                             d.child(
                                 div()
                                     .px_2()
@@ -2221,19 +2225,13 @@ impl SettingsPage {
         let providers: Vec<BuiltInAgent> = BuiltInAgent::ALL
             .into_iter()
             .filter(|a| {
-                supports_multi_account(*a)
+                // The usage-tracked providers always; others once found or given accounts.
+                matches!(
+                    a,
+                    BuiltInAgent::ClaudeCode | BuiltInAgent::Antigravity | BuiltInAgent::Codex
+                ) || (supports_multi_account(*a)
                     && (self.detected_agents.get(a).and_then(Option::as_ref).is_some()
-                        || self
-                            .ai_agents
-                            .managed_accounts
-                            .iter()
-                            .any(|m| m.provider == *a)
-                        || matches!(
-                            a,
-                            BuiltInAgent::ClaudeCode
-                                | BuiltInAgent::Antigravity
-                                | BuiltInAgent::Codex
-                        ))
+                        || self.ai_agents.managed_accounts.iter().any(|m| m.provider == *a)))
             })
             .collect();
 
