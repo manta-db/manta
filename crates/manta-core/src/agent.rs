@@ -701,18 +701,24 @@ impl AgentRegistry {
             }
         }
 
+        let extra = match ctx.extra_args.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(extra) => parse_command_line(extra)?,
+            None => Vec::new(),
+        };
+        // The user's own Claude session flag wins over Manta's.
+        let user_session = agent == BuiltInAgent::ClaudeCode
+            && extra
+                .iter()
+                .any(|a| ["--continue", "-c", "--resume", "-r"].contains(&a.as_str()));
         let session = ctx
             .session
             .as_ref()
+            .filter(|_| !user_session)
             .map(|s| session_args(agent, s))
             .unwrap_or_default();
         args.splice(0..0, session.leading);
         args.extend(session.trailing);
-
-        if let Some(extra) = ctx.extra_args.as_deref().filter(|s| !s.trim().is_empty()) {
-            let parsed = parse_command_line(extra)?;
-            args.extend(parsed.iter().map(|a| expand_placeholders(a, ctx, &bundle)));
-        }
+        args.extend(extra.iter().map(|a| expand_placeholders(a, ctx, &bundle)));
 
         let (program, args) = finalize_program_and_args(program, args, &mut env);
         Ok((
@@ -984,6 +990,20 @@ mod tests {
             Some("--model x"),
         );
         assert!(pos(&spec.args, "--resume") < pos(&spec.args, "--model"));
+    }
+
+    #[test]
+    fn user_session_flags_win_over_manta_ones() {
+        let f = fx();
+        for extra in ["--continue", "-c", "--resume", "-r x"] {
+            for start in [
+                SessionStart::Fresh(sess("abc")),
+                SessionStart::Resume(sess("abc")),
+            ] {
+                let (spec, _) = launch_with(&f, BuiltInAgent::ClaudeCode, Some(start), Some(extra));
+                assert!(!spec.args.iter().any(|a| a == "abc"), "{extra}");
+            }
+        }
     }
 
     #[test]
