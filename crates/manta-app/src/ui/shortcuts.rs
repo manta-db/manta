@@ -156,7 +156,8 @@ gpui_kit::actions!(
         CommitStaged,
         /// Copies the selected cell in the Table grid (Ctrl+C, Cmd+C on macOS).
         CopyGridCell,
-        /// Opens Find & Replace over the Table grid's loaded rows (Ctrl+F, Cmd+F on macOS).
+        /// Opens Find & Replace over the Table grid's loaded rows, or read-only Find over query
+        /// results (Ctrl+F, Cmd+F on macOS).
         FindInGrid,
         /// Undoes the last change to the Table grid's staged edits (Ctrl+Z, Cmd+Z on macOS).
         UndoStaged,
@@ -676,6 +677,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(QUERY_PEEK_KEYS, PeekReference, Some(QUERY_RESULT_GRID)),
         KeyBinding::new("space", ToggleInspector, Some(QUERY_RESULT_GRID)),
         KeyBinding::new(COPY_KEYS, CopyGridCell, Some(QUERY_RESULT_GRID)),
+        KeyBinding::new(FIND_KEYS, FindInGrid, Some(QUERY_RESULT_GRID)),
         KeyBinding::new("up", SelectCellUp, Some(QUERY_RESULT_GRID)),
         KeyBinding::new("down", SelectCellDown, Some(QUERY_RESULT_GRID)),
         KeyBinding::new("left", SelectCellLeft, Some(QUERY_RESULT_GRID)),
@@ -1456,6 +1458,11 @@ fn default_bindings_filtered(overridden: &std::collections::HashSet<&str>) -> Ve
     out.push(KeyBinding::new(COPY_KEYS, CopyGridCell, Some(TABLE_GRID)));
     if !has("find_in_grid") {
         out.push(KeyBinding::new(FIND_KEYS, FindInGrid, Some(TABLE_GRID)));
+        out.push(KeyBinding::new(
+            FIND_KEYS,
+            FindInGrid,
+            Some(QUERY_RESULT_GRID),
+        ));
     }
     if !has("undo_staged") {
         out.push(KeyBinding::new(UNDO_KEYS, UndoStaged, Some(TABLE_GRID)));
@@ -1469,7 +1476,6 @@ fn default_bindings_filtered(overridden: &std::collections::HashSet<&str>) -> Ve
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-backspace", DeleteGridRows, Some(TABLE_GRID)),
         KeyBinding::new(COPY_KEYS, CopyGridCell, Some(QUERY_RESULT_GRID)),
-        KeyBinding::new(FIND_KEYS, FindInGrid, Some(QUERY_RESULT_GRID)),
         KeyBinding::new("space", ToggleInspector, Some(QUERY_RESULT_GRID)),
         KeyBinding::new("up", SelectCellUp, Some(QUERY_RESULT_GRID)),
         KeyBinding::new("down", SelectCellDown, Some(QUERY_RESULT_GRID)),
@@ -1544,6 +1550,12 @@ pub fn effective_key_bindings(overrides: &BTreeMap<String, String>, cx: &App) ->
                 load_dynamic_binding(keys, Box::new(CommitStaged), Some(TABLE_GRID), cx)
             }
             "find_in_grid" => {
+                if let Some(b) =
+                    load_dynamic_binding(keys, Box::new(FindInGrid), Some(QUERY_RESULT_GRID), cx)
+                {
+                    custom.push(b);
+                    added = true;
+                }
                 load_dynamic_binding(keys, Box::new(FindInGrid), Some(TABLE_GRID), cx)
             }
             "undo_staged" => load_dynamic_binding(keys, Box::new(UndoStaged), Some(TABLE_GRID), cx),

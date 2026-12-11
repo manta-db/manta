@@ -452,6 +452,10 @@ impl ConnectionForm {
                     "Database file path is required",
                 ));
             }
+            // Remote SQLite reads the file over SSH (Tunnel tab).
+            if self.engine == EngineKind::Sqlite {
+                self.validate_tunnel(&mut errors);
+            }
             return errors;
         }
         if trimmed(&self.host).is_none() {
@@ -460,94 +464,7 @@ impl ConnectionForm {
         if port(&self.port).is_none() {
             errors.push(FieldError::new(Field::Port, "Port must be 1-65535"));
         }
-        match self.tunnel_mode {
-            TunnelMode::Off => {}
-            TunnelMode::Ssh => {
-                if trimmed(&self.ssh_host).is_none() {
-                    errors.push(FieldError::new(Field::SshHost, "SSH host is required"));
-                }
-                if port(&self.ssh_port).is_none() {
-                    errors.push(FieldError::new(Field::SshPort, "SSH port must be 1-65535"));
-                }
-                if trimmed(&self.ssh_username).is_none() {
-                    errors.push(FieldError::new(
-                        Field::SshUsername,
-                        "SSH username is required",
-                    ));
-                }
-                if self.ssh_auth == SshAuth::PrivateKey && trimmed(&self.ssh_key_path).is_none() {
-                    errors.push(FieldError::new(
-                        Field::SshKeyPath,
-                        "Private key path is required",
-                    ));
-                }
-                if self.jump_enabled {
-                    if trimmed(&self.jump_host).is_none() {
-                        errors.push(FieldError::new(
-                            Field::JumpHost,
-                            "Jump host is required",
-                        ));
-                    }
-                    if port(&self.jump_port).is_none() {
-                        errors.push(FieldError::new(
-                            Field::JumpPort,
-                            "Jump port must be 1-65535",
-                        ));
-                    }
-                    if trimmed(&self.jump_username).is_none() {
-                        errors.push(FieldError::new(
-                            Field::JumpUsername,
-                            "Jump username is required",
-                        ));
-                    }
-                    if self.jump_auth == SshAuth::PrivateKey
-                        && trimmed(&self.jump_key_path).is_none()
-                    {
-                        errors.push(FieldError::new(
-                            Field::JumpKeyPath,
-                            "Jump private key path is required",
-                        ));
-                    }
-                }
-            }
-            TunnelMode::Command => {
-                let cmd = trimmed(&self.tunnel_command);
-                if cmd.is_none() {
-                    errors.push(FieldError::new(
-                        Field::TunnelCommand,
-                        "Tunnel command is required",
-                    ));
-                }
-                let local_port_str = self.tunnel_local_port.trim();
-                let has_fixed_port = if local_port_str.is_empty() {
-                    false
-                } else if port(local_port_str).is_none() {
-                    errors.push(FieldError::new(
-                        Field::TunnelLocalPort,
-                        "Local port must be 1-65535",
-                    ));
-                    true
-                } else {
-                    true
-                };
-                if let Some(cmd) = cmd
-                    && !has_fixed_port
-                    && !cmd.contains("{local_port}")
-                    && !cmd.contains("MANTA_LOCAL_PORT")
-                {
-                    errors.push(FieldError::new(
-                        Field::TunnelCommand,
-                        "Include {local_port} in the command or set a fixed local port",
-                    ));
-                }
-                if tunnel_ready_timeout(&self.tunnel_ready_timeout).is_none() {
-                    errors.push(FieldError::new(
-                        Field::TunnelReadyTimeout,
-                        "Ready timeout must be at least 1 second",
-                    ));
-                }
-            }
-        }
+        self.validate_tunnel(&mut errors);
         if self.tls_enabled {
             let cert = trimmed(&self.tls_client_cert_path).is_some();
             let key = trimmed(&self.tls_client_key_path).is_some();
@@ -693,6 +610,10 @@ impl ConnectionForm {
         if self.is_file_engine() {
             cfg.file_path = trimmed(&self.file_path).map(PathBuf::from);
             secrets.sqlcipher_key = secret(&self.sqlcipher_key);
+            // Remote SQLite reads the file over SSH (Tunnel tab).
+            if self.engine == EngineKind::Sqlite {
+                self.build_tunnel(&mut cfg, &mut secrets);
+            }
             return Ok((cfg, secrets));
         }
 
@@ -709,6 +630,121 @@ impl ConnectionForm {
             });
         }
 
+        self.build_tunnel(&mut cfg, &mut secrets);
+
+        if self.tls_enabled {
+            cfg.tls = TlsConfig {
+                enabled: true,
+                ca_cert_path: user_path(&self.tls_ca_cert_path),
+                client_cert_path: user_path(&self.tls_client_cert_path),
+                client_key_secret_ref: None,
+                danger_accept_invalid_certs: self.tls_accept_invalid_certs,
+            };
+            if let Some(path) = user_path(&self.tls_client_key_path) {
+                let pem = std::fs::read_to_string(&path).map_err(|e| {
+                    vec![FieldError::new(
+                        Field::TlsClientKey,
+                        format!("Cannot read client key {}: {e}", path.display()),
+                    )]
+                })?;
+                secrets.tls_client_key_pem = Some(pem);
+            }
+        }
+        Ok((cfg, secrets))
+    }
+
+    fn validate_tunnel(&self, errors: &mut Vec<FieldError>) {
+        match self.tunnel_mode {
+            TunnelMode::Off => {}
+            TunnelMode::Ssh => {
+                if trimmed(&self.ssh_host).is_none() {
+                    errors.push(FieldError::new(Field::SshHost, "SSH host is required"));
+                }
+                if port(&self.ssh_port).is_none() {
+                    errors.push(FieldError::new(Field::SshPort, "SSH port must be 1-65535"));
+                }
+                if trimmed(&self.ssh_username).is_none() {
+                    errors.push(FieldError::new(
+                        Field::SshUsername,
+                        "SSH username is required",
+                    ));
+                }
+                if self.ssh_auth == SshAuth::PrivateKey && trimmed(&self.ssh_key_path).is_none() {
+                    errors.push(FieldError::new(
+                        Field::SshKeyPath,
+                        "Private key path is required",
+                    ));
+                }
+                if self.jump_enabled {
+                    if trimmed(&self.jump_host).is_none() {
+                        errors.push(FieldError::new(
+                            Field::JumpHost,
+                            "Jump host is required",
+                        ));
+                    }
+                    if port(&self.jump_port).is_none() {
+                        errors.push(FieldError::new(
+                            Field::JumpPort,
+                            "Jump port must be 1-65535",
+                        ));
+                    }
+                    if trimmed(&self.jump_username).is_none() {
+                        errors.push(FieldError::new(
+                            Field::JumpUsername,
+                            "Jump username is required",
+                        ));
+                    }
+                    if self.jump_auth == SshAuth::PrivateKey
+                        && trimmed(&self.jump_key_path).is_none()
+                    {
+                        errors.push(FieldError::new(
+                            Field::JumpKeyPath,
+                            "Jump private key path is required",
+                        ));
+                    }
+                }
+            }
+            TunnelMode::Command => {
+                let cmd = trimmed(&self.tunnel_command);
+                if cmd.is_none() {
+                    errors.push(FieldError::new(
+                        Field::TunnelCommand,
+                        "Tunnel command is required",
+                    ));
+                }
+                let local_port_str = self.tunnel_local_port.trim();
+                let has_fixed_port = if local_port_str.is_empty() {
+                    false
+                } else if port(local_port_str).is_none() {
+                    errors.push(FieldError::new(
+                        Field::TunnelLocalPort,
+                        "Local port must be 1-65535",
+                    ));
+                    true
+                } else {
+                    true
+                };
+                if let Some(cmd) = cmd
+                    && !has_fixed_port
+                    && !cmd.contains("{local_port}")
+                    && !cmd.contains("MANTA_LOCAL_PORT")
+                {
+                    errors.push(FieldError::new(
+                        Field::TunnelCommand,
+                        "Include {local_port} in the command or set a fixed local port",
+                    ));
+                }
+                if tunnel_ready_timeout(&self.tunnel_ready_timeout).is_none() {
+                    errors.push(FieldError::new(
+                        Field::TunnelReadyTimeout,
+                        "Ready timeout must be at least 1 second",
+                    ));
+                }
+            }
+        }
+    }
+
+    fn build_tunnel(&self, cfg: &mut ConnectionConfig, secrets: &mut ResolvedSecrets) {
         match self.tunnel_mode {
             TunnelMode::Off => {
                 if self.ssh_profile_id.is_some() {
@@ -771,25 +807,5 @@ impl ConnectionForm {
                 });
             }
         }
-
-        if self.tls_enabled {
-            cfg.tls = TlsConfig {
-                enabled: true,
-                ca_cert_path: user_path(&self.tls_ca_cert_path),
-                client_cert_path: user_path(&self.tls_client_cert_path),
-                client_key_secret_ref: None,
-                danger_accept_invalid_certs: self.tls_accept_invalid_certs,
-            };
-            if let Some(path) = user_path(&self.tls_client_key_path) {
-                let pem = std::fs::read_to_string(&path).map_err(|e| {
-                    vec![FieldError::new(
-                        Field::TlsClientKey,
-                        format!("Cannot read client key {}: {e}", path.display()),
-                    )]
-                })?;
-                secrets.tls_client_key_pem = Some(pem);
-            }
-        }
-        Ok((cfg, secrets))
     }
 }

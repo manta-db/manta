@@ -3626,8 +3626,9 @@ impl TableView {
                                 n => format!("Commit ({n} deletes)"),
                             })
                             .disabled(committing)
-                            .on_click(move |_, _, cx| {
-                                w.update(cx, |this, cx| this.commit(cx)).ok();
+                            .on_click(move |_, window, cx| {
+                                w.update(cx, |this, cx| this.handle_commit_staged(window, cx))
+                                    .ok();
                             }),
                         )
                         .separator();
@@ -3827,7 +3828,9 @@ impl TableView {
             }
             .flex_none()
             .disabled(self.committing)
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.commit(cx)))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.handle_commit_staged(window, cx)
+            }))
         });
 
         div()

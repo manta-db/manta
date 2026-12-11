@@ -224,7 +224,7 @@ fn approval_events_update_badges_and_cards() {
     assert!(ws.worktree(&b).unwrap().finished_cards.is_empty());
     assert_eq!(
         ws.worktree(&b).unwrap().session_history[1].outcome,
-        "Đã hết hạn"
+        "Expired"
     );
 
     // Writes of auto-approved sessions only arrive as audit lines.
@@ -291,24 +291,24 @@ fn card_status_text() {
     let mut r = record("ap-1", &key, "s1", ApprovalState::Pending);
     assert_eq!(
         card_status(&r, NOW),
-        "Agent đã tạm dừng — sẽ nhận kết quả khi quay lại"
+        "Agent paused — it gets the result when it returns"
     );
 
     r.active_waiters = 1;
     r.waiting_since_ms = Some(NOW);
-    assert_eq!(card_status(&r, NOW), "Agent đang chờ (còn 90s)");
-    assert_eq!(card_status(&r, NOW + 45_500), "Agent đang chờ (còn 45s)");
-    assert_eq!(card_status(&r, NOW + 200_000), "Agent đang chờ (còn 0s)");
+    assert_eq!(card_status(&r, NOW), "Agent waiting (90s left)");
+    assert_eq!(card_status(&r, NOW + 45_500), "Agent waiting (45s left)");
+    assert_eq!(card_status(&r, NOW + 200_000), "Agent waiting (0s left)");
     // Without a start time the window counts from the request.
     r.waiting_since_ms = None;
-    assert_eq!(card_status(&r, NOW + 30_000), "Agent đang chờ (còn 60s)");
+    assert_eq!(card_status(&r, NOW + 30_000), "Agent waiting (60s left)");
     // The countdown follows the wait the agent actually asked for (clamped by the bridge).
     r.request.wait_secs = 20;
     r.waiting_since_ms = Some(NOW);
-    assert_eq!(card_status(&r, NOW + 5_000), "Agent đang chờ (còn 15s)");
+    assert_eq!(card_status(&r, NOW + 5_000), "Agent waiting (15s left)");
 
     r.state = ApprovalState::Expired;
-    assert_eq!(card_status(&r, NOW), "Đã hết hạn");
+    assert_eq!(card_status(&r, NOW), "Expired");
     r.state = executed(3);
     assert_eq!(card_status(&r, NOW), "✓ 3 rows affected");
     r.state = executed(1);
