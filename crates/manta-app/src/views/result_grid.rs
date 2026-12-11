@@ -7,7 +7,7 @@
 //!   [`ResultGrid`] (`Tab` mode) and [`super::query_editor::QueryView`].
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,6 +15,7 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use manta_app::ui::menu::{DropdownMenuExt as _, Menu, MenuItem};
 use manta_app::ui::components::popover_frame;
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -23,27 +24,30 @@ use manta_app::fk_nav::FkTarget;
 use manta_app::form::engine_label;
 use manta_app::grid::{
     ResolvedColumns, SelectionStats, compute_selection_stats, nudge_column_order,
-    reorder_column_layout, resolve_columns, row_number_column_width_with_metrics,
+    find_cells_visible, reorder_column_layout, resolve_columns, row_number_column_width_with_metrics,
     scroll_x_to_reveal_resolved, unhide_and_reveal_column,
 };
 use manta_app::grid_copy::{CopyFormat, format_cell, format_in_list, format_rows_with_col};
 use manta_app::rich_value::{RichKind, classify_column};
-use manta_app::row_ops::RowSelection;
+use manta_app::grid_filter::HighlightColor;
+use manta_app::row_ops::{CellEdits, RowSelection};
 use manta_app::table_prefs::ColumnLayoutPrefs;
 use manta_app::ui::chrome::{
-    empty_state, partition_toolbar_actions, pane_footer_frame,
+    TypeStyleExt as _, empty_state, partition_toolbar_actions, pane_footer_frame,
 };
 use manta_app::ui::components::{
-    focus_on_press, ghost_button, icon_button,
+    InputSize, MantaInputExt as _, focus_on_press, ghost_button, icon_button,
 };
 use manta_app::ui::shortcuts::{
-    CloseOverlay, CopyGridCell, PeekReference, QUERY_RESULT_GRID, SelectCellDown, SelectCellLeft,
+    CloseOverlay, CopyGridCell, FindInGrid, PeekReference, QUERY_RESULT_GRID, SelectCellDown, SelectCellLeft,
     SelectCellRight, SelectCellUp, ToggleInspector,
 };
 use manta_app::ui::theme_runtime::{
     current_ui_prefs, mono_font, mono_font_size, palette, ui_scale_factor,
 };
-use manta_app::ui::tokens::{DEFAULT_MONO_FONT_SIZE, GridDensity, GridMetrics};
+use manta_app::ui::tokens::{
+    DEFAULT_MONO_FONT_SIZE, GridDensity, GridMetrics, TypeRole, highlight_tint,
+};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{ColumnInfo, ObjectSchema, QueryResult, Value};
 use manta_drivers::manager::ConnectionManager;
@@ -163,7 +167,18 @@ pub(crate) struct ResultGridState {
     pub inspector: Entity<CellInspector>,
     pub inspector_open: bool,
     pub inspector_dirty: bool,
+    /// Read-only Find bar (Ctrl+F); `None` while closed.
+    pub find: Option<ResultFind>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Find over the loaded result rows; matches are visible cells in reading order.
+pub(crate) struct ResultFind {
+    query: Entity<InputState>,
+    matches: Vec<(usize, usize)>,
+    match_set: HashSet<(usize, usize)>,
+    current: usize,
+    _subscription: Subscription,
 }
 
 impl ResultGridState {
@@ -219,6 +234,7 @@ impl ResultGridState {
             inspector,
             inspector_open: false,
             inspector_dirty: initial_result.is_some(),
+            find: None,
             _subscriptions: vec![col_sub, insp_sub],
         };
         if let Some(result) = initial_result {
@@ -370,6 +386,7 @@ pub(crate) fn on_new_result<V: ResultGridHost>(
     let items = column_popover_items(&result.columns, &grid.col_prefs, &resolved);
     grid.columns_popover
         .update(cx, |pop, cx| pop.set_columns(items, cx));
+    refresh_find(host, cx);
 }
 
 pub(crate) fn on_cleared_result<V: ResultGridHost>(host: &mut V, cx: &mut Context<V>) {
@@ -381,8 +398,156 @@ pub(crate) fn on_cleared_result<V: ResultGridHost>(host: &mut V, cx: &mut Contex
     grid.visible_tones.borrow_mut().clear();
     grid.columns_popover_open = false;
     grid.inspector_dirty = true;
+    grid.find = None;
     grid.columns_popover
         .update(cx, |pop, cx| pop.set_columns(Vec::new(), cx));
+}
+
+pub(crate) fn open_find<V: ResultGridHost>(host: &mut V, window: &mut Window, cx: &mut Context<V>) {
+    if host.result_data().is_none_or(|r| r.columns.is_empty()) {
+        return;
+    }
+    if host.grid_state().find.is_none() {
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Find in results…"));
+        let subscription = cx.subscribe_in(
+            &query,
+            window,
+            |host: &mut V, _, e: &InputEvent, window, cx| match e {
+                InputEvent::Change => {
+                    refresh_find(host, cx);
+                    if let Some(find) = &mut host.grid_state_mut().find {
+                        find.current = 0;
+                    }
+                    reveal_find_match(host, window, cx);
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    step_find(host, if *shift { -1 } else { 1 }, window, cx)
+                }
+                _ => {}
+            },
+        );
+        host.grid_state_mut().find = Some(ResultFind {
+            query,
+            matches: Vec::new(),
+            match_set: HashSet::new(),
+            current: 0,
+            _subscription: subscription,
+        });
+    }
+    if let Some(find) = &host.grid_state().find {
+        find.query.update(cx, |input, cx| input.focus(window, cx));
+    }
+    cx.notify();
+}
+
+fn close_find<V: ResultGridHost>(host: &mut V, window: &mut Window, cx: &mut Context<V>) {
+    let grid = host.grid_state_mut();
+    grid.find = None;
+    grid.grid_focus.focus(window, cx);
+    cx.notify();
+}
+
+/// Recomputes the matches over the visible columns of the current result.
+fn refresh_find<V: ResultGridHost>(host: &mut V, cx: &App) {
+    let Some(find) = &host.grid_state().find else {
+        return;
+    };
+    let needle = find.query.read(cx).value().to_string();
+    let matches = match host.result_data() {
+        Some(result) => {
+            let order = host.grid_state().visible_reading_order(result, grid_metrics(cx));
+            find_cells_visible(result, &CellEdits::default(), &[], &order, &needle)
+        }
+        None => Vec::new(),
+    };
+    if let Some(find) = &mut host.grid_state_mut().find {
+        find.match_set = matches.iter().copied().collect();
+        find.matches = matches;
+        if find.current >= find.matches.len() {
+            find.current = 0;
+        }
+    }
+}
+
+fn step_find<V: ResultGridHost>(
+    host: &mut V,
+    delta: isize,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    let Some(find) = &mut host.grid_state_mut().find else {
+        return;
+    };
+    let len = find.matches.len() as isize;
+    if len == 0 {
+        return;
+    }
+    find.current = (find.current as isize + delta).rem_euclid(len) as usize;
+    reveal_find_match(host, window, cx);
+}
+
+/// Selects and scrolls to the current match, keeping the keyboard in the find box.
+fn reveal_find_match<V: ResultGridHost>(host: &mut V, window: &mut Window, cx: &mut Context<V>) {
+    let Some(find) = &host.grid_state().find else {
+        return;
+    };
+    let query = find.query.clone();
+    if let Some(&(r, c)) = find.matches.get(find.current) {
+        select_cell(host, r, c, window, cx);
+        reveal_and_unhide_column(host, c, window, cx);
+        let grid = host.grid_state_mut();
+        grid.wheel.cancel();
+        grid.list_scroll.scroll_to_item(r, ScrollStrategy::Nearest);
+        grid.pinned_list_scroll
+            .scroll_to_item(r, ScrollStrategy::Nearest);
+        query.update(cx, |input, cx| input.focus(window, cx));
+    }
+    cx.notify();
+}
+
+fn render_find_bar<V: ResultGridHost>(host: &V, cx: &mut Context<V>) -> Option<Div> {
+    let find = host.grid_state().find.as_ref()?;
+    let p = palette(cx);
+    let count = match find.matches.len() {
+        _ if find.query.read(cx).value().is_empty() => String::new(),
+        0 => "No matches".to_string(),
+        n => format!("{} of {n}", find.current + 1),
+    };
+    Some(
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .type_role(TypeRole::Secondary)
+            .child(
+                div()
+                    .w(px(200.))
+                    .child(Input::new(&find.query).manta_input(InputSize::Regular)),
+            )
+            .child(div().min_w(px(64.)).text_color(rgb(p.muted)).child(count))
+            .child(
+                icon_button("find-prev", IconName::ArrowUp, "Previous match (Shift+Enter)")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        step_find(this, -1, window, cx)
+                    })),
+            )
+            .child(
+                icon_button("find-next", IconName::ArrowDown, "Next match (Enter)").on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| step_find(this, 1, window, cx)),
+                ),
+            )
+            .child(div().flex_1())
+            .child(
+                icon_button("find-close", IconName::Close, "Close (Esc)").on_click(cx.listener(
+                    |this, _: &ClickEvent, window, cx| close_find(this, window, cx),
+                )),
+            ),
+    )
 }
 
 pub(crate) fn sync_columns_popover<V: ResultGridHost>(host: &mut V, cx: &mut Context<V>) {
@@ -1494,7 +1659,11 @@ fn render_rows_for_zone<V: ResultGridHost>(
                     BodyCellOptions {
                         staged: false,
                         selected_cell: is_selected_cell,
-                        highlight_bg: None,
+                        highlight_bg: grid
+                            .find
+                            .as_ref()
+                            .is_some_and(|f| f.match_set.contains(&(r, c)))
+                            .then(|| highlight_tint(&p, HighlightColor::Amber)),
                         cell_px: m.cell_px,
                     },
                 )
@@ -1778,6 +1947,7 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
         toggle_inspector_from_ui(this, window, cx);
     }))
     .on_action(cx.listener(|this, _: &CopyGridCell, _, cx| copy_selected_cell(this, cx)))
+    .on_action(cx.listener(|this, _: &FindInGrid, window, cx| open_find(this, window, cx)))
     .on_action(cx.listener(|this, _: &SelectCellUp, window, cx| {
         move_selected_cell(this, -1, 0, window, cx);
     }))
@@ -1796,11 +1966,28 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
         }
     }));
 
+    let find_bar = render_find_bar(host, cx);
+    let find_open = find_bar.is_some();
     div()
         .size_full()
-        .relative()
-        .child(grid_probe)
-        .child(frame)
+        .flex()
+        .flex_col()
+        .when(find_open, |d| {
+            d.on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
+                close_find(this, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Escape, window, cx| close_find(this, window, cx)))
+        })
+        .children(find_bar)
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .child(grid_probe)
+                .child(frame),
+        )
         .into_any_element()
 }
 

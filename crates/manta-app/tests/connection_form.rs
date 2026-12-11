@@ -503,3 +503,22 @@ fn form_custom_tunnel_command_validation_and_roundtrip() {
         .expect("roundtrip");
     assert_eq!(roundtrip, cfg);
 }
+
+#[test]
+fn sqlite_form_keeps_ssh_tunnel() {
+    let mut sqlite = ConnectionForm::new(EngineKind::Sqlite);
+    sqlite.name = "remote".into();
+    sqlite.file_path = "/srv/app.db".into();
+    sqlite.tunnel_mode = TunnelMode::Ssh;
+    sqlite.ssh_host = "bastion".into();
+    sqlite.ssh_username = "deploy".into();
+    sqlite.ssh_password = "ssh-pw".into();
+    let (cfg, secrets) = sqlite.to_config_and_secrets().expect("valid form");
+    let ssh = cfg.ssh.as_ref().expect("ssh kept");
+    assert_eq!((ssh.host.as_str(), ssh.username.as_str()), ("bastion", "deploy"));
+    assert_eq!(secrets.ssh_password.as_deref(), Some("ssh-pw"));
+    assert_eq!(ConnectionForm::from_config(&cfg).ssh_host, "bastion");
+
+    sqlite.ssh_host.clear();
+    assert!(sqlite.validate().iter().any(|e| e.field == Field::SshHost));
+}

@@ -1,7 +1,9 @@
 //! The Query editor's execution path against a real SQLite file, without the GPUI view:
 //! every run goes through the shared execution policy.
 
-use manta_app::query::{QUERY_ROW_LIMIT, completion_names, completions, run_query, run_text};
+use manta_app::query::{
+    QUERY_ROW_LIMIT, completion_names, completions, run_query, run_query_with_limit, run_text,
+};
 use manta_core::MantaError;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, ResolvedSecrets};
 use manta_core::driver::{DriverAdapter, Value};
@@ -58,6 +60,17 @@ async fn run_uses_policy() {
     assert_eq!(all.result.rows.len(), QUERY_ROW_LIMIT);
     assert!(all.result.truncated);
     assert!(all.summary().ends_with("truncated at 1000"));
+    let capped = run_query_with_limit(
+        &d,
+        EngineKind::Sqlite,
+        AccessMode::ReadOnly,
+        "main",
+        "SELECT * FROM users",
+        50,
+    )
+    .await
+    .unwrap();
+    assert!(capped.summary().ends_with("truncated at 50"), "{}", capped.summary());
 
     // USE x -> the pooled-connection message, on every access mode.
     for access in [

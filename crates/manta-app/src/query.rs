@@ -120,7 +120,7 @@ pub struct QueryRun {
 }
 
 impl QueryRun {
-    /// `N rows · X ms` (with `· truncated at 1000` when cut off), or `N rows affected · X ms`.
+    /// `N rows · X ms` (with `· truncated at N` when cut at the row limit), or `N rows affected · X ms`.
     pub fn summary(&self) -> String {
         let r = &self.result;
         if self.write {
@@ -136,7 +136,7 @@ impl QueryRun {
             r.execution_time_ms
         );
         if r.truncated {
-            line.push_str(&format!(" · truncated at {QUERY_ROW_LIMIT}"));
+            line.push_str(&format!(" · truncated at {}", r.rows.len()));
         }
         line
     }
@@ -319,7 +319,7 @@ impl ScriptRun {
                 self.execution_time_ms
             );
             if r.truncated {
-                line.push_str(&format!(" · truncated at {QUERY_ROW_LIMIT}"));
+                line.push_str(&format!(" · truncated at {}", r.rows.len()));
             }
             line
         } else {

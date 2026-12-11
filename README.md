@@ -89,7 +89,7 @@ agents launched from the app look for the `manta` binary beside `manta-app`; wit
 
 ### desktop entry
 
-packaged Linux builds (`.deb`, `.rpm`, `.pkg.tar.zst`) install the desktop entry and icons automatically. for source builds, install them manually so launchers, docks, and Wayland match the app id `manta`:
+packaged Linux builds (`.deb`, `.rpm`, `.pkg.tar.zst`) install the desktop entry and icons automatically. source builds create `~/.local/share/applications/manta.desktop` and a 256px icon on first launch, pointing `Exec=` at the binary you ran, unless a system-wide `manta.desktop` already exists. to install every icon size instead, so launchers, docks, and Wayland match the app id `manta`:
 
 ```bash
 for s in 16 24 32 48 64 128 256 512; do

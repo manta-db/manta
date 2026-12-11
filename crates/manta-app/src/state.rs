@@ -1271,11 +1271,11 @@ pub fn card_status(record: &ApprovalRecord, now_ms: u64) -> String {
                 .unwrap_or(record.request.created_at_ms);
             let waited = now_ms.saturating_sub(since) / 1000;
             format!(
-                "Agent đang chờ (còn {}s)",
+                "Agent waiting ({}s left)",
                 u64::from(record.request.wait_secs).saturating_sub(waited)
             )
         }
-        ApprovalState::Pending => "Agent đã tạm dừng — sẽ nhận kết quả khi quay lại".into(),
+        ApprovalState::Pending => "Agent paused — it gets the result when it returns".into(),
         state => outcome_text(state),
     }
 }
@@ -1348,26 +1348,26 @@ pub fn sql_block_height(sql: &str, mono_font_size: f32) -> f32 {
     (rows.max(1) as f32 * line_h + SQL_PAD_Y).clamp(SQL_MIN_H, SQL_MAX_H)
 }
 
-/// Time left before a pending card expires, e.g. `Hết hạn sau 29:41`.
+/// Time left before a pending card expires, e.g. `Expires in 29:41`.
 pub fn expiry_text(record: &ApprovalRecord, now_ms: u64) -> String {
     let secs = record.expires_at_ms.saturating_sub(now_ms).div_ceil(1000);
-    format!("Hết hạn sau {}:{:02}", secs / 60, secs % 60)
+    format!("Expires in {}:{:02}", secs / 60, secs % 60)
 }
 
 /// Short outcome of an approval, for finished cards and the session history.
 pub fn outcome_text(state: &ApprovalState) -> String {
     match state {
-        ApprovalState::Pending => "Đang chờ duyệt".into(),
-        ApprovalState::Executing { .. } => "Đang chạy…".into(),
+        ApprovalState::Pending => "Awaiting approval".into(),
+        ApprovalState::Executing { .. } => "Running…".into(),
         ApprovalState::Executed { result } => {
             let n = result.rows_affected;
             format!("✓ {n} {} affected", if n == 1 { "row" } else { "rows" })
         }
         ApprovalState::Failed { error } => format!("✗ {error}"),
-        ApprovalState::Rejected { note: Some(note) } => format!("Đã từ chối: {note}"),
-        ApprovalState::Rejected { note: None } => "Đã từ chối".into(),
-        ApprovalState::Expired => "Đã hết hạn".into(),
-        ApprovalState::Cancelled => "Đã hủy".into(),
+        ApprovalState::Rejected { note: Some(note) } => format!("Rejected: {note}"),
+        ApprovalState::Rejected { note: None } => "Rejected".into(),
+        ApprovalState::Expired => "Expired".into(),
+        ApprovalState::Cancelled => "Cancelled".into(),
     }
 }
 
