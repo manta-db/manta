@@ -115,6 +115,12 @@ pub fn title_says_working_word(title: &str) -> bool {
     title.starts_with("✦ Working") || title.starts_with("[ ! ]") || title.starts_with("[ . ]")
 }
 
+/// True when a title-less agent's bottom screen line says it is generating (Antigravity's
+/// footer reads `esc to cancel` only while it works).
+pub fn footer_says_working(footer: &str) -> bool {
+    footer.trim_start().starts_with("esc to cancel")
+}
+
 pub struct StatusTracker {
     coverage: HookCoverage,
     hook: Option<Reported>,
@@ -125,6 +131,8 @@ pub struct StatusTracker {
     mark: Option<char>,
     last_spin: Option<u64>,
     word_working: bool,
+    // From the screen, for agents that set no title (see `footer_says_working`).
+    screen_working: bool,
     // Set by an Idle hook so a still-animating title does not re-enter Working until it spins again.
     title_muted: bool,
     approval: bool,
@@ -148,6 +156,7 @@ impl StatusTracker {
             mark: None,
             last_spin: None,
             word_working: false,
+            screen_working: false,
             title_muted: false,
             approval: false,
             exited: false,
@@ -179,6 +188,11 @@ impl StatusTracker {
             self.title_muted = false;
         }
         self.word_working = word;
+        self.update(now);
+    }
+
+    pub fn on_screen_working(&mut self, working: bool, now: u64) {
+        self.screen_working = working;
         self.update(now);
     }
 
@@ -251,7 +265,8 @@ impl StatusTracker {
             });
             self.hook == Some(Reported::Working) && !stale
         } else {
-            !self.title_muted && (self.spinning(now) || self.word_working)
+            self.screen_working
+                || (!self.title_muted && (self.spinning(now) || self.word_working))
         }
     }
 
