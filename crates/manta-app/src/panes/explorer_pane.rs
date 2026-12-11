@@ -52,7 +52,7 @@ pub(super) fn render_header_menu(
     read_only: bool,
     import_disabled: bool,
 ) -> impl Fn(Menu, &mut Window, &mut Context<Menu>) -> Menu + 'static {
-    move |menu, _, _| {
+    move |menu, _, cx| {
         // One item that runs `act` on the shell once `key` is the active database.
         let item = |label: &'static str,
                     icon: IconName,
@@ -89,7 +89,7 @@ pub(super) fn render_header_menu(
                 Box::new(move |this, window, cx| this.open_er_diagram(k_er.clone(), None, window, cx)),
             ))
             .item(item(
-                "Compare & Sync…",
+                if manta_app::license::is_pro(cx) { "Compare & Sync…" } else { "Compare & Sync… · Pro" },
                 IconName::GitCompare,
                 Box::new(move |this, window, cx| {
                     this.open_compare_sync(k_cmp.clone(), None, window, cx)

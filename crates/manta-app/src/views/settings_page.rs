@@ -3806,8 +3806,7 @@ impl SettingsPage {
         let remove = || {
             outline_button("settings-license-remove", "Remove key", None).on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
-                    license::deactivate(cx);
-                    this.license_error = None;
+                    this.license_error = license::deactivate(cx).err();
                     cx.notify();
                 },
             ))
@@ -3876,16 +3875,19 @@ impl SettingsPage {
                     license::LicenseStatus::Invalid(msg) => Some(msg.clone()),
                     _ => None,
                 };
-                let card = Self::card(p)
-                    .child(Self::card_row(
-                        "Free",
-                        None,
-                        primary_button("settings-license-buy", "Buy Pro", None)
-                            .on_click(|_: &ClickEvent, _, cx| cx.open_url(license::BUY_URL)),
-                        false,
-                        p,
-                    ))
-                    .child(input_row);
+                let is_invalid = invalid.is_some();
+                let mut card = Self::card(p).child(Self::card_row(
+                    "Free",
+                    None,
+                    primary_button("settings-license-buy", "Buy Pro", None)
+                        .on_click(|_: &ClickEvent, _, cx| cx.open_url(license::BUY_URL)),
+                    false,
+                    p,
+                ));
+                if is_invalid {
+                    card = card.child(Self::card_row("Key", None, remove(), true, p));
+                }
+                let card = card.child(input_row);
                 (card, self.license_error.clone().or(invalid))
             }
         };

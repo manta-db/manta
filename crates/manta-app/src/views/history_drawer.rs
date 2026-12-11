@@ -1365,7 +1365,7 @@ impl Render for HistoryDrawer {
                     .child(self.render_detail(window, cx))
                     .into_any_element(),
                 HistoryTab::Insights if !is_pro(cx) => {
-                    pro_gate_panel(ProFeature::QueryInsights, cx).into_any_element()
+                    pro_gate_panel(ProFeature::QueryInsights, None, cx).into_any_element()
                 }
                 HistoryTab::Insights => {
                     // Pro may have been activated while this tab was open: load once.

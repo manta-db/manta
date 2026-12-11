@@ -3,7 +3,7 @@
 
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::*;
-use manta_app::license::{BUY_URL, ProFeature};
+use manta_app::license::{BUY_URL, LicenseStatus, ProFeature, RENEW_URL, current};
 use manta_app::ui::button::ButtonSize;
 use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec, ui_rem};
 use manta_app::ui::components::{ghost_button, primary_button};
@@ -23,13 +23,22 @@ pub fn pro_badge(cx: &App) -> impl IntoElement {
         .child("Pro")
 }
 
-/// Title, blurb and the two ways forward; `after` runs first on either button.
+type GateHook<V> = fn(&mut V, &mut Window, &mut Context<V>);
+
+/// Title, blurb and the two ways forward; `after` runs first on either button. `on_enter_key`
+/// replaces the `OpenLicenseSettings` dispatch, for hosts (modals) that swallow that action.
 fn gate_body<V: 'static>(
     feature: ProFeature,
-    after: fn(&mut V, &mut Window, &mut Context<V>),
+    after: GateHook<V>,
+    on_enter_key: Option<GateHook<V>>,
     cx: &mut Context<V>,
 ) -> Div {
     let p = palette(cx);
+    let (buy_label, buy_url) = if matches!(current(cx), LicenseStatus::Lapsed(_)) {
+        ("Renew", RENEW_URL)
+    } else {
+        ("Buy Pro", BUY_URL)
+    };
     div()
         .p(ui_rem(18.))
         .flex()
@@ -53,10 +62,10 @@ fn gate_body<V: 'static>(
                 .items_center()
                 .gap_2()
                 .child(
-                    primary_button("pro-gate-buy", "Buy Pro", None)
+                    primary_button("pro-gate-buy", buy_label, None)
                         .size(ButtonSize::Dialog)
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            cx.open_url(BUY_URL);
+                            cx.open_url(buy_url);
                             after(this, window, cx);
                         })),
                 )
@@ -65,20 +74,27 @@ fn gate_body<V: 'static>(
                         .size(ButtonSize::Dialog)
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             after(this, window, cx);
-                            window.dispatch_action(Box::new(OpenLicenseSettings), cx);
+                            match on_enter_key {
+                                Some(hook) => hook(this, window, cx),
+                                None => window.dispatch_action(Box::new(OpenLicenseSettings), cx),
+                            }
                         })),
                 ),
         )
 }
 
 /// The panel shown in place of a gated feature's tab.
-pub fn pro_gate_panel<V: 'static>(feature: ProFeature, cx: &mut Context<V>) -> impl IntoElement {
+pub fn pro_gate_panel<V: 'static>(
+    feature: ProFeature,
+    on_enter_key: Option<GateHook<V>>,
+    cx: &mut Context<V>,
+) -> impl IntoElement {
     div()
         .size_full()
         .flex()
         .items_center()
         .justify_center()
-        .child(div().max_w(ui_rem(460.)).child(gate_body(feature, |_, _, _| {}, cx)))
+        .child(div().max_w(ui_rem(460.)).child(gate_body(feature, |_, _, _| {}, on_enter_key, cx)))
 }
 
 /// The open gate modal; owned by the shell.
@@ -107,7 +123,7 @@ pub fn render(state: &ProGateModal, window: &Window, cx: &mut Context<Shell>) ->
         },
         "Manta Pro",
         None,
-        gate_body(state.feature, Shell::close_pro_gate, cx),
+        gate_body(state.feature, Shell::close_pro_gate, None, cx),
         None,
         div(),
         cx,
@@ -123,6 +139,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.has_modal_open(cx) {
+            return;
+        }
         self.dismiss_overlays_for_modal(window, cx);
         let focus = cx.focus_handle();
         let restore_focus = window.focused(cx);

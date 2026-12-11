@@ -220,7 +220,7 @@ pub fn init(cx: &mut App) {
 }
 
 pub fn is_pro(cx: &App) -> bool {
-    matches!(current(cx), LicenseStatus::Pro(_))
+    cx.try_global::<LicenseState>().is_some_and(|s| matches!(s.status, LicenseStatus::Pro(_)))
 }
 
 pub fn current(cx: &App) -> LicenseStatus {
@@ -245,15 +245,16 @@ pub fn activate(key: &str, cx: &mut App) -> Result<LicenseStatus, String> {
     Ok(status)
 }
 
-pub fn deactivate(cx: &mut App) {
+pub fn deactivate(cx: &mut App) -> Result<(), String> {
     if let Some(path) = license_path() {
-        let _ = remove_key(&path);
+        remove_key(&path).map_err(|e| format!("Could not remove the license key file: {e}"))?;
     }
     cx.set_global(LicenseState {
         key: None,
         status: LicenseStatus::Free,
     });
     cx.refresh_windows();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -412,6 +413,13 @@ mod tests {
         assert_eq!(load_key(&path), Some("MANTA1-abc.def".to_string()));
         remove_key(&path).unwrap();
         assert_eq!(load_key(&path), None);
+        remove_key(&path).unwrap(); // already gone is fine
+    }
+
+    #[test]
+    fn remove_key_reports_real_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(remove_key(dir.path()).is_err()); // a directory is not a removable key file
     }
 
     #[test]

@@ -4779,7 +4779,11 @@ impl Shell {
                 AppAction::OpenErDiagram,
             ));
             items.push(action(
-                "Compare & Sync Databases…",
+                if manta_app::license::is_pro(cx) {
+                    "Compare & Sync Databases…"
+                } else {
+                    "Compare & Sync Databases… · Pro"
+                },
                 active_location.clone(),
                 AppAction::OpenCompareSync,
             ));
@@ -5164,7 +5168,7 @@ impl Shell {
     }
 
     /// Returns `true` when any shell-level or active-worktree hoisted view modal is currently open.
-    fn has_modal_open(&self, cx: &App) -> bool {
+    pub(crate) fn has_modal_open(&self, cx: &App) -> bool {
         self.form.is_some()
             || self.connection_import_dialog.is_some()
             || self.backup_dialog.is_some()
@@ -6932,6 +6936,14 @@ impl Shell {
                 }
                 MantaBundleEvent::Closed => {
                     this.close_manta_bundle_dialog(window, cx);
+                }
+                MantaBundleEvent::OpenLicense => {
+                    this.close_manta_bundle_dialog(window, cx);
+                    this.open_settings_route(
+                        SettingsRoute::section(SettingsSection::License),
+                        window,
+                        cx,
+                    );
                 }
             }
         });

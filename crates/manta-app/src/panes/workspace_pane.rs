@@ -2105,7 +2105,7 @@ fn pane_card(
         TabKind::CompareSync => match shell.compare_syncs.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
             None if !manta_app::license::is_pro(cx) => {
-                pro_gate_panel(ProFeature::CompareSync, cx).into_any_element()
+                pro_gate_panel(ProFeature::CompareSync, None, cx).into_any_element()
             }
             None => empty_state(&p, "Loading…").into_any_element(),
         },

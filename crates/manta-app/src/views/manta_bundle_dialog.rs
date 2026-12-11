@@ -48,9 +48,17 @@ enum BusyAction {
 pub enum MantaBundleEvent {
     ConnectionsChanged,
     Closed,
+    /// "Enter license key" was clicked; the shell closes the dialog and opens Settings.
+    OpenLicense,
 }
 
 impl EventEmitter<MantaBundleEvent> for MantaBundleDialog {}
+
+impl MantaBundleDialog {
+    fn open_license(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(MantaBundleEvent::OpenLicense);
+    }
+}
 
 pub struct MantaBundleDialog {
     tab: BundleTab,
@@ -704,7 +712,7 @@ impl Render for MantaBundleDialog {
                             .when(!pro, |d| d.child(pro_badge(cx))),
                     )
                     .when(!pro, |d| {
-                        d.child(pro_gate_panel(ProFeature::EncryptedExport, cx))
+                        d.child(pro_gate_panel(ProFeature::EncryptedExport, Some(Self::open_license), cx))
                     })
                     .when(!(self.encrypt_export && pro), |d| {
                         d.child(
@@ -895,7 +903,7 @@ impl Render for MantaBundleDialog {
                 .gap_2p5()
                 .p_4()
                 .when(!pro, |d| {
-                    d.child(pro_gate_panel(ProFeature::LinkedFolders, cx))
+                    d.child(pro_gate_panel(ProFeature::LinkedFolders, Some(Self::open_license), cx))
                         .when(!self.linked_folders.is_empty(), |d| {
                             d.child(
                                 div()

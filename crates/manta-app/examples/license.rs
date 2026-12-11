@@ -3,7 +3,7 @@
 //!   license issue --private <path> --email <e> --id <order id> [--issued YYYY-MM-DD] [--years N]
 
 use chrono::{Months, NaiveDate, Utc};
-use manta_app::license::{generate_keypair, issue, LicensePayload};
+use manta_app::license::{generate_keypair, issue, verify_with, LicensePayload};
 use std::process::exit;
 
 const USAGE: &str = "usage: license keygen <out-dir> | license issue --private <path> --email <e> --id <order id> [--issued YYYY-MM-DD] [--years N]";
@@ -78,5 +78,14 @@ fn issue_cmd(args: &[String]) {
         issued: issued.to_string(),
         updates_until: until.to_string(),
     };
-    println!("{}", issue(&pkcs8, &payload).unwrap_or_else(|e| fail(e)));
+    let key = issue(&pkcs8, &payload).unwrap_or_else(|e| fail(e));
+    match manta_app::license::PUBLIC_KEY {
+        Some(pk) => {
+            if verify_with(&pk, &key).is_err() {
+                fail("issued key does not verify against the app's PUBLIC_KEY — wrong private.key?");
+            }
+        }
+        None => eprintln!("warning: PUBLIC_KEY is not set; the key could not be checked against the app"),
+    }
+    println!("{key}");
 }
