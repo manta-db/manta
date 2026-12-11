@@ -91,6 +91,12 @@ jobs:
             -p manta-drivers -p manta-terminal -p manta-app
           cargo test --locked --tests -p manta-e2e
 
+      - name: Test vendored crates
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --manifest-path vendor/xim-ctext/Cargo.toml
+          cargo test --manifest-path vendor/zed-xim/Cargo.toml --lib --features x11rb-client
+
       - name: Clippy
         if: runner.os == 'Linux'
         run: |
