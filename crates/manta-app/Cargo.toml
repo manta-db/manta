@@ -10,6 +10,7 @@ repository.workspace = true
 aes = "0.8"
 cbc = "0.1"
 calamine = { version = "0.39", features = ["dates"] }
+base64 = "0.22"
 chrono = "0.4"
 csv = "1"
 dirs = "6"
