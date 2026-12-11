@@ -25,5 +25,3 @@ version = "0.8.28"
 [features]
 default = ["std"]
 std = []
-
-[workspace]

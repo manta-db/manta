@@ -106,52 +106,7 @@ macro_rules! decode {
     };
 }
 
-/// Decode COMPOUND_TEXT. Unescaped GR bytes are ISO-8859-1 (the X11 CTEXT default),
-/// `ESC % G` .. `ESC % @` segments are UTF-8. Patched: upstream decoded unescaped text as UTF-8
-/// and failed on e.g. ibus preedit "g\xEA" ("gê").
 pub fn compound_text_to_utf8(bytes: &[u8]) -> Result<String, DecodeError> {
-    if bytes.starts_with(&[0x1B, 0x24]) {
-        return legacy_compound_text_to_utf8(bytes);
-    }
-    let mut out = String::new();
-    let mut utf8 = false;
-    let mut buf: Vec<u8> = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == 0x1B {
-            if !buf.is_empty() {
-                out.push_str(&String::from_utf8_lossy(&buf));
-                buf.clear();
-            }
-            let mut j = i + 1;
-            while j < bytes.len() && (0x20..=0x2F).contains(&bytes[j]) {
-                j += 1;
-            }
-            let end = (j + 1).min(bytes.len());
-            match &bytes[i + 1..end] {
-                [0x25, 0x47] => utf8 = true,
-                [0x25, 0x40] => utf8 = false,
-                [0x24, ..] => return Err(DecodeError::UnsupportedEncoding),
-                _ => utf8 = false,
-            }
-            i = end;
-            continue;
-        }
-        if utf8 {
-            buf.push(b);
-        } else {
-            out.push(b as char);
-        }
-        i += 1;
-    }
-    if !buf.is_empty() {
-        out.push_str(&String::from_utf8_lossy(&buf));
-    }
-    Ok(out)
-}
-
-fn legacy_compound_text_to_utf8(bytes: &[u8]) -> Result<String, DecodeError> {
     let mut iter = bytes.iter();
 
     match iter.next() {
@@ -197,20 +152,6 @@ fn legacy_compound_text_to_utf8(bytes: &[u8]) -> Result<String, DecodeError> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn latin1_default() {
-        assert_eq!(crate::compound_text_to_utf8(&[103, 234]).unwrap(), "g\u{ea}");
-    }
-
-    #[test]
-    fn mixed_latin1_then_utf8() {
-        let mut b = alloc::vec![103u8, 234];
-        b.extend_from_slice(&[0x1B, 0x25, 0x47]);
-        b.extend_from_slice("ế".as_bytes());
-        b.extend_from_slice(&[0x1B, 0x25, 0x40]);
-        assert_eq!(crate::compound_text_to_utf8(&b).unwrap(), "g\u{ea}ế");
-    }
-
     #[test]
     fn korean() {
         const UTF8: &str = "가나다";
