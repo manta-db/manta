@@ -14,7 +14,7 @@ use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
 use manta_app::license::ProFeature;
 use crate::views::pro_gate::pro_gate_panel;
-use manta_app::ui::menu::{ContextMenuExt as _, Menu, MenuItem};
+use manta_app::ui::menu::{ContextMenuExt as _, DropdownMenuExt as _, Menu, MenuItem};
 use gpui_kit::component::Icon;
 use gpui_kit::component::popover::Popover;
 use manta_app::agent_status::AgentState;
@@ -39,7 +39,10 @@ use manta_app::ui::components::{
 };
 use manta_app::ui::shortcuts::{effective_shortcut_label, shortcut_reference_entries};
 use manta_app::ui::theme_runtime::{current_ui_prefs, mono_font, palette, with_alpha};
-use manta_app::ui::tokens::{CARD_GAP, Palette, RADIUS_LG, TAB_FOOT, TAB_HEIGHT, TAB_PAD_X, TAB_ROW_HEIGHT, TypeRole};
+use manta_app::ui::tokens::{
+    CARD_GAP, Palette, RADIUS_LG, TAB_FOOT, TAB_GAP, TAB_HEIGHT, TAB_MIN_WIDTH, TAB_PAD_X,
+    TAB_ROW_HEIGHT, TypeRole,
+};
 use manta_app::ui::assets::{TAB_FOOT_LEFT_ASSET, TAB_FOOT_RIGHT_ASSET};
 use manta_app::ui::window_chrome::ChromeLayout;
 use manta_core::agent::AgentId;
@@ -966,6 +969,19 @@ pub fn tab_row(
                 ),
             )
     });
+    // While tabs overflow they share the list's last measured width evenly, so a whole number of
+    // them fills it: no tab is cut at either edge and "‹" / "›" step exactly one tab.
+    let rem = window.rem_size();
+    let tab_slot = shown
+        .and_then(|(_, worktree)| {
+            manta_app::tab_wheel::overflow_slot_width(
+                f32::from(shell.tab_list_width.get()),
+                worktree.layouts().shown_tabs().len(),
+                f32::from(ui_rem(TAB_MIN_WIDTH).to_pixels(rem)),
+                f32::from(ui_rem(TAB_GAP).to_pixels(rem)),
+            )
+        })
+        .map(px);
     // The slots scroll horizontally inside their own container, so many layouts never push the
     // "+", the toggles and the window controls past the right edge; the active one stays in view.
     let items = shown.map_or_else(Vec::new, |(key, worktree)| {
@@ -973,16 +989,20 @@ pub fn tab_row(
         let shown_ids = layouts.shown_tabs();
         // Only on a change: a re-render must not undo the user's own scrolling.
         // Keyed by worktree too: layout ids restart in each worktree.
-        let seen = layouts.active().map(|active| (key.clone(), active, shown_ids.len()));
-        if let Some(ix) = shown_ids.iter().position(|id| Some(*id) == layouts.active())
+        // A tab being renamed grows to fit its input: keep that one in view while it lasts.
+        let renaming = shell.rename_layout.as_ref().filter(|r| r.key == *key).map(|r| r.id);
+        let focus = renaming.or(layouts.active());
+        let seen = focus.map(|f| (key.clone(), f, shown_ids.len(), renaming.is_some()));
+        if let Some(ix) = shown_ids.iter().position(|id| Some(*id) == focus)
             && shell.tab_scrolled_for.replace(seen.clone()) != seen
         {
             shell.tab_scroll.scroll_to_item(ix);
+            shell.tab_align.snap.set(true);
         }
         shown_ids
             .iter()
             .filter_map(|id| layouts.get(*id))
-            .map(|layout| layout_tab_item(shell, key, worktree, layout, cx))
+            .map(|layout| layout_tab_item(shell, key, worktree, layout, tab_slot, cx))
             .collect()
     });
     // Zero-cost resize probe, the list's last child so slot indices stay put: on a width change
@@ -994,17 +1014,25 @@ pub fn tab_row(
             .iter()
             .position(|id| Some(*id) == layouts.active())
     });
-    let (width, handle, view) = (
+    let tab_count = shown.map_or(0, |(_, worktree)| worktree.layouts().shown_tabs().len());
+    let (width, handle, align, view) = (
         shell.tab_list_width.clone(),
         shell.tab_scroll.clone(),
+        shell.tab_align.clone(),
         cx.entity_id(),
     );
     let on_resize = canvas(
         move |bounds, _, cx| {
+            // The list applied this frame's scroll before painting this last child.
+            let mut repaint = align.snap.take() && snap_tabs_to_left_edge(&handle, tab_count);
             if width.replace(bounds.size.width) != bounds.size.width {
                 if let Some(ix) = active_ix {
                     handle.scroll_to_item(ix);
+                    align.snap.set(true);
                 }
+                repaint = true;
+            }
+            if repaint {
                 cx.notify(view);
             }
         },
@@ -1017,7 +1045,7 @@ pub fn tab_row(
         .id("tab-row-scroll")
         .flex()
         .items_end()
-        .gap_1()
+        .gap(ui_rem(TAB_GAP))
         .h_full()
         .min_w_0()
         .overflow_x_scroll()
@@ -1026,6 +1054,67 @@ pub fn tab_row(
         .track_scroll(&shell.tab_scroll)
         .children(items)
         .child(on_resize);
+    // Once tabs are at TAB_MIN_WIDTH the row scrolls: a chevron lists the tabs out of view.
+    let overflow = shown
+        .filter(|_| shell.tab_scroll.max_offset().x > px(0.))
+        .map(|(key, worktree)| {
+            let layouts = worktree.layouts();
+            let entries: Vec<(LayoutId, String)> = layouts
+                .shown_tabs()
+                .iter()
+                .filter_map(|id| layouts.get(*id))
+                .map(|layout| (layout.id, layout_label(shell, key, worktree, layout)))
+                .collect();
+            let (handle, this, key) = (shell.tab_scroll.clone(), cx.entity().downgrade(), key.clone());
+            // Same band and button as the "+" (see `plus_slot`), so the two line up.
+            div().flex().flex_none().self_end().h(ui_rem(TAB_HEIGHT)).items_center().child(
+                tab_row_button("tab-row-overflow", IconName::ChevronDown, "Hidden tabs")
+                    .dropdown_menu(move |mut menu, _, _| {
+                        // Read at open time: the user may have scrolled since the last render.
+                        let (width, dx) = (handle.bounds().size.width, handle.offset().x);
+                        for (ix, (id, label)) in entries.iter().enumerate() {
+                            let hidden = tab_span(&handle, ix).is_some_and(|(left, right)| {
+                                left + dx < -px(1.) || right + dx > width + px(1.)
+                            });
+                            if !hidden {
+                                continue;
+                            }
+                            let (this, key, id) = (this.clone(), key.clone(), *id);
+                            menu = menu.item(MenuItem::new(label.clone()).on_click(
+                                move |_, window, cx| {
+                                    this.update(cx, |this, cx| {
+                                        this.activate_layout(&key, id, window, cx)
+                                    })
+                                    .ok();
+                                },
+                            ));
+                        }
+                        menu
+                    }),
+            )
+        });
+    // Orca-style "‹" / "›" around the list while it overflows: each click scrolls one tab.
+    let overflowing = shell.tab_scroll.max_offset().x > px(0.);
+    let step_button = |id: &'static str, icon: IconName, tip: &'static str, step: i32, at_end: bool| {
+        let handle = shell.tab_scroll.clone();
+        div().flex().flex_none().self_end().h(ui_rem(TAB_HEIGHT)).items_center().child(
+            tab_row_button(id, icon, tip)
+                .disabled(at_end)
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    if scroll_tabs_by_one(&handle, tab_count, step) {
+                        cx.notify();
+                    }
+                })),
+        )
+    };
+    let offset_x = shell.tab_scroll.offset().x;
+    let scroll_left = (shown.is_some() && overflowing).then(|| {
+        step_button("tab-row-left", IconName::ChevronLeft, "Scroll tabs left", -1, offset_x >= px(0.))
+    });
+    let scroll_right = (shown.is_some() && overflowing).then(|| {
+        let at_end = last_tab_visible(&shell.tab_scroll, tab_count);
+        step_button("tab-row-right", IconName::ChevronRight, "Scroll tabs right", 1, at_end)
+    });
     let plus = shown.map(|_| plus_slot(shell, no_tabs, cx));
     let settled_chip = shown
         .and_then(|(key, worktree)| settled_chip(shell, key, worktree, cx))
@@ -1089,7 +1178,10 @@ pub fn tab_row(
             this.wheel_tabs(e, window, cx);
         }))
         .children(leading)
+        .children(scroll_left)
         .child(tab_list)
+        .children(scroll_right)
+        .children(overflow)
         .children(plus)
         .children(settled_chip)
         .child(spacer)
@@ -1099,6 +1191,90 @@ pub fn tab_row(
         })
 }
 
+/// Tab `ix`'s left and right, measured from the first tab's left. The list's own position may
+/// lag a frame behind (e.g. as "‹" appears), but these distances do not.
+fn tab_span(handle: &ScrollHandle, ix: usize) -> Option<(Pixels, Pixels)> {
+    let first = handle.bounds_for_item(0)?.left();
+    let b = handle.bounds_for_item(ix)?;
+    Some((b.left() - first, b.right() - first))
+}
+
+/// Scrolls the tab list so tab `ix` starts at its left edge, as far as the list scrolls.
+/// Returns whether the offset changed.
+fn align_tab_left(handle: &ScrollHandle, ix: usize) -> bool {
+    let Some((left, _)) = tab_span(handle, ix) else {
+        return false;
+    };
+    let offset = handle.offset();
+    let x = (-left).clamp(-handle.max_offset().x, px(0.));
+    if x == offset.x {
+        return false;
+    }
+    handle.set_offset(point(x, offset.y));
+    true
+}
+
+/// When a tab is cut by the list's left edge, scrolls on so the next tab starts at that edge
+/// (the active tab, kept in view on the right, only moves left).
+fn snap_tabs_to_left_edge(handle: &ScrollHandle, tab_count: usize) -> bool {
+    let dx = handle.offset().x;
+    let cut = (0..tab_count.saturating_sub(1)).find(|ix| {
+        tab_span(handle, *ix).is_some_and(|(left, right)| left + dx < -px(1.) && right + dx > px(1.))
+    });
+    cut.is_some_and(|ix| align_tab_left(handle, ix + 1))
+}
+
+/// Whether the last tab is entirely in view (nothing more to scroll to on the right).
+fn last_tab_visible(handle: &ScrollHandle, tab_count: usize) -> bool {
+    let (width, dx) = (handle.bounds().size.width, handle.offset().x);
+    tab_count
+        .checked_sub(1)
+        .and_then(|ix| tab_span(handle, ix))
+        .is_none_or(|(_, right)| right + dx <= width + px(1.))
+}
+
+/// "‹" / "›": puts the tab before / after the first fully visible one at the left edge.
+fn scroll_tabs_by_one(handle: &ScrollHandle, tab_count: usize, step: i32) -> bool {
+    if step > 0 && last_tab_visible(handle, tab_count) {
+        return false;
+    }
+    let dx = handle.offset().x;
+    let Some(first) = (0..tab_count)
+        .find(|ix| tab_span(handle, *ix).is_some_and(|(left, _)| left + dx >= -px(1.)))
+    else {
+        return false;
+    };
+    let target = (first as i32 + step).clamp(0, tab_count.saturating_sub(1) as i32) as usize;
+    align_tab_left(handle, target)
+}
+
+/// A layout tab's title: its own name, else its lead pane's label; ` Z` while zoomed.
+fn layout_label(shell: &Shell, key: &WorktreeKey, worktree: &WorktreeState, layout: &LayoutTab) -> String {
+    let label = match &layout.name {
+        Some(name) => name.clone(),
+        None => layout_auto_title(shell, key, worktree, layout.id),
+    };
+    if layout.zoomed.is_some() {
+        format!("{label} Z")
+    } else {
+        label
+    }
+}
+
+/// The title a layout shows without a name of its own: its lead pane's.
+pub(crate) fn layout_auto_title(
+    shell: &Shell,
+    key: &WorktreeKey,
+    worktree: &WorktreeState,
+    id: LayoutId,
+) -> String {
+    worktree
+        .layout_lead(id)
+        .and_then(|id| worktree.tabs.iter().find(|t| t.id == id))
+        .map(|tab| tab_label(shell, key, tab))
+        .unwrap_or_default()
+}
+
 /// A layout's pill in the tab row, named by its lead pane (icon, title, running dot). The
 /// active layout is filled; `✕` shows on it and on hover and closes every pane of the layout.
 fn layout_tab_item(
@@ -1106,6 +1282,7 @@ fn layout_tab_item(
     key: &WorktreeKey,
     worktree: &WorktreeState,
     layout: &LayoutTab,
+    slot: Option<Pixels>,
     cx: &mut Context<Shell>,
 ) -> Div {
     let p = palette(cx);
@@ -1136,22 +1313,16 @@ fn layout_tab_item(
         .as_ref()
         .filter(|r| r.id == id && r.key == *key)
         .map(|r| r.input.clone());
-    let label = match (&layout.name, lead) {
-        (Some(name), _) => name.clone(),
-        (None, Some(tab)) => tab_label(shell, key, tab),
-        (None, None) => String::new(),
-    };
-    let label = if layout.zoomed.is_some() {
-        format!("{label} Z")
-    } else {
-        label
-    };
+    let renaming = rename_input.is_some();
+    let label = layout_label(shell, key, worktree, layout);
     let has_others = worktree.layouts().shown_tabs().len() > 1;
     let menu = layout_tab_menu(cx.entity().downgrade(), key.clone(), id, has_others);
     let tab = div()
         .id(name.clone())
         .group(name.clone())
         .flex()
+        .min_w_0()
+        .overflow_hidden()
         .items_center()
         .gap(ui_rem(7.))
         .h(ui_rem(TAB_HEIGHT))
@@ -1213,6 +1384,7 @@ fn layout_tab_item(
             )
                 .child(match &rename_input {
                     Some(input) => div()
+                        .flex_none()
                         .w(ui_rem(140.))
                         // Clicks in the input must not reach the tab and restart the rename.
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1291,7 +1463,15 @@ fn layout_tab_item(
     div()
         .relative()
         .flex()
-        .flex_none()
+        // Overflowing: an even slot (see `overflow_slot_width`). Otherwise shrink to fit,
+        // titles ellipsized, down to TAB_MIN_WIDTH. A tab being renamed keeps its full width so
+        // the input stays usable.
+        .map(|d| match slot.filter(|_| !renaming) {
+            Some(w) => d.flex_none().w(w),
+            None => d
+                .flex_shrink(if renaming { 0. } else { 1. })
+                .min_w(ui_rem(TAB_MIN_WIDTH)),
+        })
         .self_end()
         .h(ui_rem(TAB_HEIGHT))
         .when(active, |d| {

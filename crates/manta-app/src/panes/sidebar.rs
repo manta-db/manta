@@ -860,19 +860,6 @@ fn footer(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                 })
                 .child(mcp_button),
         )
-        .child(
-            div().px_2().pb_1p5().child(
-                ghost_button(
-                    "sidebar-new-connection",
-                    "New Connection",
-                    Some(IconName::Plus),
-                )
-                .w_full()
-                .on_click(
-                    cx.listener(|this, _: &ClickEvent, window, cx| this.open_form(window, cx)),
-                ),
-            ),
-        )
 }
 
 fn help_url_item(

@@ -72,6 +72,8 @@ pub struct AgentTab {
     pub _title_sub: Subscription,
     /// Clears a hook-reported Needs you when the user types into the terminal.
     pub _input_sub: Subscription,
+    /// Reads Working from the footer of agents that set no title (Antigravity).
+    pub _footer_sub: Option<Subscription>,
 }
 
 /// Gives `terminal` the palette, font family and font size of the active theme. Call when the
@@ -179,7 +181,8 @@ impl AgentTab {
             })
             .child(cwd)
             .when_some(s.account_label.clone(), |d, acct| {
-                d.child(pill(acct, None, p.muted, with_alpha(p.muted, 0.16)).min_w_0().truncate())
+                // Short label: let the cwd chip (which ellipsizes) give up the space instead.
+                d.child(pill(acct, None, p.muted, with_alpha(p.muted, 0.16)).flex_none())
             })
             .child(access_pill(s.access_mode, cx))
             .child(env_dot(s.env_tag, cx).flex_none())

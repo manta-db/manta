@@ -40,3 +40,14 @@ impl TabWheel {
         if dy > 0. { -1 } else { 1 }
     }
 }
+
+/// Width of each tab slot while the tab row overflows: as many `min`-wide slots as fit in
+/// `list`, widened evenly to fill it exactly, so the row never shows a cut tab or a gap.
+/// `None` when every tab fits (or nothing is measured yet): tabs keep their natural width.
+pub fn overflow_slot_width(list: f32, count: usize, min: f32, gap: f32) -> Option<f32> {
+    if list <= 0. || count == 0 {
+        return None;
+    }
+    let fit = (((list + gap) / (min + gap)).floor() as usize).max(1);
+    (count > fit).then(|| (list - gap * (fit - 1) as f32) / fit as f32)
+}

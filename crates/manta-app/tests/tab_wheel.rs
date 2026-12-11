@@ -41,3 +41,17 @@ fn pause_or_reversal_starts_new_gesture() {
     assert_eq!(w.pixels(19., T + 420), 0);
     assert_eq!(w.pixels(2., T + 430), -1);
 }
+
+#[test]
+fn overflowing_tabs_share_the_list_width_evenly() {
+    // 700px list, 96px minimum, 4px gaps: 7 slots fit; 7 * w + 6 * 4 = 700.
+    let w = manta_app::tab_wheel::overflow_slot_width(700., 12, 96., 4.).unwrap();
+    assert!((w * 7. + 6. * 4. - 700.).abs() < 0.01, "{w}");
+    // Everything fits at its natural width: no fixed slots.
+    assert_eq!(manta_app::tab_wheel::overflow_slot_width(700., 7, 96., 4.), None);
+    // Not measured yet, or no tabs.
+    assert_eq!(manta_app::tab_wheel::overflow_slot_width(0., 12, 96., 4.), None);
+    assert_eq!(manta_app::tab_wheel::overflow_slot_width(700., 0, 96., 4.), None);
+    // Narrower than one minimum slot: one slot takes the whole list.
+    assert_eq!(manta_app::tab_wheel::overflow_slot_width(50., 3, 96., 4.), Some(50.));
+}

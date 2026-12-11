@@ -248,3 +248,20 @@ fn strip_status_mark_drops_gemini_and_codex_marks() {
     assert_eq!(strip_status_mark("[ ! ] "), "[ ! ] ");
     assert_eq!(strip_status_mark("[web] login"), "[web] login");
 }
+
+#[test]
+fn antigravity_footer_marks_working() {
+    // agy sets no terminal title; its footer reads "esc to cancel" only while generating.
+    assert!(footer_says_working("esc to cancel                     Gemini 4 Hydrogen · high"));
+    assert!(!footer_says_working("? for shortcuts                   Gemini 4 Hydrogen · high"));
+    assert!(!footer_says_working(""));
+}
+
+#[test]
+fn screen_working_drives_state_for_title_less_agents() {
+    let mut t = StatusTracker::new(HookCoverage::NONE, 0);
+    t.on_screen_working(true, 0);
+    assert_eq!(t.state(), AgentState::Working);
+    t.on_screen_working(false, 3000);
+    assert_eq!(t.state(), AgentState::Done);
+}

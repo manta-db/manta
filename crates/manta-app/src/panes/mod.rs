@@ -108,7 +108,9 @@ use manta_core::driver::{
 };
 use manta_core::ipc::UiEvent;
 use manta_terminal::pty::PtySession;
-use manta_terminal::view::{TerminalInput, TerminalTitleChanged, TerminalView};
+use manta_terminal::view::{
+    TerminalFooterChanged, TerminalInput, TerminalTitleChanged, TerminalView,
+};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::{AbortHandle, JoinHandle};
@@ -239,6 +241,14 @@ pub(crate) struct Peek {
     layout: Option<LayoutId>,
 }
 
+/// Tab-row alignment state shared between render and the list's paint-time probe.
+#[derive(Default)]
+pub(crate) struct TabAlign {
+    /// Set with each automatic scroll to the active tab: the next paint snaps the list so no
+    /// tab is cut by its left edge.
+    pub snap: Cell<bool>,
+}
+
 pub struct Shell {
     pub(crate) state: WorkspaceState,
     /// Saved connections, read from the store off the UI thread.
@@ -325,10 +335,13 @@ pub struct Shell {
     pub(crate) approvals_scroll: ScrollHandle,
     /// The tab row's scrolling tab list, kept scrolled to the active tab.
     pub(crate) tab_scroll: ScrollHandle,
-    /// The worktree, active layout and shown count the tab list was last scrolled for.
-    pub(crate) tab_scrolled_for: Cell<Option<(WorktreeKey, LayoutId, usize)>>,
+    /// The worktree, focused layout (renamed, else active), shown count and whether a rename is
+    /// open, as of the tab list's last scroll.
+    pub(crate) tab_scrolled_for: Cell<Option<(WorktreeKey, LayoutId, usize, bool)>>,
     /// The tab list's width at its last paint; a change scrolls the active tab into view.
     pub(crate) tab_list_width: Rc<Cell<Pixels>>,
+    /// Keeps the tab list starting at a whole tab (see `workspace_pane::align_tab_left`).
+    pub(crate) tab_align: Rc<TabAlign>,
     /// Accumulates wheel deltas over the tab row into tab steps.
     tab_wheel: manta_app::tab_wheel::TabWheel,
     /// The tab being renamed inline in the tab row.
@@ -657,6 +670,7 @@ impl Shell {
             tab_scroll: ScrollHandle::new(),
             tab_scrolled_for: Cell::new(None),
             tab_list_width: Rc::new(Cell::new(px(0.))),
+            tab_align: Rc::default(),
             tab_wheel: Default::default(),
             rename_layout: None,
             data_file_view: None,
@@ -2496,6 +2510,16 @@ impl Shell {
                 cx.notify();
             })
         };
+        // Antigravity sets no terminal title: its footer says "esc to cancel" while it works.
+        let footer_sub = matches!(request.id, AgentId::BuiltIn(BuiltInAgent::Antigravity)).then(|| {
+            let session_id = session_id.clone();
+            cx.subscribe(&terminal, move |shell, terminal, _: &TerminalFooterChanged, cx| {
+                let working = manta_app::agent_status::footer_says_working(terminal.read(cx).footer());
+                shell.track_status(&session_id, |tracker| tracker.on_screen_working(working, now_ms()));
+                shell.ensure_status_timer(cx);
+                cx.notify();
+            })
+        });
         // Typing into the agent ends a hook-reported Needs you (a denied prompt fires no hook).
         let input_sub = {
             let session_id = session_id.clone();
@@ -2558,6 +2582,7 @@ impl Shell {
                 _exit_watch: exit_watch,
                 _title_sub: title_sub,
                 _input_sub: input_sub,
+                _footer_sub: footer_sub,
             },
         );
         self.sync_inspector_flags(cx);
@@ -5884,16 +5909,19 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Starts from the title the tab shows (its own name, else the automatic one), selected.
         let name = self
             .state
             .worktree(&key)
-            .and_then(|wt| wt.layouts().get(id))
-            .map(|l| l.name.clone())
+            .and_then(|wt| {
+                let own = wt.layouts().get(id)?.name.clone();
+                Some(own.unwrap_or_else(|| workspace_pane::layout_auto_title(self, &key, wt, id)))
+            })
             .unwrap_or_default();
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Tab name")
-                .default_value(name.unwrap_or_default())
+                .default_value(name)
         });
         let sub = cx.subscribe_in(
             &input,
@@ -5918,7 +5946,13 @@ impl Shell {
         );
         // Deferred: a context menu that started this restores its own focus as it closes.
         let handle = input.focus_handle(cx);
-        window.defer(cx, move |window, cx| handle.focus(window, cx));
+        let select = input.downgrade();
+        window.defer(cx, move |window, cx| {
+            handle.focus(window, cx);
+            select
+                .update(cx, |input, cx| input.select_all(window, cx))
+                .ok();
+        });
         self.rename_layout = Some(RenameLayout {
             key,
             id,
@@ -5935,9 +5969,15 @@ impl Shell {
             return;
         };
         let name = r.input.read(cx).value().trim().to_string();
+        // Left at the automatic title: keep it automatic, so it still follows the lead pane.
+        let auto = self
+            .state
+            .worktree(&r.key)
+            .map(|wt| workspace_pane::layout_auto_title(self, &r.key, wt, r.id))
+            .unwrap_or_default();
         self.state
             .worktree_mut(&r.key)
-            .rename_layout(r.id, (!name.is_empty()).then_some(name));
+            .rename_layout(r.id, (!name.is_empty() && name != auto).then_some(name));
         cx.notify();
     }
 

@@ -845,7 +845,7 @@ impl Shell {
                 .invisible()
                 .group_hover(ROW_GROUP, |s| s.visible())
                 .child(
-                    icon_button("open-data", IconName::Table, "Open Data")
+                    icon_button("open-data", IconName::Rows3, "Open Data")
                         .size(ButtonSize::IconSm)
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             cx.stop_propagation();
@@ -858,7 +858,7 @@ impl Shell {
                 .child(
                     icon_button(
                         "open-structure",
-                        IconName::TableProperties,
+                        IconName::Columns3Cog,
                         "Open Structure",
                     )
                     .size(ButtonSize::IconSm)
