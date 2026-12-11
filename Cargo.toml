@@ -20,7 +20,7 @@ gpui-kit = "0.11.0"
 alacritty_terminal = "0.26.0"
 portable-pty = "0.9.0"
 
-# Fixes a panic on Vietnamese (Latin-1 COMPOUND_TEXT) IME input under X11; see vendor/xim-ctext/PATCHED.md.
+# XIM input under X11 (Vietnamese đ, accents, CJK) decodes correctly; see vendor/PATCHES.md XC1.
 [patch.crates-io]
 xim-ctext = { path = "vendor/xim-ctext" }
 
