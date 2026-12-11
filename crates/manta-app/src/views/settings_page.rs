@@ -3813,6 +3813,35 @@ impl SettingsPage {
             ))
         };
         let status = license::current(cx);
+        let activate = primary_button("settings-license-activate", "Activate", None).on_click(
+            cx.listener(|this, _: &ClickEvent, window, cx| {
+                let key = this.license_input.read(cx).value().to_string();
+                match license::activate(&key, cx) {
+                    Ok(_) => {
+                        this.license_error = None;
+                        this.license_input.update(cx, |i, cx| i.set_value("", window, cx));
+                    }
+                    Err(msg) => this.license_error = Some(msg),
+                }
+                cx.notify();
+            }),
+        );
+        let input_row = Self::card_row(
+            "License key",
+            None,
+            div()
+                .flex()
+                .items_center()
+                .gap(ui_rem(8.))
+                .child(
+                    div()
+                        .w(ui_rem(260.))
+                        .child(Input::new(&self.license_input).manta_input(InputSize::Regular)),
+                )
+                .child(activate),
+            true,
+            p,
+        );
         let (card, notice) = match &status {
             license::LicenseStatus::Pro(l) => (
                 Self::card(p).child(Self::card_row(
@@ -3827,62 +3856,36 @@ impl SettingsPage {
             license::LicenseStatus::Lapsed(l) => (
                 Self::card(p)
                     .child(Self::card_row(
-                        "Pro key expired for this build",
-                        Some(
-                            format!(
-                                "Your key covers builds released through {}. This build is newer: renew, or download a build from before that date.",
-                                l.updates_until
-                            )
-                            .into(),
+                        format!(
+                            "Your key covers builds released through {}. This build is newer: renew, or download a build from before that date.",
+                            l.updates_until
                         ),
+                        None,
                         primary_button("settings-license-renew", "Renew", None).on_click(
                             |_: &ClickEvent, _, cx| cx.open_url(license::RENEW_URL),
                         ),
                         false,
                         p,
                     ))
-                    .child(Self::card_row("Remove key", None, remove(), true, p)),
-                None,
+                    .child(Self::card_row("Key", None, remove(), true, p))
+                    .child(input_row),
+                self.license_error.clone(),
             ),
             free => {
                 let invalid = match free {
                     license::LicenseStatus::Invalid(msg) => Some(msg.clone()),
                     _ => None,
                 };
-                let activate = primary_button("settings-license-activate", "Activate", None)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        let key = this.license_input.read(cx).value().to_string();
-                        match license::activate(&key, cx) {
-                            Ok(_) => this.license_error = None,
-                            Err(msg) => this.license_error = Some(msg),
-                        }
-                        cx.notify();
-                    }));
                 let card = Self::card(p)
                     .child(Self::card_row(
                         "Free",
-                        Some("Manta Pro unlocks the Pro features.".into()),
+                        None,
                         primary_button("settings-license-buy", "Buy Pro", None)
                             .on_click(|_: &ClickEvent, _, cx| cx.open_url(license::BUY_URL)),
                         false,
                         p,
                     ))
-                    .child(Self::card_row(
-                        "License key",
-                        None,
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(ui_rem(8.))
-                            .child(
-                                div()
-                                    .w(ui_rem(260.))
-                                    .child(Input::new(&self.license_input).manta_input(InputSize::Regular)),
-                            )
-                            .child(activate),
-                        true,
-                        p,
-                    ));
+                    .child(input_row);
                 (card, self.license_error.clone().or(invalid))
             }
         };
