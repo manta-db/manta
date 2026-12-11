@@ -12,6 +12,8 @@
 
 use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
+use manta_app::license::ProFeature;
+use crate::views::pro_gate::pro_gate_panel;
 use manta_app::ui::menu::{ContextMenuExt as _, Menu, MenuItem};
 use gpui_kit::component::Icon;
 use gpui_kit::component::popover::Popover;
@@ -2102,6 +2104,9 @@ fn pane_card(
         },
         TabKind::CompareSync => match shell.compare_syncs.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
+            None if !manta_app::license::is_pro(cx) => {
+                pro_gate_panel(ProFeature::CompareSync, cx).into_any_element()
+            }
             None => empty_state(&p, "Loading…").into_any_element(),
         },
         TabKind::ServerDashboard => match shell.server_dashboards.get(&(key.clone(), id)) {

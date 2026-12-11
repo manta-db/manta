@@ -1,0 +1,141 @@
+//! The Pro gate: the small `Pro` mark on gated entries, the panel that stands in for a gated
+//! feature, and the modal that shows the panel when a gated action is started.
+
+use gpui_kit::base::FocusTrapElement as _;
+use gpui_kit::*;
+use manta_app::license::{BUY_URL, ProFeature};
+use manta_app::ui::button::ButtonSize;
+use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec, ui_rem};
+use manta_app::ui::components::{ghost_button, primary_button};
+use manta_app::ui::theme_runtime::palette;
+use manta_app::ui::tokens::TypeRole;
+
+use crate::panes::Shell;
+use manta_app::ui::shortcuts::OpenLicenseSettings;
+
+/// A small `Pro` label in the accent colour.
+pub fn pro_badge(cx: &App) -> impl IntoElement {
+    div()
+        .flex_none()
+        .type_role(TypeRole::Micro)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(palette(cx).accent))
+        .child("Pro")
+}
+
+/// Title, blurb and the two ways forward; `after` runs first on either button.
+fn gate_body<V: 'static>(
+    feature: ProFeature,
+    after: fn(&mut V, &mut Window, &mut Context<V>),
+    cx: &mut Context<V>,
+) -> Div {
+    let p = palette(cx);
+    div()
+        .p(ui_rem(18.))
+        .flex()
+        .flex_col()
+        .gap(ui_rem(12.))
+        .child(
+            div()
+                .type_role(TypeRole::SectionTitle)
+                .text_color(rgb(p.text))
+                .child(format!("{} is part of Manta Pro", feature.title())),
+        )
+        .child(
+            div()
+                .type_role(TypeRole::Body)
+                .text_color(rgb(p.muted))
+                .child(feature.blurb()),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    primary_button("pro-gate-buy", "Buy Pro", None)
+                        .size(ButtonSize::Dialog)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            cx.open_url(BUY_URL);
+                            after(this, window, cx);
+                        })),
+                )
+                .child(
+                    ghost_button("pro-gate-enter-key", "Enter license key", None)
+                        .size(ButtonSize::Dialog)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            after(this, window, cx);
+                            window.dispatch_action(Box::new(OpenLicenseSettings), cx);
+                        })),
+                ),
+        )
+}
+
+/// The panel shown in place of a gated feature's tab.
+pub fn pro_gate_panel<V: 'static>(feature: ProFeature, cx: &mut Context<V>) -> impl IntoElement {
+    div()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(div().max_w(ui_rem(460.)).child(gate_body(feature, |_, _, _| {}, cx)))
+}
+
+/// The open gate modal; owned by the shell.
+pub struct ProGateModal {
+    pub feature: ProFeature,
+    /// The dialog panel; it traps Tab and takes Esc.
+    pub focus: FocusHandle,
+    /// Where keyboard focus goes back to when the modal closes.
+    pub restore_focus: Option<FocusHandle>,
+}
+
+/// The modal over the whole window; the backdrop takes every press.
+pub fn render(state: &ProGateModal, window: &Window, cx: &mut Context<Shell>) -> impl IntoElement {
+    let (size, policy, allow_esc) = modal_spec(ModalKind::Confirm, false, false);
+    let shell = cx.entity().downgrade();
+    modal_shell(
+        "pro-gate-dialog",
+        size,
+        window.viewport_size(),
+        policy,
+        allow_esc,
+        move |window, cx| {
+            if allow_esc {
+                shell.update(cx, |this, cx| this.close_pro_gate(window, cx)).ok();
+            }
+        },
+        "Manta Pro",
+        None,
+        gate_body(state.feature, Shell::close_pro_gate, cx),
+        None,
+        div(),
+        cx,
+    )
+    .track_focus(&state.focus)
+    .focus_trap("pro-gate-dialog-trap", &state.focus)
+}
+
+impl Shell {
+    pub(crate) fn show_pro_gate(
+        &mut self,
+        feature: ProFeature,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_overlays_for_modal(window, cx);
+        let focus = cx.focus_handle();
+        let restore_focus = window.focused(cx);
+        focus.focus(window, cx);
+        self.pro_gate = Some(ProGateModal { feature, focus, restore_focus });
+        cx.notify();
+    }
+
+    pub(crate) fn close_pro_gate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(gate) = self.pro_gate.take() else {
+            return;
+        };
+        gate.restore_focus.unwrap_or_else(|| self.focus.clone()).focus(window, cx);
+        cx.notify();
+    }
+}
