@@ -564,7 +564,7 @@ fn split_down_does_not_shadow_explain_analyze() {
             .iter()
             .all(|x| x.predicate().unwrap().to_string() == QUERY_VIEW)
     );
-    assert!(b.iter().any(|x| is_chord(x, "ctrl-shift-j")
+    assert!(b.iter().any(|x| is_chord(x, os("cmd-shift-j", "ctrl-shift-j"))
         && x.predicate().unwrap().to_string().starts_with("Workspace")));
 }
 

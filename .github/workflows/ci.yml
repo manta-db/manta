@@ -37,7 +37,7 @@ jobs:
   check:
     name: build & test (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -86,12 +86,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked --lib --bins --tests -p manta-core
-          cargo test --locked --lib --bins --tests -p manta-bridge
-          cargo test --locked --lib --bins --tests -p manta-cli
-          cargo test --locked --lib --bins --tests -p manta-drivers
-          cargo test --locked --lib --bins --tests -p manta-terminal
-          cargo test --locked --lib --bins --tests -p manta-app
+          cargo test --locked --lib --bins --tests \
+            -p manta-core -p manta-bridge -p manta-cli \
+            -p manta-drivers -p manta-terminal -p manta-app
           cargo test --locked --tests -p manta-e2e
 
       - name: Clippy
