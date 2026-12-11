@@ -103,7 +103,7 @@ install -Dm644 crates/manta-app/assets/logo/manta.desktop ~/.local/share/applica
 
 ### notes
 
-- **vendored `xim-ctext`** — `vendor/xim-ctext` is a patched copy wired via `[patch.crates-io]`. it fixes a crash on Vietnamese (Latin-1 `COMPOUND_TEXT`) IME input under X11; see [`vendor/xim-ctext/PATCHED.md`](vendor/xim-ctext/PATCHED.md).
+- **vendored XIM crates** — `vendor/xim-ctext` and `vendor/zed-xim` are patched copies wired via `[patch.crates-io]`. they fix Vietnamese `đ` showing as `ð`, accent and CJK decoding, and a crash on malformed IME input under X11; see [`vendor/PATCHES.md`](vendor/PATCHES.md).
 - **sqlcipher** — encrypted SQLite databases require the `sqlcipher` feature of `manta-drivers` instead of the default `sqlite` feature (mutually exclusive; builds vendored OpenSSL, which needs `perl`):
   `cargo build -p manta-drivers --no-default-features --features sqlcipher,postgres,mysql`.
   to build the app with SQLCipher, switch that dependency feature in `crates/manta-app/Cargo.toml`.
@@ -136,7 +136,7 @@ the name "Manta" and the Manta logo are covered separately by [`TRADEMARKS.md`](
 - PostgreSQL, SQLite, MariaDB, MySQL, Claude, and Codex are trademarks of their respective owners. Manta is not affiliated with or endorsed by them.
 - bundled database engine and coding agent logos (`crates/manta-app/assets/brand`, Simple Icons CC0 and LobeHub MIT) are used only to identify engines and agents; see [`NOTICE.md`](crates/manta-app/assets/brand/NOTICE.md).
 - embedded fonts Geist and JetBrains Mono are licensed under the SIL Open Font License 1.1 (license texts live in `crates/manta-app/assets/fonts`).
-- `vendor/xim-ctext` is MIT-licensed, matching the upstream crate.
+- `vendor/xim-ctext` and `vendor/zed-xim` are upstream MIT crates; manta's patches to them (the COMPOUND_TEXT decoder and `decode_text`) are adapted from [herdr-app](https://github.com/herdrdev/herdr-app), licensed under Apache-2.0. see [`vendor/PATCHES.md`](vendor/PATCHES.md).
 - `crates/manta-app/src/ui/button.rs` is ported from [gpui-component](https://github.com/longbridge/gpui-component) 0.11.0, licensed under Apache-2.0.
 - `crates/manta-app/src/ui/switch.rs` is ported from [gpui-component](https://github.com/longbridge/gpui-component) 0.11.0, licensed under Apache-2.0.
 

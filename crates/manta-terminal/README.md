@@ -10,7 +10,7 @@ embedded terminal widget used by agent tabs in `manta-app`.
 
 ## notes
 
-- on Linux X11, Vietnamese (`COMPOUND_TEXT`) IME stability relies on the workspace-patched `vendor/xim-ctext` crate; see [`../../vendor/xim-ctext/PATCHED.md`](../../vendor/xim-ctext/PATCHED.md).
+- on Linux X11, IME input (Vietnamese, accents, CJK) relies on the workspace-patched `vendor/xim-ctext` and `vendor/zed-xim` crates; see [`../../vendor/PATCHES.md`](../../vendor/PATCHES.md).
 
 ## test
 

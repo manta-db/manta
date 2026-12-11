@@ -1,4 +1,7 @@
-//! Currently only support utf8 mode
+//! COMPOUND_TEXT encoding and decoding.
+//!
+//! The decoder (`compound_text_to_utf8`) is adapted from herdr-app
+//! (https://github.com/herdrdev/herdr-app), licensed under Apache-2.0.
 
 #![no_std]
 
@@ -87,128 +90,161 @@ impl fmt::Display for DecodeError {
     }
 }
 
-macro_rules! decode {
-    ($decoder:expr, $out:expr, $bytes:expr, $last:expr) => {
-        loop {
-            let (ret, _, _) = $decoder.decode_to_string($bytes, $out, $last);
-
-            match ret {
-                encoding_rs::CoderResult::InputEmpty => break,
-                encoding_rs::CoderResult::OutputFull => {
-                    $out.reserve(
-                        $decoder
-                            .max_utf8_buffer_length($bytes.len())
-                            .unwrap_or_default(),
-                    );
-                }
-            }
-        }
-    };
-}
-
-/// Decode COMPOUND_TEXT. Unescaped GR bytes are ISO-8859-1 (the X11 CTEXT default),
-/// `ESC % G` .. `ESC % @` segments are UTF-8. Patched: upstream decoded unescaped text as UTF-8
-/// and failed on e.g. ibus preedit "g\xEA" ("gê").
-pub fn compound_text_to_utf8(bytes: &[u8]) -> Result<String, DecodeError> {
-    if bytes.starts_with(&[0x1B, 0x24]) {
-        return legacy_compound_text_to_utf8(bytes);
-    }
+// MANTA: COMPOUND_TEXT starts in ASCII + ISO-8859-1, not UTF-8.
+// A designation changes the high-byte charset until the next designation.
+pub fn compound_text_to_utf8(mut bytes: &[u8]) -> Result<String, DecodeError> {
     let mut out = String::new();
-    let mut utf8 = false;
-    let mut buf: Vec<u8> = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == 0x1B {
-            if !buf.is_empty() {
-                out.push_str(&String::from_utf8_lossy(&buf));
-                buf.clear();
+    let mut charset: Option<&'static encoding_rs::Encoding> = None;
+    let mut gl: Option<&'static encoding_rs::Encoding> = None;
+    while !bytes.is_empty() {
+        if bytes.starts_with(UTF8_START) {
+            bytes = &bytes[UTF8_START.len()..];
+            let end = bytes.windows(UTF8_END.len()).position(|w| w == UTF8_END);
+            let len = end.unwrap_or(bytes.len());
+            out.push_str(&String::from_utf8(bytes[..len].to_vec())?);
+            bytes = if end.is_some() {
+                &bytes[len + UTF8_END.len()..]
+            } else {
+                &[]
+            };
+        } else if bytes.starts_with(b"\x1b(B") {
+            gl = None;
+            bytes = &bytes[3..];
+        } else if bytes.starts_with(b"\x1b-") {
+            let designation = *bytes.get(2).ok_or(DecodeError::InvalidEncoding)?;
+            charset = match designation {
+                b'A' => None,
+                b'B' => Some(encoding_rs::ISO_8859_2),
+                b'C' => Some(encoding_rs::ISO_8859_3),
+                b'D' => Some(encoding_rs::ISO_8859_4),
+                b'L' => Some(encoding_rs::ISO_8859_5),
+                b'G' => Some(encoding_rs::ISO_8859_6),
+                b'F' => Some(encoding_rs::ISO_8859_7),
+                b'H' => Some(encoding_rs::ISO_8859_8),
+                b'M' => Some(encoding_rs::WINDOWS_1254), // ISO-8859-9 in GR
+                b'V' => Some(encoding_rs::ISO_8859_10),
+                b'T' => Some(encoding_rs::WINDOWS_874), // ISO-8859-11 in GR
+                b'Y' => Some(encoding_rs::ISO_8859_13),
+                b'_' => Some(encoding_rs::ISO_8859_14),
+                b'b' => Some(encoding_rs::ISO_8859_15),
+                b'f' => Some(encoding_rs::ISO_8859_16),
+                _ => return Err(DecodeError::UnsupportedEncoding),
+            };
+            bytes = &bytes[3..];
+        } else if bytes.starts_with(b"\x1b$") {
+            let (index, right) = match bytes.get(2) {
+                Some(b'(') => (3, false),
+                Some(b')') => (3, true),
+                _ => (2, false),
+            };
+            let encoding = match bytes.get(index).ok_or(DecodeError::InvalidEncoding)? {
+                b'A' => encoding_rs::GBK,
+                b'B' => encoding_rs::EUC_JP,
+                b'C' => encoding_rs::EUC_KR,
+                _ => return Err(DecodeError::UnsupportedEncoding),
+            };
+            if right {
+                charset = Some(encoding);
+            } else {
+                gl = Some(encoding);
             }
-            let mut j = i + 1;
-            while j < bytes.len() && (0x20..=0x2F).contains(&bytes[j]) {
-                j += 1;
-            }
-            let end = (j + 1).min(bytes.len());
-            match &bytes[i + 1..end] {
-                [0x25, 0x47] => utf8 = true,
-                [0x25, 0x40] => utf8 = false,
-                [0x24, ..] => return Err(DecodeError::UnsupportedEncoding),
-                _ => utf8 = false,
-            }
-            i = end;
-            continue;
-        }
-        if utf8 {
-            buf.push(b);
+            bytes = &bytes[index + 1..];
+        } else if bytes[0] == 0x1b {
+            return Err(DecodeError::UnsupportedEncoding);
+        } else if bytes[0] < 0x20 {
+            out.push(char::from(bytes[0]));
+            bytes = &bytes[1..];
         } else {
-            out.push(b as char);
+            let right = bytes[0] >= 0x80;
+            let len = bytes.iter().position(|b| *b < 0x20 || (*b >= 0x80) != right).unwrap_or(bytes.len());
+            let run = &bytes[..len];
+            if let Some(encoding) = if right { charset } else { gl } {
+                // EUC encodings use the high bit for COMPOUND_TEXT's GL pairs.
+                let high;
+                let encoded = if right { run } else {
+                    high = run.iter().map(|b| b | 0x80).collect::<Vec<_>>();
+                    &high
+                };
+                let (decoded, errors) = encoding.decode_without_bom_handling(encoded);
+                if errors {
+                    return Err(DecodeError::InvalidEncoding);
+                }
+                out.push_str(&decoded);
+            } else {
+                out.extend(run.iter().map(|byte| char::from(*byte)));
+            }
+            bytes = &bytes[len..];
         }
-        i += 1;
-    }
-    if !buf.is_empty() {
-        out.push_str(&String::from_utf8_lossy(&buf));
     }
     Ok(out)
-}
-
-fn legacy_compound_text_to_utf8(bytes: &[u8]) -> Result<String, DecodeError> {
-    let mut iter = bytes.iter();
-
-    match iter.next() {
-        None => Ok(String::new()),
-        Some(0x1B) => {
-            match (iter.next(), iter.next()) {
-                // UTF-8
-                (Some(0x25), Some(0x47)) => {
-                    let left = iter.as_slice();
-                    Ok(String::from_utf8(left.split_at(left.len() - 3).0.to_vec())?)
-                }
-                // 94N
-                (Some(0x24), Some(0x28)) => match iter.next() {
-                    // JP
-                    Some(0x42) => {
-                        let left = iter.as_slice();
-                        let mut decoder =
-                            encoding_rs::ISO_2022_JP.new_decoder_without_bom_handling();
-                        let mut out = String::new();
-
-                        decode!(decoder, &mut out, &[0x1B, 0x24, 0x42], false);
-                        decode!(decoder, &mut out, left, true);
-
-                        Ok(out)
-                    }
-
-                    // CN
-                    Some(0x41) => Err(DecodeError::UnsupportedEncoding),
-
-                    // KR
-                    Some(0x43) => Err(DecodeError::UnsupportedEncoding),
-
-                    _ => Err(DecodeError::InvalidEncoding),
-                },
-                // Invalid encode
-                _ => Err(DecodeError::InvalidEncoding),
-            }
-        }
-        // unescaped string
-        Some(_) => Ok(String::from_utf8(bytes.to_vec())?),
-    }
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn latin1_default() {
-        assert_eq!(crate::compound_text_to_utf8(&[103, 234]).unwrap(), "g\u{ea}");
+    fn vietnamese_d_with_stroke_is_latin2() {
+        assert_eq!(crate::compound_text_to_utf8(b"\x1b-B\xf0\xd0").unwrap(), "đĐ");
+        assert_eq!(crate::compound_text_to_utf8(b"\x1b-Bd\xf0").unwrap(), "dđ");
+        assert_eq!(
+            crate::compound_text_to_utf8(b"\x1b-B\xf0\x1b%G\xe1\xbb\x9d\x1b%@").unwrap(),
+            "đờ"
+        );
     }
 
     #[test]
-    fn mixed_latin1_then_utf8() {
-        let mut b = alloc::vec![103u8, 234];
-        b.extend_from_slice(&[0x1B, 0x25, 0x47]);
-        b.extend_from_slice("ế".as_bytes());
-        b.extend_from_slice(&[0x1B, 0x25, 0x40]);
-        assert_eq!(crate::compound_text_to_utf8(&b).unwrap(), "g\u{ea}ế");
+    fn latin1_is_the_default() {
+        assert_eq!(crate::compound_text_to_utf8(b"\xb4").unwrap(), "´");
+        assert_eq!(crate::compound_text_to_utf8(b"caf\xe9").unwrap(), "café");
+        assert_eq!(
+            crate::compound_text_to_utf8(b"plain ASCII").unwrap(),
+            "plain ASCII"
+        );
+    }
+
+    #[test]
+    fn charset_designations_and_utf8_segments() {
+        assert_eq!(
+            crate::compound_text_to_utf8(b"\x1b-B\xa1\x1b-A\xe1").unwrap(),
+            "Ąá"
+        );
+        assert_eq!(
+            crate::compound_text_to_utf8(b"\xe1\x1b%G\xe2\x82\xac\x1b%@\xe9").unwrap(),
+            "á€é"
+        );
+        assert_eq!(
+            crate::compound_text_to_utf8(b"\x1b%G\xc3\xa1").unwrap(),
+            "á"
+        );
+        assert_eq!(crate::compound_text_to_utf8(b"\x1b%G\x1b%@").unwrap(), "");
+    }
+
+    #[test]
+    fn cjk_designations_can_switch_mid_commit() {
+        assert_eq!(crate::compound_text_to_utf8(b"\x1b$(ADc\x1b$(B9%\x1b(B!").unwrap(), "你好!");
+        assert_eq!(crate::compound_text_to_utf8(b"\x1b$(ADc:C\x1b(B!").unwrap(), "你好!");
+        assert_eq!(crate::compound_text_to_utf8(b"\x1b$)A\xc4\xe3\xba\xc3!").unwrap(), "你好!");
+        assert_eq!(crate::compound_text_to_utf8(b"\x1b$(C0!\x1b(B!").unwrap(), "가!");
+    }
+
+    #[test]
+    fn controls_do_not_change_the_graphic_charset() {
+        assert_eq!(crate::compound_text_to_utf8(b"\x1b$(ADc\n:C").unwrap(), "你\n好");
+        assert_eq!(crate::compound_text_to_utf8(b"\x1b$(BEl\t5~").unwrap(), "東\t京");
+    }
+
+    #[test]
+    fn malformed_and_truncated_input_never_panics() {
+        for bytes in [
+            b"\x1b%Ghello\x1b%@".as_slice(),
+            b"\x1b-B\xa1",
+            b"\x1b$(BEl5~",
+        ] {
+            for len in 0..=bytes.len() {
+                let _ = crate::compound_text_to_utf8(&bytes[..len]);
+            }
+        }
+        assert!(crate::compound_text_to_utf8(b"\x1b%G\xff\x1b%@").is_err());
+        assert!(crate::compound_text_to_utf8(b"\x1b-Z").is_err());
     }
 
     #[test]

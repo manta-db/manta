@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/manta-core", "crates/manta-bridge", "crates/manta-cli", "crates/manta-drivers", "crates/manta-e2e", "crates/manta-terminal", "crates/manta-app"]
-exclude = ["vendor/xim-ctext"]
+exclude = ["vendor/xim-ctext", "vendor/zed-xim"]
 resolver = "2"
 
 [workspace.package]
@@ -20,9 +20,11 @@ gpui-kit = "0.11.0"
 alacritty_terminal = "0.26.0"
 portable-pty = "0.9.0"
 
-# Fixes a panic on Vietnamese (Latin-1 COMPOUND_TEXT) IME input under X11; see vendor/xim-ctext/PATCHED.md.
+# XIM input under X11 (Vietnamese đ, accents, CJK) decodes correctly; see vendor/PATCHES.md XC1.
 [patch.crates-io]
 xim-ctext = { path = "vendor/xim-ctext" }
+# XIM decode errors must not crash manta; see vendor/PATCHES.md X1.
+zed-xim = { path = "vendor/zed-xim" }
 
 # Keep dev/test binaries small: ~94% of each test binary was debug info (~800 MB each).
 # Backtraces keep file:line; switch to `debug = true` temporarily for gdb/lldb variable inspection.
