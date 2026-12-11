@@ -184,6 +184,23 @@ mod tests {
         }
     }
 
+    // Windows opens a directory only with FILE_FLAG_BACKUP_SEMANTICS, and
+    // set_modified needs FILE_WRITE_ATTRIBUTES access.
+    #[cfg(windows)]
+    fn open_dir(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .access_mode(0x100)
+            .custom_flags(0x0200_0000)
+            .open(path)
+            .unwrap()
+    }
+
+    #[cfg(not(windows))]
+    fn open_dir(path: &Path) -> std::fs::File {
+        std::fs::File::open(path).unwrap()
+    }
+
     #[test]
     fn stale_session_files_skips_kept_new_and_other_files() {
         let t = tempfile::tempdir().unwrap();
@@ -202,10 +219,7 @@ mod tests {
                 f.set_modified(old).unwrap();
             }
         }
-        std::fs::File::open(dir.join("sub.jsonl"))
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
+        open_dir(&dir.join("sub.jsonl")).set_modified(old).unwrap();
         let keep = HashSet::from([dir.join("kept.jsonl")]);
         assert_eq!(
             stale_session_files(t.path(), &keep, cutoff),
