@@ -111,6 +111,8 @@ pub struct TerminalView {
     exit: Option<Option<i32>>,
     /// Last OSC title announced through [`TerminalTitleChanged`].
     last_title: Option<String>,
+    /// Last bottom line announced through [`TerminalFooterChanged`].
+    last_footer: String,
     _events: Task<()>,
 }
 
@@ -118,6 +120,11 @@ pub struct TerminalView {
 pub struct TerminalTitleChanged;
 
 impl EventEmitter<TerminalTitleChanged> for TerminalView {}
+
+/// Emitted when the last non-blank screen line changes, for programs that set no title.
+pub struct TerminalFooterChanged;
+
+impl EventEmitter<TerminalFooterChanged> for TerminalView {}
 
 /// Emitted when the user sends keys or text to the program (not for mouse scrolling).
 pub struct TerminalInput;
@@ -128,6 +135,11 @@ impl TerminalView {
     /// The program's OSC title as of the last `Dirty` event.
     pub fn title(&self) -> Option<String> {
         self.last_title.clone()
+    }
+
+    /// The last non-blank screen line as of the last `Dirty` event.
+    pub fn footer(&self) -> &str {
+        &self.last_footer
     }
 
     pub fn new(session: PtySession, cx: &mut Context<Self>) -> Self {
@@ -142,6 +154,11 @@ impl TerminalView {
                     if title != view.last_title {
                         view.last_title = title;
                         cx.emit(TerminalTitleChanged);
+                    }
+                    let footer = view.session.last_line_text();
+                    if footer != view.last_footer {
+                        view.last_footer = footer;
+                        cx.emit(TerminalFooterChanged);
                     }
                     cx.notify();
                 });
@@ -166,6 +183,7 @@ impl TerminalView {
             scroll_remainder: px(0.),
             exit: None,
             last_title: None,
+            last_footer: String::new(),
             _events: task,
         }
     }
@@ -393,7 +411,15 @@ impl TerminalView {
         }
         self.scroll_remainder -= line_height * lines as f32;
         let mode = self.session.mode();
-        if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
+        if mode.intersects(TermMode::MOUSE_MODE)
+            && let Some((row, col, _)) = self.cell_at(event.position)
+        {
+            // The program asked for mouse reports (e.g. a full-screen agent scrolling its own
+            // transcript): send wheel events instead of arrows or local scrollback.
+            let report = wheel_report(lines > 0, row, col, mode.contains(TermMode::SGR_MOUSE));
+            self.session
+                .write_input(&report.repeat(lines.unsigned_abs() as usize));
+        } else if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
             // Full-screen programs (pagers, editors) get arrow keys instead of scrollback.
             let arrow: &[u8] = match (lines > 0, mode.contains(TermMode::APP_CURSOR)) {
                 (true, true) => b"\x1bOA",
@@ -623,6 +649,18 @@ impl Segment {
     }
 }
 
+/// Encodes one mouse-wheel step at the 0-based `(row, col)` cell as an xterm mouse report.
+fn wheel_report(up: bool, row: u16, col: u16, sgr: bool) -> Vec<u8> {
+    let button: u16 = if up { 64 } else { 65 };
+    if sgr {
+        format!("\x1b[<{button};{};{}M", col + 1, row + 1).into_bytes()
+    } else {
+        // Legacy encoding: each value is offset by 32 and must fit in one byte.
+        let byte = |v: u16| (32 + v).min(255) as u8;
+        vec![0x1b, b'[', b'M', byte(button), byte(col + 1), byte(row + 1)]
+    }
+}
+
 /// Splits a row into text segments; blank cells without underline end a segment.
 fn row_segments(line: &[TerminalCell], fg_at: impl Fn(usize) -> [u8; 3]) -> Vec<Segment> {
     let mut segments: Vec<Segment> = Vec::new();
@@ -776,7 +814,16 @@ fn paint_grid(
 
 #[cfg(test)]
 mod tests {
-    use super::line_height_for;
+    use super::{line_height_for, wheel_report};
+
+    #[test]
+    fn wheel_report_uses_sgr_or_legacy_encoding_with_one_based_cells() {
+        assert_eq!(wheel_report(true, 0, 0, true), b"\x1b[<64;1;1M");
+        assert_eq!(wheel_report(false, 4, 9, true), b"\x1b[<65;10;5M");
+        assert_eq!(wheel_report(true, 4, 9, false), [0x1b, b'[', b'M', 96, 42, 37]);
+        // Legacy encoding cannot address past column/row 223.
+        assert_eq!(wheel_report(false, 500, 500, false), [0x1b, b'[', b'M', 97, 255, 255]);
+    }
 
     #[test]
     fn terminal_line_height_formula_matches_spec() {

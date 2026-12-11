@@ -99,6 +99,15 @@ async fn burst_is_coalesced_without_losing_tail() {
 }
 
 #[tokio::test]
+async fn last_line_text_is_the_bottom_non_blank_line() {
+    let session = PtySession::spawn(&spec("sh", &["-c", "echo first; echo footer-line"]), 80, 24)
+        .unwrap();
+    let mut rx = session.events();
+    wait_for_exit(&mut rx).await;
+    assert_eq!(session.last_line_text(), "footer-line");
+}
+
+#[tokio::test]
 async fn events_can_be_taken_once() {
     let session = PtySession::spawn(&spec("sh", &["-c", "exit 3"]), 80, 24).unwrap();
     let mut first = session.events();

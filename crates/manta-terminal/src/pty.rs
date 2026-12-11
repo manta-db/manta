@@ -432,6 +432,25 @@ impl PtySession {
         lock(&self.title).clone()
     }
 
+    /// The last non-blank line of the live screen (ignoring scrollback position), trailing
+    /// spaces trimmed. Lets callers watch a program's footer when it sets no title.
+    pub fn last_line_text(&self) -> String {
+        let term = lock(&self.term);
+        let grid = term.grid();
+        (0..grid.screen_lines() as i32)
+            .rev()
+            .map(|row| {
+                let line = &grid[Line(row)];
+                (0..grid.columns())
+                    .map(|col| line[Column(col)].c)
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .find(|text| !text.is_empty())
+            .unwrap_or_default()
+    }
+
     /// The event stream. It can be taken once; later calls return an already-closed receiver
     /// (`recv()` yields `None` immediately).
     pub fn events(&self) -> UnboundedReceiver<PtyEvent> {
