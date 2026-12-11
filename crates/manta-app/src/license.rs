@@ -14,9 +14,9 @@ use serde::{Deserialize, Serialize};
 
 /// Date this build was cut; a key covers every release up to its `updates_until`.
 pub const RELEASE_DATE: &str = "2026-12-11";
-pub const PUBLIC_KEY: Option<[u8; 32]> = None; // PLACEHOLDER: paste the license example's keygen output
-pub const BUY_URL: &str = "https://polar.sh/PLACEHOLDER-manta-pro";
-pub const RENEW_URL: &str = "https://polar.sh/PLACEHOLDER-manta-pro-renewal";
+pub const PUBLIC_KEY: Option<[u8; 32]> = Some([0x5c, 0x1b, 0x8f, 0x44, 0x7f, 0x73, 0x14, 0x1c, 0xfc, 0x4b, 0x07, 0x0f, 0x7b, 0x0f, 0x2c, 0xb3, 0x78, 0x87, 0x6c, 0x25, 0x12, 0x9a, 0x71, 0xee, 0x9b, 0xdd, 0x11, 0x58, 0x20, 0x62, 0xac, 0x9c]);
+pub const BUY_URL: &str = "https://buy.polar.sh/polar_cl_C3SW4C9S5MJUEGVuCVdsfA6rrZeGHozoz9IPV0luKCv";
+pub const RENEW_URL: &str = "https://buy.polar.sh/polar_cl_nJW2XfNb3jKBK0sMnpQaHYjUdI26SLoMF6MKN0ugmKc";
 
 const PREFIX: &str = "MANTA1-";
 

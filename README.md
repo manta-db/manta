@@ -31,6 +31,30 @@
 
 ## install
 
+### linux and macos
+
+```sh
+curl -fsSL https://github.com/manta-db/manta/releases/latest/download/install.sh | sh
+```
+
+linux builds are x86_64 and need a desktop session with a working vulkan driver. macos builds are apple silicon and intel.
+
+the installer puts `manta-app` and the `manta` cli in `~/.local/bin`; add that folder to your `PATH` if it asks. on linux the app lives in `~/.local/share/manta` with a launcher entry; on macos in `~/Applications/Manta.app`. run it again to update.
+
+### windows
+
+run in powershell on x64 windows 10 1803 or newer:
+
+```powershell
+irm https://github.com/manta-db/manta/releases/latest/download/install.ps1 | iex
+```
+
+manta appears in the start menu, and `%LOCALAPPDATA%\Programs\Manta` is added to your user `PATH`; open a new terminal to pick it up. uninstall from **settings → apps → installed apps**.
+
+the installers download and run code; read [install.sh](packaging/install.sh) or [install.ps1](packaging/install.ps1) first if you prefer. set `MANTA_VERSION=0.1.0` to install a given version.
+
+### packages
+
 download installers and portable builds from [GitHub Releases](https://github.com/manta-db/manta/releases):
 
 | platform | package | install |

@@ -316,11 +316,17 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
+
+      # Served at releases/latest/download/install.{sh,ps1} for the one-line installs.
+      - name: Add install scripts
+        run: cp packaging/install.sh packaging/install.ps1 release-assets/
 
       - name: Generate checksums
         working-directory: release-assets
