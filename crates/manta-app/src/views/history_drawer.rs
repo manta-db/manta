@@ -1367,7 +1367,14 @@ impl Render for HistoryDrawer {
                 HistoryTab::Insights if !is_pro(cx) => {
                     pro_gate_panel(ProFeature::QueryInsights, cx).into_any_element()
                 }
-                HistoryTab::Insights => self.render_insights(cx),
+                HistoryTab::Insights => {
+                    // Pro may have been activated while this tab was open: load once.
+                    if self.insights_gen == 0 {
+                        let this = cx.entity();
+                        cx.defer(move |cx| this.update(cx, |d, cx| d.reload_insights(cx)));
+                    }
+                    self.render_insights(cx)
+                }
             })
     }
 }

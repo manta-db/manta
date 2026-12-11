@@ -161,7 +161,12 @@ impl MantaBundleDialog {
             cx.notify();
             return;
         }
-        let encrypt = self.encrypt_export && is_pro(cx);
+        if self.encrypt_export && !is_pro(cx) {
+            self.status = Some((true, "Encrypted export requires Manta Pro".into()));
+            cx.notify();
+            return;
+        }
+        let encrypt = self.encrypt_export;
         let pass = self.export_passphrase.read(cx).value().to_string();
         if encrypt {
             if pass.trim().is_empty() {
@@ -884,36 +889,32 @@ impl Render for MantaBundleDialog {
                     })
                     .into_any_element()
             }
-            BundleTab::LinkedFolders if !pro => div()
-                .flex()
-                .flex_col()
-                .gap_2p5()
-                .child(pro_gate_panel(ProFeature::LinkedFolders, cx))
-                .when(!self.linked_folders.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .px_4()
-                            .type_role(TypeRole::Secondary)
-                            .text_color(rgb(p.muted))
-                            .child(format!(
-                                "{} linked folder(s) saved. Sync resumes when Pro is active.",
-                                self.linked_folders.len()
-                            )),
-                    )
-                })
-                .into_any_element(),
             BundleTab::LinkedFolders => div()
                 .flex()
                 .flex_col()
                 .gap_2p5()
                 .p_4()
-                .child(
+                .when(!pro, |d| {
+                    d.child(pro_gate_panel(ProFeature::LinkedFolders, cx))
+                        .when(!self.linked_folders.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .type_role(TypeRole::Secondary)
+                                    .text_color(rgb(p.muted))
+                                    .child(format!(
+                                        "{} linked folder(s) saved. Sync resumes when Pro is active.",
+                                        self.linked_folders.len()
+                                    )),
+                            )
+                        })
+                })
+                .when(pro, |d| d.child(
                     div()
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child("Link a Git or shared folder containing plain .manta files. Manta syncs team connections automatically while keeping your local passwords intact."),
-                )
-                .child(
+                ))
+                .when(pro, |d| d.child(
                     div().flex().child(
                         primary_button(
                             "manta-link-folder-add",
@@ -926,13 +927,13 @@ impl Render for MantaBundleDialog {
                             this.add_linked_folder(window, cx);
                         })),
                     ),
-                )
+                ))
                 .child(section_label(
                     "Linked folders",
                     Some(self.linked_folders.len()),
                     cx,
                 ))
-                .when(self.linked_folders.is_empty(), |d| {
+                .when(pro && self.linked_folders.is_empty(), |d| {
                     d.child(
                         div()
                             .py_3()
@@ -976,7 +977,7 @@ impl Render for MantaBundleDialog {
                                         .text_color(rgb(p.text))
                                         .child(folder.display().to_string()),
                                 )
-                                .child(
+                                .when(pro, |d| d.child(
                                     icon_button(
                                         SharedString::from(format!("sync-linked-folder-{idx}")),
                                         IconName::RefreshCw,
@@ -987,7 +988,7 @@ impl Render for MantaBundleDialog {
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         this.sync_folder(sync_path.clone(), cx);
                                     })),
-                                )
+                                ))
                                 .child(
                                     icon_button(
                                         SharedString::from(format!("rm-linked-folder-{idx}")),
