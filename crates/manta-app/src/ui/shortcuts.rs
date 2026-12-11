@@ -50,6 +50,8 @@ gpui_kit::actions!(
         ToggleCompactDensity,
         /// Opens the Settings dialog (Ctrl+,, Cmd+, on macOS).
         OpenSettings,
+        /// Opens Settings › License (Pro gate).
+        OpenLicenseSettings,
         /// Opens the Keyboard Shortcuts reference dialog (Ctrl+/, Cmd+/ on macOS).
         OpenShortcuts,
         /// Increases global UI scale by one step (Ctrl+= / Ctrl++, Cmd+= / Cmd++ on macOS).
@@ -729,6 +731,7 @@ pub fn swallow_app_shortcuts<E: InteractiveElement>(el: E) -> E {
         .on_action(|_: &OpenErDiagram, _, _| {})
         .on_action(|_: &OpenCompareSync, _, _| {})
         .on_action(|_: &OpenSettings, _, _| {})
+        .on_action(|_: &OpenLicenseSettings, _, _| {})
         .on_action(|_: &OpenShortcuts, _, _| {})
         .on_action(|_: &ZoomIn, _, _| {})
         .on_action(|_: &ZoomOut, _, _| {})

@@ -77,7 +77,7 @@ use manta_app::usage_state::UsageStore;
 use manta_app::workspace_store::{OpenError, Snapshot, WorkspaceStore};
 use manta_app::ui::shortcuts::{
     self, CloseOverlay, ClosePane, ExportData, ImportFile, NewQuery, OpenApprovals, OpenCompareSync,
-    OpenConnectionHub, OpenErDiagram, OpenPalette, OpenSettings, OpenShortcuts, OpenTable,
+    OpenConnectionHub, OpenErDiagram, OpenLicenseSettings, OpenPalette, OpenSettings, OpenShortcuts, OpenTable,
     ToggleCompactDensity, ToggleExplorer, ToggleRightDock, ZoomIn, ZoomOut, ZoomReset,
     CloseTab, FocusPaneDown, FocusPaneLeft, FocusPaneRight, FocusPaneUp, NewTab, NextAgent, NextTab, PrevAgent, PrevTab, RenameTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9, SplitDown, SplitRight, SwapPaneDown, SwapPaneLeft, SwapPaneRight, SwapPaneUp, ZoomPane,
 };
@@ -9819,6 +9819,9 @@ impl Render for Shell {
             )
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_settings_dialog(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenLicenseSettings, window, cx| {
+                this.open_settings_route(SettingsRoute::section(SettingsSection::License), window, cx)
             }))
             .on_action(cx.listener(|this, _: &OpenShortcuts, window, cx| {
                 this.open_shortcuts_dialog(window, cx)
