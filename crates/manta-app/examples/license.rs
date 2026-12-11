@@ -31,13 +31,14 @@ fn keygen(dir: &str) {
     let (pkcs8, public) = generate_keypair().unwrap_or_else(|e| fail(e));
     std::fs::create_dir_all(dir).unwrap_or_else(|e| fail(e));
     let path = std::path::Path::new(dir).join("private.key");
-    std::fs::write(&path, pkcs8).unwrap_or_else(|e| fail(e));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true); // never overwrite: that would invalidate every sold key
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-            .unwrap_or_else(|e| fail(e));
-    }
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut file = opts
+        .open(&path)
+        .unwrap_or_else(|e| fail(format!("{}: {e}", path.display())));
+    std::io::Write::write_all(&mut file, &pkcs8).unwrap_or_else(|e| fail(e));
     let bytes: Vec<String> = public.iter().map(|b| format!("0x{b:02x}")).collect();
     println!("pub const PUBLIC_KEY: Option<[u8; 32]> = Some([{}]);", bytes.join(", "));
 }
@@ -61,9 +62,14 @@ fn issue_cmd(args: &[String]) {
         Some(s) => NaiveDate::parse_from_str(&s, "%Y-%m-%d").unwrap_or_else(|_| usage()),
         None => Utc::now().date_naive(),
     };
-    let until = issued
-        .checked_add_months(Months::new(years * 12))
-        .unwrap_or_else(|| fail("--years out of range"));
+    let out_of_range = || -> ! {
+        eprintln!("--years out of range");
+        exit(2)
+    };
+    let until = years
+        .checked_mul(12)
+        .and_then(|m| issued.checked_add_months(Months::new(m)))
+        .unwrap_or_else(|| out_of_range());
     let pkcs8 = std::fs::read(&private).unwrap_or_else(|e| fail(format!("{private}: {e}")));
     let payload = LicensePayload {
         v: 1,
