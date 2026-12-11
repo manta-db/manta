@@ -78,7 +78,6 @@ jobs:
         with:
           key: ci-${{ matrix.label }}
           save-if: ${{ github.event_name == 'push' }}
-          cache-on-failure: true
 
       - name: Build app and CLI
         run: cargo build --locked -p manta-app -p manta-cli
