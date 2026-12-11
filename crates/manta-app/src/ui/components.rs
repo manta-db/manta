@@ -215,7 +215,8 @@ pub fn brand_badge(icon: BrandIcon, size: Pixels) -> Div {
         .items_center()
         .justify_center()
         .size(size)
-        .corner_md()
+        // A fixed RADIUS_MD turns small (sidebar) tiles nearly round; keep the radius proportional.
+        .rounded(px((px_size * 0.25).min(RADIUS_MD)))
         .border_1()
         .border_color(with_alpha(WHITE, 0.08));
     match icon {
