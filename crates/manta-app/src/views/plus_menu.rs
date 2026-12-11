@@ -24,6 +24,8 @@ use manta_app::ui::tokens::{MENU_ITEM_HEIGHT, TypeRole};
 use manta_core::agent::AgentId;
 
 use crate::panes::Shell;
+use crate::views::pro_gate::pro_badge;
+use manta_app::license::is_pro;
 
 /// Open state, inputs and agent detection of the "+" menu; owned by the shell.
 pub struct PlusMenuState {
@@ -256,7 +258,9 @@ fn entry_row(
         PlusAction::CustomCommand => custom_submenu(&entry.label, row, menu, cx).into_any_element(),
         action => {
             let hint = entry.disabled_hint.filter(|_| !entry.enabled);
+            let pro_mark = matches!(action, PlusAction::OpenCompareSync) && !is_pro(cx);
             row.base
+                .when(pro_mark, |d| d.child(pro_badge(cx)))
                 // "not found" sits where an agent's chevron would; a shortcut keeps its place.
                 .when(entry.shortcut.is_none(), |d| {
                     d.children(hint.map(|h| div().flex_none().type_role(TypeRole::Micro).child(h)))

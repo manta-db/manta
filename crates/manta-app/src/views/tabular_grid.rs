@@ -3567,6 +3567,11 @@ impl TableView {
         } else {
             "Rewind".to_string()
         };
+        let rewind_label = if manta_app::license::is_pro(cx) {
+            rewind_label
+        } else {
+            format!("{rewind_label} · Pro")
+        };
 
         let data_mode = self.mode == Mode::Data;
         let staged = !self.staged.is_empty() || self.committing;

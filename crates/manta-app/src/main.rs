@@ -383,6 +383,7 @@ fn main() {
                     false
                 }
             };
+            manta_app::license::init(cx);
             let initial_launch = parse_launch_args(std::env::args().skip(1));
             gpui_kit::open_window(window_options(), cx, |window, cx| {
                 let prefs = init_theme(default_ui_prefs_path(), embedded_fonts, window, cx);

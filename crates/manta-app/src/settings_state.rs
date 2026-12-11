@@ -14,16 +14,18 @@ pub enum SettingsSection {
     Accounts,
     Mcp,
     Data,
+    License,
     Updates,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Appearance,
         Self::Agents,
         Self::Accounts,
         Self::Mcp,
         Self::Data,
+        Self::License,
         Self::Updates,
     ];
 
@@ -34,6 +36,7 @@ impl SettingsSection {
             Self::Accounts => "Accounts",
             Self::Mcp => "MCP",
             Self::Data => "Data",
+            Self::License => "License",
             Self::Updates => "Updates",
         }
     }
@@ -333,11 +336,11 @@ mod tests {
     }
 
     #[test]
-    fn six_flat_sections_in_order() {
+    fn seven_flat_sections_in_order() {
         use SettingsSection::*;
-        assert_eq!(SettingsSection::ALL, [Appearance, Agents, Accounts, Mcp, Data, Updates]);
+        assert_eq!(SettingsSection::ALL, [Appearance, Agents, Accounts, Mcp, Data, License, Updates]);
         let labels: Vec<_> = SettingsSection::ALL.iter().map(|s| s.label()).collect();
-        assert_eq!(labels, ["Appearance", "Agents", "Accounts", "MCP", "Data", "Updates"]);
+        assert_eq!(labels, ["Appearance", "Agents", "Accounts", "MCP", "Data", "License", "Updates"]);
     }
 
     #[test]

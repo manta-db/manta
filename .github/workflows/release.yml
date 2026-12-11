@@ -24,6 +24,23 @@ jobs:
       version: ${{ steps.ver.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+      - name: license guard
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          set -euo pipefail
+          f=crates/manta-app/src/license.rs
+          if grep -n PLACEHOLDER "$f"; then
+            echo "::error::license.rs still has placeholders"
+            exit 1
+          fi
+          d="$(grep -oP 'RELEASE_DATE: &str = "\K[0-9-]+' "$f")"
+          t="$(git log -1 --format=%cs)"
+          diff=$(( ( $(date -d "$d" +%s) - $(date -d "$t" +%s) ) / 86400 ))
+          if (( diff > 7 || diff < -7 )); then
+            echo "::error::RELEASE_DATE $d is more than 7 days from tag date $t"
+            exit 1
+          fi
       - id: ver
         shell: bash
         run: |

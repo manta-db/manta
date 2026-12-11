@@ -1,7 +1,7 @@
 //! Settings dialog, centered over a dimmed, click-to-close backdrop:
 //! - Dialog `min(880, window − 80)` × `min(640, window − 80)`.
 //! - 190px left nav: `Settings` title with a close button, then six flat sections
-//!   (Appearance, Agents, Accounts, MCP, Data, Updates).
+//!   (Appearance, Agents, Accounts, MCP, Data, License, Updates).
 //! - Scrolling page: a stack of groups (heading, rounded card of rows, optional caption); each
 //!   row is title + muted description on the left, the control on the right. An agent's row
 //!   expands in place; the theme editor is a sub-page that starts with a "← Appearance" link.
@@ -24,6 +24,7 @@ use manta_app::ui::switch::MantaSwitch;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use manta_app::license;
 use manta_app::account_login::LoginView;
 use manta_app::mcp::{McpClientPreset, client_snippet};
 use manta_app::settings_state::{
@@ -220,6 +221,9 @@ pub struct SettingsPage {
     /// The account whose name is being edited, and its input (Enter or leaving it saves).
     renaming: Option<(BuiltInAgent, String)>,
     rename_input: Entity<InputState>,
+    license_input: Entity<InputState>,
+    license_error: Option<String>,
+    _license_sub: Subscription,
     _rename_sub: Subscription,
     mcp: McpSectionProps,
     mcp_preset: McpClientPreset,
@@ -274,6 +278,14 @@ impl SettingsPage {
             }
         });
 
+        let license_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Paste your license key"));
+        let _license_sub = cx.subscribe(&license_input, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) && this.license_error.take().is_some() {
+                cx.notify();
+            }
+        });
+
         let active_def = active_theme_def(cx);
         let mut page = Self {
             route: initial_route,
@@ -307,6 +319,9 @@ impl SettingsPage {
             renaming: None,
             rename_input,
             _rename_sub,
+            license_input,
+            license_error: None,
+            _license_sub,
             mcp,
             mcp_preset: McpClientPreset::ClaudeDesktop,
             mcp_copied: false,
@@ -1109,6 +1124,7 @@ impl SettingsPage {
             SettingsSection::Accounts => IconName::Shield,
             SettingsSection::Mcp => IconName::Plug,
             SettingsSection::Data => IconName::Database,
+            SettingsSection::License => IconName::KeyRound,
             SettingsSection::Updates => IconName::RefreshCw,
         }
     }
@@ -3786,6 +3802,105 @@ impl SettingsPage {
 }
 
 impl SettingsPage {
+    fn render_license_page(&self, p: &Palette, _window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let remove = || {
+            outline_button("settings-license-remove", "Remove key", None).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.license_error = license::deactivate(cx).err();
+                    cx.notify();
+                },
+            ))
+        };
+        let status = license::current(cx);
+        let activate = primary_button("settings-license-activate", "Activate", None).on_click(
+            cx.listener(|this, _: &ClickEvent, window, cx| {
+                let key = this.license_input.read(cx).value().to_string();
+                match license::activate(&key, cx) {
+                    Ok(_) => {
+                        this.license_error = None;
+                        this.license_input.update(cx, |i, cx| i.set_value("", window, cx));
+                    }
+                    Err(msg) => this.license_error = Some(msg),
+                }
+                cx.notify();
+            }),
+        );
+        let input_row = Self::card_row(
+            "License key",
+            None,
+            div()
+                .flex()
+                .items_center()
+                .gap(ui_rem(8.))
+                .child(
+                    div()
+                        .w(ui_rem(260.))
+                        .child(Input::new(&self.license_input).manta_input(InputSize::Regular)),
+                )
+                .child(activate),
+            true,
+            p,
+        );
+        let (card, notice) = match &status {
+            license::LicenseStatus::Pro(l) => (
+                Self::card(p).child(Self::card_row(
+                    format!("Pro — {}", l.email),
+                    Some(format!("Updates until {}", l.updates_until).into()),
+                    remove(),
+                    false,
+                    p,
+                )),
+                None,
+            ),
+            license::LicenseStatus::Lapsed(l) => (
+                Self::card(p)
+                    .child(Self::card_row(
+                        format!(
+                            "Your key covers builds released through {}. This build is newer: renew, or download a build from before that date.",
+                            l.updates_until
+                        ),
+                        None,
+                        primary_button("settings-license-renew", "Renew", None).on_click(
+                            |_: &ClickEvent, _, cx| cx.open_url(license::RENEW_URL),
+                        ),
+                        false,
+                        p,
+                    ))
+                    .child(Self::card_row("Key", None, remove(), true, p))
+                    .child(input_row),
+                self.license_error.clone(),
+            ),
+            free => {
+                let invalid = match free {
+                    license::LicenseStatus::Invalid(msg) => Some(msg.clone()),
+                    _ => None,
+                };
+                let is_invalid = invalid.is_some();
+                let mut card = Self::card(p).child(Self::card_row(
+                    "Free",
+                    None,
+                    primary_button("settings-license-buy", "Buy Pro", None)
+                        .on_click(|_: &ClickEvent, _, cx| cx.open_url(license::BUY_URL)),
+                    false,
+                    p,
+                ));
+                if is_invalid {
+                    card = card.child(Self::card_row("Key", None, remove(), true, p));
+                }
+                let card = card.child(input_row);
+                (card, self.license_error.clone().or(invalid))
+            }
+        };
+        div()
+            .flex()
+            .flex_col()
+            .child(Self::heading("Manta Pro", None, None, p))
+            .child(card)
+            .when_some(notice, |d, msg| {
+                d.child(Self::caption(msg, p).text_color(rgb(p.danger)))
+            })
+    }
+
     /// Updates page. Update checks are not built yet: the controls show, dimmed and inert.
     fn render_updates_page(&self, p: &Palette) -> Div {
         let version = Self::card(p).child(Self::card_row(
@@ -3867,6 +3982,7 @@ impl Render for SettingsPage {
             SettingsSection::Accounts => self.render_accounts_page(&p, cx),
             SettingsSection::Mcp => self.render_mcp_section(&p, cx),
             SettingsSection::Data => self.render_data_page(&p, cx),
+            SettingsSection::License => self.render_license_page(&p, window, cx),
             SettingsSection::Updates => self.render_updates_page(&p),
         };
 

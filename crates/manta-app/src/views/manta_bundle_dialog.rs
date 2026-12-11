@@ -11,9 +11,11 @@ use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::Icon;
+use gpui_kit::component::{Disableable as _, Icon};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use crate::views::pro_gate::{pro_badge, pro_gate_panel};
+use manta_app::license::{ProFeature, is_pro};
 use manta_app::manta_bundle::{
     BundleEntry, classify_bundle_duplicates, export_encrypted_manta, export_plain_manta,
     import_manta_str, is_encrypted_manta, strip_secret_refs, sync_linked_connection_folder,
@@ -46,9 +48,17 @@ enum BusyAction {
 pub enum MantaBundleEvent {
     ConnectionsChanged,
     Closed,
+    /// "Enter license key" was clicked; the shell closes the dialog and opens Settings.
+    OpenLicense,
 }
 
 impl EventEmitter<MantaBundleEvent> for MantaBundleDialog {}
+
+impl MantaBundleDialog {
+    fn open_license(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(MantaBundleEvent::OpenLicense);
+    }
+}
 
 pub struct MantaBundleDialog {
     tab: BundleTab,
@@ -156,6 +166,11 @@ impl MantaBundleDialog {
             .collect();
         if selected.is_empty() {
             self.status = Some((true, "Select at least one connection to export".into()));
+            cx.notify();
+            return;
+        }
+        if self.encrypt_export && !is_pro(cx) {
+            self.status = Some((true, "Encrypted export requires Manta Pro".into()));
             cx.notify();
             return;
         }
@@ -458,7 +473,7 @@ impl MantaBundleDialog {
     }
 
     fn add_linked_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_busy() {
+        if self.is_busy() || !is_pro(cx) {
             return;
         }
         let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -496,7 +511,7 @@ impl MantaBundleDialog {
     }
 
     fn sync_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
-        if self.is_busy() {
+        if self.is_busy() || !is_pro(cx) {
             return;
         }
         let store = self.store.clone();
@@ -572,9 +587,14 @@ impl Render for MantaBundleDialog {
                     }))
                     .child(Tab::new().label("Export .manta"))
                     .child(Tab::new().label("Import .manta"))
-                    .child(Tab::new().label("Linked Folders")),
+                    .child(Tab::new().label(if is_pro(cx) {
+                        "Linked Folders"
+                    } else {
+                        "Linked Folders · Pro"
+                    })),
             );
 
+        let pro = is_pro(cx);
         let content = match self.tab {
             BundleTab::Export => {
                 let selected_count = self.export_selected.iter().filter(|&&v| v).count();
@@ -675,15 +695,26 @@ impl Render for MantaBundleDialog {
                         )
                     })
                     .child(
-                        checkbox_sized(Checkbox::new("manta-bundle-encrypt"))
-                            .label("Encrypt with AES-256-GCM (includes passwords & SSH keys)")
-                            .checked(self.encrypt_export)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.encrypt_export = *checked;
-                                cx.notify();
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                checkbox_sized(Checkbox::new("manta-bundle-encrypt"))
+                                    .label("Encrypt with AES-256-GCM (includes passwords & SSH keys)")
+                                    .checked(self.encrypt_export && pro)
+                                    .disabled(!pro)
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.encrypt_export = *checked;
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(!pro, |d| d.child(pro_badge(cx))),
                     )
-                    .when(!self.encrypt_export, |d| {
+                    .when(!pro, |d| {
+                        d.child(pro_gate_panel(ProFeature::EncryptedExport, Some(Self::open_license), cx))
+                    })
+                    .when(!(self.encrypt_export && pro), |d| {
                         d.child(
                             div()
                                 .type_role(TypeRole::Secondary)
@@ -691,7 +722,7 @@ impl Render for MantaBundleDialog {
                                 .child("Plain .manta strips all local keyring references — safe to commit to Git."),
                         )
                     })
-                    .when(self.encrypt_export, |d| {
+                    .when(self.encrypt_export && pro, |d| {
                         d.child(Input::new(&self.export_passphrase).manta_input(InputSize::Regular))
                             .child(
                                 Input::new(&self.export_passphrase_confirm)
@@ -871,13 +902,27 @@ impl Render for MantaBundleDialog {
                 .flex_col()
                 .gap_2p5()
                 .p_4()
-                .child(
+                .when(!pro, |d| {
+                    d.child(pro_gate_panel(ProFeature::LinkedFolders, Some(Self::open_license), cx))
+                        .when(!self.linked_folders.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .type_role(TypeRole::Secondary)
+                                    .text_color(rgb(p.muted))
+                                    .child(format!(
+                                        "{} linked folder(s) saved. Sync resumes when Pro is active.",
+                                        self.linked_folders.len()
+                                    )),
+                            )
+                        })
+                })
+                .when(pro, |d| d.child(
                     div()
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child("Link a Git or shared folder containing plain .manta files. Manta syncs team connections automatically while keeping your local passwords intact."),
-                )
-                .child(
+                ))
+                .when(pro, |d| d.child(
                     div().flex().child(
                         primary_button(
                             "manta-link-folder-add",
@@ -890,13 +935,13 @@ impl Render for MantaBundleDialog {
                             this.add_linked_folder(window, cx);
                         })),
                     ),
-                )
+                ))
                 .child(section_label(
                     "Linked folders",
                     Some(self.linked_folders.len()),
                     cx,
                 ))
-                .when(self.linked_folders.is_empty(), |d| {
+                .when(pro && self.linked_folders.is_empty(), |d| {
                     d.child(
                         div()
                             .py_3()
@@ -940,7 +985,7 @@ impl Render for MantaBundleDialog {
                                         .text_color(rgb(p.text))
                                         .child(folder.display().to_string()),
                                 )
-                                .child(
+                                .when(pro, |d| d.child(
                                     icon_button(
                                         SharedString::from(format!("sync-linked-folder-{idx}")),
                                         IconName::RefreshCw,
@@ -951,7 +996,7 @@ impl Render for MantaBundleDialog {
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         this.sync_folder(sync_path.clone(), cx);
                                     })),
-                                )
+                                ))
                                 .child(
                                     icon_button(
                                         SharedString::from(format!("rm-linked-folder-{idx}")),

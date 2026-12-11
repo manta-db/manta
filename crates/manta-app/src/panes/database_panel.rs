@@ -275,7 +275,7 @@ pub(super) fn schema_context_menu(
     key: WorktreeKey,
     schema: String,
 ) -> impl Fn(Menu, &mut Window, &mut Context<Menu>) -> Menu + 'static {
-    move |menu, _, _| {
+    move |menu, _, cx| {
         let (weak_er, wk_er, sc_er) = (shell.clone(), key.clone(), schema.clone());
         let (weak_compare, wk_compare, sc_compare) = (shell.clone(), key.clone(), schema.clone());
         let (weak_dup, wk_dup, sc_dup) = (shell.clone(), key.clone(), schema.clone());
@@ -290,7 +290,11 @@ pub(super) fn schema_context_menu(
                 }),
         )
         .item(
-            MenuItem::new("Compare & Sync…")
+            MenuItem::new(if manta_app::license::is_pro(cx) {
+                "Compare & Sync…"
+            } else {
+                "Compare & Sync… · Pro"
+            })
                 .icon(IconName::GitCompare)
                 .on_click(move |_, window, cx| {
                     in_db(&weak_compare, &wk_compare, cx, |this, cx| {

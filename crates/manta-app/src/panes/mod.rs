@@ -77,7 +77,7 @@ use manta_app::usage_state::UsageStore;
 use manta_app::workspace_store::{OpenError, Snapshot, WorkspaceStore};
 use manta_app::ui::shortcuts::{
     self, CloseOverlay, ClosePane, ExportData, ImportFile, NewQuery, OpenApprovals, OpenCompareSync,
-    OpenConnectionHub, OpenErDiagram, OpenPalette, OpenSettings, OpenShortcuts, OpenTable,
+    OpenConnectionHub, OpenErDiagram, OpenLicenseSettings, OpenPalette, OpenSettings, OpenShortcuts, OpenTable,
     ToggleCompactDensity, ToggleExplorer, ToggleRightDock, ZoomIn, ZoomOut, ZoomReset,
     CloseTab, FocusPaneDown, FocusPaneLeft, FocusPaneRight, FocusPaneUp, NewTab, NextAgent, NextTab, PrevAgent, PrevTab, RenameTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9, SplitDown, SplitRight, SwapPaneDown, SwapPaneLeft, SwapPaneRight, SwapPaneUp, ZoomPane,
 };
@@ -133,6 +133,8 @@ use crate::views::manta_bundle_dialog::{MantaBundleDialog, MantaBundleEvent};
 use crate::views::profiles_dialog::{ProfilesDialog, ProfilesDialogEvent};
 use crate::views::transfer_dialog::{TransferDialog, TransferEvent};
 use crate::views::server_dashboard::{ServerDashboardEvent, ServerDashboardView};
+use crate::views::pro_gate::{self, ProGateModal};
+use manta_app::license::ProFeature;
 use crate::views::confirm_dialog::{
     self, CloseExportConfirm, CloseReason, DeleteConfirm, GroupDeleteConfirm, TableOpConfirm,
     close_reason,
@@ -341,6 +343,7 @@ pub struct Shell {
     rewind_restore_focus: Option<FocusHandle>,
     /// The open "delete connection" confirm dialog.
     delete_confirm: Option<DeleteConfirm>,
+    pub(crate) pro_gate: Option<ProGateModal>,
     /// The open "delete group" confirm dialog (the group still has connections).
     group_delete_confirm: Option<GroupDeleteConfirm>,
     /// The inline new-group / rename-group input in the Connections sidebar.
@@ -661,6 +664,7 @@ impl Shell {
             linked_sql_cache: HashMap::new(),
             rewind_restore_focus: None,
             delete_confirm: None,
+            pro_gate: None,
             group_delete_confirm: None,
             group_edit: None,
             org_edits_in_flight: 0,
@@ -3216,6 +3220,9 @@ impl Shell {
 
     /// Creates the views of the active worktree's `CompareSync` tabs that have none yet.
     fn ensure_compare_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !manta_app::license::is_pro(cx) {
+            return;
+        }
         let Some(key) = self.state.active_worktree_key().cloned() else {
             return;
         };
@@ -3283,6 +3290,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !manta_app::license::is_pro(cx) {
+            self.show_pro_gate(ProFeature::CompareSync, window, cx);
+            return;
+        }
         let Some(conn) = self.connection(&key.connection_id).cloned() else {
             return;
         };
@@ -4768,7 +4779,11 @@ impl Shell {
                 AppAction::OpenErDiagram,
             ));
             items.push(action(
-                "Compare & Sync Databases…",
+                if manta_app::license::is_pro(cx) {
+                    "Compare & Sync Databases…"
+                } else {
+                    "Compare & Sync Databases… · Pro"
+                },
                 active_location.clone(),
                 AppAction::OpenCompareSync,
             ));
@@ -5153,7 +5168,7 @@ impl Shell {
     }
 
     /// Returns `true` when any shell-level or active-worktree hoisted view modal is currently open.
-    fn has_modal_open(&self, cx: &App) -> bool {
+    pub(crate) fn has_modal_open(&self, cx: &App) -> bool {
         self.form.is_some()
             || self.connection_import_dialog.is_some()
             || self.backup_dialog.is_some()
@@ -5166,6 +5181,7 @@ impl Shell {
             || self.shortcuts_dialog.is_some()
             || self.import_modal.is_some()
             || self.delete_confirm.is_some()
+            || self.pro_gate.is_some()
             || self.group_delete_confirm.is_some()
             || self.close_export_confirm.is_some()
             || self.table_confirm.is_some()
@@ -5173,6 +5189,10 @@ impl Shell {
     }
 
     fn reclaim_modal_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(gate) = &self.pro_gate {
+            gate.focus.focus(window, cx);
+            return;
+        }
         if let Some(confirm) = &self.delete_confirm {
             confirm.cancel_focus.focus(window, cx);
             return;
@@ -6390,6 +6410,10 @@ impl Shell {
         if self.has_modal_open(cx) {
             return;
         }
+        if !manta_app::license::is_pro(cx) {
+            self.show_pro_gate(ProFeature::DataRewind, window, cx);
+            return;
+        }
         let Some(conn) = self.connection(&worktree.connection_id).cloned() else {
             return;
         };
@@ -6843,6 +6867,10 @@ impl Shell {
     }
 
     fn sync_linked_connection_folders_on_startup(&mut self, cx: &mut Context<Self>) {
+        if !manta_app::license::is_pro(cx) {
+            log::info!("linked connection folders: skipped, Pro not active");
+            return;
+        }
         let folders = self.ui_prefs.linked_connection_folders.clone();
         if folders.is_empty() {
             return;
@@ -6908,6 +6936,14 @@ impl Shell {
                 }
                 MantaBundleEvent::Closed => {
                     this.close_manta_bundle_dialog(window, cx);
+                }
+                MantaBundleEvent::OpenLicense => {
+                    this.close_manta_bundle_dialog(window, cx);
+                    this.open_settings_route(
+                        SettingsRoute::section(SettingsSection::License),
+                        window,
+                        cx,
+                    );
                 }
             }
         });
@@ -9820,6 +9856,9 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_settings_dialog(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &OpenLicenseSettings, window, cx| {
+                this.open_settings_route(SettingsRoute::section(SettingsSection::License), window, cx)
+            }))
             .on_action(cx.listener(|this, _: &OpenShortcuts, window, cx| {
                 this.open_shortcuts_dialog(window, cx)
             }))
@@ -9939,6 +9978,9 @@ impl Render for Shell {
             .when_some(self.form.as_ref(), |d, (form, _)| d.child(form.clone()))
             .when_some(self.delete_confirm.as_ref(), |d, confirm| {
                 d.child(confirm_dialog::render(confirm, window, cx))
+            })
+            .when_some(self.pro_gate.as_ref(), |d, gate| {
+                d.child(pro_gate::render(gate, window, cx))
             })
             .when_some(self.group_delete_confirm.as_ref(), |d, confirm| {
                 d.child(confirm_dialog::render_group_delete(confirm, window, cx))
