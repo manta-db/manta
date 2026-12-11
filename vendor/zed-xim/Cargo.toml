@@ -133,3 +133,7 @@ version = "0.5.1"
 
 [dev-dependencies.pretty_env_logger]
 version = "0.5.0"
+
+# MANTA: standalone `cargo test` must exercise our patched decoder (vendor/PATCHES.md X1).
+[patch.crates-io]
+xim-ctext = { path = "../xim-ctext" }
