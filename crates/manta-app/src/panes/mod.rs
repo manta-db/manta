@@ -6863,6 +6863,10 @@ impl Shell {
     }
 
     fn sync_linked_connection_folders_on_startup(&mut self, cx: &mut Context<Self>) {
+        if !manta_app::license::is_pro(cx) {
+            log::info!("linked connection folders: skipped, Pro not active");
+            return;
+        }
         let folders = self.ui_prefs.linked_connection_folders.clone();
         if folders.is_empty() {
             return;

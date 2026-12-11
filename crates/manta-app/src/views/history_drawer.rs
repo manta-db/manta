@@ -23,6 +23,7 @@ use manta_app::history::{
     Filter, FilterChoices, Outcome, OutcomeFilter, PAGE, RETENTION_RUNS, ScopeKind, TabStart,
     TimeRange, rerun_start,
 };
+use manta_app::license::{ProFeature, is_pro};
 use manta_app::state::now_ms;
 use manta_app::ui::chrome::{TypeStyleExt, empty_state, segmented_switch};
 use manta_app::ui::components::{
@@ -37,6 +38,7 @@ use manta_app::ui::tokens::TypeRole;
 use manta_core::connection::{EngineKind, WorktreeKey};
 
 use crate::run_history::RunHistory;
+use crate::views::pro_gate::pro_gate_panel;
 
 /// What the drawer asks of its Query tab.
 pub enum DrawerEvent {
@@ -150,7 +152,7 @@ impl HistoryDrawer {
                 // A hidden drawer reloads when it is shown again.
                 if drawer.visible {
                     drawer.reload(cx);
-                    if drawer.tab == HistoryTab::Insights {
+                    if drawer.tab == HistoryTab::Insights && is_pro(cx) {
                         drawer.reload_insights(cx);
                     }
                 }
@@ -197,7 +199,7 @@ impl HistoryDrawer {
         self.visible = true;
         self.select_first = true;
         self.reload(cx);
-        if self.tab == HistoryTab::Insights {
+        if self.tab == HistoryTab::Insights && is_pro(cx) {
             self.reload_insights(cx);
         }
         if focus && self.tab == HistoryTab::Runs {
@@ -212,7 +214,7 @@ impl HistoryDrawer {
         }
         self.tab = tab;
         self.confirm_clear = false;
-        if tab == HistoryTab::Insights {
+        if tab == HistoryTab::Insights && is_pro(cx) {
             self.reload_insights(cx);
         }
         cx.notify();
@@ -1203,7 +1205,7 @@ impl Render for HistoryDrawer {
                         this.set_tab(HistoryTab::Runs, cx)
                     })),
                 MantaButton::new("history-mode-insights")
-                    .label("Insights")
+                    .label(if is_pro(cx) { "Insights" } else { "Insights · Pro" })
                     .ghost()
                     .selected(self.tab == HistoryTab::Insights)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1362,6 +1364,9 @@ impl Render for HistoryDrawer {
                     )
                     .child(self.render_detail(window, cx))
                     .into_any_element(),
+                HistoryTab::Insights if !is_pro(cx) => {
+                    pro_gate_panel(ProFeature::QueryInsights, cx).into_any_element()
+                }
                 HistoryTab::Insights => self.render_insights(cx),
             })
     }

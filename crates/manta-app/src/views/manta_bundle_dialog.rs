@@ -11,9 +11,11 @@ use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::Icon;
+use gpui_kit::component::{Disableable as _, Icon};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use crate::views::pro_gate::{pro_badge, pro_gate_panel};
+use manta_app::license::{ProFeature, is_pro};
 use manta_app::manta_bundle::{
     BundleEntry, classify_bundle_duplicates, export_encrypted_manta, export_plain_manta,
     import_manta_str, is_encrypted_manta, strip_secret_refs, sync_linked_connection_folder,
@@ -159,7 +161,7 @@ impl MantaBundleDialog {
             cx.notify();
             return;
         }
-        let encrypt = self.encrypt_export;
+        let encrypt = self.encrypt_export && is_pro(cx);
         let pass = self.export_passphrase.read(cx).value().to_string();
         if encrypt {
             if pass.trim().is_empty() {
@@ -458,7 +460,7 @@ impl MantaBundleDialog {
     }
 
     fn add_linked_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_busy() {
+        if self.is_busy() || !is_pro(cx) {
             return;
         }
         let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -496,7 +498,7 @@ impl MantaBundleDialog {
     }
 
     fn sync_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
-        if self.is_busy() {
+        if self.is_busy() || !is_pro(cx) {
             return;
         }
         let store = self.store.clone();
@@ -572,9 +574,14 @@ impl Render for MantaBundleDialog {
                     }))
                     .child(Tab::new().label("Export .manta"))
                     .child(Tab::new().label("Import .manta"))
-                    .child(Tab::new().label("Linked Folders")),
+                    .child(Tab::new().label(if is_pro(cx) {
+                        "Linked Folders"
+                    } else {
+                        "Linked Folders · Pro"
+                    })),
             );
 
+        let pro = is_pro(cx);
         let content = match self.tab {
             BundleTab::Export => {
                 let selected_count = self.export_selected.iter().filter(|&&v| v).count();
@@ -675,15 +682,26 @@ impl Render for MantaBundleDialog {
                         )
                     })
                     .child(
-                        checkbox_sized(Checkbox::new("manta-bundle-encrypt"))
-                            .label("Encrypt with AES-256-GCM (includes passwords & SSH keys)")
-                            .checked(self.encrypt_export)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.encrypt_export = *checked;
-                                cx.notify();
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                checkbox_sized(Checkbox::new("manta-bundle-encrypt"))
+                                    .label("Encrypt with AES-256-GCM (includes passwords & SSH keys)")
+                                    .checked(self.encrypt_export && pro)
+                                    .disabled(!pro)
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.encrypt_export = *checked;
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(!pro, |d| d.child(pro_badge(cx))),
                     )
-                    .when(!self.encrypt_export, |d| {
+                    .when(!pro, |d| {
+                        d.child(pro_gate_panel(ProFeature::EncryptedExport, cx))
+                    })
+                    .when(!(self.encrypt_export && pro), |d| {
                         d.child(
                             div()
                                 .type_role(TypeRole::Secondary)
@@ -691,7 +709,7 @@ impl Render for MantaBundleDialog {
                                 .child("Plain .manta strips all local keyring references — safe to commit to Git."),
                         )
                     })
-                    .when(self.encrypt_export, |d| {
+                    .when(self.encrypt_export && pro, |d| {
                         d.child(Input::new(&self.export_passphrase).manta_input(InputSize::Regular))
                             .child(
                                 Input::new(&self.export_passphrase_confirm)
@@ -866,6 +884,24 @@ impl Render for MantaBundleDialog {
                     })
                     .into_any_element()
             }
+            BundleTab::LinkedFolders if !pro => div()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(pro_gate_panel(ProFeature::LinkedFolders, cx))
+                .when(!self.linked_folders.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .px_4()
+                            .type_role(TypeRole::Secondary)
+                            .text_color(rgb(p.muted))
+                            .child(format!(
+                                "{} linked folder(s) saved. Sync resumes when Pro is active.",
+                                self.linked_folders.len()
+                            )),
+                    )
+                })
+                .into_any_element(),
             BundleTab::LinkedFolders => div()
                 .flex()
                 .flex_col()
