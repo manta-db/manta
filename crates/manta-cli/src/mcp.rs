@@ -1062,6 +1062,7 @@ mod tests {
         let mut unix_env = HashMap::new();
         unix_env.insert("XDG_RUNTIME_DIR".into(), "/run/user/1000".into());
         let unix_sock = default_socket_path_for_os(&unix_env, false).expect("unix sock");
-        assert_eq!(unix_sock, "/run/user/1000/manta/bridge.sock");
+        let expected = PathBuf::from("/run/user/1000").join("manta").join("bridge.sock");
+        assert_eq!(unix_sock, expected.to_string_lossy());
     }
 }

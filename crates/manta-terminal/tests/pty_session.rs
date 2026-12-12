@@ -10,7 +10,9 @@ fn spec(program: &str, args: &[&str]) -> AgentLaunchSpec {
         program: program.into(),
         args: args.iter().map(|a| a.to_string()).collect(),
         cwd: std::env::temp_dir(),
-        env: vec![],
+        // On Windows portable-pty rebuilds PATH from the registry, which may miss the POSIX
+        // tools (sh, seq, stty) these tests rely on; pass the test process PATH through.
+        env: vec![("PATH".into(), std::env::var("PATH").unwrap_or_default())],
     }
 }
 

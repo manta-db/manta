@@ -153,15 +153,24 @@ fn by_id<'a>(responses: &'a [Value], id: &Value) -> &'a Value {
 #[test]
 fn socket_path_and_percent_encoding_helpers() {
     let mut env = HashMap::new();
-    env.insert("XDG_RUNTIME_DIR".into(), "/run/user/1000".into());
-    assert_eq!(
-        default_socket_path(&env).as_deref(),
-        Some("/run/user/1000/manta/bridge.sock")
-    );
-    env.insert("XDG_RUNTIME_DIR".into(), "".into());
-    env.insert("HOME".into(), "/home/tester".into());
-    let fallback = default_socket_path(&env).unwrap();
-    assert!(fallback.ends_with("/manta/run/bridge.sock"), "{fallback}");
+    #[cfg(unix)]
+    {
+        env.insert("XDG_RUNTIME_DIR".into(), "/run/user/1000".into());
+        assert_eq!(
+            default_socket_path(&env).as_deref(),
+            Some("/run/user/1000/manta/bridge.sock")
+        );
+        env.insert("XDG_RUNTIME_DIR".into(), "".into());
+        env.insert("HOME".into(), "/home/tester".into());
+        let fallback = default_socket_path(&env).unwrap();
+        assert!(fallback.ends_with("/manta/run/bridge.sock"), "{fallback}");
+    }
+    #[cfg(windows)]
+    {
+        env.insert("APPDATA".into(), r"C:\Users\Tester\AppData\Roaming".into());
+        let pipe = default_socket_path(&env).unwrap();
+        assert!(pipe.starts_with(r"\\.\pipe\manta-bridge-"), "{pipe}");
+    }
 
     // parse_mcp_args requires token
     assert!(parse_mcp_args(&[], &env).is_err());
@@ -315,8 +324,8 @@ async fn mcp_mutate_approval_wait_and_concurrent_ping_plus_worktree_mode() {
     handle.set_mcp_config(true, Some(ws_token.clone()), Default::default());
 
     // Stream via OS pipe so `ping` arrives while `mutate` is actively waiting for approval!
-    let (mut client_w, server_r) = std::os::unix::net::UnixStream::pair().unwrap();
-    let (server_w, client_r) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (server_r, mut client_w) = std::io::pipe().unwrap();
+    let (client_r, server_w) = std::io::pipe().unwrap();
     let cfg = McpConfig {
         socket: sock.to_string_lossy().into_owned(),
         token: ws_token,
