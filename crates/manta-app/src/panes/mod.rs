@@ -1843,6 +1843,8 @@ impl Shell {
     fn dismiss_explorer_popovers(&mut self) {
         self.help_menu_open = false;
         self.display_menu_open = false;
+        self.usage_popover_open = false;
+        self.usage_popover_provider = None;
     }
 
     /// True when the Built-in MCP Server is enabled and the local bridge is running.

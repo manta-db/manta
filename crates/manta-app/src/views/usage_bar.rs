@@ -288,7 +288,7 @@ fn build_bar_segments(
     out
 }
 
-const OVERVIEW_CARD_WIDTH: f32 = 336.;
+const OVERVIEW_CARD_WIDTH: f32 = 400.;
 const DETAIL_CARD_WIDTH: f32 = 352.;
 
 /// The status bar's usage popover: the open provider's detail card, then the overview card on the
@@ -408,8 +408,10 @@ fn render_left_overview_card(
                         lines.push(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
-                                .gap_3()
+                                .gap_x_3()
+                                .gap_y_1()
                                 .children(
                                     pair.iter().map(|w| render_inline_metric_chip(w, mode, true, p)),
                                 ),
@@ -519,6 +521,9 @@ fn render_left_overview_card(
         .w_full()
         .corner_lg()
         .bg(rgb(p.popover))
+        .border_1()
+        .border_color(rgb(p.popover_border))
+        .shadow_lg()
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -633,6 +638,9 @@ fn render_right_detail_card(
         .w_full()
         .corner_lg()
         .bg(rgb(p.popover))
+        .border_1()
+        .border_color(rgb(p.popover_border))
+        .shadow_lg()
         .overflow_hidden()
         .flex()
         .flex_col();
