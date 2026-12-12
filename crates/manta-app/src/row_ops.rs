@@ -1,6 +1,5 @@
-//! GUI-free staged row operations (inserts, deletes, cell edits), multi-row selection,
-//! duplicate-row PK stripping, draft cell parsing and SQL preview.
-
+//! GUI-free staged row operations (inserts, deletes, cell edits), rectangular cell-range
+//! selection, duplicate-row PK stripping, draft cell parsing and SQL preview.
 
 use manta_core::connection::EngineKind;
 use manta_core::driver::{
@@ -882,8 +881,7 @@ mod tests {
         s.extend_to(0, 3);
         // col 1 hidden: range resolves to the visible end(s) only, never col 1
         let cols = s.columns(&[0, 2, 3]);
-        assert!(!cols.contains(&1));
-        assert!(cols.contains(&3));
+        assert_eq!(cols, vec![3]);
     }
 
     #[test]

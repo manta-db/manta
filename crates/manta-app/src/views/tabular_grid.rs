@@ -171,7 +171,8 @@ pub struct TableView {
     filter_open: bool,
     filter_bar: Entity<FilterBar>,
     compiled_highlights: CompiledHighlights,
-    /// Multi-row selection of 0-based loaded page rows.
+    /// Rectangular cell-range selection over 0-based loaded page rows (whole rows from the
+    /// gutter or Ctrl/Cmd+A); `selected_cell` is its active cell.
     selection: GridSelection,
     /// Selected draft row id (mutually exclusive with loaded-row `selection`).
     selected_draft: Option<u64>,
@@ -1913,7 +1914,8 @@ impl TableView {
 
     /// Moves the selected cell `rows` down and `cols` right (negative: up/left), clamped to the
     /// grid, and scrolls it into view on both axes. Does nothing without a selected cell.
-    /// With `extend` the range's focus moves (anchor stays) and never enters a draft row.
+    /// With `extend` the range's focus moves (anchor stays) and never enters a draft row; from a
+    /// selected draft it does nothing.
     fn move_selected_cell(
         &mut self,
         rows: isize,
@@ -1928,6 +1930,14 @@ impl TableView {
         }
         let (Some(page), Some((row, col))) = (&self.page, self.selected_cell) else {
             return;
+        };
+        if extend && matches!(row, GridRow::Draft(_)) {
+            return;
+        }
+        // Extending moves the range's focus corner, which Ctrl/Cmd+A leaves off the active cell.
+        let (row, col) = match self.selection.focus() {
+            Some((r, c)) if extend => (GridRow::Loaded(r), c),
+            _ => (row, col),
         };
         let drafts: Vec<u64> = self.staged.inserts.iter().map(|d| d.id).collect();
         let total = drafts.len() + page.result.rows.len();
@@ -2770,6 +2780,25 @@ impl TableView {
         }
     }
 
+    /// A cell drag over display row `display_index`; over the drafts it clamps to the first
+    /// loaded row, as drafts never join a range.
+    fn cell_range_dragged(
+        &mut self,
+        display_index: usize,
+        col: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let row = display_index.saturating_sub(self.staged.inserts.len());
+        if self
+            .page
+            .as_ref()
+            .is_some_and(|p| row < p.result.rows.len())
+        {
+            self.loaded_range_drag_moved(row, col, false, window, cx);
+        }
+    }
+
     /// A gutter (whole-row) drag over `display_index`; drafts neither start nor join a range.
     fn gutter_row_dragged(
         &mut self,
@@ -3037,7 +3066,10 @@ impl TableView {
         self.selected_draft = None;
         self.clear_peeks();
         self.selection.select_all(count, focus_col);
-        self.selected_cell = Some((GridRow::Loaded(count - 1), focus_col));
+        // Like Excel, the active cell stays put; without a loaded one it is the top-left cell.
+        if !matches!(self.selected_cell, Some((GridRow::Loaded(_), _))) {
+            self.selected_cell = Some((GridRow::Loaded(0), focus_col));
+        }
         self.grid_focus.focus(window, cx);
         self.sync_inspector(window, cx);
         cx.notify();
@@ -3174,12 +3206,12 @@ impl TableView {
         self.inline_picker = None;
         self.inline_picker_scroll = None;
         let visible_order = self.visible_reading_order(cx);
+        // Inside a range the range and its active cell stay; the menu targets `context_cell`.
         if self.selection.contains_cell(row, col, &visible_order) && !self.selection.is_single_cell() {
             self.editing = None;
             self.edit_error = None;
             self.edit_hint = None;
             self.selected_draft = None;
-            self.selected_cell = Some((GridRow::Loaded(row), col));
             self.grid_focus.focus(window, cx);
             self.sync_inspector(window, cx);
             cx.notify();
@@ -4373,6 +4405,13 @@ impl TableView {
             self.grid_viewport_width.clone(),
             cx.entity().downgrade(),
         );
+        let zone_cols = |indices: &[usize]| -> Vec<(usize, f32)> {
+            indices
+                .iter()
+                .map(|&c| (c, resolved.effective_widths[c]))
+                .collect()
+        };
+        let cell_drag_view = cx.entity().downgrade();
         let frame = data_grid::frame_resolved(
             cx,
             scroll_header,
@@ -4386,7 +4425,18 @@ impl TableView {
                 wheel: &self.wheel,
                 gutter,
                 body_menu: Some(body_menu),
-                range_drag_view: Some(cx.entity_id()),
+                range_drag: Some(data_grid::RangeDrag {
+                    view: cx.entity_id(),
+                    pinned_cols: zone_cols(&resolved.pinned_indices),
+                    scroll_cols: zone_cols(&resolved.scroll_indices),
+                    on_cell: Box::new(move |display_index, col, window, cx| {
+                        cell_drag_view
+                            .update(cx, |this, cx| {
+                                this.cell_range_dragged(display_index, col, window, cx)
+                            })
+                            .ok();
+                    }),
+                }),
             },
         )
         // Clears the cell before a cell's right-click handler sets it, so a right-click
@@ -4977,8 +5027,9 @@ impl TableView {
         };
         let mono = mono_font(cx);
         let weak_self = cx.entity().downgrade();
-        // Columns tinted as in-range; none for a single cell (it only gets the border).
-        let range_cols = if self.selection.is_single_cell() {
+        // Columns tinted as in-range; none for a single cell (it only gets the border) or whole
+        // rows (their row tone already marks them).
+        let range_cols = if self.selection.is_single_cell() || self.selection.is_whole_rows() {
             Vec::new()
         } else {
             let visible_order: Vec<usize> = resolved
@@ -5219,17 +5270,6 @@ impl TableView {
                                 cx.new(|_| dragged.clone())
                             },
                         )
-                        .on_drag_move::<data_grid::DraggedCellRange>(cx.listener(
-                            move |this, e: &DragMoveEvent<_>, window, cx| {
-                                let drag: &data_grid::DraggedCellRange = e.drag(cx);
-                                if drag.view == view_id
-                                    && !drag.whole_rows
-                                    && e.bounds.contains(&e.event.position)
-                                {
-                                    this.loaded_range_drag_moved(r, c, false, window, cx);
-                                }
-                            },
-                        ))
                     })
                     .on_click(cx.listener(
                         move |this, event: &ClickEvent, window, cx| {

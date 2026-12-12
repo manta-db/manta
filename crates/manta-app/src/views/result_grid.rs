@@ -31,7 +31,7 @@ use manta_app::grid::{
 };
 use manta_app::grid_copy::{
     CopyFormat, ResultTextMode, format_cell, format_in_list, format_rows_with_col,
-    format_selection, render_result_text,
+    format_selection, range_in_col, render_result_text,
 };
 use manta_app::rich_value::{RichKind, classify_column};
 use manta_app::grid_filter::HighlightColor;
@@ -445,8 +445,13 @@ pub(crate) fn set_text_mode<V: ResultGridHost>(
             })
             .clone();
         let language = if mode == ResultTextMode::Json { "json" } else { "text" };
-        editor.update(cx, |e, cx| e.set_highlighter(language, cx));
+        editor.update(cx, |e, cx| {
+            e.set_highlighter(language, cx);
+            e.focus(window, cx);
+        });
         grid.text_stale = true;
+    } else {
+        grid.grid_focus.focus(window, cx);
     }
     cx.notify();
 }
@@ -1143,8 +1148,8 @@ pub(crate) fn right_click_cell<V: ResultGridHost>(
     };
     let grid = host.grid_state_mut();
     grid.context_cell = Some((row, col));
+    // Inside a range the range and its active cell stay; the menu targets `context_cell`.
     if grid.selection.contains_cell(row, col, &visible_order) && !grid.selection.is_single_cell() {
-        grid.selected_cell = Some((row, col));
         grid.grid_focus.focus(window, cx);
         grid.inspector_dirty = true;
         if grid.inspector_open {
@@ -1206,9 +1211,14 @@ pub(crate) fn move_selected_cell<V: ResultGridHost>(
     if visible_order.is_empty() {
         return;
     }
-    let Some((cur_row, cur_col)) = grid.selected_cell else {
+    let Some(selected) = grid.selected_cell else {
         select_cell(host, 0, visible_order[0], window, cx);
         return;
+    };
+    // Extending moves the range's focus corner, which Ctrl/Cmd+A leaves off the active cell.
+    let (cur_row, cur_col) = match grid.selection.focus() {
+        Some(focus) if extend => focus,
+        _ => selected,
     };
     let next_row = cur_row
         .saturating_add_signed(rows)
@@ -1251,10 +1261,21 @@ pub(crate) fn select_all_cells<V: ResultGridHost>(
     if count == 0 || result.columns.is_empty() {
         return;
     }
+    let m = grid_metrics(cx);
+    let first_col = host
+        .grid_state()
+        .visible_reading_order(result, m)
+        .first()
+        .copied();
     let grid = host.grid_state_mut();
-    let focus_col = grid.selected_cell.map_or(0, |(_, c)| c);
+    let Some(focus_col) = grid.selected_cell.map(|(_, c)| c).or(first_col) else {
+        return;
+    };
     grid.selection.select_all(count, focus_col);
-    grid.selected_cell = Some((count - 1, focus_col));
+    // Like Excel, the active cell stays put; without one it is the top-left cell.
+    if grid.selected_cell.is_none() {
+        grid.selected_cell = Some((0, focus_col));
+    }
     grid.grid_focus.focus(window, cx);
     grid.inspector_dirty = true;
     if grid.inspector_open {
@@ -1894,8 +1915,9 @@ fn render_rows_for_zone<V: ResultGridHost>(
     if !pinned_zone {
         visible_tones.borrow_mut().clear();
     }
-    // Columns tinted as in-range; none for a single cell (it only gets the border).
-    let range_cols = if grid.selection.is_single_cell() {
+    // Columns tinted as in-range; none for a single cell (it only gets the border) or whole
+    // rows (their row tone already marks them).
+    let range_cols = if grid.selection.is_single_cell() || grid.selection.is_whole_rows() {
         Vec::new()
     } else {
         let visible_order: Vec<usize> = resolved
@@ -1967,17 +1989,6 @@ fn render_rows_for_zone<V: ResultGridHost>(
                         }
                     },
                 )
-                .on_drag_move::<data_grid::DraggedCellRange>(cx.listener(
-                    move |this, e: &DragMoveEvent<data_grid::DraggedCellRange>, window, cx| {
-                        let drag = e.drag(cx);
-                        if drag.view == view_id
-                            && !drag.whole_rows
-                            && e.bounds.contains(&e.event.position)
-                        {
-                            range_drag_moved(this, r, c, false, window, cx);
-                        }
-                    },
-                ))
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     cell_clicked(
                         this,
@@ -2234,6 +2245,13 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
 
     let grid_probe =
         data_grid::width_probe(grid.grid_viewport_width.clone(), cx.entity().downgrade());
+    let zone_cols = |indices: &[usize]| -> Vec<(usize, f32)> {
+        indices
+            .iter()
+            .map(|&c| (c, resolved.effective_widths[c]))
+            .collect()
+    };
+    let cell_drag_view = cx.entity().downgrade();
     let frame = data_grid::frame_resolved(
         cx,
         scroll_header,
@@ -2247,7 +2265,18 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
             wheel: &grid.wheel,
             gutter,
             body_menu: Some(body_menu),
-            range_drag_view: Some(cx.entity_id()),
+            range_drag: Some(data_grid::RangeDrag {
+                view: cx.entity_id(),
+                pinned_cols: zone_cols(&resolved.pinned_indices),
+                scroll_cols: zone_cols(&resolved.scroll_indices),
+                on_cell: Box::new(move |row, col, window, cx| {
+                    cell_drag_view
+                        .update(cx, |this, cx| {
+                            range_drag_moved(this, row, col, false, window, cx)
+                        })
+                        .ok();
+                }),
+            }),
         },
     )
     .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, _| {
@@ -2680,7 +2709,7 @@ impl ResultGrid {
                 wheel: &compact.wheel,
                 gutter: data_grid::RowNumberGutter::simple(compact.result.rows.len()),
                 body_menu: None,
-                range_drag_view: None,
+                range_drag: None,
             },
         )
         .into_any_element()
@@ -2720,10 +2749,20 @@ impl ResultGrid {
         } else {
             vec![row_idx]
         };
-        let in_col = tab
-            .result
-            .columns
-            .get(col_idx)
+        // A range's IN copy lists the range rows of `range_in_col`; a single cell its column.
+        let in_col_idx = if range_mode {
+            let order = tab
+                .grid
+                .visible_reading_order(&tab.result, grid_metrics(cx));
+            range_in_col(
+                &tab.grid.selection.columns(&order),
+                tab.grid.selected_cell.map(|(_, c)| c),
+            )
+        } else {
+            Some(col_idx)
+        };
+        let in_col = in_col_idx
+            .and_then(|c| tab.result.columns.get(c))
             .map(|c| c.name.clone());
 
         let weak_copy = cx.entity().downgrade();
@@ -3045,9 +3084,15 @@ fn build_copy_dropdown(
     };
     let w_in = weak.clone();
     menu.separator().item(MenuItem::new(in_label).on_click(move |_, _, cx| {
-        w_in.update(cx, |this, cx| copy_result_column_in_list(this, col_idx, cx))
+            w_in.update(cx, |this, cx| {
+                if range_mode {
+                    copy_result_range(this, CopyFormat::InList, cx);
+                } else {
+                    copy_result_column_in_list(this, col_idx, cx);
+                }
+            })
             .ok();
-    }))
+        }))
 }
 
 impl ResultGridHost for ResultGrid {
