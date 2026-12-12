@@ -8,6 +8,7 @@ use manta_drivers::sql_util::{build_insert_sql_in, quote_ident, quote_qualified}
 use crate::export::csv::CsvWriter;
 use crate::export::json::JsonWriter;
 use crate::export::options::{CsvOptions, JsonOptions, SqlOptions};
+use crate::export::extra::XmlWriter;
 use crate::export::sql::SqlWriter;
 use crate::export::value_text::{hex, is_exact_number_type, sql_literal};
 use crate::grid::split_object_ref;
@@ -19,6 +20,7 @@ pub enum CopyFormat {
     Csv,
     Json,
     Markdown,
+    Xml,
     InList,
     SqlInsert,
     SqlUpdate,
@@ -123,6 +125,18 @@ pub fn format_rows_with_col(
                 .to_string()
         }
         CopyFormat::Markdown => format_markdown(columns, rows),
+        CopyFormat::Xml => {
+            let owned = owned_rows(rows);
+            let mut w = XmlWriter::new();
+            let mut out = Vec::new();
+            let _ = w.begin(&mut out, columns);
+            let _ = w.rows(&mut out, &owned);
+            let _ = w.finish(&mut out);
+            String::from_utf8(out)
+                .unwrap_or_default()
+                .trim_end_matches('\n')
+                .to_string()
+        }
         CopyFormat::InList => {
             let col_idx = focused_col.unwrap_or(0);
             let vals: Vec<&Value> = rows.iter().filter_map(|row| row.get(col_idx)).collect();
@@ -157,6 +171,57 @@ pub fn format_rows_with_col(
     }
 }
 
+/// Keeps the `col_idx` columns (in that order) of `columns` and of every row; out-of-range
+/// indices are skipped.
+pub fn project_columns(
+    columns: &[ColumnInfo],
+    rows: &[&[Value]],
+    col_idx: &[usize],
+) -> (Vec<ColumnInfo>, Vec<Vec<Value>>) {
+    let cols = col_idx
+        .iter()
+        .filter_map(|&i| columns.get(i).cloned())
+        .collect();
+    let rows = rows
+        .iter()
+        .map(|r| {
+            col_idx
+                .iter()
+                .filter_map(|&i| r.get(i).cloned())
+                .collect()
+        })
+        .collect();
+    (cols, rows)
+}
+
+/// Formats a rectangular range selection: `range_cols` (data column indices in display order)
+/// over `rows`. SQL INSERT/UPDATE keep full rows, IN list uses the range's first column, every
+/// other format is projected onto the range columns.
+pub fn format_selection(
+    format: CopyFormat,
+    engine: EngineKind,
+    object: &str,
+    columns: &[ColumnInfo],
+    rows: &[&[Value]],
+    range_cols: &[usize],
+    focused_col: Option<usize>,
+) -> String {
+    match format {
+        CopyFormat::SqlInsert | CopyFormat::SqlUpdate => {
+            format_rows_with_col(format, engine, object, columns, rows, focused_col)
+        }
+        CopyFormat::InList => {
+            let col = range_cols.first().copied().or(focused_col);
+            format_rows_with_col(format, engine, object, columns, rows, col)
+        }
+        _ => {
+            let (pcols, prows) = project_columns(columns, rows, range_cols);
+            let refs: Vec<&[Value]> = prows.iter().map(Vec::as_slice).collect();
+            format_rows_with_col(format, engine, object, &pcols, &refs, None)
+        }
+    }
+}
+
 fn owned_rows(rows: &[&[Value]]) -> Vec<Vec<Value>> {
     rows.iter().map(|r| r.to_vec()).collect()
 }
@@ -184,7 +249,11 @@ pub fn format_draft_row(
             .map(|(_, v)| v)
     };
     match format {
-        CopyFormat::Tsv | CopyFormat::Csv | CopyFormat::Markdown | CopyFormat::InList => {
+        CopyFormat::Tsv
+        | CopyFormat::Csv
+        | CopyFormat::Markdown
+        | CopyFormat::Xml
+        | CopyFormat::InList => {
             let row: Vec<Value> = columns
                 .iter()
                 .map(|c| find_val(&c.name).cloned().unwrap_or(Value::Null))
@@ -390,6 +459,42 @@ mod tests {
             on_update_expr: None,
             enum_values: Vec::new(),
         }
+    }
+
+    #[test]
+    fn project_columns_keeps_order() {
+        let cols = vec![col("a", "int"), col("b", "int"), col("c", "int")];
+        let r1 = vec![Value::Int(1), Value::Int(2), Value::Int(3)];
+        let (pc, pr) = project_columns(&cols, &[&r1], &[2, 0]);
+        assert_eq!(
+            pc.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["c", "a"]
+        );
+        assert_eq!(pr, vec![vec![Value::Int(3), Value::Int(1)]]);
+    }
+
+    #[test]
+    fn format_selection_projects_except_sql_and_in() {
+        let cols = vec![col("a", "int"), col("b", "int"), col("c", "int")];
+        let r1 = vec![Value::Int(1), Value::Int(2), Value::Int(3)];
+        let r2 = vec![Value::Int(4), Value::Int(5), Value::Int(6)];
+        let rows: Vec<&[Value]> = vec![&r1, &r2];
+        let e = EngineKind::Sqlite;
+        let tsv = format_selection(CopyFormat::Tsv, e, "t", &cols, &rows, &[2, 0], None);
+        assert_eq!(tsv, "c\ta\n3\t1\n6\t4");
+        let ins = format_selection(CopyFormat::SqlInsert, e, "t", &cols, &rows, &[2], None);
+        assert!(ins.contains("\"a\"") && ins.contains("\"c\""), "{ins}");
+        let inl = format_selection(CopyFormat::InList, e, "t", &cols, &rows, &[1, 2], None);
+        assert_eq!(inl, "(2, 5)");
+    }
+
+    #[test]
+    fn xml_copy_uses_export_shape() {
+        let cols = vec![col("name", "text"), col("note", "text")];
+        let r = vec![Value::Text("An".into()), Value::Null];
+        let out = format_rows(CopyFormat::Xml, EngineKind::Sqlite, "t", &cols, &[r]);
+        assert!(out.contains("<rows>") && out.contains("<name>An</name>"), "{out}");
+        assert!(out.contains("<note nil=\"true\"/>"), "{out}");
     }
 
     #[test]

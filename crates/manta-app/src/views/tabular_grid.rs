@@ -38,6 +38,7 @@ use manta_app::grid::{
 };
 use manta_app::grid_copy::{
     CopyFormat, format_cell, format_draft_row, format_in_list, format_rows_with_col,
+    format_selection,
 };
 use manta_app::grid_filter::{CompiledHighlights, HighlightColor};
 use manta_app::rewind::store::RewindStore;
@@ -3040,15 +3041,43 @@ impl TableView {
             cx.propagate();
             return;
         }
-        if self.selection.len() >= 2 {
-            let rows = self.selection.rows();
-            let focused_col = self.selected_cell.map(|(_, c)| c);
-            self.copy_loaded_rows(&rows, CopyFormat::Tsv, focused_col, cx);
+        if !self.selection.is_empty() && !self.selection.is_single_cell() {
+            self.copy_loaded_range(CopyFormat::Tsv, cx);
             return;
         }
         if let Some((row, col)) = self.selected_cell {
             self.copy_cell(row, col, cx);
         }
+    }
+
+    /// Copies the rectangular selection (see [`format_selection`] for how each format is scoped).
+    fn copy_loaded_range(&mut self, format: CopyFormat, cx: &mut Context<Self>) {
+        let Some(page) = &self.page else {
+            return;
+        };
+        let cols = self.enriched_columns();
+        let rows = self.selection.rows();
+        let shown: Vec<Vec<Value>> = rows.iter().filter_map(|&r| self.row_values(r)).collect();
+        if shown.is_empty() {
+            return;
+        }
+        let refs: Vec<&[Value]> = shown.iter().map(Vec::as_slice).collect();
+        let range_cols = self.selection.columns(&self.visible_reading_order(cx));
+        let focused_col = self
+            .selected_cell
+            .map(|(_, c)| c)
+            .filter(|&c| c < page.result.columns.len());
+        let text = format_selection(
+            format,
+            self.engine,
+            &self.object,
+            &cols,
+            &refs,
+            &range_cols,
+            focused_col,
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.set_copied_status(cx);
     }
 
     fn copy_loaded_rows(
@@ -3657,6 +3686,9 @@ impl TableView {
         };
         let has_copy_target =
             self.page.is_some() && (copy_draft.is_some() || !copy_rows.is_empty());
+        let range_mode = copy_draft.is_none()
+            && !self.selection.is_empty()
+            && !self.selection.is_single_cell();
         let focused_col = self.selected_cell.map(|(_, c)| c);
         let in_col = focused_col
             .or(Some(0))
@@ -3836,7 +3868,8 @@ impl TableView {
                     let w_sub = weak_more.clone();
                     let rows_sub = copy_rows.clone();
                     let col_sub = in_col.clone();
-                    menu = menu.submenu("Copy Selected", window, cx, move |sub, _, _| {
+                    let copy_label = if range_mode { "Copy Selection" } else { "Copy Selected" };
+                    menu = menu.submenu(copy_label, window, cx, move |sub, _, _| {
                         full_copy_menu_entries(col_sub.as_deref())
                             .into_iter()
                             .fold(sub, |sub, (label, fmt)| {
@@ -3846,6 +3879,8 @@ impl TableView {
                                     w.update(cx, |this, cx| {
                                         if let Some(draft_id) = copy_draft {
                                             this.copy_draft_row(draft_id, fmt, focused_col, cx);
+                                        } else if range_mode {
+                                            this.copy_loaded_range(fmt, cx);
                                         } else if !rows.is_empty() {
                                             this.copy_loaded_rows(&rows, fmt, focused_col, cx);
                                         }
@@ -4613,6 +4648,7 @@ impl TableView {
         let col_name = column.name.clone();
         let menu_refs = ref_entries;
         let menu_rows = target_rows;
+        let range_mode = this.selection.contains(r) && !this.selection.is_single_cell();
         let weak_menu = view.downgrade();
         let has_fk = !menu_targets.is_empty() || !menu_refs.is_empty();
         for target in &menu_targets {
@@ -4716,7 +4752,9 @@ impl TableView {
                         .ok();
                 }),
         );
-        let copy_rows_label = if menu_rows.len() > 1 {
+        let copy_rows_label = if range_mode {
+            "Copy selection as".to_string()
+        } else if menu_rows.len() > 1 {
             format!("Copy {} rows", menu_rows.len())
         } else {
             "Copy row".to_string()
@@ -4725,7 +4763,7 @@ impl TableView {
         let w_copy_rows = weak_menu.clone();
         let col_for_in = col_name.clone();
         menu = menu.submenu(copy_rows_label, window, cx, move |sub, _, _| {
-            full_copy_menu_entries(Some(&col_for_in))
+            full_copy_menu_entries(if range_mode { None } else { Some(&col_for_in) })
                 .into_iter()
                 .fold(sub, |sub, (label, fmt)| {
                     let w = w_copy_rows.clone();
@@ -4733,12 +4771,11 @@ impl TableView {
                     sub.item(MenuItem::new(label).on_click(
                         move |_, _, cx| {
                             w.update(cx, |this, cx| {
-                                this.copy_loaded_rows(
-                                    &rows_vec,
-                                    fmt,
-                                    Some(c),
-                                    cx,
-                                )
+                                if range_mode {
+                                    this.copy_loaded_range(fmt, cx)
+                                } else {
+                                    this.copy_loaded_rows(&rows_vec, fmt, Some(c), cx)
+                                }
                             })
                             .ok();
                         },
@@ -5301,10 +5338,6 @@ impl TableView {
                     .is_some_and(|pk| self.staged.is_deleted(&pk))
             });
 
-        let rows_md = rows.clone();
-        let rows_in = rows.clone();
-        let rows_upd = rows.clone();
-        let rows_more = rows.clone();
         let rows_del = rows.clone();
         let weak_more = cx.entity().downgrade();
 
@@ -5344,34 +5377,19 @@ impl TableView {
                     .child(
                         ghost_button("sel-copy-md", "Copy Markdown", None)
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.copy_loaded_rows(
-                                    &rows_md,
-                                    CopyFormat::Markdown,
-                                    focused_col,
-                                    cx,
-                                )
+                                this.copy_loaded_range(CopyFormat::Markdown, cx)
                             })),
                     )
                     .child(
                         ghost_button("sel-copy-in", format!("Copy IN({in_col})"), None)
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.copy_loaded_rows(
-                                    &rows_in,
-                                    CopyFormat::InList,
-                                    focused_col,
-                                    cx,
-                                )
+                                this.copy_loaded_range(CopyFormat::InList, cx)
                             })),
                     )
                     .child(
                         ghost_button("sel-copy-update", "Copy UPDATE", None)
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.copy_loaded_rows(
-                                    &rows_upd,
-                                    CopyFormat::SqlUpdate,
-                                    focused_col,
-                                    cx,
-                                )
+                                this.copy_loaded_range(CopyFormat::SqlUpdate, cx)
                             })),
                     )
                     .child(
@@ -5381,21 +5399,16 @@ impl TableView {
                                     ("Copy TSV", CopyFormat::Tsv),
                                     ("Copy CSV", CopyFormat::Csv),
                                     ("Copy JSON", CopyFormat::Json),
+                                    ("Copy XML", CopyFormat::Xml),
                                     ("Copy SQL INSERT", CopyFormat::SqlInsert),
                                 ]
                                 .into_iter()
                                 .fold(menu, |menu, (label, fmt)| {
                                     let w = weak_more.clone();
-                                    let rows_vec = rows_more.clone();
                                     menu.item(MenuItem::new(label).on_click(
                                         move |_, _, cx| {
                                             w.update(cx, |this, cx| {
-                                                this.copy_loaded_rows(
-                                                    &rows_vec,
-                                                    fmt,
-                                                    focused_col,
-                                                    cx,
-                                                )
+                                                this.copy_loaded_range(fmt, cx)
                                             })
                                             .ok();
                                         },
@@ -6102,7 +6115,7 @@ fn picker_trigger_icon(kind: RichKind) -> IconName {
     }
 }
 
-fn full_copy_menu_entries(in_col: Option<&str>) -> [(String, CopyFormat); 7] {
+fn full_copy_menu_entries(in_col: Option<&str>) -> [(String, CopyFormat); 8] {
     let in_label = match in_col {
         Some(col) => format!("IN ({col})"),
         None => "IN (… )".to_string(),
@@ -6112,6 +6125,7 @@ fn full_copy_menu_entries(in_col: Option<&str>) -> [(String, CopyFormat); 7] {
         ("CSV".to_string(), CopyFormat::Csv),
         ("JSON".to_string(), CopyFormat::Json),
         ("Markdown".to_string(), CopyFormat::Markdown),
+        ("XML".to_string(), CopyFormat::Xml),
         (in_label, CopyFormat::InList),
         ("SQL INSERT".to_string(), CopyFormat::SqlInsert),
         ("SQL UPDATE".to_string(), CopyFormat::SqlUpdate),

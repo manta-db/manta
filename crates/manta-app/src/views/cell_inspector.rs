@@ -3974,6 +3974,7 @@ impl CellInspector {
                     ("CSV", CopyFormat::Csv),
                     ("JSON", CopyFormat::Json),
                     ("Markdown", CopyFormat::Markdown),
+                    ("XML", CopyFormat::Xml),
                     ("IN (…)", CopyFormat::InList),
                     ("SQL INSERT", CopyFormat::SqlInsert),
                     ("SQL UPDATE", CopyFormat::SqlUpdate),

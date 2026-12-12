@@ -27,7 +27,9 @@ use manta_app::grid::{
     find_cells_visible, reorder_column_layout, resolve_columns, row_number_column_width_with_metrics,
     scroll_x_to_reveal_resolved, unhide_and_reveal_column,
 };
-use manta_app::grid_copy::{CopyFormat, format_cell, format_in_list, format_rows_with_col};
+use manta_app::grid_copy::{
+    CopyFormat, format_cell, format_in_list, format_rows_with_col, format_selection,
+};
 use manta_app::rich_value::{RichKind, classify_column};
 use manta_app::grid_filter::HighlightColor;
 use manta_app::row_ops::{CellEdits, GridSelection};
@@ -1307,43 +1309,87 @@ pub(crate) fn copy_selected_payload(
     engine: EngineKind,
     selection: &GridSelection,
     selected_cell: Option<(usize, usize)>,
+    visible_order: &[usize],
 ) -> Option<String> {
-    if selection.len() >= 2 {
-        let row_slices: Vec<&[Value]> = selection
-            .rows()
-            .into_iter()
-            .filter_map(|r| result.rows.get(r).map(Vec::as_slice))
-            .collect();
-        if row_slices.is_empty() {
-            return None;
-        }
-        let table = single_origin_table(&result.columns).unwrap_or("results");
-        let col_idx = selected_cell
-            .map(|(_, c)| c)
-            .filter(|&c| c < result.columns.len());
-        return Some(format_rows_with_col(
-            CopyFormat::Tsv,
+    if !selection.is_empty() && !selection.is_single_cell() {
+        return range_payload(
+            result,
             engine,
-            table,
-            &result.columns,
-            &row_slices,
-            col_idx,
-        ));
+            selection,
+            visible_order,
+            CopyFormat::Tsv,
+            selected_cell.map(|(_, c)| c),
+        );
     }
     let (r, c) = selected_cell?;
     let val = result.rows.get(r)?.get(c)?;
     Some(format_cell(val))
 }
 
+fn range_payload(
+    result: &QueryResult,
+    engine: EngineKind,
+    selection: &GridSelection,
+    visible_order: &[usize],
+    format: CopyFormat,
+    focused_col: Option<usize>,
+) -> Option<String> {
+    let row_slices: Vec<&[Value]> = selection
+        .rows()
+        .into_iter()
+        .filter_map(|r| result.rows.get(r).map(Vec::as_slice))
+        .collect();
+    if row_slices.is_empty() {
+        return None;
+    }
+    let table = single_origin_table(&result.columns).unwrap_or("results");
+    let focused = focused_col.filter(|&c| c < result.columns.len());
+    Some(format_selection(
+        format,
+        engine,
+        table,
+        &result.columns,
+        &row_slices,
+        &selection.columns(visible_order),
+        focused,
+    ))
+}
+
+/// Copies the rectangular selection in `format` (see [`format_selection`] for scoping).
+pub(crate) fn copy_result_range<V: ResultGridHost>(
+    host: &mut V,
+    format: CopyFormat,
+    cx: &mut Context<V>,
+) {
+    let Some(result) = host.result_data() else {
+        return;
+    };
+    let visible_order = host.grid_state().visible_reading_order(result, grid_metrics(cx));
+    let Some(text) = range_payload(
+        result,
+        host.engine(),
+        &host.grid_state().selection,
+        &visible_order,
+        format,
+        host.grid_state().selected_cell.map(|(_, c)| c),
+    ) else {
+        return;
+    };
+    cx.write_to_clipboard(ClipboardItem::new_string(text));
+    host.on_grid_status("Copied".into(), cx);
+}
+
 pub(crate) fn copy_selected_cell<V: ResultGridHost>(host: &mut V, cx: &mut Context<V>) {
     let Some(result) = host.result_data() else {
         return;
     };
+    let visible_order = host.grid_state().visible_reading_order(result, grid_metrics(cx));
     let Some(text) = copy_selected_payload(
         result,
         host.engine(),
         &host.grid_state().selection,
         host.grid_state().selected_cell,
+        &visible_order,
     ) else {
         return;
     };
@@ -1623,7 +1669,11 @@ fn build_cell_context_menu<V: ResultGridHost>(
             vec![r]
         }
     };
-    let copy_rows_label = if target_rows.len() >= 2 {
+    let range_mode = !view.read(cx).grid_state().selection.is_single_cell()
+        && view.read(cx).grid_state().selection.contains(r);
+    let copy_rows_label = if range_mode {
+        "Copy selection as".to_string()
+    } else if target_rows.len() >= 2 {
         format!("Copy {} rows", target_rows.len())
     } else {
         "Copy row".to_string()
@@ -1643,6 +1693,7 @@ fn build_cell_context_menu<V: ResultGridHost>(
             ("CSV", CopyFormat::Csv),
             ("JSON", CopyFormat::Json),
             ("Markdown", CopyFormat::Markdown),
+            ("XML", CopyFormat::Xml),
             ("SQL INSERT", CopyFormat::SqlInsert),
             ("SQL UPDATE", CopyFormat::SqlUpdate),
         ]
@@ -1651,8 +1702,14 @@ fn build_cell_context_menu<V: ResultGridHost>(
             let w = w_row.clone();
             let rows_vec = target_rows.clone();
             sub.item(MenuItem::new(label).on_click(move |_, _, cx| {
-                w.update(cx, |this, cx| copy_result_rows(this, &rows_vec, fmt, Some(c), cx))
-                    .ok();
+                w.update(cx, |this, cx| {
+                    if range_mode {
+                        copy_result_range(this, fmt, cx)
+                    } else {
+                        copy_result_rows(this, &rows_vec, fmt, Some(c), cx)
+                    }
+                })
+                .ok();
             }))
         })
     })
@@ -2535,6 +2592,7 @@ impl ResultGrid {
         let can_export = self.can_export();
         let has_rows = !tab.result.rows.is_empty() && !tab.result.columns.is_empty();
         let (row_idx, col_idx) = tab.grid.selected_cell.unwrap_or((0, 0));
+        let range_mode = !tab.grid.selection.is_empty() && !tab.grid.selection.is_single_cell();
         let selected_rows = tab.grid.selection.rows();
         let copy_rows = if selected_rows.len() >= 2 {
             selected_rows
@@ -2562,6 +2620,7 @@ impl ResultGrid {
                     row_idx,
                     col_idx,
                     &copy_rows_inline,
+                    range_mode,
                     in_col_inline.as_deref(),
                     window,
                     cx,
@@ -2601,6 +2660,7 @@ impl ResultGrid {
                                 row_idx,
                                 col_idx,
                                 &rows_sub,
+                                range_mode,
                                 col_sub.as_deref(),
                                 window,
                                 cx,
@@ -2785,6 +2845,7 @@ fn build_copy_dropdown(
     row_idx: usize,
     col_idx: usize,
     copy_rows: &[usize],
+    range_mode: bool,
     col_name: Option<&str>,
     _window: &mut Window,
     _cx: &mut Context<Menu>,
@@ -2797,7 +2858,9 @@ fn build_copy_dropdown(
                 .ok();
         }))
         .separator();
-    let row_prefix = if copy_rows.len() >= 2 {
+    let row_prefix = if range_mode {
+        "Copy selection as".to_string()
+    } else if copy_rows.len() >= 2 {
         format!("Copy {} rows as", copy_rows.len())
     } else {
         "Copy row as".to_string()
@@ -2807,6 +2870,7 @@ fn build_copy_dropdown(
         ("CSV", CopyFormat::Csv),
         ("JSON", CopyFormat::Json),
         ("Markdown", CopyFormat::Markdown),
+        ("XML", CopyFormat::Xml),
         ("SQL INSERT", CopyFormat::SqlInsert),
         ("SQL UPDATE", CopyFormat::SqlUpdate),
     ] {
@@ -2815,7 +2879,11 @@ fn build_copy_dropdown(
         let label = format!("{row_prefix} {suffix}");
         menu = menu.item(MenuItem::new(label).on_click(move |_, _, cx| {
             w.update(cx, |this, cx| {
-                copy_result_rows(this, &rows, fmt, Some(col_idx), cx);
+                if range_mode {
+                    copy_result_range(this, fmt, cx);
+                } else {
+                    copy_result_rows(this, &rows, fmt, Some(col_idx), cx);
+                }
             })
             .ok();
         }));
@@ -3109,15 +3177,26 @@ mod tests {
         let mut selection = GridSelection::default();
         selection.select_cell(1, 1);
         assert_eq!(
-            super::copy_selected_payload(&result, EngineKind::Sqlite, &selection, Some((1, 1))),
+            super::copy_selected_payload(
+                &result,
+                EngineKind::Sqlite,
+                &selection,
+                Some((1, 1)),
+                &[0, 1]
+            ),
             Some("bob".to_string())
         );
 
         selection.extend_to(2, 1);
-        let multi =
-            super::copy_selected_payload(&result, EngineKind::Sqlite, &selection, Some((2, 1)))
-                .unwrap();
-        assert!(multi.contains("2\tbob"));
-        assert!(multi.contains("3\tcarol"));
+        // Range is scoped to column 1 only (header row for >= 2 rows).
+        let multi = super::copy_selected_payload(
+            &result,
+            EngineKind::Sqlite,
+            &selection,
+            Some((2, 1)),
+            &[0, 1],
+        )
+        .unwrap();
+        assert_eq!(multi, "name\nbob\ncarol");
     }
 }
