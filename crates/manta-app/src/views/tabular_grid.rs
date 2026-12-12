@@ -43,7 +43,7 @@ use manta_app::grid_filter::{CompiledHighlights, HighlightColor};
 use manta_app::rewind::store::RewindStore;
 use manta_app::rewind::{capture_commit_snapshot, schema_supports_rewind};
 use manta_app::rich_value::{RichKind, classify_column};
-use manta_app::row_ops::{CellEdits, RowSelection, StagedChanges, parse_new_cell_input};
+use manta_app::row_ops::{CellEdits, GridSelection, StagedChanges, parse_new_cell_input};
 use manta_app::state::now_ms;
 use manta_app::table_prefs::{ColumnLayoutPrefs, TablePrefsHandle, table_prefs_key};
 use manta_app::ui::chrome::{
@@ -169,7 +169,7 @@ pub struct TableView {
     filter_bar: Entity<FilterBar>,
     compiled_highlights: CompiledHighlights,
     /// Multi-row selection of 0-based loaded page rows.
-    selection: RowSelection,
+    selection: GridSelection,
     /// Selected draft row id (mutually exclusive with loaded-row `selection`).
     selected_draft: Option<u64>,
     selected_cell: Option<(GridRow, usize)>,
@@ -434,7 +434,7 @@ impl TableView {
             filter_open: false,
             filter_bar,
             compiled_highlights,
-            selection: RowSelection::default(),
+            selection: GridSelection::default(),
             selected_draft: None,
             selected_cell: None,
             context_cell: None,
@@ -1873,7 +1873,7 @@ impl TableView {
         } else {
             self.close_popover(cx);
         }
-        self.selection.select_only(row);
+        self.selection.select_cell(row, col);
         self.selected_cell = Some((GridRow::Loaded(row), col));
         self.grid_focus.focus(window, cx);
         self.sync_inspector(window, cx);
@@ -2690,6 +2690,37 @@ impl TableView {
         }
     }
 
+    fn extend_loaded_selection(
+        &mut self,
+        row: usize,
+        col: usize,
+        whole_rows: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editing = None;
+        self.edit_error = None;
+        self.edit_hint = None;
+        self.inline_picker = None;
+        self.inline_picker_scroll = None;
+        self.selected_draft = None;
+        self.clear_peeks();
+        if let (true, Some((GridRow::Loaded(r), c))) =
+            (self.selection.is_empty(), self.selected_cell)
+        {
+            self.selection.select_cell(r, c);
+        }
+        if whole_rows && !self.selection.is_whole_rows() {
+            let anchor_row = self.selection.anchor().map_or(row, |(r, _)| r);
+            self.selection.select_rows(anchor_row, col);
+        }
+        self.selection.extend_to(row, col);
+        self.selected_cell = Some((GridRow::Loaded(row), col));
+        self.grid_focus.focus(window, cx);
+        self.sync_inspector(window, cx);
+        cx.notify();
+    }
+
     fn loaded_cell_clicked(
         &mut self,
         row: usize,
@@ -2702,42 +2733,8 @@ impl TableView {
         if self.editing == Some((GridRow::Loaded(row), col)) {
             return;
         }
-        let ctrl_or_cmd = modifiers.secondary(cx) || modifiers.control;
         if modifiers.shift {
-            self.editing = None;
-            self.edit_error = None;
-            self.edit_hint = None;
-            self.inline_picker = None;
-            self.inline_picker_scroll = None;
-            self.selected_draft = None;
-            self.clear_peeks();
-            self.selection.select_range(row);
-            self.selected_cell = Some((GridRow::Loaded(row), col));
-            self.grid_focus.focus(window, cx);
-            self.sync_inspector(window, cx);
-            cx.notify();
-            return;
-        }
-        if ctrl_or_cmd {
-            self.editing = None;
-            self.edit_error = None;
-            self.edit_hint = None;
-            self.inline_picker = None;
-            self.inline_picker_scroll = None;
-            self.selected_draft = None;
-            self.clear_peeks();
-            self.selection.toggle(row);
-            self.selected_cell = if self.selection.contains(row) {
-                Some((GridRow::Loaded(row), col))
-            } else {
-                self.selection
-                    .rows()
-                    .last()
-                    .map(|&r| (GridRow::Loaded(r), col))
-            };
-            self.grid_focus.focus(window, cx);
-            self.sync_inspector(window, cx);
-            cx.notify();
+            self.extend_loaded_selection(row, col, false, window, cx);
             return;
         }
         self.select_loaded_cell(row, col, window, cx);
@@ -2761,7 +2758,12 @@ impl TableView {
         } else {
             let row = display_index - draft_count;
             let col = self.selected_cell.map(|(_, c)| c).unwrap_or(0);
-            self.loaded_cell_clicked(row, col, 1, modifiers, window, cx);
+            if modifiers.shift {
+                self.extend_loaded_selection(row, col, true, window, cx);
+            } else {
+                self.select_loaded_cell(row, col, window, cx);
+                self.selection.select_rows(row, col);
+            }
         }
     }
 
@@ -3019,6 +3021,9 @@ impl TableView {
             self.remove_draft(draft_id, cx);
             return;
         }
+        if !self.selection.is_whole_rows() {
+            return;
+        }
         let rows = self.selection.rows();
         if !rows.is_empty() {
             self.delete_or_toggle_loaded_rows(&rows, cx);
@@ -3035,7 +3040,8 @@ impl TableView {
         self.context_cell = Some((GridRow::Loaded(row), col));
         self.inline_picker = None;
         self.inline_picker_scroll = None;
-        if self.selection.contains(row) && self.selection.len() > 1 {
+        let visible_order = self.visible_reading_order(cx);
+        if self.selection.contains_cell(row, col, &visible_order) && self.selection.len() > 1 {
             self.editing = None;
             self.edit_error = None;
             self.edit_hint = None;
@@ -4914,7 +4920,7 @@ impl TableView {
                     .flatten();
                 let is_deleted = pk.as_ref().is_some_and(|pk| self.staged.is_deleted(pk));
                 let shown_row = self.shown_row(r)?;
-                let selected = self.selection.contains(r);
+                let selected = self.selection.is_whole_rows() && self.selection.contains(r);
                 let tone = if is_deleted {
                     data_grid::RowTone::Deleted
                 } else if selected {
@@ -5722,7 +5728,7 @@ impl TableView {
                 .size_full()
                 .relative()
                 .child(self.render_grid(page, enriched_cols, window, cx))
-                .when(self.selection.len() >= 2, |d| {
+                .when(self.selection.is_whole_rows() && self.selection.len() >= 2, |d| {
                     d.child(self.render_floating_selection_bar(page, cx))
                 })
                 .into_any_element(),
@@ -6111,7 +6117,7 @@ fn compute_table_selection_stats(
     result: &QueryResult,
     staged: &StagedChanges,
     row_pk: impl Fn(usize) -> Option<Vec<(String, Value)>>,
-    selection: &RowSelection,
+    selection: &GridSelection,
     selected_col: Option<usize>,
     fallback_col: Option<usize>,
 ) -> Option<SelectionStats> {
@@ -6349,7 +6355,7 @@ mod tests {
     #[test]
     fn table_selection_stats_incorporates_staged_edits() {
         use manta_app::grid::{NumericStats, SelectionStats, SelectionStatsKind};
-        use manta_app::row_ops::RowSelection;
+        use manta_app::row_ops::GridSelection;
         use manta_core::driver::QueryResult;
 
         let result = QueryResult {
@@ -6365,9 +6371,9 @@ mod tests {
         let pk2 = vec![("id".to_string(), Value::Int(2))];
         staged.edits.stage(pk2, "amount", Value::Int(50));
 
-        let mut selection = RowSelection::default();
-        selection.select_only(0);
-        selection.select_range(2);
+        let mut selection = GridSelection::default();
+        selection.select_cell(0, 1);
+        selection.extend_to(2, 1);
 
         let stats = super::compute_table_selection_stats(
             &result,

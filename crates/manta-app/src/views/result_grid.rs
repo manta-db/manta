@@ -30,7 +30,7 @@ use manta_app::grid::{
 use manta_app::grid_copy::{CopyFormat, format_cell, format_in_list, format_rows_with_col};
 use manta_app::rich_value::{RichKind, classify_column};
 use manta_app::grid_filter::HighlightColor;
-use manta_app::row_ops::{CellEdits, RowSelection};
+use manta_app::row_ops::{CellEdits, GridSelection};
 use manta_app::table_prefs::ColumnLayoutPrefs;
 use manta_app::ui::chrome::{
     TypeStyleExt as _, empty_state, partition_toolbar_actions, pane_footer_frame,
@@ -157,7 +157,7 @@ pub(crate) struct ResultGridState {
     pub wheel: WheelGlide,
     pub h_scroll: ScrollHandle,
     pub grid_viewport_width: Rc<Cell<Pixels>>,
-    pub selection: RowSelection,
+    pub selection: GridSelection,
     pub selected_cell: Option<(usize, usize)>,
     pub context_cell: Option<(usize, usize)>,
     pub visible_tones: Rc<RefCell<HashMap<usize, data_grid::RowTone>>>,
@@ -224,7 +224,7 @@ impl ResultGridState {
             wheel: WheelGlide::default(),
             h_scroll: ScrollHandle::new(),
             grid_viewport_width: Rc::new(Cell::new(px(0.))),
-            selection: RowSelection::default(),
+            selection: GridSelection::default(),
             selected_cell: None,
             context_cell: None,
             visible_tones: Rc::default(),
@@ -332,7 +332,7 @@ impl ResultGridState {
 
 pub(crate) fn compute_result_selection_stats(
     result: &QueryResult,
-    selection: &RowSelection,
+    selection: &GridSelection,
     selected_cell: Option<(usize, usize)>,
     fallback_col: Option<usize>,
 ) -> Option<SelectionStats> {
@@ -868,7 +868,33 @@ pub(crate) fn select_cell<V: ResultGridHost>(
     cx: &mut Context<V>,
 ) {
     let grid = host.grid_state_mut();
-    grid.selection.select_only(row);
+    grid.selection.select_cell(row, col);
+    grid.selected_cell = Some((row, col));
+    grid.grid_focus.focus(window, cx);
+    grid.inspector_dirty = true;
+    if grid.inspector_open {
+        sync_inspector_if_needed(host, window, cx);
+    }
+    cx.notify();
+}
+
+fn extend_selection<V: ResultGridHost>(
+    host: &mut V,
+    row: usize,
+    col: usize,
+    whole_rows: bool,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    let grid = host.grid_state_mut();
+    if let (true, Some((r, c))) = (grid.selection.is_empty(), grid.selected_cell) {
+        grid.selection.select_cell(r, c);
+    }
+    if whole_rows && !grid.selection.is_whole_rows() {
+        let anchor_row = grid.selection.anchor().map_or(row, |(r, _)| r);
+        grid.selection.select_rows(anchor_row, col);
+    }
+    grid.selection.extend_to(row, col);
     grid.selected_cell = Some((row, col));
     grid.grid_focus.focus(window, cx);
     grid.inspector_dirty = true;
@@ -887,33 +913,8 @@ pub(crate) fn cell_clicked<V: ResultGridHost>(
     window: &mut Window,
     cx: &mut Context<V>,
 ) {
-    let ctrl_or_cmd = modifiers.secondary(cx) || modifiers.control;
     if modifiers.shift {
-        let grid = host.grid_state_mut();
-        grid.selection.select_range(row);
-        grid.selected_cell = Some((row, col));
-        grid.grid_focus.focus(window, cx);
-        grid.inspector_dirty = true;
-        if grid.inspector_open {
-            sync_inspector_if_needed(host, window, cx);
-        }
-        cx.notify();
-        return;
-    }
-    if ctrl_or_cmd {
-        let grid = host.grid_state_mut();
-        grid.selection.toggle(row);
-        grid.selected_cell = if grid.selection.contains(row) {
-            Some((row, col))
-        } else {
-            grid.selection.rows().last().map(|&last| (last, col))
-        };
-        grid.grid_focus.focus(window, cx);
-        grid.inspector_dirty = true;
-        if grid.inspector_open {
-            sync_inspector_if_needed(host, window, cx);
-        }
-        cx.notify();
+        extend_selection(host, row, col, false, window, cx);
         return;
     }
     select_cell(host, row, col, window, cx);
@@ -947,7 +948,12 @@ pub(crate) fn gutter_row_clicked<V: ResultGridHost>(
         .selected_cell
         .map(|(_, c)| c)
         .unwrap_or(fallback_col);
-    cell_clicked(host, row, col, 1, modifiers, window, cx);
+    if modifiers.shift {
+        extend_selection(host, row, col, true, window, cx);
+        return;
+    }
+    select_cell(host, row, col, window, cx);
+    host.grid_state_mut().selection.select_rows(row, col);
 }
 
 pub(crate) fn right_click_cell<V: ResultGridHost>(
@@ -957,9 +963,14 @@ pub(crate) fn right_click_cell<V: ResultGridHost>(
     window: &mut Window,
     cx: &mut Context<V>,
 ) {
+    let m = grid_metrics(cx);
+    let visible_order = match host.result_data() {
+        Some(result) => host.grid_state().visible_reading_order(result, m),
+        None => Vec::new(),
+    };
     let grid = host.grid_state_mut();
     grid.context_cell = Some((row, col));
-    if grid.selection.contains(row) && grid.selection.len() >= 2 {
+    if grid.selection.contains_cell(row, col, &visible_order) && grid.selection.len() >= 2 {
         grid.selected_cell = Some((row, col));
         grid.grid_focus.focus(window, cx);
         grid.inspector_dirty = true;
@@ -1213,7 +1224,7 @@ pub(crate) fn copy_result_cell<V: ResultGridHost>(
 pub(crate) fn copy_selected_payload(
     result: &QueryResult,
     engine: EngineKind,
-    selection: &RowSelection,
+    selection: &GridSelection,
     selected_cell: Option<(usize, usize)>,
 ) -> Option<String> {
     if selection.len() >= 2 {
@@ -1626,7 +1637,7 @@ fn render_rows_for_zone<V: ResultGridHost>(
     range
         .filter_map(|r| {
             let row = result.rows.get(r)?;
-            let selected_row = grid.selection.contains(r);
+            let selected_row = grid.selection.is_whole_rows() && grid.selection.contains(r);
             let tone = if selected_row {
                 data_grid::RowTone::Selected
             } else {
@@ -2833,7 +2844,7 @@ mod tests {
     #[test]
     fn result_grid_multi_row_selection_computes_quick_stats() {
         use manta_app::grid::{NumericStats, SelectionStats, SelectionStatsKind};
-        use manta_app::row_ops::RowSelection;
+        use manta_app::row_ops::GridSelection;
 
         let result = QueryResult {
             columns: vec![
@@ -2870,9 +2881,9 @@ mod tests {
             ..Default::default()
         };
 
-        let mut selection = RowSelection::default();
-        selection.select_only(0);
-        selection.select_range(2);
+        let mut selection = GridSelection::default();
+        selection.select_cell(0, 1);
+        selection.extend_to(2, 1);
         let stats = super::compute_result_selection_stats(&result, &selection, Some((2, 1)), Some(0));
         assert_eq!(
             stats,
@@ -2899,7 +2910,7 @@ mod tests {
         );
 
         // Clearing back to 1 row returns None.
-        selection.select_only(0);
+        selection.select_cell(0, 1);
         assert_eq!(
             super::compute_result_selection_stats(&result, &selection, Some((0, 1)), Some(0)),
             None
@@ -2908,7 +2919,7 @@ mod tests {
 
     #[test]
     fn result_grid_copy_selected_payload_parity() {
-        use manta_app::row_ops::RowSelection;
+        use manta_app::row_ops::GridSelection;
         use manta_core::connection::EngineKind;
 
         let result = QueryResult {
@@ -2946,14 +2957,14 @@ mod tests {
             ..Default::default()
         };
 
-        let mut selection = RowSelection::default();
-        selection.select_only(1);
+        let mut selection = GridSelection::default();
+        selection.select_cell(1, 1);
         assert_eq!(
             super::copy_selected_payload(&result, EngineKind::Sqlite, &selection, Some((1, 1))),
             Some("bob".to_string())
         );
 
-        selection.toggle(2);
+        selection.extend_to(2, 1);
         let multi =
             super::copy_selected_payload(&result, EngineKind::Sqlite, &selection, Some((2, 1)))
                 .unwrap();
