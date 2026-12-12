@@ -230,6 +230,110 @@ pub fn format_selection(
     }
 }
 
+/// How a query result is shown: the grid, or the whole result as read-only text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResultTextMode {
+    #[default]
+    Grid,
+    Json,
+    Csv,
+    Xml,
+}
+
+/// Whole result as text over `visible_order` columns. Json: pretty array of objects (also for
+/// 1 row), JSON-typed values nested and indented. Csv: header always. Xml: [`XmlWriter`].
+/// Grid → empty string.
+pub fn render_result_text(
+    mode: ResultTextMode,
+    columns: &[ColumnInfo],
+    rows: &[Vec<Value>],
+    visible_order: &[usize],
+) -> String {
+    let refs: Vec<&[Value]> = rows.iter().map(Vec::as_slice).collect();
+    let (cols, rows) = project_columns(columns, &refs, visible_order);
+    let mut out = Vec::new();
+    match mode {
+        ResultTextMode::Grid => return String::new(),
+        ResultTextMode::Csv => {
+            let mut w = CsvWriter::new(CsvOptions {
+                header: true,
+                ..Default::default()
+            });
+            let _ = w.begin(&mut out, &cols);
+            let _ = w.rows(&mut out, &rows);
+            let _ = w.finish(&mut out);
+        }
+        ResultTextMode::Json => {
+            // Compact output keeps column key order and exact digits; re-indent it whole so
+            // nested JSON values read as a tree.
+            let mut w = JsonWriter::new(JsonOptions {
+                lines: false,
+                pretty: false,
+            });
+            let _ = w.begin(&mut out, &cols);
+            let _ = w.rows(&mut out, &rows);
+            let _ = w.finish(&mut out);
+            return pretty_json(&String::from_utf8(out).unwrap_or_default());
+        }
+        ResultTextMode::Xml => {
+            let mut w = XmlWriter::new();
+            let _ = w.begin(&mut out, &cols);
+            let _ = w.rows(&mut out, &rows);
+            let _ = w.finish(&mut out);
+        }
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Indents compact JSON (two spaces per level); empty `{}` / `[]` stay on one line.
+fn pretty_json(compact: &str) -> String {
+    fn newline(out: &mut String, depth: usize) {
+        out.push('\n');
+        out.push_str(&"  ".repeat(depth));
+    }
+    let mut out = String::with_capacity(compact.len() * 2);
+    let mut depth = 0usize;
+    let mut chars = compact.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                out.push('"');
+                while let Some(c) = chars.next() {
+                    out.push(c);
+                    match c {
+                        '\\' => out.extend(chars.next()),
+                        '"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            '{' | '[' => {
+                out.push(c);
+                let close = if c == '{' { '}' } else { ']' };
+                if chars.peek() == Some(&close) {
+                    out.extend(chars.next());
+                } else {
+                    depth += 1;
+                    newline(&mut out, depth);
+                }
+            }
+            '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                newline(&mut out, depth);
+                out.push(c);
+            }
+            ',' => {
+                out.push(',');
+                newline(&mut out, depth);
+            }
+            ':' => out.push_str(": "),
+            c if c.is_whitespace() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn owned_rows(rows: &[&[Value]]) -> Vec<Vec<Value>> {
     rows.iter().map(|r| r.to_vec()).collect()
 }
@@ -499,6 +603,46 @@ mod tests {
         assert_eq!(foc, "(3, 6)");
         let out = format_selection(CopyFormat::InList, e, "t", &cols, &rows, &[1, 2], Some(0));
         assert_eq!(out, "(2, 5)");
+    }
+
+    #[test]
+    fn text_view_json_nests_and_respects_order() {
+        let cols = vec![col("id", "int"), col("meta", "json")];
+        let rows = vec![vec![Value::Int(1), Value::Json(serde_json::json!({"a": [1]}))]];
+        let out = render_result_text(ResultTextMode::Json, &cols, &rows, &[1, 0]);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v, serde_json::json!([{"meta": {"a": [1]}, "id": 1}]));
+        assert!(out.find("\"meta\"").unwrap() < out.find("\"id\"").unwrap());
+        assert!(out.contains('\n')); // pretty
+    }
+
+    #[test]
+    fn text_view_json_pretty_prints_nested_values() {
+        let cols = vec![col("meta", "json"), col("s", "text")];
+        let rows = vec![vec![
+            Value::Json(serde_json::json!({"a": {"b": [1, 2]}, "e": {}})),
+            Value::Text("x{,\"]".into()),
+        ]];
+        let out = render_result_text(ResultTextMode::Json, &cols, &rows, &[0, 1]);
+        let expected = "[\n  {\n    \"meta\": {\n      \"a\": {\n        \"b\": [\n          1,\n          2\n        ]\n      },\n      \"e\": {}\n    },\n    \"s\": \"x{,\\\"]\"\n  }\n]";
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn text_view_empty_result() {
+        let cols = vec![col("id", "int")];
+        assert_eq!(render_result_text(ResultTextMode::Json, &cols, &[], &[0]).trim(), "[]");
+        assert_eq!(render_result_text(ResultTextMode::Csv, &cols, &[], &[0]).trim(), "id");
+        let xml = render_result_text(ResultTextMode::Xml, &cols, &[], &[0]);
+        assert!(xml.contains("<rows") && !xml.contains("<row>"), "{xml}");
+        assert_eq!(render_result_text(ResultTextMode::Grid, &cols, &[], &[0]), "");
+    }
+
+    #[test]
+    fn text_view_csv_hides_hidden_columns() {
+        let cols = vec![col("a", "int"), col("b", "int")];
+        let rows = vec![vec![Value::Int(1), Value::Int(2)]];
+        assert_eq!(render_result_text(ResultTextMode::Csv, &cols, &rows, &[1]).trim(), "b\n2");
     }
 
     #[test]
