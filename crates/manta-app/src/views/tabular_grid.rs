@@ -3041,7 +3041,7 @@ impl TableView {
         self.inline_picker = None;
         self.inline_picker_scroll = None;
         let visible_order = self.visible_reading_order(cx);
-        if self.selection.contains_cell(row, col, &visible_order) && self.selection.len() > 1 {
+        if self.selection.contains_cell(row, col, &visible_order) && !self.selection.is_single_cell() {
             self.editing = None;
             self.edit_error = None;
             self.edit_hint = None;
@@ -4437,7 +4437,10 @@ impl TableView {
         let can_delete = this.edit_blocked().is_none() && !this.committing;
         let can_insert = this.insert_blocked().is_none() && !this.committing;
         let selected = this.selection.contains(r);
-        let target_rows: Vec<usize> = if selected && this.selection.len() > 1 {
+        let target_rows: Vec<usize> = if selected
+            && this.selection.is_whole_rows()
+            && this.selection.len() > 1
+        {
             this.selection.rows()
         } else {
             vec![r]

@@ -911,6 +911,25 @@ mod tests {
     }
 
     #[test]
+    fn contains_cell_respects_range_and_display_order() {
+        let mut s = GridSelection::default();
+        s.select_cell(1, 3);
+        s.extend_to(2, 1);
+        let order = [3, 0, 1, 2];
+        assert!(s.contains_cell(1, 3, &order));
+        assert!(s.contains_cell(2, 0, &order));
+        assert!(s.contains_cell(1, 1, &order));
+        assert!(!s.contains_cell(1, 2, &order)); // outside columns
+        assert!(!s.contains_cell(0, 3, &order)); // outside rows
+        assert!(!s.contains_cell(3, 3, &order));
+        let mut one_row = GridSelection::default();
+        one_row.select_cell(0, 0);
+        one_row.extend_to(0, 2);
+        assert!(!one_row.is_single_cell());
+        assert!(one_row.contains_cell(0, 1, &[0, 1, 2]));
+    }
+
+    #[test]
     fn delete_targets_only_whole_rows() {
         let mut s = GridSelection::default();
         s.select_cell(0, 0);

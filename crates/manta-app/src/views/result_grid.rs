@@ -970,7 +970,7 @@ pub(crate) fn right_click_cell<V: ResultGridHost>(
     };
     let grid = host.grid_state_mut();
     grid.context_cell = Some((row, col));
-    if grid.selection.contains_cell(row, col, &visible_order) && grid.selection.len() >= 2 {
+    if grid.selection.contains_cell(row, col, &visible_order) && !grid.selection.is_single_cell() {
         grid.selected_cell = Some((row, col));
         grid.grid_focus.focus(window, cx);
         grid.inspector_dirty = true;
@@ -1533,7 +1533,10 @@ fn build_cell_context_menu<V: ResultGridHost>(
 
     let target_rows: Vec<usize> = {
         let grid = view.read(cx).grid_state();
-        if grid.selection.contains(r) && grid.selection.len() >= 2 {
+        if grid.selection.is_whole_rows()
+            && grid.selection.contains(r)
+            && grid.selection.len() > 1
+        {
             grid.selection.rows()
         } else {
             vec![r]
