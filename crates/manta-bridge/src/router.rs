@@ -29,6 +29,40 @@ enum AuthContext {
     Workspace { client_name: String },
 }
 
+/// Up to three of `known` that look like a typo of `wanted` (case ignored), closest first.
+fn close_names(wanted: &str, known: &[String]) -> Vec<String> {
+    let w = wanted.to_lowercase();
+    let max = (w.chars().count() / 3).max(1);
+    let mut scored: Vec<(usize, &String)> = known
+        .iter()
+        .filter_map(|k| {
+            let d = edit_distance(&w, &k.to_lowercase());
+            (d <= max).then_some((d, k))
+        })
+        .collect();
+    scored.sort();
+    scored.dedup_by(|a, b| a.1 == b.1);
+    scored.into_iter().take(3).map(|(_, k)| k.clone()).collect()
+}
+
+/// Levenshtein distance over chars.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            cur.push(
+                (prev[j] + usize::from(ca != *cb))
+                    .min(prev[j + 1] + 1)
+                    .min(cur[j] + 1),
+            );
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
 fn sanitize_client_name(raw: Option<&str>) -> String {
     let Some(s) = raw else {
         return "MCP Client".to_string();
@@ -288,8 +322,9 @@ async fn dispatch(
                     routines,
                 });
             };
+            let all_routines = driver.list_routines(&live.database).await.unwrap_or_default();
             let mut routines = Vec::new();
-            for info in driver.list_routines(&live.database).await.unwrap_or_default() {
+            for info in all_routines.iter().cloned() {
                 if !routine_matches(&info, name) {
                     continue;
                 }
@@ -311,6 +346,18 @@ async fn dispatch(
                         database: live.database.clone(),
                         objects: vec![],
                     }
+                }
+                Err(MantaError::Driver(m)) if m.starts_with("object not found") => {
+                    let mut known: Vec<String> = all_routines.into_iter().map(|r| r.name).collect();
+                    if let Ok(s) = driver.get_schema(&live.database, None).await {
+                        known.extend(s.objects.into_iter().map(|o| o.name));
+                    }
+                    let close = close_names(name, &known);
+                    return Err(MantaError::Driver(if close.is_empty() {
+                        m
+                    } else {
+                        format!("{m} (did you mean: {}?)", close.join(", "))
+                    }));
                 }
                 Err(e) => return Err(e),
             };

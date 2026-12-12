@@ -1619,6 +1619,28 @@ async fn schema_object_missing_everywhere_errors() {
 }
 
 #[tokio::test]
+async fn schema_object_missing_suggests_close_names() {
+    let h = harness_mock(
+        Mock {
+            with_table: true,
+            with_routine: true,
+            ..Default::default()
+        },
+        Duration::from_secs(30),
+    )
+    .await;
+    let t = h.handle.issue_token(scope("s1", AccessMode::ReadOnly));
+    let r = call(&h, &t, schema_call(Some("T2"))).await;
+    assert_eq!(code(&r), "driver");
+    let msg = r.error.unwrap().message;
+    assert!(msg.contains("object not found: T2"), "{msg}");
+    assert!(msg.contains("did you mean: t?"), "{msg}");
+
+    let r = call(&h, &t, schema_call(Some("calcs"))).await;
+    assert!(r.error.unwrap().message.contains("did you mean: calc?"));
+}
+
+#[tokio::test]
 async fn schema_routine_failure_keeps_tables() {
     let h = harness_mock(
         Mock {
