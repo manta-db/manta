@@ -288,6 +288,31 @@ fn build_bar_segments(
     out
 }
 
+const OVERVIEW_CARD_WIDTH: f32 = 336.;
+const DETAIL_CARD_WIDTH: f32 = 352.;
+
+/// The status bar's usage popover: the open provider's detail card, then the overview card on the
+/// right, so the detail opens toward the window's interior.
+pub fn render_usage_popover(shell: &Shell, cx: &mut Context<Shell>) -> Div {
+    let p = palette(cx);
+    let providers = shell.usage_tracked_providers();
+    let detail = shell.usage_popover_provider.map(|provider| {
+        div()
+            .w(ui_rem(DETAIL_CARD_WIDTH))
+            .child(render_right_detail_card(shell, provider, &p, cx))
+    });
+    div()
+        .flex()
+        .items_end()
+        .gap_2()
+        .children(detail)
+        .child(
+            div()
+                .w(ui_rem(OVERVIEW_CARD_WIDTH))
+                .child(render_left_overview_card(shell, &providers, &p, cx)),
+        )
+}
+
 fn render_left_overview_card(
     shell: &Shell,
     providers: &[BuiltInAgent],

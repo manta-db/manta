@@ -463,6 +463,8 @@ pub struct Shell {
     settings_restore_focus: Option<FocusHandle>,
     /// Live AI agent usage snapshots for the status bar's meters, the usage popover, and Settings.
     pub(crate) usage_store: UsageStore,
+    /// Whether the status bar's usage popover is open.
+    pub(crate) usage_popover_open: bool,
     /// Provider whose detail card the usage popover shows beside the overview.
     pub(crate) usage_popover_provider: Option<BuiltInAgent>,
     /// Active Keyboard Shortcuts modal, when open.
@@ -726,6 +728,7 @@ impl Shell {
             settings_page: None,
             settings_restore_focus: None,
             usage_store: UsageStore::default(),
+            usage_popover_open: false,
             usage_popover_provider: None,
             shortcuts_dialog: None,
             shortcuts_restore_focus: None,
@@ -5372,6 +5375,8 @@ impl Shell {
             if !consumed {
                 self.close_settings_page(window, cx);
             }
+        } else if self.usage_popover_open {
+            self.set_usage_popover_open(false, cx);
         } else if self.shortcuts_dialog.is_some() {
             self.close_shortcuts_dialog(window, cx);
         } else if let Some(confirm) = &self.table_confirm {
@@ -8846,6 +8851,7 @@ impl Shell {
         if self.plus_menu.open {
             self.set_plus_menu_open(false, window, cx);
         }
+        self.usage_popover_open = false;
         self.usage_popover_provider = None;
         self.dismiss_explorer_popovers();
 
@@ -8897,6 +8903,14 @@ impl Shell {
             restore.focus(window, cx);
             cx.notify();
         }
+    }
+
+    pub(crate) fn set_usage_popover_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.usage_popover_open = open;
+        if !open {
+            self.usage_popover_provider = None;
+        }
+        cx.notify();
     }
 
     pub(crate) fn toggle_usage_display_mode(&mut self, cx: &mut Context<Self>) {
