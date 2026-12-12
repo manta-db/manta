@@ -1116,3 +1116,39 @@ async fn custom_command_tunnel_early_exit_and_timeout_and_validation() {
     assert!(err.to_string().contains("within 1s"), "{err}");
     assert!(err.to_string().contains("still starting"), "{err}");
 }
+
+/// `cmd /C` starts the real tunnel tool as its child; dropping the tunnel must stop that
+/// grandchild too, or it keeps the local port (and the stderr pipe) open forever.
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_command_tunnel_drop_kills_the_whole_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("listen.ps1");
+    std::fs::write(
+        &script,
+        "$l=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,[int]$env:MANTA_LOCAL_PORT)\n\
+         $l.Start()\nStart-Sleep 60\n",
+    )
+    .unwrap();
+    let cmd = TunnelCommandConfig {
+        command: format!(
+            "powershell -NoProfile -ExecutionPolicy Bypass -File {} {{local_port}}",
+            script.display()
+        ),
+        local_port: None,
+        ready_timeout_secs: 30,
+    };
+    let tunnel = open_command_tunnel(&cmd, "127.0.0.1", 1).await.unwrap();
+    let port = tunnel.local_port();
+    drop(tunnel);
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "command tunnel port {port} stayed open after drop");
+}

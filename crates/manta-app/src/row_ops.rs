@@ -13,7 +13,7 @@ use manta_drivers::sql_util::{
 };
 
 use crate::export::value_text::sql_literal;
-use crate::grid::split_object_ref;
+use crate::grid::{DUPLICATE_ORDINAL_COL, split_object_ref};
 use crate::state::StagedEdits;
 
 /// Type alias for staged per-cell edits used by grid helpers.
@@ -34,6 +34,14 @@ pub struct StagedChanges {
     pub inserts: Vec<DraftRow>,
     pub deletes: Vec<Vec<(String, Value)>>,
     next_draft_id: u64,
+}
+
+/// `pk` minus the grid-only [`DUPLICATE_ORDINAL_COL`] marker: the row predicate sent to SQL.
+fn without_duplicate_ordinal(pk: &[(String, Value)]) -> Vec<(String, Value)> {
+    pk.iter()
+        .filter(|(col, _)| col != DUPLICATE_ORDINAL_COL)
+        .cloned()
+        .collect()
 }
 
 impl StagedChanges {
@@ -218,7 +226,7 @@ impl StagedChanges {
         let mut out = Vec::with_capacity(self.len());
         for pk in &self.deletes {
             out.push(RowMutation::Delete(RowDelete {
-                primary_key: pk.clone(),
+                primary_key: without_duplicate_ordinal(pk),
                 limit_one,
             }));
         }
@@ -240,7 +248,8 @@ impl StagedChanges {
                 coalesced.push(cloned);
             }
         }
-        for edit in coalesced {
+        for mut edit in coalesced {
+            edit.primary_key = without_duplicate_ordinal(&edit.primary_key);
             out.push(RowMutation::Update(edit));
         }
         for draft in &self.inserts {
@@ -865,5 +874,32 @@ mod tests {
                 "UPDATE `notes` SET `title` = ?, `body` = ? WHERE `title` = ? AND `body` IS NULL LIMIT 1; -- 'Updated', 'Filled', 'Old'"
             ]
         );
+    }
+
+    #[test]
+    fn duplicate_rows_stage_separately_and_their_ordinal_never_reaches_sql() {
+        let base = vec![
+            ("kind".to_string(), Value::Text("dup".into())),
+            ("payload".to_string(), Value::Text("same".into())),
+        ];
+        let mut second = base.clone();
+        second.push((DUPLICATE_ORDINAL_COL.to_string(), Value::Int(1)));
+
+        let mut staged = StagedChanges::default();
+        staged.edits.stage(base.clone(), "payload", Value::Text("a".into()));
+        assert_eq!(staged.edits.get(&second, "payload"), None);
+        staged.edits.stage(second.clone(), "payload", Value::Text("b".into()));
+        staged.deletes.push(second);
+
+        let muts = staged.mutations_with_limit(true);
+        assert_eq!(muts.len(), 2);
+        for m in &muts {
+            let key = match m {
+                RowMutation::Update(u) => &u.primary_key,
+                RowMutation::Delete(d) => &d.primary_key,
+                RowMutation::Insert(_) => unreachable!(),
+            };
+            assert_eq!(key, &base);
+        }
     }
 }

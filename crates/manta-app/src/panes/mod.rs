@@ -861,7 +861,11 @@ impl Shell {
             self._tasks.push(cx.spawn_in(window, async move |this, cx| {
                 while let Some(event) = rx.recv().await {
                     if this
-                        .update(cx, |shell, cx| {
+                        .update_in(cx, |shell, window, cx| {
+                            if let UiEvent::Launch { args } = event {
+                                shell.open_launch_args(args, window, cx);
+                                return;
+                            }
                             if let UiEvent::AgentStatus {
                                 worktree,
                                 agent_session_id,
@@ -3656,7 +3660,8 @@ impl Shell {
         cx.notify();
     }
 
-    /// The tab's close button: asks first when an export is running in it, else closes it.
+    /// A pane's close button and its menu's Close: asks first, as Ctrl+W does, when closing
+    /// would lose live work (see [`Self::pane_close_reason`]), else closes it.
     pub(crate) fn request_close_tab(
         &mut self,
         key: &WorktreeKey,
@@ -3664,12 +3669,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let slot = (key.clone(), tab);
-        if !self.exporting(&slot, cx) {
-            self.close_tab(key, tab, cx);
-        } else {
-            self.open_close_confirm(key, vec![tab], vec![CloseReason::Export], window, cx);
-        }
+        self.request_close_panes(key, vec![tab], window, cx);
     }
 
     /// Why closing pane `tab` asks first, if it does: a running export, a live agent or
@@ -7173,6 +7173,18 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    /// A second launch of the app (Open with Manta, a `manta://` link) handed its arguments
+    /// over the bridge: brings this window forward and opens what they name.
+    fn open_launch_args(&mut self, args: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        window.activate_window();
+        if let Some(target) = manta_app::deep_link::parse_launch_args(args) {
+            self.pending_launch = Some(target);
+            self.open_initial_data_file_if_requested(window, cx);
+            self.apply_pending_launch(cx);
+        }
+        cx.notify();
     }
 
     fn apply_pending_launch(&mut self, cx: &mut Context<Self>) {

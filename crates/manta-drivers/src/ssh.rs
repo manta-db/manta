@@ -487,6 +487,9 @@ pub struct CommandTunnel {
     local_port: u16,
     child: Option<Child>,
     pid: Option<u32>,
+    /// Holds `cmd /C` and everything it starts; closing it kills the whole tree.
+    #[cfg(windows)]
+    job: Option<win_job::KillOnCloseJob>,
 }
 
 impl CommandTunnel {
@@ -498,7 +501,105 @@ impl CommandTunnel {
 
 impl Drop for CommandTunnel {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        drop(self.job.take());
         terminate_child(self.pid, &mut self.child);
+    }
+}
+
+/// A Windows Job Object that kills every process in it when its handle closes, so the tool a
+/// `cmd /C` tunnel starts dies with it (the Unix side kills the process group instead).
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::io;
+    use std::ptr;
+
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        counts: [u64; 6],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ExtendedLimitInformation {
+        basic: BasicLimitInformation,
+        io: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            class: i32,
+            info: *mut c_void,
+            len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    #[derive(Debug)]
+    pub(super) struct KillOnCloseJob(*mut c_void);
+
+    // The handle is only closed once, in `Drop`; Win32 job handles may be used from any thread.
+    unsafe impl Send for KillOnCloseJob {}
+    unsafe impl Sync for KillOnCloseJob {}
+
+    impl KillOnCloseJob {
+        /// Puts `process` (a raw process handle) in a new kill-on-close job.
+        pub(super) fn assign(process: *mut c_void) -> io::Result<Self> {
+            let handle = unsafe { CreateJobObjectW(ptr::null_mut(), ptr::null()) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let job = Self(handle);
+            let mut info = ExtendedLimitInformation::default();
+            info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = unsafe {
+                SetInformationJobObject(
+                    job.0,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&mut info as *mut ExtendedLimitInformation).cast(),
+                    std::mem::size_of::<ExtendedLimitInformation>() as u32,
+                )
+            };
+            if ok == 0 || unsafe { AssignProcessToJobObject(job.0, process) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(job)
+        }
+    }
+
+    impl Drop for KillOnCloseJob {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
     }
 }
 
@@ -598,6 +699,12 @@ pub async fn open_command_tunnel(
         .spawn()
         .map_err(|e| MantaError::Connection(format!("cannot start tunnel command: {e}")))?;
     let pid = child.id();
+    // Assigned right after spawn; `cmd` takes far longer to start the tool, which then
+    // inherits the job.
+    #[cfg(windows)]
+    let job = child
+        .raw_handle()
+        .and_then(|h| win_job::KillOnCloseJob::assign(h.cast()).ok());
 
     // Drain stderr continuously in the background so long-running tools (e.g. `kubectl
     // port-forward`) never stall on a full pipe buffer while we still retain startup diagnostics.
@@ -631,6 +738,8 @@ pub async fn open_command_tunnel(
         local_port,
         child: Some(child),
         pid,
+        #[cfg(windows)]
+        job,
     };
 
     let timeout_secs = cmd_cfg.ready_timeout_secs.max(1);

@@ -583,6 +583,19 @@ async fn query_read_returns_rows_and_emits_open_tab() {
 }
 
 #[tokio::test]
+async fn launch_needs_no_token_and_hands_args_to_the_ui() {
+    let mut h = harness().await;
+    let args = vec!["C:\\data\\shop.db".to_string()];
+    let r = call(&h, "", BridgeMethod::Launch { args: args.clone() }).await;
+    assert!(r.ok, "{r:?}");
+    match h.events.recv().await.unwrap() {
+        UiEvent::Launch { args: got } => assert_eq!(got, args),
+        other => panic!("unexpected {other:?}"),
+    }
+    no_driver_calls(&h);
+}
+
+#[tokio::test]
 async fn agent_status_emits_ui_event_for_agent_token() {
     let mut h = harness().await;
     let t = h.handle.issue_token(scope("s1", AccessMode::ReadOnly));
