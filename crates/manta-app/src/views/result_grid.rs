@@ -39,8 +39,9 @@ use manta_app::ui::components::{
     InputSize, MantaInputExt as _, focus_on_press, ghost_button, icon_button,
 };
 use manta_app::ui::shortcuts::{
-    CloseOverlay, CopyGridCell, FindInGrid, PeekReference, QUERY_RESULT_GRID, SelectCellDown, SelectCellLeft,
-    SelectCellRight, SelectCellUp, ToggleInspector,
+    CloseOverlay, CopyGridCell, ExtendSelectionDown, ExtendSelectionLeft, ExtendSelectionRight,
+    ExtendSelectionUp, FindInGrid, PeekReference, QUERY_RESULT_GRID, SelectAllGridCells,
+    SelectCellDown, SelectCellLeft, SelectCellRight, SelectCellUp, ToggleInspector,
 };
 use manta_app::ui::theme_runtime::{
     current_ui_prefs, mono_font, mono_font_size, palette, ui_scale_factor,
@@ -1062,6 +1063,7 @@ pub(crate) fn move_selected_cell<V: ResultGridHost>(
     host: &mut V,
     rows: isize,
     cols: isize,
+    extend: bool,
     window: &mut Window,
     cx: &mut Context<V>,
 ) {
@@ -1095,7 +1097,11 @@ pub(crate) fn move_selected_cell<V: ResultGridHost>(
         .saturating_add_signed(cols)
         .min(visible_order.len() - 1);
     let next_col = visible_order[next_pos];
-    select_cell(host, next_row, next_col, window, cx);
+    if extend {
+        extend_selection(host, next_row, next_col, false, window, cx);
+    } else {
+        select_cell(host, next_row, next_col, window, cx);
+    }
     let grid = host.grid_state_mut();
     grid.wheel.cancel();
     grid.list_scroll
@@ -1110,6 +1116,30 @@ pub(crate) fn move_selected_cell<V: ResultGridHost>(
     {
         grid.h_scroll.set_offset(point(px(-target), offset.y));
     }
+}
+
+pub(crate) fn select_all_cells<V: ResultGridHost>(
+    host: &mut V,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    let Some(result) = host.result_data() else {
+        return;
+    };
+    let count = result.rows.len();
+    if count == 0 || result.columns.is_empty() {
+        return;
+    }
+    let grid = host.grid_state_mut();
+    let focus_col = grid.selected_cell.map_or(0, |(_, c)| c);
+    grid.selection.select_all(count, focus_col);
+    grid.selected_cell = Some((count - 1, focus_col));
+    grid.grid_focus.focus(window, cx);
+    grid.inspector_dirty = true;
+    if grid.inspector_open {
+        sync_inspector_if_needed(host, window, cx);
+    }
+    cx.notify();
 }
 
 pub(crate) fn build_inspector_snapshot<V: ResultGridHost>(host: &V) -> Option<InspectorSnapshot> {
@@ -2062,16 +2092,31 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
     .on_action(cx.listener(|this, _: &CopyGridCell, _, cx| copy_selected_cell(this, cx)))
     .on_action(cx.listener(|this, _: &FindInGrid, window, cx| open_find(this, window, cx)))
     .on_action(cx.listener(|this, _: &SelectCellUp, window, cx| {
-        move_selected_cell(this, -1, 0, window, cx);
+        move_selected_cell(this, -1, 0, false, window, cx);
     }))
     .on_action(cx.listener(|this, _: &SelectCellDown, window, cx| {
-        move_selected_cell(this, 1, 0, window, cx);
+        move_selected_cell(this, 1, 0, false, window, cx);
     }))
     .on_action(cx.listener(|this, _: &SelectCellLeft, window, cx| {
-        move_selected_cell(this, 0, -1, window, cx);
+        move_selected_cell(this, 0, -1, false, window, cx);
     }))
     .on_action(cx.listener(|this, _: &SelectCellRight, window, cx| {
-        move_selected_cell(this, 0, 1, window, cx);
+        move_selected_cell(this, 0, 1, false, window, cx);
+    }))
+    .on_action(cx.listener(|this, _: &ExtendSelectionUp, window, cx| {
+        move_selected_cell(this, -1, 0, true, window, cx);
+    }))
+    .on_action(cx.listener(|this, _: &ExtendSelectionDown, window, cx| {
+        move_selected_cell(this, 1, 0, true, window, cx);
+    }))
+    .on_action(cx.listener(|this, _: &ExtendSelectionLeft, window, cx| {
+        move_selected_cell(this, 0, -1, true, window, cx);
+    }))
+    .on_action(cx.listener(|this, _: &ExtendSelectionRight, window, cx| {
+        move_selected_cell(this, 0, 1, true, window, cx);
+    }))
+    .on_action(cx.listener(|this, _: &SelectAllGridCells, window, cx| {
+        select_all_cells(this, window, cx);
     }))
     .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
         if !this.on_grid_escape(window, cx) {

@@ -171,6 +171,16 @@ gpui_kit::actions!(
         SelectCellLeft,
         /// Moves the selected cell of the Table grid one column right (Right).
         SelectCellRight,
+        /// Selects every loaded row of the grid (Ctrl+A, Cmd+A on macOS).
+        SelectAllGridCells,
+        /// Grows or shrinks the grid's cell range one row up (Shift+Up).
+        ExtendSelectionUp,
+        /// Grows or shrinks the grid's cell range one row down (Shift+Down).
+        ExtendSelectionDown,
+        /// Grows or shrinks the grid's cell range one column left (Shift+Left).
+        ExtendSelectionLeft,
+        /// Grows or shrinks the grid's cell range one column right (Shift+Right).
+        ExtendSelectionRight,
     ]
 );
 
@@ -278,6 +288,11 @@ const COPY_KEYS: &str = if cfg!(target_os = "macos") {
     "cmd-c"
 } else {
     "ctrl-c"
+};
+const SELECT_ALL_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-a"
+} else {
+    "ctrl-a"
 };
 /// Display label for [`CopyGridCell`].
 pub const COPY_SHORTCUT_LABEL: &str = if cfg!(target_os = "macos") {
@@ -672,6 +687,11 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("down", SelectCellDown, Some(TABLE_GRID)),
         KeyBinding::new("left", SelectCellLeft, Some(TABLE_GRID)),
         KeyBinding::new("right", SelectCellRight, Some(TABLE_GRID)),
+        KeyBinding::new(SELECT_ALL_KEYS, SelectAllGridCells, Some(TABLE_GRID)),
+        KeyBinding::new("shift-up", ExtendSelectionUp, Some(TABLE_GRID)),
+        KeyBinding::new("shift-down", ExtendSelectionDown, Some(TABLE_GRID)),
+        KeyBinding::new("shift-left", ExtendSelectionLeft, Some(TABLE_GRID)),
+        KeyBinding::new("shift-right", ExtendSelectionRight, Some(TABLE_GRID)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-backspace", DeleteGridRows, Some(TABLE_GRID)),
         KeyBinding::new(QUERY_PEEK_KEYS, PeekReference, Some(QUERY_RESULT_GRID)),
@@ -682,6 +702,11 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("down", SelectCellDown, Some(QUERY_RESULT_GRID)),
         KeyBinding::new("left", SelectCellLeft, Some(QUERY_RESULT_GRID)),
         KeyBinding::new("right", SelectCellRight, Some(QUERY_RESULT_GRID)),
+        KeyBinding::new(SELECT_ALL_KEYS, SelectAllGridCells, Some(QUERY_RESULT_GRID)),
+        KeyBinding::new("shift-up", ExtendSelectionUp, Some(QUERY_RESULT_GRID)),
+        KeyBinding::new("shift-down", ExtendSelectionDown, Some(QUERY_RESULT_GRID)),
+        KeyBinding::new("shift-left", ExtendSelectionLeft, Some(QUERY_RESULT_GRID)),
+        KeyBinding::new("shift-right", ExtendSelectionRight, Some(QUERY_RESULT_GRID)),
         KeyBinding::new(REFRESH_ER_KEYS, RefreshErDiagram, Some(ER_DIAGRAM)),
     ];
     bindings.extend(zoom_bindings_for(cfg!(target_os = "macos")));
@@ -1473,6 +1498,11 @@ fn default_bindings_filtered(overridden: &std::collections::HashSet<&str>) -> Ve
         KeyBinding::new("down", SelectCellDown, Some(TABLE_GRID)),
         KeyBinding::new("left", SelectCellLeft, Some(TABLE_GRID)),
         KeyBinding::new("right", SelectCellRight, Some(TABLE_GRID)),
+        KeyBinding::new(SELECT_ALL_KEYS, SelectAllGridCells, Some(TABLE_GRID)),
+        KeyBinding::new("shift-up", ExtendSelectionUp, Some(TABLE_GRID)),
+        KeyBinding::new("shift-down", ExtendSelectionDown, Some(TABLE_GRID)),
+        KeyBinding::new("shift-left", ExtendSelectionLeft, Some(TABLE_GRID)),
+        KeyBinding::new("shift-right", ExtendSelectionRight, Some(TABLE_GRID)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-backspace", DeleteGridRows, Some(TABLE_GRID)),
         KeyBinding::new(COPY_KEYS, CopyGridCell, Some(QUERY_RESULT_GRID)),
@@ -1481,6 +1511,11 @@ fn default_bindings_filtered(overridden: &std::collections::HashSet<&str>) -> Ve
         KeyBinding::new("down", SelectCellDown, Some(QUERY_RESULT_GRID)),
         KeyBinding::new("left", SelectCellLeft, Some(QUERY_RESULT_GRID)),
         KeyBinding::new("right", SelectCellRight, Some(QUERY_RESULT_GRID)),
+        KeyBinding::new(SELECT_ALL_KEYS, SelectAllGridCells, Some(QUERY_RESULT_GRID)),
+        KeyBinding::new("shift-up", ExtendSelectionUp, Some(QUERY_RESULT_GRID)),
+        KeyBinding::new("shift-down", ExtendSelectionDown, Some(QUERY_RESULT_GRID)),
+        KeyBinding::new("shift-left", ExtendSelectionLeft, Some(QUERY_RESULT_GRID)),
+        KeyBinding::new("shift-right", ExtendSelectionRight, Some(QUERY_RESULT_GRID)),
     ]);
     if !has("refresh_er") {
         out.push(KeyBinding::new(
@@ -1612,6 +1647,25 @@ mod tests {
         assert!(!allowed_in_terminal(
             &Keystroke::parse("ctrl-shift-x").unwrap()
         ));
+    }
+
+    #[test]
+    fn grid_select_all_and_extend_bindings_are_grid_scoped() {
+        for bindings in [key_bindings(), default_bindings_filtered(&Default::default())] {
+            let mut seen = 0;
+            for b in &bindings {
+                let id = b.action().type_id();
+                if id == SelectAllGridCells.type_id() || id == ExtendSelectionDown.type_id() {
+                    seen += 1;
+                    let ctx = b.predicate().map(|p| p.to_string());
+                    assert!(
+                        matches!(ctx.as_deref(), Some(TABLE_GRID | QUERY_RESULT_GRID)),
+                        "{ctx:?}"
+                    );
+                }
+            }
+            assert_eq!(seen, 4);
+        }
     }
 
     #[test]

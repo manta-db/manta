@@ -57,8 +57,10 @@ use manta_app::ui::components::{
 use manta_app::ui::prefs::PageSize;
 use manta_app::ui::shortcuts::{
     COPY_SHORTCUT_LABEL, CloseOverlay, CommitStaged, CopyGridCell, DELETE_SHORTCUT_LABEL,
-    DeleteGridRows, FindInGrid, PEEK_SHORTCUT_LABEL, PeekReference, SelectCellDown,
-    SelectCellLeft, SelectCellRight, SelectCellUp, TABLE_GRID, ToggleInspector, UndoStaged,
+    DeleteGridRows, ExtendSelectionDown, ExtendSelectionLeft, ExtendSelectionRight,
+    ExtendSelectionUp, FindInGrid, PEEK_SHORTCUT_LABEL, PeekReference, SelectAllGridCells,
+    SelectCellDown, SelectCellLeft, SelectCellRight, SelectCellUp, TABLE_GRID, ToggleInspector,
+    UndoStaged,
 };
 use manta_app::ui::theme_runtime::{
     current_ui_prefs, mono_font, mono_font_size, palette, ui_scale_factor,
@@ -1903,10 +1905,12 @@ impl TableView {
 
     /// Moves the selected cell `rows` down and `cols` right (negative: up/left), clamped to the
     /// grid, and scrolls it into view on both axes. Does nothing without a selected cell.
+    /// With `extend` the range's focus moves (anchor stays) and never enters a draft row.
     fn move_selected_cell(
         &mut self,
         rows: isize,
         cols: isize,
+        extend: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1940,7 +1944,13 @@ impl TableView {
             },
             GridRow::Loaded(r) => drafts.len() + r,
         };
-        let display = display.saturating_add_signed(rows).min(total - 1);
+        let mut display = display.saturating_add_signed(rows).min(total - 1);
+        if extend {
+            display = display.max(drafts.len());
+            if display >= total {
+                return;
+            }
+        }
         let col_pos = visible_order.iter().position(|&c| c == col).unwrap_or(0);
         let next_pos = col_pos
             .saturating_add_signed(cols)
@@ -1948,6 +1958,9 @@ impl TableView {
         let col = visible_order[next_pos];
         match drafts.get(display) {
             Some(&id) => self.select_draft_cell(id, col, window, cx),
+            None if extend && matches!(row, GridRow::Loaded(_)) => {
+                self.extend_loaded_selection(display - drafts.len(), col, false, window, cx)
+            }
             None => self.select_loaded_cell(display - drafts.len(), col, window, cx),
         }
         self.reveal_cell_resolved(display, col, &resolved, window, cx);
@@ -2980,6 +2993,46 @@ impl TableView {
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.set_copied_status(cx);
+    }
+
+    fn select_all_cells(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing.is_some() || self.inline_picker.is_some() || self.confirm_delete_commit {
+            cx.propagate();
+            return;
+        }
+        let Some(page) = &self.page else {
+            return;
+        };
+        let count = page.result.rows.len();
+        if count == 0 {
+            return;
+        }
+        let focus_col = match self.selected_cell {
+            Some((_, c)) => c,
+            None => {
+                let resolved = self.resolve_page_columns(
+                    page,
+                    self.effective_grid_viewport_px(window),
+                    self.grid_metrics(cx),
+                );
+                match resolved
+                    .pinned_indices
+                    .iter()
+                    .chain(resolved.scroll_indices.iter())
+                    .next()
+                {
+                    Some(&c) => c,
+                    None => return,
+                }
+            }
+        };
+        self.selected_draft = None;
+        self.clear_peeks();
+        self.selection.select_all(count, focus_col);
+        self.selected_cell = Some((GridRow::Loaded(count - 1), focus_col));
+        self.grid_focus.focus(window, cx);
+        self.sync_inspector(window, cx);
+        cx.notify();
     }
 
     fn copy_selected_cell(&mut self, cx: &mut Context<Self>) {
@@ -4312,16 +4365,31 @@ impl TableView {
         .on_action(cx.listener(|this, _: &FindInGrid, window, cx| this.open_find(window, cx)))
         .on_action(cx.listener(|this, _: &UndoStaged, window, cx| this.undo_staged(window, cx)))
         .on_action(cx.listener(|this, _: &SelectCellUp, window, cx| {
-            this.move_selected_cell(-1, 0, window, cx)
+            this.move_selected_cell(-1, 0, false, window, cx)
         }))
         .on_action(cx.listener(|this, _: &SelectCellDown, window, cx| {
-            this.move_selected_cell(1, 0, window, cx)
+            this.move_selected_cell(1, 0, false, window, cx)
         }))
         .on_action(cx.listener(|this, _: &SelectCellLeft, window, cx| {
-            this.move_selected_cell(0, -1, window, cx)
+            this.move_selected_cell(0, -1, false, window, cx)
         }))
         .on_action(cx.listener(|this, _: &SelectCellRight, window, cx| {
-            this.move_selected_cell(0, 1, window, cx)
+            this.move_selected_cell(0, 1, false, window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &ExtendSelectionUp, window, cx| {
+            this.move_selected_cell(-1, 0, true, window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &ExtendSelectionDown, window, cx| {
+            this.move_selected_cell(1, 0, true, window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &ExtendSelectionLeft, window, cx| {
+            this.move_selected_cell(0, -1, true, window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &ExtendSelectionRight, window, cx| {
+            this.move_selected_cell(0, 1, true, window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &SelectAllGridCells, window, cx| {
+            this.select_all_cells(window, cx)
         }))
         .on_action(
             cx.listener(|this, _: &DeleteGridRows, _, cx| this.delete_selected_rows_action(cx)),
