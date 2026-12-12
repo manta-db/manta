@@ -715,6 +715,8 @@ pub fn fk_arrow(p: &Palette, id: usize, tooltip: String) -> Stateful<Div> {
         .opacity(0.45)
         .group_hover("grid-row", |s| s.opacity(1.0))
         .hover(move |s| s.text_color(rgb(accent)).bg(with_alpha(accent, 0.14)))
+        // Keeps the press from the cell, so dragging from the button starts no range drag.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .tooltip(move |window, cx| tooltip_sized(Tooltip::new(tooltip.clone())).build(window, cx))
         .child("→")
 }
@@ -966,6 +968,8 @@ pub fn cell_trigger_button(
         .opacity(if selected_cell { 0.85 } else { 0.0 })
         .group_hover("grid-cell", |s| s.opacity(1.0))
         .hover(move |s| s.text_color(rgb(accent)).border_color(rgb(accent)))
+        // Keeps the press from the cell, so dragging from the button starts no range drag.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .tooltip(move |window, cx| tooltip_sized(Tooltip::new(tooltip)).build(window, cx))
         .child(Icon::new(icon).size(px(10.5)))
 }
