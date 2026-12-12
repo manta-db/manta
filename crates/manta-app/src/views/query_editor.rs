@@ -2147,9 +2147,13 @@ impl QueryView {
         )
     }
 
-    /// `Grid | JSON | CSV | XML` applies to a non-EXPLAIN result on the Results tab.
+    /// `Grid | JSON | CSV | XML` applies to a non-EXPLAIN result shown on the Results tab
+    /// (not a script's Summary).
     fn shows_text_mode_switch(&self) -> bool {
-        self.bottom.active_tab == QueryBottomTab::Results
+        let on_summary =
+            self.script_outcomes.len() >= 2 && self.active_result_tab == ScriptResultTab::Summary;
+        !on_summary
+            && self.bottom.active_tab == QueryBottomTab::Results
             && self.bottom.result.as_ref().is_some_and(|r| !r.columns.is_empty())
             && !self.result_is_explain
     }
