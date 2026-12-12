@@ -2721,6 +2721,50 @@ impl TableView {
         cx.notify();
     }
 
+    /// A range drag starting on loaded `(row, col)` anchors there, keeping the selection if it
+    /// already does.
+    fn loaded_range_drag_started(
+        &mut self,
+        row: usize,
+        col: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selection.anchor() != Some((row, col)) {
+            self.select_loaded_cell(row, col, window, cx);
+        }
+    }
+
+    /// A range drag over loaded `(row, col)` moves the focus there.
+    fn loaded_range_drag_moved(
+        &mut self,
+        row: usize,
+        col: usize,
+        whole_rows: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selection.focus() != Some((row, col)) {
+            self.extend_loaded_selection(row, col, whole_rows, window, cx);
+        }
+    }
+
+    /// A gutter (whole-row) drag over `display_index`; drafts neither start nor join a range.
+    fn gutter_row_dragged(
+        &mut self,
+        display_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let draft_count = self.staged.inserts.len();
+        if display_index < draft_count || self.selected_draft.is_some() {
+            return;
+        }
+        let row = display_index - draft_count;
+        let col = self.selected_cell.map(|(_, c)| c).unwrap_or(0);
+        self.loaded_range_drag_moved(row, col, true, window, cx);
+    }
+
     fn loaded_cell_clicked(
         &mut self,
         row: usize,
@@ -4149,6 +4193,7 @@ impl TableView {
         // reads them at paint.
         let row_tones = self.visible_tones.clone();
         let view = cx.entity().downgrade();
+        let drag_view = cx.entity().downgrade();
         let gutter = data_grid::RowNumberGutter {
             start_number: self.offset + 1,
             row_count: total_rows,
@@ -4165,6 +4210,13 @@ impl TableView {
                     this.gutter_row_clicked(display_index, modifiers, window, cx);
                 })
                 .ok();
+            })),
+            on_drag: Some(Box::new(move |display_index, window, cx| {
+                drag_view
+                    .update(cx, |this, cx| {
+                        this.gutter_row_dragged(display_index, window, cx);
+                    })
+                    .ok();
             })),
         };
         let resolved_scroll = resolved.clone();
@@ -4235,6 +4287,7 @@ impl TableView {
                 wheel: &self.wheel,
                 gutter,
                 body_menu: Some(body_menu),
+                range_drag_view: Some(cx.entity_id()),
             },
         )
         // Clears the cell before a cell's right-click handler sets it, so a right-click
@@ -4803,6 +4856,19 @@ impl TableView {
         };
         let mono = mono_font(cx);
         let weak_self = cx.entity().downgrade();
+        // Columns tinted as in-range; none for a single cell (it only gets the border).
+        let range_cols = if self.selection.is_single_cell() {
+            Vec::new()
+        } else {
+            let visible_order: Vec<usize> = resolved
+                .pinned_indices
+                .iter()
+                .chain(&resolved.scroll_indices)
+                .copied()
+                .collect();
+            self.selection.columns(&visible_order)
+        };
+        let view_id = cx.entity_id();
         range
             .filter_map(|display_index| {
                 if display_index < draft_count {
@@ -4827,6 +4893,7 @@ impl TableView {
                                 selected_cell: is_selected_cell,
                                 highlight_bg: None,
                                 cell_px: m.cell_px,
+                                in_range: false,
                             },
                         )
                         .when(is_selected_cell && trigger_info.is_some(), |d| d.pr(px(22.)))
@@ -5012,9 +5079,37 @@ impl TableView {
                             selected_cell: is_selected_cell,
                             highlight_bg,
                             cell_px: m.cell_px,
+                            in_range: self.selection.contains(r) && range_cols.contains(&c),
                         },
                     )
                     .when_some(right_pad, |d, pr| d.pr(pr))
+                    .when(self.editing != Some((grid_row, c)), |d| {
+                        let view = weak_self.clone();
+                        d.on_drag(
+                            data_grid::DraggedCellRange {
+                                view: view_id,
+                                whole_rows: false,
+                            },
+                            move |dragged, _, window, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.loaded_range_drag_started(r, c, window, cx)
+                                })
+                                .ok();
+                                cx.new(|_| dragged.clone())
+                            },
+                        )
+                        .on_drag_move::<data_grid::DraggedCellRange>(cx.listener(
+                            move |this, e: &DragMoveEvent<_>, window, cx| {
+                                let drag: &data_grid::DraggedCellRange = e.drag(cx);
+                                if drag.view == view_id
+                                    && !drag.whole_rows
+                                    && e.bounds.contains(&e.event.position)
+                                {
+                                    this.loaded_range_drag_moved(r, c, false, window, cx);
+                                }
+                            },
+                        ))
+                    })
                     .on_click(cx.listener(
                         move |this, event: &ClickEvent, window, cx| {
                             this.loaded_cell_clicked(

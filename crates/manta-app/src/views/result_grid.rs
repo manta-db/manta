@@ -904,6 +904,57 @@ fn extend_selection<V: ResultGridHost>(
     cx.notify();
 }
 
+/// A range drag starting on `(row, col)` anchors there, keeping the selection if it already does.
+fn range_drag_started<V: ResultGridHost>(
+    host: &mut V,
+    row: usize,
+    col: usize,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    if host.grid_state().selection.anchor() != Some((row, col)) {
+        select_cell(host, row, col, window, cx);
+    }
+}
+
+/// A range drag over `(row, col)` moves the focus there.
+fn range_drag_moved<V: ResultGridHost>(
+    host: &mut V,
+    row: usize,
+    col: usize,
+    whole_rows: bool,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    if host.grid_state().selection.focus() != Some((row, col)) {
+        extend_selection(host, row, col, whole_rows, window, cx);
+    }
+}
+
+/// A gutter (whole-row) drag over `row`, keeping the focus column.
+fn gutter_row_dragged<V: ResultGridHost>(
+    host: &mut V,
+    row: usize,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    let Some(result) = host.result_data() else {
+        return;
+    };
+    if row >= result.rows.len() {
+        return;
+    }
+    let col = match host.grid_state().selected_cell {
+        Some((_, c)) => c,
+        None => {
+            let m = grid_metrics(cx);
+            let visible_order = host.grid_state().visible_reading_order(result, m);
+            visible_order.first().copied().unwrap_or(0)
+        }
+    };
+    range_drag_moved(host, row, col, true, window, cx);
+}
+
 pub(crate) fn cell_clicked<V: ResultGridHost>(
     host: &mut V,
     row: usize,
@@ -1637,6 +1688,19 @@ fn render_rows_for_zone<V: ResultGridHost>(
     if !pinned_zone {
         visible_tones.borrow_mut().clear();
     }
+    // Columns tinted as in-range; none for a single cell (it only gets the border).
+    let range_cols = if grid.selection.is_single_cell() {
+        Vec::new()
+    } else {
+        let visible_order: Vec<usize> = resolved
+            .pinned_indices
+            .iter()
+            .chain(&resolved.scroll_indices)
+            .copied()
+            .collect();
+        grid.selection.columns(&visible_order)
+    };
+    let view_id = cx.entity_id();
     range
         .filter_map(|r| {
             let row = result.rows.get(r)?;
@@ -1679,9 +1743,35 @@ fn render_rows_for_zone<V: ResultGridHost>(
                             .is_some_and(|f| f.match_set.contains(&(r, c)))
                             .then(|| highlight_tint(&p, HighlightColor::Amber)),
                         cell_px: m.cell_px,
+                        in_range: grid.selection.contains(r) && range_cols.contains(&c),
                     },
                 )
                 .when_some(right_pad, |d, pr| d.pr(pr))
+                .on_drag(
+                    data_grid::DraggedCellRange {
+                        view: view_id,
+                        whole_rows: false,
+                    },
+                    {
+                        let view = cx.entity().downgrade();
+                        move |dragged, _, window, cx| {
+                            view.update(cx, |this, cx| range_drag_started(this, r, c, window, cx))
+                                .ok();
+                            cx.new(|_| dragged.clone())
+                        }
+                    },
+                )
+                .on_drag_move::<data_grid::DraggedCellRange>(cx.listener(
+                    move |this, e: &DragMoveEvent<data_grid::DraggedCellRange>, window, cx| {
+                        let drag = e.drag(cx);
+                        if drag.view == view_id
+                            && !drag.whole_rows
+                            && e.bounds.contains(&e.event.position)
+                        {
+                            range_drag_moved(this, r, c, false, window, cx);
+                        }
+                    },
+                ))
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     cell_clicked(
                         this,
@@ -1863,6 +1953,7 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
     let total_rows = result.rows.len();
     let row_tones = grid.visible_tones.clone();
     let gutter_view = cx.entity().downgrade();
+    let gutter_drag_view = cx.entity().downgrade();
     let gutter = data_grid::RowNumberGutter {
         start_number: 1,
         row_count: total_rows,
@@ -1878,6 +1969,13 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
             gutter_view
                 .update(cx, |this, cx| {
                     gutter_row_clicked(this, display_index, modifiers, window, cx);
+                })
+                .ok();
+        })),
+        on_drag: Some(Box::new(move |display_index, window, cx| {
+            gutter_drag_view
+                .update(cx, |this, cx| {
+                    gutter_row_dragged(this, display_index, window, cx);
                 })
                 .ok();
         })),
@@ -1943,6 +2041,7 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
             wheel: &grid.wheel,
             gutter,
             body_menu: Some(body_menu),
+            range_drag_view: Some(cx.entity_id()),
         },
     )
     .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, _| {
@@ -2325,6 +2424,7 @@ impl ResultGrid {
                                         selected_cell: false,
                                         highlight_bg: None,
                                         cell_px: m.cell_px,
+                                        in_range: false,
                                     },
                                 )
                                 .child(data_grid::rich_cell_value(&p, kind, value, false))
@@ -2359,6 +2459,7 @@ impl ResultGrid {
                 wheel: &compact.wheel,
                 gutter: data_grid::RowNumberGutter::simple(compact.result.rows.len()),
                 body_menu: None,
+                range_drag_view: None,
             },
         )
         .into_any_element()
