@@ -170,6 +170,8 @@ pub struct StructureEditor {
     show_preview: bool,
     committing: bool,
     commit_status: Option<CommitStatus>,
+    /// The drop SQL the user clicked Commit on once; the next Commit on the same SQL runs it.
+    drop_confirm_sql: Option<String>,
     commit_generation: u64,
     commit_abort: Option<AbortHandle>,
     copied_kind: Option<CopiedKind>,
@@ -412,6 +414,7 @@ impl StructureEditor {
             show_preview: false,
             committing: false,
             commit_status: None,
+            drop_confirm_sql: None,
             commit_generation: 0,
             commit_abort: None,
             copied_kind: None,
@@ -846,6 +849,15 @@ impl StructureEditor {
         if compiled.statements.is_empty() || compiled.sql.trim().is_empty() {
             return;
         }
+        if needs_drop_confirmation(&compiled, self.drop_confirm_sql.as_deref()) {
+            self.drop_confirm_sql = Some(compiled.sql);
+            self.show_preview = true;
+            self.commit_status = None;
+            self.active_popover = None;
+            cx.notify();
+            return;
+        }
+        self.drop_confirm_sql = None;
 
         let sql = compiled.sql;
         let is_create = self.state.is_create();
@@ -2830,6 +2842,8 @@ impl StructureEditor {
         }
 
         let read_only = self.is_read_only();
+        let confirming_drop = !self.committing
+            && matches!(compiled, Ok(c) if self.drop_confirm_sql.as_deref() == Some(c.sql.as_str()));
         let (pill_fg, pill_bg, pill_border) = staged_pill_colors(p, p.tabbar);
         let count_total = summary.total();
         let breakdown = format_change_breakdown(summary);
@@ -2887,7 +2901,19 @@ impl StructureEditor {
                 )
             })
             .when(!self.committing, |d| {
-                if let Some(status) = &self.commit_status {
+                if confirming_drop {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .min_w_0()
+                            .type_role(TypeRole::Secondary)
+                            .text_color(rgb(p.danger))
+                            .child(Icon::new(IconName::TriangleAlert).size_3().flex_none())
+                            .child(div().min_w_0().truncate().child(drop_warning(summary))),
+                    )
+                } else if let Some(status) = &self.commit_status {
                     match status {
                         CommitStatus::Done(msg) => d.child(
                             div()
@@ -2948,6 +2974,8 @@ impl StructureEditor {
             "Cancel".to_string()
         } else if is_create {
             "Create Table".to_string()
+        } else if confirming_drop {
+            "Drop and commit".to_string()
         } else if summary.dropped() > 0 {
             format!("Commit ({} drops)", summary.dropped())
         } else {
@@ -3018,6 +3046,10 @@ impl StructureEditor {
             let drops = summary.dropped();
             let btn = if is_create {
                 primary_button("structure-commit", "Create Table", None)
+            } else if confirming_drop {
+                MantaButton::new("structure-commit")
+                    .label("Drop and commit")
+                    .danger()
             } else if drops > 0 {
                 MantaButton::new("structure-commit")
                     .label(format!(
@@ -3135,6 +3167,18 @@ impl StructureEditor {
                                                     this.discard(window, cx);
                                                 },
                                             )),
+                                    )
+                                })
+                                .when(confirming_drop, |d| {
+                                    d.child(
+                                        ghost_button("structure-drop-keep", "Keep", None)
+                                            .size(ButtonSize::Compact)
+                                            .flex_none()
+                                            .tooltip("Don't drop; keep editing")
+                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                this.drop_confirm_sql = None;
+                                                cx.notify();
+                                            })),
                                     )
                                 })
                                 .when(!primary_in_menu, |d| d.child(primary_action)),
@@ -3834,6 +3878,30 @@ fn format_change_breakdown(summary: ChangeSummary) -> String {
     parts.join(" · ")
 }
 
+/// A commit that drops anything waits for a second click on exactly this SQL; staging another
+/// change after the first click asks again.
+fn needs_drop_confirmation(compiled: &CompiledDdl, confirmed_sql: Option<&str>) -> bool {
+    compiled.has_drops && confirmed_sql != Some(compiled.sql.as_str())
+}
+
+/// What a drop commit loses, shown while it waits for confirmation.
+fn drop_warning(summary: ChangeSummary) -> String {
+    let count = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut parts = Vec::new();
+    match summary.columns_dropped {
+        0 => {}
+        1 => parts.push("1 column and its data".to_string()),
+        n => parts.push(format!("{n} columns and their data")),
+    }
+    if summary.indexes_dropped > 0 {
+        parts.push(count(summary.indexes_dropped, "index", "indexes"));
+    }
+    if summary.fks_dropped > 0 {
+        parts.push(count(summary.fks_dropped, "foreign key", "foreign keys"));
+    }
+    format!("Drops {}. This can't be undone.", parts.join(", "))
+}
+
 fn toggle_column_in_list(list: &mut Vec<String>, column: &str) {
     if let Some(pos) = list.iter().position(|c| c == column) {
         list.remove(pos);
@@ -4043,9 +4111,10 @@ mod tests {
     use super::{
         ADDED_BG_ALPHA, ADDED_HOVER_ALPHA, ColField, ERROR_BANNER_BG_ALPHA, EditTarget,
         adjacent_column_target, auto_lock_reason, committed_object_schema, editable_column_fields,
-        filter_type_presets, format_change_breakdown, normalize_schemas, staged_cell_text_color,
-        staged_pill_colors,
+        drop_warning, filter_type_presets, format_change_breakdown, needs_drop_confirmation,
+        normalize_schemas, staged_cell_text_color, staged_pill_colors,
     };
+    use manta_app::schema_edit::ddl::CompiledDdl;
     use manta_app::schema_edit::{ChangeSummary, SchemaEditorState, type_presets};
     use manta_app::ui::components::composite;
     use manta_app::ui::tokens::{DARK, LIGHT, contrast};
@@ -4186,6 +4255,44 @@ mod tests {
         s.columns_modified = 2;
         s.fks_dropped = 1;
         assert_eq!(format_change_breakdown(s), "1 add · 2 edits · 1 drop");
+    }
+
+    #[test]
+    fn drop_commit_needs_confirmation_of_the_exact_sql() {
+        let compiled = |sql: &str, columns_dropped| CompiledDdl {
+            statements: vec![sql.to_string()],
+            sql: sql.to_string(),
+            transactional: true,
+            has_drops: columns_dropped > 0,
+            summary: ChangeSummary { columns_dropped, ..ChangeSummary::default() },
+            note: "",
+        };
+        let add = compiled("ALTER TABLE t ADD COLUMN c text;", 0);
+        let drop = compiled("ALTER TABLE t DROP COLUMN c;", 1);
+
+        assert!(!needs_drop_confirmation(&add, None));
+        assert!(needs_drop_confirmation(&drop, None));
+        assert!(!needs_drop_confirmation(&drop, Some("ALTER TABLE t DROP COLUMN c;")));
+        // Staging another change after confirming asks again.
+        assert!(needs_drop_confirmation(&drop, Some("ALTER TABLE t DROP COLUMN b;")));
+    }
+
+    #[test]
+    fn drop_warning_names_what_is_lost() {
+        let mut s = ChangeSummary { columns_dropped: 1, ..ChangeSummary::default() };
+        assert_eq!(
+            drop_warning(s),
+            "Drops 1 column and its data. This can't be undone."
+        );
+        s.columns_dropped = 2;
+        s.indexes_dropped = 1;
+        s.fks_dropped = 1;
+        assert_eq!(
+            drop_warning(s),
+            "Drops 2 columns and their data, 1 index, 1 foreign key. This can't be undone."
+        );
+        let s = ChangeSummary { indexes_dropped: 2, ..ChangeSummary::default() };
+        assert_eq!(drop_warning(s), "Drops 2 indexes. This can't be undone.");
     }
 
     #[test]

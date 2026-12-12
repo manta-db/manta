@@ -95,17 +95,24 @@ fn socket_dir(xdg_runtime_dir: Option<PathBuf>, data_dir: &Path) -> PathBuf {
     }
 }
 
+fn bridge_socket_path(data_dir: &Path) -> PathBuf {
+    socket_dir(
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+        data_dir,
+    )
+    .join("bridge.sock")
+}
+
 async fn start_bridge(
     data_dir: &Path,
     drivers: Arc<ConnectionManager>,
     approvals: ApprovalManager,
 ) -> Result<Bridge, String> {
-    let dir = socket_dir(
-        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
-        data_dir,
-    );
-    ensure_private_dir(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let config = BridgeConfig::new(dir.join("bridge.sock"));
+    let socket_path = bridge_socket_path(data_dir);
+    if let Some(dir) = socket_path.parent() {
+        ensure_private_dir(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    }
+    let config = BridgeConfig::new(socket_path);
     let (handle, ui_events) = BridgeServer::start(config, drivers, approvals)
         .await
         .map_err(|e| e.to_string())?;
@@ -113,6 +120,35 @@ async fn start_bridge(
         handle: Arc::new(handle),
         ui_events: Some(ui_events),
     })
+}
+
+/// Hands this launch's arguments to the Manta already running (its bridge holds the socket),
+/// so opening a file or link while Manta runs reuses its window. `true` when it took them.
+async fn hand_launch_to_running_app(data_dir: &Path, args: Vec<String>) -> bool {
+    use manta_core::ipc::{BridgeMethod, BridgeRequest, BridgeResponse};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let exchange = async {
+        let stream = manta_bridge::connect(&bridge_socket_path(data_dir)).await.ok()?;
+        let (r, mut w) = tokio::io::split(stream);
+        let req = BridgeRequest {
+            id: "launch".into(),
+            token: String::new(),
+            client_name: None,
+            method: BridgeMethod::Launch { args },
+        };
+        let mut line = serde_json::to_string(&req).ok()?;
+        line.push('\n');
+        w.write_all(line.as_bytes()).await.ok()?;
+        let mut reply = String::new();
+        BufReader::new(r).read_line(&mut reply).await.ok()?;
+        serde_json::from_str::<BridgeResponse>(&reply).ok().map(|r| r.ok)
+    };
+    tokio::time::timeout(Duration::from_secs(3), exchange)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false)
 }
 
 /// No separate title bar: the app draws the chrome in the sidebar header and the tab row
@@ -296,6 +332,14 @@ fn main() {
     let manager = Arc::new(ConnectionManager::new(registry, store.clone()));
     let approvals = ApprovalManager::new(APPROVAL_TTL);
     let bridge = runtime.block_on(start_bridge(&data_dir, manager.clone(), approvals.clone()));
+    if bridge.as_ref().is_err_and(|e| e.contains("already running"))
+        && runtime.block_on(hand_launch_to_running_app(
+            &data_dir,
+            std::env::args().skip(1).collect(),
+        ))
+    {
+        return;
+    }
     let app_data_dir = data_dir.join("manta");
     SessionBundle::sweep_stale(&app_data_dir);
     let initial_prefs = default_ui_prefs_path()

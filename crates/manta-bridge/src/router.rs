@@ -47,6 +47,10 @@ fn sanitize_client_name(raw: Option<&str>) -> String {
 }
 
 pub(crate) async fn handle(shared: &Arc<Shared>, req: BridgeRequest) -> BridgeResponse {
+    if let BridgeMethod::Launch { args } = req.method {
+        let _ = shared.events.send(UiEvent::Launch { args });
+        return BridgeResponse::success(req.id, Value::Null);
+    }
     let auth = if let Some(scope) = shared.tokens.lookup(&req.token) {
         AuthContext::Worktree(scope)
     } else if shared.workspace.authenticate(&req.token) {
@@ -214,6 +218,8 @@ async fn dispatch(
     method: BridgeMethod,
 ) -> Result<Value> {
     match method {
+        // Answered in `handle` before auth.
+        BridgeMethod::Launch { .. } => Ok(Value::Null),
         BridgeMethod::Capabilities => match auth {
             AuthContext::Worktree(scope) => json(&BridgeCapabilities::Worktree(StatusPayload {
                 connection_name: scope.connection_name.clone(),

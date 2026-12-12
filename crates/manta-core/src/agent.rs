@@ -347,6 +347,7 @@ fn launch_env(
         front.push(parent.to_path_buf());
     }
     let endpoint = resolve_bridge_endpoint(&ctx.socket_path);
+    let path = search.build_path_env(&front)?;
     let mut env = vec![
         ("MANTA_SOCKET".into(), endpoint),
         ("MANTA_TOKEN".into(), ctx.token.clone()),
@@ -361,8 +362,13 @@ fn launch_env(
             "MANTA_SKILL_FILE".into(),
             bundle.skill_file.to_string_lossy().into_owned(),
         ),
-        ("PATH".into(), search.build_path_env(&front)?),
+        ("PATH".into(), path.clone()),
     ];
+    // Git Bash's `/etc/profile` rebuilds `PATH` from an inherited `ORIGINAL_PATH` (set when
+    // Manta was started from a Git Bash shell), dropping the Manta CLI dir; keep the two equal.
+    if cfg!(windows) {
+        env.push(("ORIGINAL_PATH".into(), path));
+    }
     if let Some(mcp) = &bundle.mcp_config {
         env.push((
             "MANTA_MCP_CONFIG".into(),
@@ -370,7 +376,9 @@ fn launch_env(
         ));
     }
     for (k, v) in &ctx.account_env {
-        let reserved = k.starts_with("MANTA_") || k.eq_ignore_ascii_case("PATH");
+        let reserved = k.starts_with("MANTA_")
+            || k.eq_ignore_ascii_case("PATH")
+            || k.eq_ignore_ascii_case("ORIGINAL_PATH");
         if !reserved && !k.is_empty() {
             env.push((k.clone(), v.clone()));
         }
@@ -832,6 +840,19 @@ mod tests {
 
     fn notify_arg(spec: &AgentLaunchSpec) -> Option<&String> {
         spec.args.iter().find(|a| a.starts_with("notify="))
+    }
+
+    /// Git Bash's `/etc/profile` rebuilds `PATH` from an inherited `ORIGINAL_PATH` when one is
+    /// set, which would drop the Manta CLI dir; the agent gets one matching its `PATH`.
+    #[cfg(windows)]
+    #[test]
+    fn windows_agents_get_original_path_matching_path() {
+        let f = fx();
+        let (spec, _) = launch(&f, BuiltInAgent::ClaudeCode);
+        let get = |k: &str| spec.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        let path = get("PATH").unwrap();
+        assert!(path.contains(&*f.cli.path().to_string_lossy()));
+        assert_eq!(get("ORIGINAL_PATH"), Some(path));
     }
 
     #[test]

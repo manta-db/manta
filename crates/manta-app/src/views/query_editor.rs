@@ -2502,15 +2502,15 @@ impl QueryView {
                             None => self.render_script_summary(&p, cx),
                         },
                     };
+                    // The parent is not a flex container, so fill it explicitly; the grid
+                    // under the strip needs a definite height or its rows collapse to none.
                     div()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
+                        .size_full()
                         .flex()
                         .flex_col()
                         .overflow_hidden()
                         .child(self.render_script_result_strip(&p, cx))
-                        .child(inner)
+                        .child(div().flex_1().min_h_0().w_full().flex().flex_col().child(inner))
                         .into_any_element()
                 } else {
                     match &self.bottom.result {

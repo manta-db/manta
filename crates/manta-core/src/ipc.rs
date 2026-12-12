@@ -110,6 +110,13 @@ pub enum BridgeMethod {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider_session_id: Option<String>,
     },
+    /// A second app launch handing its arguments (file path or `manta://` link) to the running
+    /// window. Needs no token: the endpoint only accepts the owning user, who could run the app
+    /// with these arguments anyway.
+    Launch {
+        #[serde(default)]
+        args: Vec<String>,
+    },
 }
 
 /// Status an agent hook reports about itself.
@@ -232,6 +239,8 @@ pub enum UiEvent {
         status: ReportedStatus,
         provider_session_id: Option<String>,
     },
+    /// Arguments of a second app launch, for the running window to open.
+    Launch { args: Vec<String> },
 }
 
 #[cfg(test)]

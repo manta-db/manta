@@ -236,6 +236,10 @@ pub fn column_editable_for_mode(
 }
 
 /// Builds the row-identity predicate for `row_idx` in `page` under `mode`.
+/// Marks the Nth repeat of an identical row in a keyless table's identity, so editing one of
+/// two identical rows stages only that row; never sent to the database.
+pub const DUPLICATE_ORDINAL_COL: &str = "__manta_dup__";
+
 pub fn row_identity_key(
     mode: &RowIdentityMode,
     page: &QueryResult,
@@ -263,13 +267,21 @@ pub fn row_identity_key(
             if page.columns.is_empty() || row.len() < page.columns.len() {
                 return None;
             }
-            Some(
-                page.columns
-                    .iter()
-                    .zip(row.iter())
-                    .map(|(c, v)| (c.name.clone(), v.clone()))
-                    .collect(),
-            )
+            let mut key: Vec<(String, Value)> = page
+                .columns
+                .iter()
+                .zip(row.iter())
+                .map(|(c, v)| (c.name.clone(), v.clone()))
+                .collect();
+            let width = page.columns.len();
+            let repeats = page.rows[..row_idx]
+                .iter()
+                .filter(|earlier| earlier.get(..width) == row.get(..width))
+                .count();
+            if repeats > 0 {
+                key.push((DUPLICATE_ORDINAL_COL.to_string(), Value::Int(repeats as i64)));
+            }
+            Some(key)
         }
     }
 }
@@ -1692,6 +1704,41 @@ mod tests {
             row_identity_key(&RowIdentityMode::SqliteRowId, &no_rowid_page, 0),
             None
         );
+    }
+
+    #[test]
+    fn identical_rows_without_a_key_get_distinct_identities() {
+        let col = |name: &str| ColumnInfo {
+            name: name.into(),
+            data_type: "text".into(),
+            nullable: true,
+            is_primary_key: false,
+            default_value: None,
+            is_auto_generated: false,
+            origin: None,
+            is_generated: false,
+            on_update_expr: None,
+            enum_values: Vec::new(),
+        };
+        let dup = vec![Value::Text("dup".into()), Value::Text("same".into())];
+        let page = QueryResult {
+            columns: vec![col("kind"), col("payload")],
+            rows: vec![dup.clone(), vec![Value::Text("x".into()), Value::Null], dup.clone()],
+            ..Default::default()
+        };
+        let mode = RowIdentityMode::AllColumnsLimitOne;
+        let first = row_identity_key(&mode, &page, 0).unwrap();
+        let second = row_identity_key(&mode, &page, 2).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(
+            first,
+            vec![
+                ("kind".into(), Value::Text("dup".into())),
+                ("payload".into(), Value::Text("same".into())),
+            ]
+        );
+        assert_eq!(second[..2], first[..]);
+        assert_eq!(second[2], (DUPLICATE_ORDINAL_COL.into(), Value::Int(1)));
     }
 
     #[test]

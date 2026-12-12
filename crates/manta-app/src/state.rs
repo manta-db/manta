@@ -1174,7 +1174,7 @@ impl WorkspaceState {
                 .worktree_mut(&worktree)
                 .apply_audit(agent_session_id, statement, outcome),
             // The shell applies it to the agent tab's tracker (trackers live on `AgentTab`).
-            UiEvent::AgentStatus { .. } => {}
+            UiEvent::AgentStatus { .. } | UiEvent::Launch { .. } => {}
         }
     }
 

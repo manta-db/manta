@@ -111,7 +111,34 @@ fn value_to_mssql_literal(v: &Value) -> String {
     }
 }
 
-fn column_data_to_value(data: ColumnData<'_>) -> Value {
+/// Renders a temporal value the way the other drivers do (`1980-01-02 01:00:00`),
+/// not as tiberius' internal day/increment counters.
+fn temporal_to_value(data: &ColumnData<'static>) -> Value {
+    use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
+    use tiberius::FromSql;
+
+    let text = match data {
+        ColumnData::Date(_) => NaiveDate::from_sql(data)
+            .ok()
+            .flatten()
+            .map(|d| d.format("%Y-%m-%d").to_string()),
+        ColumnData::Time(_) => NaiveTime::from_sql(data)
+            .ok()
+            .flatten()
+            .map(|t| t.format("%H:%M:%S%.f").to_string()),
+        ColumnData::DateTimeOffset(_) => DateTime::<FixedOffset>::from_sql(data)
+            .ok()
+            .flatten()
+            .map(|t| t.format("%Y-%m-%d %H:%M:%S%.f %:z").to_string()),
+        _ => NaiveDateTime::from_sql(data)
+            .ok()
+            .flatten()
+            .map(|t| t.format("%Y-%m-%d %H:%M:%S%.f").to_string()),
+    };
+    text.map_or_else(|| Value::Text(format!("{data:?}")), Value::Text)
+}
+
+fn column_data_to_value(data: ColumnData<'static>) -> Value {
     match data {
         ColumnData::U8(Some(v)) => Value::Int(i64::from(v)),
         ColumnData::I16(Some(v)) => Value::Int(i64::from(v)),
@@ -125,12 +152,12 @@ fn column_data_to_value(data: ColumnData<'_>) -> Value {
         ColumnData::Guid(Some(u)) => Value::Text(u.to_string()),
         ColumnData::Numeric(Some(n)) => Value::Text(n.to_string()),
         ColumnData::Xml(Some(x)) => Value::Text(x.into_owned().into_string()),
-        ColumnData::DateTime(Some(dt)) => Value::Text(format!("{dt:?}")),
-        ColumnData::SmallDateTime(Some(dt)) => Value::Text(format!("{dt:?}")),
-        ColumnData::DateTime2(Some(dt)) => Value::Text(format!("{dt:?}")),
-        ColumnData::DateTimeOffset(Some(dt)) => Value::Text(format!("{dt:?}")),
-        ColumnData::Date(Some(d)) => Value::Text(format!("{d:?}")),
-        ColumnData::Time(Some(t)) => Value::Text(format!("{t:?}")),
+        ColumnData::DateTime(Some(_))
+        | ColumnData::SmallDateTime(Some(_))
+        | ColumnData::DateTime2(Some(_))
+        | ColumnData::DateTimeOffset(Some(_))
+        | ColumnData::Date(Some(_))
+        | ColumnData::Time(Some(_)) => temporal_to_value(&data),
         _ => Value::Null,
     }
 }
@@ -722,5 +749,36 @@ mod tests {
         assert_eq!(column_data_to_value(ColumnData::I32(Some(42))), Value::Int(42));
         assert_eq!(column_data_to_value(ColumnData::Bit(Some(true))), Value::Bool(true));
         assert_eq!(column_data_to_value(ColumnData::String(None)), Value::Null);
+    }
+
+    #[test]
+    fn mssql_temporal_columns_render_as_readable_text() {
+        use chrono::{FixedOffset, NaiveDate, TimeZone};
+        use tiberius::IntoSql;
+
+        let date = NaiveDate::from_ymd_opt(1980, 1, 2).unwrap();
+        let dt = date.and_hms_opt(1, 0, 0).unwrap();
+        let dt_frac = date.and_hms_milli_opt(13, 37, 42, 250).unwrap();
+        let time = chrono::NaiveTime::from_hms_opt(13, 37, 42).unwrap();
+        let dto = FixedOffset::east_opt(7 * 3600)
+            .unwrap()
+            .from_local_datetime(&dt)
+            .unwrap();
+
+        let text = |cd: ColumnData<'static>| column_data_to_value(cd);
+        assert_eq!(text(date.into_sql()), Value::Text("1980-01-02".into()));
+        assert_eq!(
+            text(dt.into_sql()),
+            Value::Text("1980-01-02 01:00:00".into())
+        );
+        assert_eq!(
+            text(dt_frac.into_sql()),
+            Value::Text("1980-01-02 13:37:42.250".into())
+        );
+        assert_eq!(text(time.into_sql()), Value::Text("13:37:42".into()));
+        assert_eq!(
+            text(dto.into_sql()),
+            Value::Text("1980-01-02 01:00:00 +07:00".into())
+        );
     }
 }
