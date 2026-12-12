@@ -1,5 +1,5 @@
-//! Right panel: a card hosting one of four panels (`Inspector`, `Approvals`, `History`,
-//! `Usage`), switched by the toggles at the right of the workspace tab row.
+//! Right panel: a card hosting one of three panels (`Inspector`, `Approvals`, `History`),
+//! switched by the toggles at the right of the workspace tab row.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -100,7 +100,6 @@ pub fn render(shell: &Shell, inspector: Option<AnyElement>, cx: &mut Context<She
     let (cards, waiting) = collect_approvals(shell);
     let subtitle = match tab {
         RightDockTab::Approvals => (waiting > 0).then(|| format!("{waiting} waiting")),
-        RightDockTab::Usage => Some(format!("{} agents", shell.usage_tracked_providers().len())),
         _ => None,
     };
 
@@ -133,7 +132,6 @@ pub fn render(shell: &Shell, inspector: Option<AnyElement>, cx: &mut Context<She
     };
     let body = match tab {
         RightDockTab::History => approval_drawer::history_list(&collect_history(shell), cx),
-        RightDockTab::Usage => super::usage_bar::render_usage_panel(shell, cx),
         RightDockTab::Inspector => match inspector {
             Some(el) => div().flex_1().min_h_0().flex().flex_col().child(el),
             None => placeholder("Select a cell, table, or session to inspect"),

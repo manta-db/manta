@@ -1,4 +1,4 @@
-//! Usage meters for the status bar and the Usage panel of the right dock (overview card plus the
+//! Usage meters for the status bar and the usage popover they open (overview card plus the
 //! open provider's detail card).
 
 use manta_app::ui::chrome::CornerExt as _;
@@ -286,27 +286,6 @@ fn build_bar_segments(
         );
     }
     out
-}
-
-/// Usage panel body for the right dock: overview card plus the open provider's detail, full width.
-pub fn render_usage_panel(shell: &Shell, cx: &mut Context<Shell>) -> Div {
-    let p = palette(cx);
-    let providers = shell.usage_tracked_providers();
-    let detail = shell
-        .usage_popover_provider
-        .map(|provider| render_right_detail_card(shell, provider, &p, cx));
-    div().flex_1().min_h_0().child(
-        div()
-            .id("usage-panel")
-            .size_full()
-            .overflow_y_scroll()
-            .p_2()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(render_left_overview_card(shell, &providers, &p, cx))
-            .children(detail),
-    )
 }
 
 fn render_left_overview_card(

@@ -110,10 +110,6 @@ pub fn render(shell: &Shell, corners: CornerRadii, cx: &mut Context<Shell>) -> D
                     .id("status-usage")
                     .min_w_0()
                     .overflow_hidden()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.open_right_dock_tab(RightDockTab::Usage, cx);
-                    }))
                     .child(render_status_meters(shell, cx)),
             )
         })

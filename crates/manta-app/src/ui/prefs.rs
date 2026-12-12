@@ -1057,6 +1057,12 @@ mod tests {
     }
 
     #[test]
+    fn legacy_usage_tab_loads_as_inspector() {
+        let loaded = load_text(r#"{"right_panel_tab":"usage"}"#);
+        assert_eq!(loaded.right_panel_tab, RightDockTab::Inspector);
+    }
+
+    #[test]
     fn default_right_panel_tab_is_inspector() {
         assert_eq!(UiPrefs::default().right_panel_tab, RightDockTab::Inspector);
     }

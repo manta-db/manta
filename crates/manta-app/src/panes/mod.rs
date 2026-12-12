@@ -461,9 +461,9 @@ pub struct Shell {
     settings_page: Option<(Entity<SettingsPage>, Subscription)>,
     /// Where keyboard focus returns when `settings_page` closes.
     settings_restore_focus: Option<FocusHandle>,
-    /// Live AI agent usage snapshots for the status bar's meters, the Usage panel, and Settings.
+    /// Live AI agent usage snapshots for the status bar's meters, the usage popover, and Settings.
     pub(crate) usage_store: UsageStore,
-    /// Provider whose detail card the Usage panel shows below the overview.
+    /// Provider whose detail card the usage popover shows beside the overview.
     pub(crate) usage_popover_provider: Option<BuiltInAgent>,
     /// Active Keyboard Shortcuts modal, when open.
     shortcuts_dialog: Option<(Entity<ShortcutsDialog>, Subscription)>,

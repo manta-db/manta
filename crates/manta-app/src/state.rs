@@ -905,12 +905,10 @@ pub enum RightDockTab {
     Inspector,
     Approvals,
     History,
-    Usage,
 }
 
 impl RightDockTab {
-    pub const ALL: [RightDockTab; 4] =
-        [Self::Inspector, Self::Approvals, Self::History, Self::Usage];
+    pub const ALL: [RightDockTab; 3] = [Self::Inspector, Self::Approvals, Self::History];
 
     /// Stable key stored in `ui.json`.
     pub fn key(self) -> &'static str {
@@ -918,13 +916,13 @@ impl RightDockTab {
             Self::Inspector => "inspector",
             Self::Approvals => "approvals",
             Self::History => "history",
-            Self::Usage => "usage",
         }
     }
 
     pub fn from_key(s: &str) -> Option<Self> {
-        // The Database tab moved into the sidebar tree; old prefs open the Inspector.
-        if s == "database" {
+        // The Database tab moved into the sidebar tree and the Usage tab into the status-bar
+        // popover; old prefs open the Inspector.
+        if s == "database" || s == "usage" {
             return Some(Self::Inspector);
         }
         Self::ALL.into_iter().find(|t| t.key() == s)
@@ -935,7 +933,6 @@ impl RightDockTab {
             Self::Inspector => "Inspector",
             Self::Approvals => "Approvals",
             Self::History => "History",
-            Self::Usage => "Usage",
         }
     }
 }
