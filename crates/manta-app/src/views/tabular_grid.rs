@@ -38,7 +38,7 @@ use manta_app::grid::{
 };
 use manta_app::grid_copy::{
     CopyFormat, format_cell, format_draft_row, format_in_list, format_rows_with_col,
-    format_selection,
+    format_selection, range_in_col,
 };
 use manta_app::grid_filter::{CompiledHighlights, HighlightColor};
 use manta_app::rewind::store::RewindStore;
@@ -1188,6 +1188,13 @@ impl TableView {
         let measured = f32::from(self.grid_viewport_width.get());
         let viewport_px = if measured > 0.0 { measured } else { 960.0 };
         Some(self.resolve_page_columns(page, viewport_px, self.grid_metrics(cx)))
+    }
+
+    /// Name of the column an IN copy of the current range uses (see [`range_in_col`]).
+    fn range_in_col_name(&self, cx: &App) -> Option<String> {
+        let range_cols = self.selection.columns(&self.visible_reading_order(cx));
+        let c = range_in_col(&range_cols, self.selected_cell.map(|(_, c)| c))?;
+        Some(self.page.as_ref()?.result.columns.get(c)?.name.clone())
     }
 
     fn visible_reading_order(&self, cx: &App) -> Vec<usize> {
@@ -3690,10 +3697,14 @@ impl TableView {
             && !self.selection.is_empty()
             && !self.selection.is_single_cell();
         let focused_col = self.selected_cell.map(|(_, c)| c);
-        let in_col = focused_col
-            .or(Some(0))
-            .and_then(|c| self.page.as_ref()?.result.columns.get(c))
-            .map(|c| c.name.clone());
+        let in_col = if range_mode {
+            self.range_in_col_name(cx)
+        } else {
+            focused_col
+                .or(Some(0))
+                .and_then(|c| self.page.as_ref()?.result.columns.get(c))
+                .map(|c| c.name.clone())
+        };
         let can_import = self.can_import();
         let can_export = self.can_export();
         let can_rewind = self.can_rewind();
@@ -4649,6 +4660,7 @@ impl TableView {
         let menu_refs = ref_entries;
         let menu_rows = target_rows;
         let range_mode = this.selection.contains(r) && !this.selection.is_single_cell();
+        let range_in_name = if range_mode { this.range_in_col_name(cx) } else { None };
         let weak_menu = view.downgrade();
         let has_fk = !menu_targets.is_empty() || !menu_refs.is_empty();
         for target in &menu_targets {
@@ -4763,7 +4775,11 @@ impl TableView {
         let w_copy_rows = weak_menu.clone();
         let col_for_in = col_name.clone();
         menu = menu.submenu(copy_rows_label, window, cx, move |sub, _, _| {
-            full_copy_menu_entries(if range_mode { None } else { Some(&col_for_in) })
+            full_copy_menu_entries(if range_mode {
+                range_in_name.as_deref()
+            } else {
+                Some(&col_for_in)
+            })
                 .into_iter()
                 .fold(sub, |sub, (label, fmt)| {
                     let w = w_copy_rows.clone();
@@ -5321,16 +5337,11 @@ impl TableView {
             .collect()
     }
 
-    fn render_floating_selection_bar(&self, page: &Page, cx: &mut Context<Self>) -> Div {
+    fn render_floating_selection_bar(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let rows = self.selection.rows();
         let n = rows.len();
-        let focused_col = self.selected_cell.map(|(_, c)| c);
-        let in_col = focused_col
-            .or(Some(0))
-            .and_then(|c| page.result.columns.get(c))
-            .map(|c| c.name.as_str())
-            .unwrap_or("col");
+        let in_col = self.range_in_col_name(cx).unwrap_or_else(|| "col".to_string());
         let can_delete = self.edit_blocked().is_none() && !self.committing;
         let all_deleted = can_delete
             && rows.iter().all(|&r| {
@@ -5908,7 +5919,7 @@ impl TableView {
                 .relative()
                 .child(self.render_grid(page, enriched_cols, window, cx))
                 .when(self.selection.is_whole_rows() && self.selection.len() >= 2, |d| {
-                    d.child(self.render_floating_selection_bar(page, cx))
+                    d.child(self.render_floating_selection_bar(cx))
                 })
                 .into_any_element(),
             None if self.loading => empty_state(&p, "Loading rows…").into_any_element(),

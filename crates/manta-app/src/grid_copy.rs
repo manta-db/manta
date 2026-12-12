@@ -194,8 +194,16 @@ pub fn project_columns(
     (cols, rows)
 }
 
+/// The column an IN list takes from a range: the focus column when the range covers it,
+/// otherwise the range's first column.
+pub fn range_in_col(range_cols: &[usize], focused_col: Option<usize>) -> Option<usize> {
+    focused_col
+        .filter(|c| range_cols.contains(c))
+        .or_else(|| range_cols.first().copied())
+}
+
 /// Formats a rectangular range selection: `range_cols` (data column indices in display order)
-/// over `rows`. SQL INSERT/UPDATE keep full rows, IN list uses the range's first column, every
+/// over `rows`. SQL INSERT/UPDATE keep full rows, IN list uses [`range_in_col`], every
 /// other format is projected onto the range columns.
 pub fn format_selection(
     format: CopyFormat,
@@ -211,7 +219,7 @@ pub fn format_selection(
             format_rows_with_col(format, engine, object, columns, rows, focused_col)
         }
         CopyFormat::InList => {
-            let col = range_cols.first().copied().or(focused_col);
+            let col = range_in_col(range_cols, focused_col).or(focused_col);
             format_rows_with_col(format, engine, object, columns, rows, col)
         }
         _ => {
@@ -486,6 +494,11 @@ mod tests {
         assert!(ins.contains("\"a\"") && ins.contains("\"c\""), "{ins}");
         let inl = format_selection(CopyFormat::InList, e, "t", &cols, &rows, &[1, 2], None);
         assert_eq!(inl, "(2, 5)");
+        // Focus inside the range wins; focus outside falls back to the first range column.
+        let foc = format_selection(CopyFormat::InList, e, "t", &cols, &rows, &[0, 1, 2], Some(2));
+        assert_eq!(foc, "(3, 6)");
+        let out = format_selection(CopyFormat::InList, e, "t", &cols, &rows, &[1, 2], Some(0));
+        assert_eq!(out, "(2, 5)");
     }
 
     #[test]
