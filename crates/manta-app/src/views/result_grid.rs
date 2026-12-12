@@ -15,7 +15,9 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use manta_app::ui::menu::{DropdownMenuExt as _, Menu, MenuItem};
 use manta_app::ui::components::popover_frame;
-use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::input::{
+    Editor, EditorState, Escape, Input, InputEvent, InputState,
+};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -28,7 +30,8 @@ use manta_app::grid::{
     scroll_x_to_reveal_resolved, unhide_and_reveal_column,
 };
 use manta_app::grid_copy::{
-    CopyFormat, format_cell, format_in_list, format_rows_with_col, format_selection,
+    CopyFormat, ResultTextMode, format_cell, format_in_list, format_rows_with_col,
+    format_selection, render_result_text,
 };
 use manta_app::rich_value::{RichKind, classify_column};
 use manta_app::grid_filter::HighlightColor;
@@ -172,6 +175,12 @@ pub(crate) struct ResultGridState {
     pub inspector_dirty: bool,
     /// Read-only Find bar (Ctrl+F); `None` while closed.
     pub find: Option<ResultFind>,
+    /// Grid or a JSON/CSV/XML text view of the whole result; per tab, not persisted.
+    pub text_mode: ResultTextMode,
+    /// Read-only editor for the text view, created on the first switch away from Grid.
+    pub text_view: Option<Entity<EditorState>>,
+    /// The text view no longer matches the result, mode or column layout.
+    pub text_stale: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -238,6 +247,9 @@ impl ResultGridState {
             inspector_open: false,
             inspector_dirty: initial_result.is_some(),
             find: None,
+            text_mode: ResultTextMode::Grid,
+            text_view: None,
+            text_stale: true,
             _subscriptions: vec![col_sub, insp_sub],
         };
         if let Some(result) = initial_result {
@@ -389,6 +401,7 @@ pub(crate) fn on_new_result<V: ResultGridHost>(
     let items = column_popover_items(&result.columns, &grid.col_prefs, &resolved);
     grid.columns_popover
         .update(cx, |pop, cx| pop.set_columns(items, cx));
+    grid.text_stale = true;
     refresh_find(host, cx);
 }
 
@@ -402,8 +415,113 @@ pub(crate) fn on_cleared_result<V: ResultGridHost>(host: &mut V, cx: &mut Contex
     grid.columns_popover_open = false;
     grid.inspector_dirty = true;
     grid.find = None;
+    grid.text_stale = true;
     grid.columns_popover
         .update(cx, |pop, cx| pop.set_columns(Vec::new(), cx));
+}
+
+/// Switches between the grid and a read-only JSON/CSV/XML text view of the whole result.
+pub(crate) fn set_text_mode<V: ResultGridHost>(
+    host: &mut V,
+    mode: ResultTextMode,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    let grid = host.grid_state_mut();
+    if grid.text_mode == mode {
+        return;
+    }
+    grid.text_mode = mode;
+    if mode != ResultTextMode::Grid {
+        let editor = grid
+            .text_view
+            .get_or_insert_with(|| {
+                cx.new(|cx| {
+                    let mut editor = EditorState::new(window, cx);
+                    // Keeps focus, selection, copy and search; rejects typing.
+                    editor.set_readonly(true, cx);
+                    editor
+                })
+            })
+            .clone();
+        let language = if mode == ResultTextMode::Json { "json" } else { "text" };
+        editor.update(cx, |e, cx| e.set_highlighter(language, cx));
+        grid.text_stale = true;
+    }
+    cx.notify();
+}
+
+/// Regenerates the text view from the result and the grid's visible column order when stale.
+/// Call from `render` (it needs the `Window`).
+pub(crate) fn sync_text_view<V: ResultGridHost>(
+    host: &mut V,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    let grid = host.grid_state();
+    if grid.text_mode == ResultTextMode::Grid || !grid.text_stale {
+        return;
+    }
+    let Some(editor) = grid.text_view.clone() else {
+        return;
+    };
+    let text = match host.result_data() {
+        Some(result) => {
+            let order = grid.visible_reading_order(result, grid_metrics(cx));
+            render_result_text(grid.text_mode, &result.columns, &result.rows, &order)
+        }
+        None => String::new(),
+    };
+    host.grid_state_mut().text_stale = false;
+    editor.update(cx, |e, cx| e.set_value(text, window, cx));
+}
+
+/// The `Grid | JSON | CSV | XML` segmented switch.
+pub(crate) fn render_text_mode_switch<V: ResultGridHost>(
+    host: &V,
+    id: &'static str,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let current = host.grid_state().text_mode;
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_0p5()
+        .children(
+            [
+                (ResultTextMode::Grid, "Grid", "Show results as a grid"),
+                (ResultTextMode::Json, "JSON", "Show results as JSON"),
+                (ResultTextMode::Csv, "CSV", "Show results as CSV"),
+                (ResultTextMode::Xml, "XML", "Show results as XML"),
+            ]
+            .into_iter()
+            .map(|(mode, label, tip)| {
+                ghost_button(SharedString::from(format!("{id}-text-mode-{label}")), label, None)
+                    .flex_none()
+                    .selected(current == mode)
+                    .tooltip(tip)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        set_text_mode(this, mode, window, cx);
+                    }))
+            }),
+        )
+        .into_any_element()
+}
+
+/// The read-only text view body; [`sync_text_view`] fills it during `render`.
+pub(crate) fn render_text_view<V: ResultGridHost>(host: &V, cx: &mut Context<V>) -> AnyElement {
+    let p = palette(cx);
+    match &host.grid_state().text_view {
+        Some(editor) => div()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .bg(rgb(p.panel))
+            .child(Editor::new(editor).readonly(true).bordered(false).size_full())
+            .into_any_element(),
+        None => div().into_any_element(),
+    }
 }
 
 pub(crate) fn open_find<V: ResultGridHost>(host: &mut V, window: &mut Window, cx: &mut Context<V>) {
@@ -554,6 +672,7 @@ fn render_find_bar<V: ResultGridHost>(host: &V, cx: &mut Context<V>) -> Option<D
 }
 
 pub(crate) fn sync_columns_popover<V: ResultGridHost>(host: &mut V, cx: &mut Context<V>) {
+    host.grid_state_mut().text_stale = true;
     let m = grid_metrics(cx);
     let items: Vec<ColumnPopoverItem> = match host.result_data() {
         Some(result) => {
@@ -2567,8 +2686,9 @@ impl ResultGrid {
         .into_any_element()
     }
 
-    /// The Result pane's header controls: Export, Copy, Columns, Inspector and `⋯` (Compact Rows,
-    /// plus whatever Export and Copy the pane is too narrow for). `None` for a compact preview.
+    /// The Result pane's header controls: Export, `Grid | JSON | CSV | XML`, Copy, Columns,
+    /// Inspector and `⋯` (Compact Rows, plus whatever the pane is too narrow for). `None` for a
+    /// compact preview.
     pub fn header_controls(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let ResultGridInner::Tab(tab) = &self.inner else {
             return None;
@@ -2585,6 +2705,7 @@ impl ResultGrid {
             (28.0, false), // 2: Inspector
             (28.0, true),  // 3: Columns (pinned: a popover needs its button)
             (28.0, true),  // 4: More menu (pinned)
+            (180.0, false), // 5: Grid | JSON | CSV | XML (widest: folds first)
         ];
         let (inline_indices, overflow_indices) =
             partition_toolbar_actions(available_right, &right_spec, 8.0, 0.0);
@@ -2630,7 +2751,10 @@ impl ResultGrid {
         let overflow_export = overflow_indices.contains(&0);
         let overflow_copy = overflow_indices.contains(&1);
         let overflow_inspector = overflow_indices.contains(&2);
-        let has_overflow = overflow_export || overflow_copy || overflow_inspector;
+        let overflow_text_mode = overflow_indices.contains(&5);
+        let has_overflow =
+            overflow_export || overflow_copy || overflow_inspector || overflow_text_mode;
+        let text_mode = tab.grid.text_mode;
         let inspector_open = tab.grid.inspector_open;
         let weak_more = cx.entity().downgrade();
         let copy_rows_more = copy_rows;
@@ -2686,6 +2810,30 @@ impl ResultGrid {
                             }),
                     );
                 }
+                if overflow_text_mode {
+                    let w_sub = weak_more.clone();
+                    menu = menu.submenu("View as", window, cx, move |mut sub, _, _| {
+                        for (mode, label) in [
+                            (ResultTextMode::Grid, "Grid"),
+                            (ResultTextMode::Json, "JSON"),
+                            (ResultTextMode::Csv, "CSV"),
+                            (ResultTextMode::Xml, "XML"),
+                        ] {
+                            let w = w_sub.clone();
+                            sub = sub.item(
+                                MenuItem::new(label)
+                                    .checked(text_mode == mode)
+                                    .on_click(move |_, window, cx| {
+                                        w.update(cx, |this, cx| {
+                                            set_text_mode(this, mode, window, cx)
+                                        })
+                                        .ok();
+                                    }),
+                            );
+                        }
+                        sub
+                    });
+                }
                 if has_overflow {
                     menu = menu.separator();
                 }
@@ -2713,7 +2861,9 @@ impl ResultGrid {
         }));
 
         let p = palette(cx);
-        let has_inline_foldable = (0..=1).any(is_inline);
+        let has_inline_foldable = [0, 1, 5].into_iter().any(is_inline);
+        let text_mode_switch =
+            is_inline(5).then(|| render_text_mode_switch(self, "result", cx));
 
         // Not shrinkable: the header's controls box is right-aligned, so any overflow spills off
         // its left and `⋯` (last) stays visible.
@@ -2737,6 +2887,7 @@ impl ResultGrid {
                         })),
                 )
             })
+            .children(text_mode_switch)
             .when(is_inline(1), |d| d.child(copy_menu))
             .when(has_inline_foldable, |d| {
                 d.child(div().w(px(1.)).h(px(16.)).bg(rgb(p.border)))
@@ -2986,13 +3137,20 @@ impl Render for ResultGrid {
         {
             sync_inspector_if_needed(self, window, cx);
         }
+        if let ResultGridInner::Tab(_) = &self.inner {
+            sync_text_view(self, window, cx);
+        }
         match &self.inner {
             ResultGridInner::Compact(compact) => self.render_compact(compact, cx),
             ResultGridInner::Tab(tab) => {
                 let p = palette(cx);
                 let width_probe =
                     data_grid::width_probe(tab.toolbar_width.clone(), cx.entity().downgrade());
-                let body = render_grid_frame(self, "result", window, cx);
+                let body = if tab.grid.text_mode == ResultTextMode::Grid {
+                    render_grid_frame(self, "result", window, cx)
+                } else {
+                    render_text_view(self, cx)
+                };
                 let toast = tab.export.render_toast(cx);
                 let strip = tab.export.render_strip(cx);
                 let footer = self.render_status_footer(tab, window, cx);
