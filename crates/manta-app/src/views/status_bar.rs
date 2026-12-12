@@ -1,6 +1,7 @@
 //! The 28px status bar under the main column: location, access policy, agent and approval
 //! counts on the left; usage meters and the command-palette hint on the right.
 
+use gpui_kit::component::popover::Popover;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::HashSet;
@@ -14,7 +15,8 @@ use manta_app::ui::tokens::{STATUS_BAR_HEIGHT, TypeRole, canvas_color};
 use manta_app::ui::window_chrome::CornerRadii;
 use manta_core::approval::ApprovalState;
 
-use super::usage_bar::render_status_meters;
+use super::fk_peek::CellAnchor;
+use super::usage_bar::{render_status_meters, render_usage_popover};
 use crate::panes::Shell;
 
 pub fn render(shell: &Shell, corners: CornerRadii, cx: &mut Context<Shell>) -> Div {
@@ -105,16 +107,27 @@ pub fn render(shell: &Shell, corners: CornerRadii, cx: &mut Context<Shell>) -> D
         })
         .child(div().flex_1())
         .when(shell.ui_prefs.ai_usage.show_bottom_bar, |d| {
+            let open = shell.usage_popover_open;
+            let weak = cx.entity().downgrade();
+            let meters = div()
+                .id("status-usage")
+                .cursor_pointer()
+                .child(render_status_meters(shell, cx))
+                .into_any_element();
             d.child(
-                div()
-                    .id("status-usage")
-                    .min_w_0()
-                    .overflow_hidden()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.open_right_dock_tab(RightDockTab::Usage, cx);
-                    }))
-                    .child(render_status_meters(shell, cx)),
+                div().min_w_0().overflow_hidden().child(
+                    Popover::new("ai-usage-popover")
+                        .anchor(Anchor::BottomRight)
+                        .appearance(false)
+                        .overlay_closable(true)
+                        .open(open)
+                        .on_open_change(move |open, _, cx| {
+                            weak.update(cx, |this, cx| this.set_usage_popover_open(*open, cx))
+                                .ok();
+                        })
+                        .trigger(CellAnchor(meters))
+                        .when(open, |pop| pop.child(render_usage_popover(shell, cx))),
+                ),
             )
         })
         .child(

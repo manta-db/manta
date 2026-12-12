@@ -356,12 +356,12 @@ fn right_panel_prefs_default_open_on_inspector_and_ignore_legacy_key() {
     assert_eq!(got.right_panel_tab, RightDockTab::Inspector);
 
     let want = UiPrefs {
-        right_panel_tab: RightDockTab::Usage,
+        right_panel_tab: RightDockTab::History,
         ..UiPrefs::default()
     };
     let p = d.path().join("rt.json");
     want.save(&p).unwrap();
-    assert_eq!(UiPrefs::load(&p).right_panel_tab, RightDockTab::Usage);
+    assert_eq!(UiPrefs::load(&p).right_panel_tab, RightDockTab::History);
 }
 
 #[test]

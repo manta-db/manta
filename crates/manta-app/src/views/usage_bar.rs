@@ -1,4 +1,4 @@
-//! Usage meters for the status bar and the Usage panel of the right dock (overview card plus the
+//! Usage meters for the status bar and the usage popover they open (overview card plus the
 //! open provider's detail card).
 
 use manta_app::ui::chrome::CornerExt as _;
@@ -288,25 +288,29 @@ fn build_bar_segments(
     out
 }
 
-/// Usage panel body for the right dock: overview card plus the open provider's detail, full width.
-pub fn render_usage_panel(shell: &Shell, cx: &mut Context<Shell>) -> Div {
+const OVERVIEW_CARD_WIDTH: f32 = 400.;
+const DETAIL_CARD_WIDTH: f32 = 352.;
+
+/// The status bar's usage popover: the open provider's detail card, then the overview card on the
+/// right, so the detail opens toward the window's interior.
+pub fn render_usage_popover(shell: &Shell, cx: &mut Context<Shell>) -> Div {
     let p = palette(cx);
     let providers = shell.usage_tracked_providers();
-    let detail = shell
-        .usage_popover_provider
-        .map(|provider| render_right_detail_card(shell, provider, &p, cx));
-    div().flex_1().min_h_0().child(
+    let detail = shell.usage_popover_provider.map(|provider| {
         div()
-            .id("usage-panel")
-            .size_full()
-            .overflow_y_scroll()
-            .p_2()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(render_left_overview_card(shell, &providers, &p, cx))
-            .children(detail),
-    )
+            .w(ui_rem(DETAIL_CARD_WIDTH))
+            .child(render_right_detail_card(shell, provider, &p, cx))
+    });
+    div()
+        .flex()
+        .items_end()
+        .gap_2()
+        .children(detail)
+        .child(
+            div()
+                .w(ui_rem(OVERVIEW_CARD_WIDTH))
+                .child(render_left_overview_card(shell, &providers, &p, cx)),
+        )
 }
 
 fn render_left_overview_card(
@@ -404,8 +408,10 @@ fn render_left_overview_card(
                         lines.push(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
-                                .gap_3()
+                                .gap_x_3()
+                                .gap_y_1()
                                 .children(
                                     pair.iter().map(|w| render_inline_metric_chip(w, mode, true, p)),
                                 ),
@@ -515,6 +521,9 @@ fn render_left_overview_card(
         .w_full()
         .corner_lg()
         .bg(rgb(p.popover))
+        .border_1()
+        .border_color(rgb(p.popover_border))
+        .shadow_lg()
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -629,6 +638,9 @@ fn render_right_detail_card(
         .w_full()
         .corner_lg()
         .bg(rgb(p.popover))
+        .border_1()
+        .border_color(rgb(p.popover_border))
+        .shadow_lg()
         .overflow_hidden()
         .flex()
         .flex_col();
