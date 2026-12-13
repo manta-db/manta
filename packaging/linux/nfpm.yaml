@@ -36,11 +36,11 @@ overrides:
       - vulkan-icd-loader
 
 contents:
-  - src: "${BIN_DIR}/manta-app"
+  - src: build/linux-bin/manta-app
     dst: /usr/bin/manta-app
     file_info:
       mode: 0755
-  - src: "${BIN_DIR}/manta"
+  - src: build/linux-bin/manta
     dst: /usr/bin/manta
     file_info:
       mode: 0755
