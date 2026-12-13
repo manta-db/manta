@@ -88,4 +88,5 @@ fn issue_cmd(args: &[String]) {
         None => eprintln!("warning: PUBLIC_KEY is not set; the key could not be checked against the app"),
     }
     println!("{key}");
+    eprintln!("note: hand-issued keys must also be inserted into the manta-license D1 `licenses` table to activate against billing.mantadb.dev");
 }

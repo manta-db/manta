@@ -792,6 +792,7 @@ impl Shell {
         shell.start_usage_polling(window, cx);
         shell.start_workspace_saving(cx);
         shell.start_update_checks(cx);
+        shell.schedule_license_validation(cx);
         shell
     }
 
@@ -987,6 +988,99 @@ impl Shell {
                 }
                 // Observers ran when the update above returned.
                 this.update(cx, |shell, _| shell.status_tick = false).ok();
+            }
+        }));
+    }
+
+    fn schedule_license_validation(&mut self, cx: &mut Context<Self>) {
+        self._tasks.push(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            loop {
+                let Ok(req) = this.update(cx, |_, cx| {
+                    let pk = manta_app::license::PUBLIC_KEY?;
+                    let status = manta_app::license::current(cx);
+                    let now = chrono::Utc::now().timestamp();
+                    if !manta_app::license::should_revalidate(&status, now) {
+                        return None;
+                    }
+                    let lease = match status {
+                        manta_app::license::LicenseStatus::Pro(l)
+                        | manta_app::license::LicenseStatus::Lapsed(l) => l,
+                        manta_app::license::LicenseStatus::Free
+                        | manta_app::license::LicenseStatus::Invalid(_) => return None,
+                    };
+                    let key = manta_app::license::current_key(cx)?;
+                    Some((pk, key, lease.activation_id, lease.device_id))
+                }) else {
+                    break;
+                };
+
+                if let Some((pk, key, activation_id, device_id)) = req {
+                    let api_base = manta_app::license::http::api_base();
+                    let key_req = key.clone();
+                    let act_req = activation_id.clone();
+                    let outcome = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let dev_name = manta_app::license::device::device_name();
+                            manta_app::license::http::request_validate(
+                                &api_base,
+                                &pk,
+                                &key_req,
+                                &act_req,
+                                &device_id,
+                                &dev_name,
+                            )
+                        })
+                        .await;
+
+                    let alive = this
+                        .update(cx, |_, cx| {
+                            let still_same = manta_app::license::current_key(cx).as_deref()
+                                == Some(key.as_str())
+                                && matches!(
+                                    manta_app::license::current(cx),
+                                    manta_app::license::LicenseStatus::Pro(cur)
+                                        | manta_app::license::LicenseStatus::Lapsed(cur)
+                                        if cur.activation_id == activation_id
+                                );
+                            match outcome {
+                                manta_app::license::http::ValidateOutcome::Active {
+                                    lease_token,
+                                    lease,
+                                } => {
+                                    if still_same
+                                        && let Err(e) = manta_app::license::apply_activated(
+                                            &key,
+                                            &lease_token,
+                                            lease,
+                                            cx,
+                                        )
+                                    {
+                                        log::warn!("license re-check apply failed: {e}");
+                                    }
+                                }
+                                manta_app::license::http::ValidateOutcome::RevokedOrDeactivated(
+                                    msg,
+                                ) => {
+                                    if still_same {
+                                        manta_app::license::apply_revoked(&msg, cx);
+                                    }
+                                }
+                                manta_app::license::http::ValidateOutcome::TransientError(e) => {
+                                    log::warn!("license re-check skipped: {e}");
+                                }
+                            }
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
+                }
+
+                cx.background_executor()
+                    .timer(Duration::from_secs(86_400))
+                    .await;
             }
         }));
     }

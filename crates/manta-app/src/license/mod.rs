@@ -356,6 +356,45 @@ pub fn current(cx: &App) -> LicenseStatus {
         .unwrap_or(LicenseStatus::Free)
 }
 
+pub fn current_key(cx: &App) -> Option<String> {
+    cx.try_global::<LicenseState>()
+        .and_then(|s| s.key.clone())
+}
+
+const REVALIDATE_INTERVAL_SECS: i64 = 86_400;
+
+pub fn should_revalidate(status: &LicenseStatus, now_unix_sec: i64) -> bool {
+    match status {
+        LicenseStatus::Lapsed(_) => true,
+        LicenseStatus::Pro(l) => {
+            now_unix_sec.saturating_sub(l.checked_at) >= REVALIDATE_INTERVAL_SECS
+        }
+        LicenseStatus::Free | LicenseStatus::Invalid(_) => false,
+    }
+}
+
+pub fn manage_url_with_email(base: &str, email: &str) -> String {
+    let base = base.trim();
+    let base = if base.is_empty() { MANAGE_URL } else { base };
+    let email = email.trim();
+    if email.is_empty() {
+        return base.to_string();
+    }
+    if base.split_once('?').is_some_and(|(_, q)| {
+        q.split('&')
+            .any(|param| param == "email" || param.starts_with("email="))
+    }) {
+        return base.to_string();
+    }
+    let encoded = percent_encoding::utf8_percent_encode(email, percent_encoding::NON_ALPHANUMERIC);
+    let sep = if base.contains('?') { '&' } else { '?' };
+    format!("{base}{sep}email={encoded}")
+}
+
+pub fn manage_url_for(email: Option<&str>) -> String {
+    manage_url_with_email(MANAGE_URL, email.unwrap_or(""))
+}
+
 pub fn apply_activated(
     key: &str,
     lease_token: &str,
@@ -374,9 +413,10 @@ pub fn apply_activated(
         let _ = remove_key(&key_path);
         return Err(e.to_string());
     }
-    if let Some(path) = notice_path() {
-        remove_notice(&path)
-            .map_err(|e| format!("Could not remove the license notice file: {e}"))?;
+    if let Some(path) = notice_path()
+        && let Err(e) = remove_notice(&path)
+    {
+        log::warn!("could not remove stale license notice {}: {e}", path.display());
     }
     let status = lease_status(lease, release_date());
     cx.set_global(LicenseState {
@@ -425,37 +465,6 @@ pub fn apply_revoked(reason: &str, cx: &mut App) {
         status: LicenseStatus::Invalid(reason.to_string()),
     });
     cx.refresh_windows();
-}
-
-/// Temporary shim until Task 7 wires online activation.
-pub fn activate(key: &str, cx: &mut App) -> Result<LicenseStatus, String> {
-    let key: String = key.split_whitespace().collect();
-    let pk = PUBLIC_KEY.ok_or_else(|| LicenseError::NoPublicKey.to_string())?;
-    let license = verify_with(&pk, &key).map_err(|e| e.to_string())?;
-    let path = license_path().ok_or("No config folder to save the key in")?;
-    save_key(&path, &key).map_err(|e| e.to_string())?;
-    let active = ActiveLicense {
-        activation_id: license.id,
-        email: license.email,
-        device_id: device::device_id().to_string(),
-        updates_until: license.updates_until,
-        max_devices: 1,
-        active_devices: 1,
-        checked_at: 0,
-    };
-    let status = lease_status(active, release_date());
-    cx.set_global(LicenseState {
-        key: Some(key),
-        lease_token: None,
-        status: status.clone(),
-    });
-    cx.refresh_windows();
-    Ok(status)
-}
-
-/// Temporary shim until Task 7 wires online deactivation.
-pub fn deactivate(cx: &mut App) -> Result<(), String> {
-    apply_deactivated(cx)
 }
 
 #[cfg(test)]
@@ -864,5 +873,72 @@ mod tests {
     #[test]
     fn embedded_release_date_parses() {
         let _ = release_date();
+    }
+
+    #[test]
+    fn should_revalidate_matches_status_and_24h_ttl() {
+        let mut license = active_lic();
+        license.checked_at = 1_700_000_000;
+
+        assert!(!should_revalidate(&LicenseStatus::Free, 1_700_100_000));
+        assert!(!should_revalidate(
+            &LicenseStatus::Invalid("revoked".into()),
+            1_700_100_000
+        ));
+        assert!(!should_revalidate(
+            &LicenseStatus::Pro(license.clone()),
+            license.checked_at + 3_600
+        ));
+        assert!(!should_revalidate(
+            &LicenseStatus::Pro(license.clone()),
+            license.checked_at + 86_399
+        ));
+        assert!(!should_revalidate(
+            &LicenseStatus::Pro(license.clone()),
+            i64::MIN
+        ));
+        assert!(should_revalidate(
+            &LicenseStatus::Pro(license.clone()),
+            license.checked_at + 86_400
+        ));
+        assert!(should_revalidate(
+            &LicenseStatus::Lapsed(license.clone()),
+            license.checked_at + 3_600
+        ));
+    }
+
+    #[test]
+    fn manage_url_for_encodes_email_query_param() {
+        assert_eq!(manage_url_for(None), "https://billing.mantadb.dev/manage");
+        assert_eq!(
+            manage_url_for(Some("")),
+            "https://billing.mantadb.dev/manage"
+        );
+        assert_eq!(
+            manage_url_for(Some("   ")),
+            "https://billing.mantadb.dev/manage"
+        );
+
+        let url = manage_url_for(Some("a+b@x.com"));
+        assert!(url.starts_with("https://billing.mantadb.dev/manage?email="));
+        assert_eq!(
+            url,
+            "https://billing.mantadb.dev/manage?email=a%2Bb%40x%2Ecom"
+        );
+        let parsed = url::Url::parse(&url).unwrap();
+        let email = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "email")
+            .map(|(_, v)| v.into_owned());
+        assert_eq!(email.as_deref(), Some("a+b@x.com"));
+
+        assert_eq!(
+            manage_url_with_email("https://custom.example/m?foo=1", "a@b.c"),
+            "https://custom.example/m?foo=1&email=a%40b%2Ec"
+        );
+        assert_eq!(
+            manage_url_with_email("https://custom.example/m?email=keep@b.c", "a@b.c"),
+            "https://custom.example/m?email=keep@b.c"
+        );
     }
 }

@@ -2,6 +2,7 @@
 //! feature, and the modal that shows the panel when a gated action is started.
 
 use gpui_kit::base::FocusTrapElement as _;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::license::{BUY_URL, LicenseStatus, ProFeature, RENEW_URL, current};
 use manta_app::ui::button::ButtonSize;
@@ -34,7 +35,12 @@ fn gate_body<V: 'static>(
     cx: &mut Context<V>,
 ) -> Div {
     let p = palette(cx);
-    let (buy_label, buy_url) = if matches!(current(cx), LicenseStatus::Lapsed(_)) {
+    let status = current(cx);
+    let invalid_msg = match &status {
+        LicenseStatus::Invalid(msg) => Some(msg.clone()),
+        _ => None,
+    };
+    let (buy_label, buy_url) = if matches!(status, LicenseStatus::Lapsed(_)) {
         ("Renew", RENEW_URL)
     } else {
         ("Buy Pro", BUY_URL)
@@ -56,6 +62,14 @@ fn gate_body<V: 'static>(
                 .text_color(rgb(p.muted))
                 .child(feature.blurb()),
         )
+        .when_some(invalid_msg, |d, msg| {
+            d.child(
+                div()
+                    .type_role(TypeRole::Body)
+                    .text_color(rgb(p.danger))
+                    .child(msg),
+            )
+        })
         .child(
             div()
                 .flex()

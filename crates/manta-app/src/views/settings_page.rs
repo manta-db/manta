@@ -240,6 +240,8 @@ pub struct SettingsPage {
     rename_input: Entity<InputState>,
     license_input: Entity<InputState>,
     license_error: Option<String>,
+    license_busy: Option<&'static str>,
+    license_manage_url: Option<String>,
     _license_sub: Subscription,
     _rename_sub: Subscription,
     mcp: McpSectionProps,
@@ -298,8 +300,12 @@ impl SettingsPage {
         let license_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Paste your license key"));
         let _license_sub = cx.subscribe(&license_input, |this, _, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change) && this.license_error.take().is_some() {
-                cx.notify();
+            if matches!(ev, InputEvent::Change) {
+                let cleared_err = this.license_error.take().is_some();
+                let cleared_url = this.license_manage_url.take().is_some();
+                if cleared_err || cleared_url {
+                    cx.notify();
+                }
             }
         });
 
@@ -342,6 +348,8 @@ impl SettingsPage {
             _rename_sub,
             license_input,
             license_error: None,
+            license_busy: None,
+            license_manage_url: None,
             _license_sub,
             mcp,
             mcp_preset: McpClientPreset::ClaudeDesktop,
@@ -4158,29 +4166,229 @@ impl SettingsPage {
 }
 
 impl SettingsPage {
-    fn render_license_page(&self, p: &Palette, _window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let remove = || {
-            outline_button("settings-license-remove", "Remove key", None).on_click(cx.listener(
-                |this, _: &ClickEvent, _, cx| {
-                    this.license_error = license::deactivate(cx).err();
-                    cx.notify();
-                },
-            ))
+    fn activate_license_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.license_busy.is_some() {
+            return;
+        }
+        let key: String = self.license_input.read(cx).value().split_whitespace().collect();
+        let Some(pk) = license::PUBLIC_KEY else {
+            self.license_error = Some(license::LicenseError::NoPublicKey.to_string());
+            self.license_manage_url = None;
+            cx.notify();
+            return;
         };
-        let status = license::current(cx);
-        let activate = primary_button("settings-license-activate", "Activate", None).on_click(
-            cx.listener(|this, _: &ClickEvent, window, cx| {
-                let key = this.license_input.read(cx).value().to_string();
-                match license::activate(&key, cx) {
-                    Ok(_) => {
-                        this.license_error = None;
-                        this.license_input.update(cx, |i, cx| i.set_value("", window, cx));
-                    }
-                    Err(msg) => this.license_error = Some(msg),
-                }
+        let parsed = match license::verify_with(&pk, &key) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                self.license_error = Some(err.to_string());
+                self.license_manage_url = None;
                 cx.notify();
-            }),
-        );
+                return;
+            }
+        };
+        let parsed_email = parsed.email;
+        let prev_key = license::current_key(cx);
+        let api_base = license::http::api_base();
+        self.license_busy = Some("Activating...");
+        self.license_error = None;
+        self.license_manage_url = None;
+        cx.notify();
+
+        let bg = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let key_req = key.clone();
+            let res = bg
+                .spawn(async move {
+                    let dev_name = license::device::device_name();
+                    license::http::request_activate(
+                        &api_base,
+                        &pk,
+                        &key_req,
+                        license::device::device_id(),
+                        &dev_name,
+                        license::device::device_os(),
+                    )
+                })
+                .await;
+
+            match res {
+                Ok((lease_token, lease)) => {
+                    if this
+                        .update_in(cx, |this, window, cx| {
+                            match license::apply_activated(&key, &lease_token, lease.clone(), cx) {
+                                Ok(_) => {
+                                    this.license_input
+                                        .update(cx, |i, cx| i.set_value("", window, cx));
+                                    this.license_error = None;
+                                    this.license_manage_url = None;
+                                }
+                                Err(e) => this.license_error = Some(e),
+                            }
+                            this.license_busy = None;
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        let _ = cx.update(|_, cx| {
+                            if license::current_key(cx) == prev_key {
+                                let _ = license::apply_activated(&key, &lease_token, lease, cx);
+                            }
+                        });
+                    }
+                }
+                Err(license::http::ActivateError::LimitReached {
+                    message,
+                    manage_url,
+                    ..
+                }) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.license_error = Some(message);
+                        this.license_manage_url =
+                            Some(license::manage_url_with_email(&manage_url, &parsed_email));
+                        this.license_busy = None;
+                        cx.notify();
+                    });
+                }
+                Err(
+                    license::http::ActivateError::Rejected(msg)
+                    | license::http::ActivateError::Network(msg),
+                ) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.license_error = Some(msg);
+                        this.license_manage_url = None;
+                        this.license_busy = None;
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn remove_license_key(&mut self, cx: &mut Context<Self>) {
+        if self.license_busy.is_some() {
+            return;
+        }
+        match (license::current(cx), license::current_key(cx)) {
+            (
+                license::LicenseStatus::Pro(l) | license::LicenseStatus::Lapsed(l),
+                Some(key),
+            ) => {
+                let api_base = license::http::api_base();
+                let activation_id = l.activation_id;
+                let device_id = l.device_id;
+                let email = l.email;
+                self.license_busy = Some("Removing...");
+                self.license_error = None;
+                self.license_manage_url = None;
+                cx.notify();
+
+                cx.spawn(async move |this, cx| {
+                    let key_req = key.clone();
+                    let act_req = activation_id.clone();
+                    let net_res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            license::http::request_deactivate(
+                                &api_base,
+                                &key_req,
+                                &act_req,
+                                &device_id,
+                            )
+                        })
+                        .await;
+
+                    let should_clear = move |cx: &App| -> bool {
+                        match (license::current(cx), license::current_key(cx)) {
+                            (
+                                license::LicenseStatus::Pro(cur)
+                                | license::LicenseStatus::Lapsed(cur),
+                                Some(k),
+                            ) => k == key && cur.activation_id == activation_id,
+                            (license::LicenseStatus::Invalid(_), _) => true,
+                            _ => false,
+                        }
+                    };
+
+                    if this
+                        .update(cx, |this, cx| {
+                            if should_clear(cx) {
+                                if let Err(disk_err) = license::apply_deactivated(cx) {
+                                    this.license_error = Some(disk_err);
+                                    this.license_manage_url = None;
+                                } else if net_res.is_err() {
+                                    this.license_error = Some(
+                                        "Removed from this device, but couldn't reach billing.mantadb.dev. Remove it in Manage devices to free the slot."
+                                            .into(),
+                                    );
+                                    this.license_manage_url =
+                                        Some(license::manage_url_for(Some(&email)));
+                                }
+                            }
+                            this.license_busy = None;
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        let _ = cx.update(|cx| {
+                            if should_clear(cx) {
+                                let _ = license::apply_deactivated(cx);
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
+            _ => {
+                self.license_error = license::apply_deactivated(cx).err();
+                self.license_manage_url = None;
+                cx.notify();
+            }
+        }
+    }
+
+    fn render_license_page(&self, p: &Palette, _window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let busy = self.license_busy.is_some();
+        let status = license::current(cx);
+        let remove_label = if self.license_busy == Some("Removing...") {
+            "Removing..."
+        } else if matches!(status, license::LicenseStatus::Invalid(_)) {
+            "Dismiss"
+        } else {
+            "Remove key"
+        };
+        let remove = || {
+            outline_button("settings-license-remove", remove_label, None)
+                .disabled(busy)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.remove_license_key(cx);
+                }))
+        };
+        let manage = |email: String| {
+            outline_button("settings-license-manage", "Manage devices", None).on_click(
+                move |_: &ClickEvent, _, cx| {
+                    cx.open_url(&license::manage_url_for(Some(&email)));
+                },
+            )
+        };
+        let key_actions = |email: String| {
+            div()
+                .flex()
+                .items_center()
+                .gap(ui_rem(8.))
+                .child(manage(email))
+                .child(remove())
+        };
+        let activate_label = if self.license_busy == Some("Activating...") {
+            "Activating..."
+        } else {
+            "Activate"
+        };
+        let activate = primary_button("settings-license-activate", activate_label, None)
+            .disabled(busy)
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.activate_license_key(window, cx);
+            }));
         let input_row = Self::card_row(
             "License key",
             None,
@@ -4201,8 +4409,14 @@ impl SettingsPage {
             license::LicenseStatus::Pro(l) => (
                 Self::card(p).child(Self::card_row(
                     format!("Pro — {}", l.email),
-                    Some(format!("Updates until {}", l.updates_until).into()),
-                    remove(),
+                    Some(
+                        format!(
+                            "Updates until {} · {} of {} devices",
+                            l.updates_until, l.active_devices, l.max_devices
+                        )
+                        .into(),
+                    ),
+                    key_actions(l.email.clone()),
                     false,
                     p,
                 )),
@@ -4222,7 +4436,13 @@ impl SettingsPage {
                         false,
                         p,
                     ))
-                    .child(Self::card_row("Key", None, remove(), true, p))
+                    .child(Self::card_row(
+                        "Key",
+                        None,
+                        key_actions(l.email.clone()),
+                        true,
+                        p,
+                    ))
                     .child(input_row),
                 self.license_error.clone(),
             ),
@@ -4253,7 +4473,35 @@ impl SettingsPage {
             .child(Self::heading("Manta Pro", None, None, p))
             .child(card)
             .when_some(notice, |d, msg| {
-                d.child(Self::caption(msg, p).text_color(rgb(p.danger)))
+                let manage_url = self.license_manage_url.clone();
+                d.child(
+                    div()
+                        .px(ui_rem(2.))
+                        .pt(ui_rem(8.))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(ui_rem(8.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .max_w_full()
+                                .type_role(TypeRole::Secondary)
+                                .line_height(ui_rem(17.))
+                                .text_color(rgb(p.danger))
+                                .child(msg),
+                        )
+                        .when_some(manage_url, |row, url| {
+                            row.child(
+                                outline_button(
+                                    "settings-license-error-manage",
+                                    "Manage devices",
+                                    None,
+                                )
+                                .on_click(move |_: &ClickEvent, _, cx| cx.open_url(&url)),
+                            )
+                        }),
+                )
             })
     }
 
