@@ -112,6 +112,286 @@ pub enum AgentId {
     AdHocCustom,
 }
 
+/// Coding agent CLI tool-execution permission preset (separate from database `AccessMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentPermissionMode {
+    /// Leave the agent's own configuration/flags untouched.
+    #[default]
+    AgentDefault,
+    /// Prompt the user before running tools or making edits.
+    Ask,
+    /// Auto-approve safe/workspace actions while prompting for risky ones where supported.
+    ApproveForMe,
+    /// Bypass all tool permission prompts.
+    FullAccess,
+}
+
+impl AgentPermissionMode {
+    /// Menu display order (with `AgentDefault` placed after a divider in Settings).
+    pub const ALL_MENU_ORDER: [Self; 4] = [
+        Self::Ask,
+        Self::ApproveForMe,
+        Self::FullAccess,
+        Self::AgentDefault,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask for approval",
+            Self::ApproveForMe => "Approve for me",
+            Self::FullAccess => "Full access",
+            Self::AgentDefault => "Each agent's own settings",
+        }
+    }
+
+    pub const fn is_agent_default(&self) -> bool {
+        matches!(self, Self::AgentDefault)
+    }
+}
+
+/// Deserializes [`AgentPermissionMode`], falling back to [`AgentPermissionMode::AgentDefault`]
+/// on unknown or invalid JSON values so corrupt fields never discard sibling preferences.
+pub fn deserialize_permission_mode_tolerant<'de, D>(
+    deserializer: D,
+) -> std::result::Result<AgentPermissionMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value::<AgentPermissionMode>(value).unwrap_or_default())
+}
+
+/// Deserializes `Option<AgentPermissionMode>`, falling back to `None` on unknown or invalid JSON
+/// values so corrupt fields never discard sibling preferences.
+pub fn deserialize_opt_permission_mode_tolerant<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<AgentPermissionMode>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|v| serde_json::from_value::<AgentPermissionMode>(v).ok()))
+}
+
+/// Launch modifications produced by applying an [`AgentPermissionMode`] to a [`BuiltInAgent`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionLaunchEffect {
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub opencode_permission: Option<serde_json::Value>,
+    pub supported: bool,
+}
+
+impl PermissionLaunchEffect {
+    fn noop(supported: bool) -> Self {
+        Self {
+            args: Vec::new(),
+            env: Vec::new(),
+            opencode_permission: None,
+            supported,
+        }
+    }
+
+    fn from_args(args: &[&str]) -> Self {
+        Self {
+            args: args.iter().map(|s| (*s).to_string()).collect(),
+            env: Vec::new(),
+            opencode_permission: None,
+            supported: true,
+        }
+    }
+}
+
+/// Maps `(agent, mode)` to the CLI arguments, environment variables, or OpenCode JSON permission
+/// entry Manta passes on launch. Single source of truth for launch, resume, and Settings previews.
+pub fn permission_launch_effect(
+    agent: BuiltInAgent,
+    mode: AgentPermissionMode,
+) -> PermissionLaunchEffect {
+    if mode == AgentPermissionMode::AgentDefault {
+        return PermissionLaunchEffect::noop(true);
+    }
+    match agent {
+        BuiltInAgent::ClaudeCode => match mode {
+            AgentPermissionMode::Ask => {
+                PermissionLaunchEffect::from_args(&["--permission-mode", "default"])
+            }
+            AgentPermissionMode::ApproveForMe => {
+                PermissionLaunchEffect::from_args(&["--permission-mode", "acceptEdits"])
+            }
+            AgentPermissionMode::FullAccess => {
+                PermissionLaunchEffect::from_args(&["--dangerously-skip-permissions"])
+            }
+            AgentPermissionMode::AgentDefault => unreachable!(),
+        },
+        BuiltInAgent::Antigravity => match mode {
+            AgentPermissionMode::Ask => PermissionLaunchEffect::noop(true),
+            AgentPermissionMode::ApproveForMe => {
+                PermissionLaunchEffect::from_args(&["--mode", "auto"])
+            }
+            AgentPermissionMode::FullAccess => {
+                PermissionLaunchEffect::from_args(&["--dangerously-skip-permissions"])
+            }
+            AgentPermissionMode::AgentDefault => unreachable!(),
+        },
+        BuiltInAgent::Codex => match mode {
+            AgentPermissionMode::Ask => {
+                PermissionLaunchEffect::from_args(&["--ask-for-approval", "on-request"])
+            }
+            AgentPermissionMode::ApproveForMe => PermissionLaunchEffect::from_args(&[
+                "--sandbox",
+                "workspace-write",
+                "--ask-for-approval",
+                "never",
+            ]),
+            AgentPermissionMode::FullAccess => {
+                PermissionLaunchEffect::from_args(&["--dangerously-bypass-approvals-and-sandbox"])
+            }
+            AgentPermissionMode::AgentDefault => unreachable!(),
+        },
+        BuiltInAgent::GeminiCli => match mode {
+            AgentPermissionMode::Ask => {
+                PermissionLaunchEffect::from_args(&["--approval-mode", "default"])
+            }
+            AgentPermissionMode::ApproveForMe => {
+                PermissionLaunchEffect::from_args(&["--approval-mode", "auto_edit"])
+            }
+            AgentPermissionMode::FullAccess => {
+                PermissionLaunchEffect::from_args(&["--approval-mode", "yolo"])
+            }
+            AgentPermissionMode::AgentDefault => unreachable!(),
+        },
+        BuiltInAgent::OpenCode => PermissionLaunchEffect {
+            args: Vec::new(),
+            env: Vec::new(),
+            opencode_permission: Some(match mode {
+                AgentPermissionMode::Ask => json!("ask"),
+                AgentPermissionMode::ApproveForMe => json!({"*": "ask", "edit": "allow"}),
+                AgentPermissionMode::FullAccess => json!("allow"),
+                AgentPermissionMode::AgentDefault => unreachable!(),
+            }),
+            supported: true,
+        },
+        BuiltInAgent::CursorAgent => match mode {
+            AgentPermissionMode::Ask => PermissionLaunchEffect::noop(true),
+            AgentPermissionMode::ApproveForMe => {
+                PermissionLaunchEffect::from_args(&["--sandbox", "enabled", "--force"])
+            }
+            AgentPermissionMode::FullAccess => PermissionLaunchEffect::from_args(&["--force"]),
+            AgentPermissionMode::AgentDefault => unreachable!(),
+        },
+        BuiltInAgent::Aider => match mode {
+            AgentPermissionMode::Ask => PermissionLaunchEffect::from_args(&["--no-yes-always"]),
+            AgentPermissionMode::ApproveForMe => {
+                PermissionLaunchEffect::from_args(&["--yes-always", "--no-suggest-shell-commands"])
+            }
+            AgentPermissionMode::FullAccess => PermissionLaunchEffect::from_args(&["--yes-always"]),
+            AgentPermissionMode::AgentDefault => unreachable!(),
+        },
+        BuiltInAgent::Goose => PermissionLaunchEffect {
+            args: Vec::new(),
+            env: vec![(
+                "GOOSE_MODE".into(),
+                match mode {
+                    AgentPermissionMode::Ask => "approve",
+                    AgentPermissionMode::ApproveForMe => "smart_approve",
+                    AgentPermissionMode::FullAccess => "auto",
+                    AgentPermissionMode::AgentDefault => unreachable!(),
+                }
+                .into(),
+            )],
+            opencode_permission: None,
+            supported: true,
+        },
+        BuiltInAgent::Devin => match mode {
+            AgentPermissionMode::Ask => {
+                PermissionLaunchEffect::from_args(&["--permission-mode", "ask"])
+            }
+            AgentPermissionMode::ApproveForMe => {
+                PermissionLaunchEffect::from_args(&["--permission-mode", "auto"])
+            }
+            AgentPermissionMode::FullAccess => {
+                PermissionLaunchEffect::from_args(&["--permission-mode", "dangerous"])
+            }
+            AgentPermissionMode::AgentDefault => unreachable!(),
+        },
+        BuiltInAgent::Pi => PermissionLaunchEffect::noop(false),
+    }
+}
+
+fn matches_flag(arg: &str, flag: &str) -> bool {
+    arg == flag || arg.strip_prefix(flag).is_some_and(|rest| rest.starts_with('='))
+}
+
+/// Returns `true` when `extra_args` already specifies a permission/approval flag for `agent`, so
+/// Manta skips injecting its own permission preset flags.
+pub fn user_overrides_permission(agent: BuiltInAgent, extra_args: &[String]) -> bool {
+    let flags: &[&str] = match agent {
+        BuiltInAgent::ClaudeCode => &[
+            "--permission-mode",
+            "--dangerously-skip-permissions",
+            "--allow-dangerously-skip-permissions",
+        ],
+        BuiltInAgent::Antigravity => &["--mode", "--dangerously-skip-permissions"],
+        BuiltInAgent::Codex => &[
+            "--ask-for-approval",
+            "-a",
+            "--sandbox",
+            "-s",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--yolo",
+            "--full-auto",
+        ],
+        BuiltInAgent::GeminiCli => &["--approval-mode", "--yolo", "-y"],
+        BuiltInAgent::CursorAgent => &["--force", "--yolo", "--sandbox"],
+        BuiltInAgent::Aider => &["--yes-always", "--yes", "--no-yes-always"],
+        BuiltInAgent::Devin => &["--permission-mode"],
+        BuiltInAgent::OpenCode | BuiltInAgent::Goose | BuiltInAgent::Pi => &[],
+    };
+    extra_args
+        .iter()
+        .any(|arg| flags.iter().any(|f| matches_flag(arg, f)))
+}
+
+/// Effective command preview shown under each built-in agent row in Settings.
+pub fn builtin_command_preview(
+    agent: BuiltInAgent,
+    ov: &BuiltInAgentOverride,
+    effective_mode: AgentPermissionMode,
+    installed: bool,
+) -> String {
+    let bin = ov
+        .binary_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| agent.default_binary().to_string());
+    let extra_trimmed = ov.extra_args.trim();
+    let parsed_extra = if extra_trimmed.is_empty() {
+        Vec::new()
+    } else {
+        parse_command_line(extra_trimmed).unwrap_or_default()
+    };
+    let perm_args = if user_overrides_permission(agent, &parsed_extra) {
+        Vec::new()
+    } else {
+        permission_launch_effect(agent, effective_mode).args
+    };
+    if perm_args.is_empty() && extra_trimmed.is_empty() {
+        return if installed {
+            bin
+        } else {
+            format!("{bin} · Not found on PATH")
+        };
+    }
+    let mut parts = vec![bin];
+    parts.extend(perm_args);
+    if !extra_trimmed.is_empty() {
+        parts.push(extra_trimmed.to_string());
+    }
+    parts.join(" ")
+}
+
 /// Per-agent user overrides persisted in `ui.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuiltInAgentOverride {
@@ -121,6 +401,12 @@ pub struct BuiltInAgentOverride {
     pub binary_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub extra_args: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_permission_mode_tolerant"
+    )]
+    pub permission_mode: Option<AgentPermissionMode>,
 }
 
 impl Default for BuiltInAgentOverride {
@@ -129,6 +415,7 @@ impl Default for BuiltInAgentOverride {
             enabled: true,
             binary_path: None,
             extra_args: String::new(),
+            permission_mode: None,
         }
     }
 }
@@ -241,6 +528,7 @@ pub struct AgentLaunchContext {
     pub custom_command: Option<Vec<String>>,
     pub binary_override: Option<PathBuf>,
     pub extra_args: Option<String>,
+    pub permission_mode: AgentPermissionMode,
     pub search_env: Option<AgentSearchEnv>,
     /// Optional provider account isolation environment overrides (e.g. `CLAUDE_CONFIG_DIR`, `CODEX_HOME`).
     pub account_env: Vec<(String, String)>,
@@ -547,6 +835,15 @@ impl AgentRegistry {
         let endpoint = resolve_bridge_endpoint(&ctx.socket_path);
         let cli_path = manta_cli_path(&ctx.cli_bin_dir);
         let cli_present = cli_path.is_file();
+        let extra = match ctx.extra_args.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(extra) => parse_command_line(extra)?,
+            None => Vec::new(),
+        };
+        let perm_effect = if user_overrides_permission(agent, &extra) {
+            PermissionLaunchEffect::noop(true)
+        } else {
+            permission_launch_effect(agent, ctx.permission_mode)
+        };
 
         // Per-session status hooks (Step 5): verified locally only for Claude Code (`claude
         // --settings` accepts a hooks doc, see commit body). Codex `-c notify=[..]` is from its
@@ -687,6 +984,9 @@ impl AgentRegistry {
                         }),
                     );
                 }
+                if let Some(perm) = &perm_effect.opencode_permission {
+                    oc.insert("permission".into(), perm.clone());
+                }
                 if let Ok(content) = serde_json::to_string(&serde_json::Value::Object(oc)) {
                     env.push(("OPENCODE_CONFIG_CONTENT".into(), content));
                 }
@@ -709,10 +1009,10 @@ impl AgentRegistry {
             }
         }
 
-        let extra = match ctx.extra_args.as_deref().filter(|s| !s.trim().is_empty()) {
-            Some(extra) => parse_command_line(extra)?,
-            None => Vec::new(),
-        };
+        // Permission flags precede `session.trailing` (e.g. Codex `resume <id>`).
+        args.extend(perm_effect.args);
+        env.extend(perm_effect.env);
+
         // The user's own Claude session flag wins over Manta's.
         let user_session = agent == BuiltInAgent::ClaudeCode
             && extra.iter().any(|a| {
@@ -811,6 +1111,22 @@ mod tests {
         session: Option<SessionStart>,
         extra_args: Option<&str>,
     ) -> (AgentLaunchSpec, SessionBundle) {
+        launch_with_perm(
+            f,
+            agent,
+            session,
+            extra_args,
+            AgentPermissionMode::AgentDefault,
+        )
+    }
+
+    fn launch_with_perm(
+        f: &Fx,
+        agent: BuiltInAgent,
+        session: Option<SessionStart>,
+        extra_args: Option<&str>,
+        permission_mode: AgentPermissionMode,
+    ) -> (AgentLaunchSpec, SessionBundle) {
         let ctx = AgentLaunchContext {
             worktree: WorktreeKey::new("conn-1", "appdb"),
             engine: EngineKind::Postgres,
@@ -824,6 +1140,7 @@ mod tests {
             custom_command: None,
             binary_override: None,
             extra_args: extra_args.map(str::to_string),
+            permission_mode,
             search_env: None,
             account_env: vec![(
                 "CODEX_HOME".into(),
@@ -1046,5 +1363,312 @@ mod tests {
                 assert!(!spec.args.iter().any(|a| a == flag), "{agent:?} {flag}");
             }
         }
+    }
+
+    #[test]
+    fn permission_effects_cover_all_builtin_agents() {
+        for agent in BuiltInAgent::ALL {
+            let eff = permission_launch_effect(agent, AgentPermissionMode::AgentDefault);
+            assert!(
+                eff.args.is_empty() && eff.env.is_empty() && eff.opencode_permission.is_none()
+            );
+            assert!(eff.supported);
+        }
+
+        assert_eq!(
+            permission_launch_effect(BuiltInAgent::ClaudeCode, AgentPermissionMode::Ask).args,
+            vec!["--permission-mode", "default"]
+        );
+        assert_eq!(
+            permission_launch_effect(BuiltInAgent::ClaudeCode, AgentPermissionMode::ApproveForMe)
+                .args,
+            vec!["--permission-mode", "acceptEdits"]
+        );
+        assert_eq!(
+            permission_launch_effect(BuiltInAgent::ClaudeCode, AgentPermissionMode::FullAccess)
+                .args,
+            vec!["--dangerously-skip-permissions"]
+        );
+
+        assert!(
+            permission_launch_effect(BuiltInAgent::Antigravity, AgentPermissionMode::Ask)
+                .args
+                .is_empty()
+        );
+        assert_eq!(
+            permission_launch_effect(
+                BuiltInAgent::Antigravity,
+                AgentPermissionMode::ApproveForMe
+            )
+            .args,
+            vec!["--mode", "auto"]
+        );
+        assert_eq!(
+            permission_launch_effect(BuiltInAgent::Antigravity, AgentPermissionMode::FullAccess)
+                .args,
+            vec!["--dangerously-skip-permissions"]
+        );
+
+        assert_eq!(
+            permission_launch_effect(BuiltInAgent::Codex, AgentPermissionMode::Ask).args,
+            vec!["--ask-for-approval", "on-request"]
+        );
+        assert_eq!(
+            permission_launch_effect(BuiltInAgent::Codex, AgentPermissionMode::ApproveForMe).args,
+            vec!["--sandbox", "workspace-write", "--ask-for-approval", "never"]
+        );
+        assert_eq!(
+            permission_launch_effect(BuiltInAgent::Codex, AgentPermissionMode::FullAccess).args,
+            vec!["--dangerously-bypass-approvals-and-sandbox"]
+        );
+
+        assert_eq!(
+            permission_launch_effect(BuiltInAgent::GeminiCli, AgentPermissionMode::Ask).args,
+            vec!["--approval-mode", "default"]
+        );
+        assert_eq!(
+            permission_launch_effect(BuiltInAgent::GeminiCli, AgentPermissionMode::ApproveForMe)
+                .args,
+            vec!["--approval-mode", "auto_edit"]
+        );
+        assert_eq!(
+            permission_launch_effect(BuiltInAgent::GeminiCli, AgentPermissionMode::FullAccess)
+                .args,
+            vec!["--approval-mode", "yolo"]
+        );
+
+        assert_eq!(
+            permission_launch_effect(BuiltInAgent::OpenCode, AgentPermissionMode::Ask)
+                .opencode_permission,
+            Some(json!("ask"))
+        );
+        assert_eq!(
+            permission_launch_effect(BuiltInAgent::OpenCode, AgentPermissionMode::ApproveForMe)
+                .opencode_permission,
+            Some(json!({"*": "ask", "edit": "allow"}))
+        );
+        assert_eq!(
+            permission_launch_effect(BuiltInAgent::OpenCode, AgentPermissionMode::FullAccess)
+                .opencode_permission,
+            Some(json!("allow"))
+        );
+
+        assert!(
+            permission_launch_effect(BuiltInAgent::CursorAgent, AgentPermissionMode::Ask)
+                .args
+                .is_empty()
+        );
+        assert_eq!(
+            permission_launch_effect(
+                BuiltInAgent::CursorAgent,
+                AgentPermissionMode::ApproveForMe
+            )
+            .args,
+            vec!["--sandbox", "enabled", "--force"]
+        );
+        assert_eq!(
+            permission_launch_effect(BuiltInAgent::CursorAgent, AgentPermissionMode::FullAccess)
+                .args,
+            vec!["--force"]
+        );
+
+        assert_eq!(
+            permission_launch_effect(BuiltInAgent::Aider, AgentPermissionMode::Ask).args,
+            vec!["--no-yes-always"]
+        );
+        assert_eq!(
+            permission_launch_effect(BuiltInAgent::Aider, AgentPermissionMode::ApproveForMe).args,
+            vec!["--yes-always", "--no-suggest-shell-commands"]
+        );
+        assert_eq!(
+            permission_launch_effect(BuiltInAgent::Aider, AgentPermissionMode::FullAccess).args,
+            vec!["--yes-always"]
+        );
+
+        assert_eq!(
+            permission_launch_effect(BuiltInAgent::Goose, AgentPermissionMode::Ask).env,
+            vec![("GOOSE_MODE".into(), "approve".into())]
+        );
+        assert_eq!(
+            permission_launch_effect(BuiltInAgent::Goose, AgentPermissionMode::ApproveForMe).env,
+            vec![("GOOSE_MODE".into(), "smart_approve".into())]
+        );
+        assert_eq!(
+            permission_launch_effect(BuiltInAgent::Goose, AgentPermissionMode::FullAccess).env,
+            vec![("GOOSE_MODE".into(), "auto".into())]
+        );
+
+        assert_eq!(
+            permission_launch_effect(BuiltInAgent::Devin, AgentPermissionMode::Ask).args,
+            vec!["--permission-mode", "ask"]
+        );
+        assert_eq!(
+            permission_launch_effect(BuiltInAgent::Devin, AgentPermissionMode::ApproveForMe).args,
+            vec!["--permission-mode", "auto"]
+        );
+        assert_eq!(
+            permission_launch_effect(BuiltInAgent::Devin, AgentPermissionMode::FullAccess).args,
+            vec!["--permission-mode", "dangerous"]
+        );
+
+        let pi = permission_launch_effect(BuiltInAgent::Pi, AgentPermissionMode::FullAccess);
+        assert!(!pi.supported && pi.args.is_empty() && pi.env.is_empty());
+    }
+
+    #[test]
+    fn codex_permission_flags_precede_resume_subcommand() {
+        let f = fx();
+        let (spec, _) = launch_with_perm(
+            &f,
+            BuiltInAgent::Codex,
+            Some(SessionStart::Resume(sess("abc"))),
+            None,
+            AgentPermissionMode::FullAccess,
+        );
+        let n = spec.args.len();
+        assert_eq!(
+            spec.args[n - 2..],
+            ["resume".to_string(), "abc".to_string()]
+        );
+        assert!(
+            pos(&spec.args, "--dangerously-bypass-approvals-and-sandbox")
+                < pos(&spec.args, "resume")
+        );
+    }
+
+    #[test]
+    fn user_extra_args_win_over_permission_preset() {
+        let f = fx();
+        let cases = [
+            (
+                BuiltInAgent::ClaudeCode,
+                "--permission-mode=plan",
+                "--dangerously-skip-permissions",
+            ),
+            (
+                BuiltInAgent::ClaudeCode,
+                "--dangerously-skip-permissions",
+                "--permission-mode",
+            ),
+            (
+                BuiltInAgent::Antigravity,
+                "--mode=plan",
+                "--dangerously-skip-permissions",
+            ),
+            (
+                BuiltInAgent::Codex,
+                "-a never",
+                "--dangerously-bypass-approvals-and-sandbox",
+            ),
+            (
+                BuiltInAgent::Codex,
+                "--yolo",
+                "--dangerously-bypass-approvals-and-sandbox",
+            ),
+            (BuiltInAgent::GeminiCli, "--approval-mode=default", "yolo"),
+            (BuiltInAgent::GeminiCli, "-y", "--approval-mode"),
+            (BuiltInAgent::CursorAgent, "--yolo", "--force"),
+            (BuiltInAgent::Aider, "--no-yes-always", "--yes-always"),
+            (BuiltInAgent::Devin, "--permission-mode=ask", "dangerous"),
+        ];
+        for (agent, extra, forbidden) in cases {
+            let (spec, _) = launch_with_perm(
+                &f,
+                agent,
+                None,
+                Some(extra),
+                AgentPermissionMode::FullAccess,
+            );
+            assert!(
+                !spec.args.iter().any(|a| a == forbidden),
+                "{agent:?} {extra}: {:?}",
+                spec.args
+            );
+        }
+    }
+
+    #[test]
+    fn opencode_permission_merges_without_clobbering_instructions_or_mcp() {
+        let f = fx();
+        let (spec_full, _) = launch_with_perm(
+            &f,
+            BuiltInAgent::OpenCode,
+            None,
+            None,
+            AgentPermissionMode::FullAccess,
+        );
+        let raw = spec_full
+            .env
+            .iter()
+            .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+            .unwrap()
+            .1
+            .as_str();
+        let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(v["permission"], json!("allow"));
+        assert!(v.get("instructions").is_some());
+        assert!(v.get("mcp").is_some());
+
+        let (spec_def, _) = launch_with_perm(
+            &f,
+            BuiltInAgent::OpenCode,
+            None,
+            None,
+            AgentPermissionMode::AgentDefault,
+        );
+        let raw_def = spec_def
+            .env
+            .iter()
+            .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+            .unwrap()
+            .1
+            .as_str();
+        let v_def: serde_json::Value = serde_json::from_str(raw_def).unwrap();
+        assert!(v_def.get("permission").is_none());
+    }
+
+    #[test]
+    fn command_preview_shows_effective_permission_flags_and_respects_extra_args() {
+        let ov = BuiltInAgentOverride::default();
+        assert_eq!(
+            builtin_command_preview(
+                BuiltInAgent::ClaudeCode,
+                &ov,
+                AgentPermissionMode::FullAccess,
+                true
+            ),
+            "claude --dangerously-skip-permissions"
+        );
+        assert_eq!(
+            builtin_command_preview(
+                BuiltInAgent::Antigravity,
+                &ov,
+                AgentPermissionMode::FullAccess,
+                true
+            ),
+            "agy --dangerously-skip-permissions"
+        );
+        assert_eq!(
+            builtin_command_preview(
+                BuiltInAgent::ClaudeCode,
+                &ov,
+                AgentPermissionMode::AgentDefault,
+                false
+            ),
+            "claude · Not found on PATH"
+        );
+        let custom = BuiltInAgentOverride {
+            extra_args: "--permission-mode plan".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            builtin_command_preview(
+                BuiltInAgent::ClaudeCode,
+                &custom,
+                AgentPermissionMode::FullAccess,
+                true
+            ),
+            "claude --permission-mode plan"
+        );
     }
 }
