@@ -36,6 +36,21 @@ cargo test -p manta-app
   - Dry-run packaging without publishing: trigger **Actions → Release → Run workflow** (`workflow_dispatch`).
   - Publish a GitHub Release: bump crate versions if needed, then push a `v*` tag (`git tag v0.1.0 && git push origin v0.1.0`). Tags containing `-` (e.g. `v0.1.0-alpha.1`) are automatically marked as prereleases.
 
+## Releasing
+
+On a clean `main` (no tracked changes), run:
+
+```sh
+scripts/release.sh 0.2.0-rc.1   # or 0.2.0 for a stable release
+git push origin main v0.2.0-rc.1
+```
+
+The script bumps the seven crate versions and `Cargo.lock`, sets `RELEASE_DATE` in `crates/manta-app/src/license.rs`, dates the top `Unreleased` heading in `CHANGELOG.md`, then commits `release: vX` and tags `vX`. It never pushes. Pushing the tag starts the release workflow.
+
+- **Beta to Stable.** `X.Y.Z-rc.N` tags publish as GitHub pre-releases, which only users on the Beta update channel see. Cut `-rc.1`, `-rc.2`, ... until it is good, then run `scripts/release.sh X.Y.Z`. That publishes the stable release the Stable channel offers.
+- **CI guards.** The tag must equal the `manta-app` version, `RELEASE_DATE` must be within 7 days of the tag commit, and the update public keys must not be the placeholder.
+- **Signing keys.** CI signs `manifest.json` with `UPDATE_SIGNING_KEY`, the `k1` private key, stored in the repository secrets. The spare `k2` private key is kept offline by the maintainer and is never put in CI. Never commit a private key.
+
 ## Pull requests
 
 - Keep each PR focused on one logical change.
