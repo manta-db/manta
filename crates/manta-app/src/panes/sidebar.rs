@@ -885,7 +885,7 @@ fn help_url_item(
 
 fn render_help_menu(cx: &mut Context<Shell>) -> Div {
     let p = palette(cx);
-    let version_row_label = concat!("Manta v", env!("CARGO_PKG_VERSION"));
+    let version_row_label = format!("Manta v{}", manta_app::update::version::display_version());
     div()
         .w(ui_rem(HELP_MENU_WIDTH))
         .flex()
@@ -939,7 +939,7 @@ fn render_help_menu(cx: &mut Context<Shell>) -> Div {
         ))
         .child(div().my_1().h(px(1.)).bg(rgb(p.border)))
         .child(
-            menu_item("help-menu-version", IconName::Copy, version_row_label, cx)
+            menu_item("help-menu-version", IconName::Copy, &version_row_label, cx)
                 .child(
                     div()
                         .flex_none()

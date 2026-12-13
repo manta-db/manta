@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::assets::IconName;
@@ -73,6 +73,15 @@ use manta_app::ui::prefs::{
     AiUsagePrefs, ConnectionViewPrefs, HistoryRetentionDays, PageSize, ThemePref, UiPrefs, UsagePopoverDensity,
     default_ui_prefs_path,
 };
+use manta_app::settings_state::{UpdateStatusLine, status_text};
+use manta_app::update::apply::{
+    Prepared, SKIP_THIS_SESSION, install_now, install_on_quit, prepare,
+};
+use manta_app::update::fetch::find_offer;
+use manta_app::update::install::{InstallKind, asset_key};
+use manta_app::update::model::{Phase, UpdateModel, effective_channel};
+use manta_app::update::stage::{cleanup_after_update, cleanup_downloads, staged_version};
+use manta_app::update::version::{VERSION, is_release_build};
 use manta_app::usage_state::UsageStore;
 use manta_app::workspace_store::{OpenError, Snapshot, WorkspaceStore};
 use manta_app::ui::shortcuts::{
@@ -136,10 +145,11 @@ use crate::views::profiles_dialog::{ProfilesDialog, ProfilesDialogEvent};
 use crate::views::transfer_dialog::{TransferDialog, TransferEvent};
 use crate::views::server_dashboard::{ServerDashboardEvent, ServerDashboardView};
 use crate::views::pro_gate::{self, ProGateModal};
+use crate::views::update_card;
 use manta_app::license::ProFeature;
 use crate::views::confirm_dialog::{
     self, CloseExportConfirm, CloseReason, DeleteConfirm, GroupDeleteConfirm, TableOpConfirm,
-    close_reason,
+    UpdateRestartConfirm, close_reason,
 };
 use crate::views::connection_form::{ConnectionFormView, FormEvent, FormServices};
 use crate::views::connection_import_dialog::{
@@ -370,6 +380,8 @@ pub struct Shell {
     pub(crate) conn_dragging: Option<String>,
     /// The open "close tab while exporting" confirm dialog.
     close_export_confirm: Option<CloseExportConfirm>,
+    /// The open "restart to update while work runs?" confirm dialog.
+    update_restart_confirm: Option<UpdateRestartConfirm>,
     /// The open table lifecycle confirm dialog (`Rename`, `Truncate`, `Drop`).
     table_confirm: Option<TableOpConfirm>,
     /// Generation counter for table lifecycle DDL jobs, so cancelled/superseded ops cannot
@@ -491,6 +503,17 @@ pub struct Shell {
     pub(crate) status_tick: bool,
     /// Seconds of the once-a-second tick, modulo 30, for the sidebar's agent age refresh.
     age_ticks: u8,
+    /// In-app update state, shown by the update card, the status-bar chip and Settings.
+    pub(crate) update: UpdateModel,
+    /// How this copy was installed, detected off the UI thread by `start_update_checks`;
+    /// `Source` until then, and for good in builds that never check.
+    update_kind: InstallKind,
+    /// Bumped by each download, so an older download's progress timer stops.
+    update_download_gen: u64,
+    /// Restart to Update is under way: no second restart, and asleep tabs stay asleep.
+    update_restarting: bool,
+    /// The install kind is still being detected; Check now waits for it.
+    update_detecting: bool,
     /// Bridge event forwarding and the once-a-second card refresh.
     _tasks: Vec<Task<()>>,
     /// Search-field watches of the "+" menu and the palette, and the focus fallback.
@@ -687,6 +710,7 @@ impl Shell {
             conn_drop: None,
             conn_dragging: None,
             close_export_confirm: None,
+            update_restart_confirm: None,
             table_confirm: None,
             table_op_generation: 0,
             table_op_abort: None,
@@ -743,6 +767,11 @@ impl Shell {
             status_timer: false,
             status_tick: false,
             age_ticks: 0,
+            update: UpdateModel::default(),
+            update_kind: InstallKind::Source,
+            update_download_gen: 0,
+            update_restarting: false,
+            update_detecting: false,
             _tasks: Vec::new(),
             _watches: watches,
         };
@@ -752,6 +781,7 @@ impl Shell {
         shell.start_bridge_wiring(ui_events, window, cx);
         shell.start_usage_polling(window, cx);
         shell.start_workspace_saving(cx);
+        shell.start_update_checks(cx);
         shell
     }
 
@@ -774,12 +804,26 @@ impl Shell {
         }));
         self._watches.push(cx.on_app_quit(|shell, _| {
             shell.save_workspace_now();
+            shell.install_update_on_quit();
             async {}
         }));
         // Closing the last window (Linux, Windows) drops the shell before quit observers run.
         // Saving twice writes the same file once.
-        self._watches
-            .push(cx.on_release(|shell, _| shell.save_workspace_now()));
+        self._watches.push(cx.on_release(|shell, _| {
+            shell.save_workspace_now();
+            shell.install_update_on_quit();
+        }));
+    }
+
+    /// Quitting with an update staged installs it, without reopening. The phase becomes
+    /// `Idle` (Restart to Update leaves it so too), so this never swaps twice.
+    fn install_update_on_quit(&mut self) {
+        if let Phase::Ready { prepared, .. } = &self.update.phase
+            && matches!(prepared, Prepared::Swap { .. })
+        {
+            install_on_quit(prepared);
+            self.update.phase = Phase::Idle;
+        }
     }
 
     /// Captures the workspace (running agents only) and serializes it for `store`.
@@ -1025,6 +1069,9 @@ impl Shell {
 
     /// Starts the active worktree's asleep Agent and Cli tabs, each once.
     fn ensure_woken_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_restarting {
+            return;
+        }
         // Waits for the connection list: both launches need the connection.
         let Some(key) = self
             .state
@@ -1815,7 +1862,7 @@ impl Shell {
     pub(crate) fn copy_version_info(&mut self, cx: &mut Context<Self>) {
         let info = format!(
             "Manta v{} ({} {})",
-            env!("CARGO_PKG_VERSION"),
+            manta_app::update::version::display_version(),
             std::env::consts::OS,
             std::env::consts::ARCH
         );
@@ -5214,6 +5261,7 @@ impl Shell {
             || self.pro_gate.is_some()
             || self.group_delete_confirm.is_some()
             || self.close_export_confirm.is_some()
+            || self.update_restart_confirm.is_some()
             || self.table_confirm.is_some()
             || self.has_active_view_modal_open(cx)
     }
@@ -5232,6 +5280,10 @@ impl Shell {
             return;
         }
         if let Some(confirm) = &self.close_export_confirm {
+            confirm.keep_focus.focus(window, cx);
+            return;
+        }
+        if let Some(confirm) = &self.update_restart_confirm {
             confirm.keep_focus.focus(window, cx);
             return;
         }
@@ -5385,6 +5437,8 @@ impl Shell {
             if !confirm.running {
                 self.cancel_table_op(window, cx);
             }
+        } else if self.update_restart_confirm.is_some() {
+            self.cancel_update_restart(window, cx);
         } else if self.palette.open {
             self.close_palette(window, cx);
         } else if self.plus_menu.open {
@@ -8891,6 +8945,7 @@ impl Shell {
         self.settings_restore_focus = window.focused(cx);
         page.update(cx, |p, cx| p.focus_initial(window, cx));
         self.settings_page = Some((page, sub));
+        self.sync_update_status_to_settings(cx);
         self.sync_login_to_settings(None, cx);
         cx.notify();
     }
@@ -8984,6 +9039,455 @@ impl Shell {
                 }
             }
         }));
+    }
+
+    /// Detects the install kind at launch, checks for updates 5 s later, then every 6 h.
+    /// Release installs only, and only in the window holding the workspace lock.
+    fn start_update_checks(&mut self, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if fake_updates() {
+            self.update.checked(Ok(Some(fake_update_manifest())), false);
+            self.sync_update_status_to_settings(cx);
+            return;
+        }
+        // A skipped session also skips `cleanup_after_update`, so `*.old` stays for recovery.
+        // A second window (no workspace lock) neither checks nor restarts.
+        if !is_release_build()
+            || SKIP_THIS_SESSION.load(Ordering::Relaxed)
+            || self.services.workspace.is_err()
+        {
+            self.update.disabled = true;
+            self.sync_update_status_to_settings(cx);
+            return;
+        }
+        self.update_detecting = true;
+        self._tasks.push(cx.spawn(async move |this, cx| {
+            // Detection may spawn package-manager probes on Linux: keep it off the UI thread.
+            let kind = cx
+                .background_executor()
+                .spawn(async { manta_app::update::install::detect() })
+                .await;
+            // The old copy of a swapped-in update is kept until the next start.
+            if let Some(root) = update_stage_root(&kind).map(std::path::Path::to_path_buf) {
+                cx.background_executor()
+                    .spawn(async move { cleanup_after_update(&root) })
+                    .detach();
+            } else if matches!(kind, InstallKind::WindowsInstaller { .. }) {
+                // Nothing is prepared yet at startup, so an old setup can go.
+                cx.background_executor().spawn(async { cleanup_downloads() }).detach();
+            }
+            // First run on an rc build saves Beta; afterwards the saved channel wins.
+            let ok = this
+                .update(cx, |shell, cx| {
+                    shell.update_detecting = false;
+                    shell.update_kind = kind;
+                    // Source, or a system package of an unknown manager: nothing to apply.
+                    if asset_key(std::env::consts::OS, std::env::consts::ARCH, &shell.update_kind)
+                        .is_none()
+                    {
+                        shell.update.disabled = true;
+                        shell.sync_update_status_to_settings(cx);
+                        cx.notify();
+                        return false;
+                    }
+                    let (channel, save) =
+                        effective_channel(current_ui_prefs(cx).updates.channel, VERSION);
+                    if save {
+                        shell.ui_prefs.updates.channel = Some(channel);
+                        save_ui_prefs(cx, move |p| p.updates.channel = Some(channel));
+                    }
+                    shell.sync_update_status_to_settings(cx);
+                    true
+                })
+                .unwrap_or(false);
+            if !ok {
+                return;
+            }
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            loop {
+                let ok = this
+                    .update(cx, |shell, cx| {
+                        if current_ui_prefs(cx).updates.auto_check {
+                            shell.check_for_updates(false, cx);
+                        }
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_secs(6 * 60 * 60))
+                    .await;
+            }
+        }));
+    }
+
+    /// Pushes the checker's state into an open Settings page.
+    fn sync_update_status_to_settings(&self, cx: &mut Context<Self>) {
+        let Some((page, _)) = &self.settings_page else {
+            return;
+        };
+        let u = &self.update;
+        let available = match &u.phase {
+            Phase::Available(m)
+            | Phase::Downloading { m, .. }
+            | Phase::Ready { m, .. }
+            | Phase::Manual { m, .. }
+            | Phase::Blocked { m, .. }
+            | Phase::Error { m: Some(m), .. } => Some(m.version.as_str()),
+            _ => None,
+        };
+        let last = u.last_checked.map(|t| t.format("%H:%M").to_string());
+        let status = UpdateStatusLine {
+            disabled: u.disabled,
+            checking: u.phase == Phase::Checking || self.update_detecting,
+            text: if self.update_detecting {
+                "Checking\u{2026}".to_string()
+            } else {
+                status_text(u.disabled, u.last_error.as_deref(), last.as_deref(), available)
+            },
+        };
+        page.update(cx, |p, cx| p.sync_update_status(status, cx));
+    }
+
+    /// Looks for a newer release off the UI thread. `manual` (Check now) surfaces errors.
+    pub fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if fake_updates() {
+            self.update.checked(Ok(Some(fake_update_manifest())), manual);
+            self.sync_update_status_to_settings(cx);
+            cx.notify();
+            return;
+        }
+        // `Source` also covers the first seconds, before detection has finished.
+        if self.update.disabled
+            || self.update_kind == InstallKind::Source
+            || self.update.phase == Phase::Checking
+        {
+            return;
+        }
+        // Before any check has landed, a verified stage on disk is offered as Ready.
+        let reuse_stage = self.update.phase == Phase::Idle;
+        if matches!(
+            self.update.phase,
+            Phase::Idle | Phase::UpToDate | Phase::Error { m: None, .. }
+        ) {
+            self.update.phase = Phase::Checking;
+            self.sync_update_status_to_settings(cx);
+            cx.notify();
+        }
+        let kind = self.update_kind.clone();
+        let channel = effective_channel(current_ui_prefs(cx).updates.channel, VERSION).0;
+        let job = cx.background_executor().spawn(async move {
+            let offer = find_offer(channel, VERSION);
+            let staged = match &offer {
+                Ok(Some(m))
+                    if reuse_stage
+                        && update_stage_root(&kind)
+                            .and_then(|root| staged_version(root, &kind))
+                            .as_deref()
+                            == Some(m.version.as_str()) =>
+                {
+                    // The stage matches, so this skips the download.
+                    prepare(&kind, m, &AtomicU64::new(0)).ok()
+                }
+                _ => None,
+            };
+            (offer, staged)
+        });
+        cx.spawn(async move |this, cx| {
+            let (offer, staged) = job.await;
+            this.update(cx, |shell, cx| {
+                shell.update.checked(offer, manual);
+                if let (Some(prepared), Phase::Available(m)) = (staged, &shell.update.phase) {
+                    shell.update.phase = Phase::Ready {
+                        m: m.clone(),
+                        prepared,
+                    };
+                }
+                shell.sync_update_status_to_settings(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Downloads (and stages) the offered update, with progress copied in every 250 ms.
+    fn start_update_download(&mut self, cx: &mut Context<Self>) {
+        let m = match &self.update.phase {
+            Phase::Available(m) | Phase::Error { m: Some(m), .. } => m.clone(),
+            _ => return,
+        };
+        #[cfg(debug_assertions)]
+        let fake = fake_updates();
+        #[cfg(not(debug_assertions))]
+        let fake = false;
+        let total = if fake {
+            100
+        } else {
+            asset_key(std::env::consts::OS, std::env::consts::ARCH, &self.update_kind)
+                .and_then(|key| m.assets.get(key))
+                .map_or(0, |a| a.size)
+        };
+        self.update.phase = Phase::Downloading {
+            m: m.clone(),
+            received: 0,
+            total,
+        };
+        cx.notify();
+        let progress = Arc::new(AtomicU64::new(0));
+        self.update_download_gen += 1;
+        let generation = self.update_download_gen;
+        let job = {
+            let (kind, m, progress) = (self.update_kind.clone(), m.clone(), progress.clone());
+            cx.background_executor().spawn(async move {
+                if fake {
+                    for _ in 0..10 {
+                        std::thread::sleep(Duration::from_millis(400));
+                        progress.fetch_add(10, Ordering::Relaxed);
+                    }
+                    return Err("fake update".to_string());
+                }
+                prepare(&kind, &m, &progress)
+            })
+        };
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let going = this
+                    .update(cx, |shell, cx| match &mut shell.update.phase {
+                        _ if shell.update_download_gen != generation => false,
+                        Phase::Downloading { received, .. } => {
+                            *received = progress.load(Ordering::Relaxed);
+                            cx.notify();
+                            true
+                        }
+                        _ => false,
+                    })
+                    .unwrap_or(false);
+                if !going {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            this.update(cx, |shell, cx| {
+                shell.update.phase = match result {
+                    Ok(Prepared::Manual { file, command }) => Phase::Manual {
+                        m,
+                        file,
+                        command,
+                        copied: false,
+                    },
+                    Ok(prepared) => Phase::Ready { m, prepared },
+                    Err(message) => {
+                        // The error chip does not exist, so a minimised card comes back.
+                        shell.update.hidden = false;
+                        Phase::Error {
+                            message,
+                            m: Some(m),
+                        }
+                    }
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// × (or – while downloading): the status-bar chip takes over; × on an error clears it.
+    pub(crate) fn hide_update_card(&mut self, cx: &mut Context<Self>) {
+        self.update.dismiss();
+        cx.notify();
+    }
+
+    pub(crate) fn show_update_card(&mut self, cx: &mut Context<Self>) {
+        self.update.hidden = false;
+        cx.notify();
+    }
+
+    fn copy_update_command(&mut self, cx: &mut Context<Self>) {
+        if let Phase::Manual {
+            command: Some(command),
+            copied,
+            ..
+        } = &mut self.update.phase
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
+            *copied = true;
+            cx.notify();
+        }
+    }
+
+    /// The update card's one primary button, per phase.
+    pub(crate) fn update_card_primary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.update.phase {
+            Phase::Available(_) | Phase::Error { m: Some(_), .. } => {
+                self.start_update_download(cx)
+            }
+            Phase::Error { m: None, .. } => self.check_for_updates(true, cx),
+            Phase::Ready { .. } | Phase::Blocked { .. } => self.restart_to_update(window, cx),
+            Phase::Manual { command: Some(_), .. } => self.copy_update_command(cx),
+            Phase::Manual { file, .. } => cx.open_with_system(file),
+            Phase::Idle | Phase::Checking | Phase::UpToDate | Phase::Downloading { .. } => {}
+        }
+    }
+
+    /// What a restart would stop, as count phrases (`"2 agents are working"`).
+    fn busy_reasons(&self, cx: &App) -> Vec<String> {
+        fn count(n: usize, one: &str, many: &str) -> Option<String> {
+            match n {
+                0 => None,
+                1 => Some(format!("1 {one}")),
+                n => Some(format!("{n} {many}")),
+            }
+        }
+        let working = self
+            .agents
+            .values()
+            .filter(|a| a.exit.is_none() && a.tracker.state() == AgentState::Working)
+            .count();
+        // The status bar's "needs you" count.
+        let outside: HashSet<&str> = self
+            .state
+            .ordered_cards()
+            .into_iter()
+            .filter(|r| {
+                r.state == ApprovalState::Pending
+                    && !self.agents.contains_key(&r.request.agent_session_id)
+            })
+            .map(|r| r.request.agent_session_id.as_str())
+            .collect();
+        let waiting = outside.len()
+            + self
+                .agents
+                .values()
+                .filter(|a| a.tracker.state() == AgentState::NeedsYou)
+                .count();
+        let query = self
+            .queries
+            .values()
+            .any(|(q, _)| q.read(cx).is_running())
+            .then(|| "a query is running".to_string());
+        [
+            count(working, "agent is working", "agents are working"),
+            query,
+            count(waiting, "approval is waiting", "approvals are waiting"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// Restart to Update (and Try Again when blocked): asks first while work is running.
+    pub fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_restarting {
+            return;
+        }
+        let reasons = self.busy_reasons(cx);
+        if reasons.is_empty() {
+            return self.do_restart_to_update(cx);
+        }
+        if self.update_restart_confirm.is_some() {
+            return;
+        }
+        let keep_focus = cx.focus_handle();
+        keep_focus.focus(window, cx);
+        self.update_restart_confirm = Some(UpdateRestartConfirm {
+            reasons,
+            focus: cx.focus_handle(),
+            keep_focus,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_update_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_restart_confirm.take().is_some() {
+            self.focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn confirm_update_restart(&mut self, cx: &mut Context<Self>) {
+        if self.update_restart_confirm.take().is_some() {
+            self.do_restart_to_update(cx);
+        }
+    }
+
+    /// Saves the workspace, stops running agents and terminals, then installs and quits.
+    /// Stopped tabs go asleep: saved, so they resume on the next launch, and woken again
+    /// if the install fails.
+    fn do_restart_to_update(&mut self, cx: &mut Context<Self>) {
+        if self.update_restarting {
+            return;
+        }
+        let (Phase::Ready { m, prepared } | Phase::Blocked { m, prepared }) = &self.update.phase
+        else {
+            return;
+        };
+        let (m, prepared) = (m.clone(), prepared.clone());
+        self.update_restarting = true;
+        self.save_workspace_now();
+        let running: Vec<String> = self
+            .agents
+            .iter()
+            .filter(|(_, a)| a.exit.is_none())
+            .map(|(session, _)| session.clone())
+            .collect();
+        for session in running {
+            if let Some(agent) = self.agents.remove(&session) {
+                self.asleep.insert(
+                    (agent.worktree.clone(), agent.tab),
+                    Wake::Agent(agent.record.clone()),
+                );
+                self.revoke(agent.token.clone());
+                drop(agent); // Kills the PTY, after the revoke was queued.
+            }
+        }
+        let running: Vec<(WorktreeKey, TabId)> = self
+            .cli_tabs
+            .iter()
+            .filter(|(_, c)| c.exit.is_none())
+            .map(|(slot, _)| slot.clone())
+            .collect();
+        for slot in running {
+            self.cli_tabs.remove(&slot);
+            self.asleep.insert(slot, Wake::Cli);
+        }
+        cx.notify();
+        // The dropped terminals are released once this update returns; install after that,
+        // so their processes no longer hold the install folder.
+        cx.spawn(async move |this, cx| {
+            this.update(cx, |shell, cx| {
+                // Blocking but fast (a rename and a spawn), right before quitting.
+                match install_now(&prepared, &m.version) {
+                    Ok(()) => {
+                        shell.update.phase = Phase::Idle;
+                        cx.quit();
+                    }
+                    Err(e) if e == "in use" => {
+                        shell.update_restarting = false;
+                        shell.update.phase = Phase::Blocked { m, prepared };
+                    }
+                    Err(message) => {
+                        shell.update_restarting = false;
+                        shell.update.phase = Phase::Error {
+                            message,
+                            m: Some(m),
+                        };
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub(crate) fn refresh_ai_usage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -9479,6 +9983,23 @@ impl Shell {
             SettingsEvent::ToggleMcpEnabled(on) => self.set_mcp_enabled(*on, cx),
             SettingsEvent::ToggleMcpConnection(id) => self.toggle_mcp_connection(id.clone(), cx),
             SettingsEvent::RegenerateMcpToken => self.regenerate_mcp_token_now(cx),
+            SettingsEvent::UpdateAutoCheck(v) => {
+                let v = *v;
+                self.ui_prefs.updates.auto_check = v;
+                save_ui_prefs(cx, move |p| p.updates.auto_check = v);
+                if v {
+                    self.check_for_updates(false, cx);
+                }
+                cx.notify();
+            }
+            SettingsEvent::UpdateChannel(c) => {
+                let c = *c;
+                self.ui_prefs.updates.channel = Some(c);
+                save_ui_prefs(cx, move |p| p.updates.channel = Some(c));
+                self.check_for_updates(false, cx);
+                cx.notify();
+            }
+            SettingsEvent::CheckForUpdates => self.check_for_updates(true, cx),
             SettingsEvent::Closed => self.close_settings_page(window, cx),
         }
     }
@@ -9717,6 +10238,33 @@ impl Shell {
         }
         out.extend(active_out);
         out
+    }
+}
+
+/// Where a staged update for `kind` sits beside, for the kinds that swap.
+fn update_stage_root(kind: &InstallKind) -> Option<&std::path::Path> {
+    match kind {
+        InstallKind::WindowsPortable { dir } | InstallKind::LinuxTarball { dir } => Some(dir),
+        InstallKind::MacBundle { bundle } => Some(bundle),
+        InstallKind::AppImage { file } => Some(file),
+        _ => None,
+    }
+}
+
+/// `MANTA_UPDATE_FAKE=1` (debug builds only): offer v9.9.9 without the network.
+#[cfg(debug_assertions)]
+fn fake_updates() -> bool {
+    std::env::var("MANTA_UPDATE_FAKE").as_deref() == Ok("1")
+}
+
+#[cfg(debug_assertions)]
+fn fake_update_manifest() -> manta_app::update::manifest::Manifest {
+    manta_app::update::manifest::Manifest {
+        version: "9.9.9".into(),
+        prerelease: false,
+        released: String::new(),
+        key: "k1".into(),
+        assets: Default::default(),
     }
 }
 
@@ -10040,6 +10588,7 @@ impl Render for Shell {
                     )
                     .child(resizable_panel().child(main_column))
             }))
+            .children(update_card::render(&self.update, cx))
             .when(self.palette.open, |d| {
                 d.child(command_palette::render(&self.palette, cx))
             })
@@ -10055,6 +10604,9 @@ impl Render for Shell {
             })
             .when_some(self.close_export_confirm.as_ref(), |d, confirm| {
                 d.child(confirm_dialog::render_close_export(confirm, window, cx))
+            })
+            .when_some(self.update_restart_confirm.as_ref(), |d, confirm| {
+                d.child(confirm_dialog::render_update_restart(confirm, window, cx))
             })
             .when_some(self.table_confirm.as_ref(), |d, confirm| {
                 d.child(confirm_dialog::render_table_op(confirm, window, cx))

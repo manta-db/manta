@@ -553,6 +553,11 @@ impl QueryView {
         cx.notify();
     }
 
+    /// Whether a query is running in this tab.
+    pub fn is_running(&self) -> bool {
+        self.running.is_some()
+    }
+
     /// Whether an export is running in this tab.
     pub fn exporting(&self) -> bool {
         self.export.running()

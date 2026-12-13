@@ -130,6 +130,16 @@ pub fn render(shell: &Shell, corners: CornerRadii, cx: &mut Context<Shell>) -> D
                 ),
             )
         })
+        .children(shell.update.chip_label().map(|label| {
+            div()
+                .id("status-update")
+                .flex_none()
+                .text_color(rgb(p.accent))
+                .cursor_pointer()
+                .hover(|s| s.underline())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.show_update_card(cx)))
+                .child(label)
+        }))
         .child(
             div()
                 .id("status-palette")

@@ -23,7 +23,7 @@ DefaultGroupName=Manta
 AllowNoIcons=yes
 LicenseFile=..\..\LICENSE
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+PrivilegesRequiredOverridesAllowed=commandline dialog
 OutputDir={#OutputDir}
 OutputBaseFilename=manta-{#MyAppVersion}-windows-x86_64-setup
 SetupIconFile={#IconPath}
@@ -53,3 +53,10 @@ Name: "{autodesktop}\Manta"; Filename: "{app}\manta-app.exe"; IconFilename: "{ap
 
 [Run]
 Filename: "{app}\manta-app.exe"; Description: "{cm:LaunchProgram,Manta}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\manta-app.exe"; Flags: nowait runasoriginaluser; Check: ShouldRelaunch
+
+[Code]
+function ShouldRelaunch: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:RELAUNCH|0}') = '1');
+end;

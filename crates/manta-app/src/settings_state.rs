@@ -323,9 +323,47 @@ pub fn parse_hex_rgb(raw: &str, allow_short: bool) -> Option<u32> {
     }
 }
 
+/// What the Settings > Updates page shows about the update checker.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct UpdateStatusLine {
+    pub disabled: bool,
+    pub checking: bool,
+    pub text: String,
+}
+
+/// Caption under the update controls. `last_checked` is already formatted `HH:MM`;
+/// `available` is the offered version, if any.
+pub fn status_text(
+    disabled: bool,
+    error: Option<&str>,
+    last_checked: Option<&str>,
+    available: Option<&str>,
+) -> String {
+    if disabled {
+        return "Updates are off for this build.".to_string();
+    }
+    if let Some(e) = error {
+        return e.to_string();
+    }
+    match (last_checked, available) {
+        (Some(t), Some(v)) => format!("Last checked {t} \u{b7} v{v} available"),
+        (Some(t), None) => format!("Last checked {t} \u{b7} up to date"),
+        (None, _) => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_line_text() {
+        assert_eq!(status_text(true, Some("x"), Some("09:05"), None), "Updates are off for this build.");
+        assert_eq!(status_text(false, Some("Could not reach GitHub."), Some("09:05"), None), "Could not reach GitHub.");
+        assert_eq!(status_text(false, None, Some("09:05"), None), "Last checked 09:05 \u{b7} up to date");
+        assert_eq!(status_text(false, None, Some("09:05"), Some("0.2.1")), "Last checked 09:05 \u{b7} v0.2.1 available");
+        assert_eq!(status_text(false, None, None, None), "");
+    }
 
     #[test]
     fn ui_scale_steps_one_notch_and_stops_at_the_ends() {

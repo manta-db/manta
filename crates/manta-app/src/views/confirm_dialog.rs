@@ -324,6 +324,79 @@ pub fn render_close_export(
     .focus_trap("close-export-dialog-trap", &state.focus)
 }
 
+/// The open "restart to update?" dialog, shown when work is still running; owned by the shell.
+pub struct UpdateRestartConfirm {
+    /// What is still running, as count phrases (`"2 agents are working"`).
+    pub reasons: Vec<String>,
+    /// The dialog panel; it traps Tab.
+    pub focus: FocusHandle,
+    /// Focus of the Cancel button, focused when the dialog opens.
+    pub keep_focus: FocusHandle,
+}
+
+/// `"2 agents are working, a query is running. Restart anyway?"`, first letter capitalised.
+pub fn restart_title(reasons: &[String]) -> String {
+    let joined = reasons.join(", ");
+    let mut chars = joined.chars();
+    let first = chars.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
+    format!("{first}{}. Restart anyway?", chars.as_str())
+}
+
+/// The dialog over the whole window; the backdrop takes every press.
+pub fn render_update_restart(
+    state: &UpdateRestartConfirm,
+    window: &Window,
+    cx: &mut Context<Shell>,
+) -> impl IntoElement {
+    let (size, policy, allow_esc) = modal_spec(ModalKind::Confirm, false, false);
+    let shell = cx.entity().downgrade();
+    let body = div()
+        .p(ui_rem(18.))
+        .type_role(TypeRole::Body)
+        .text_color(rgb(palette(cx).muted))
+        .child("Your tabs and drafts come back after the restart.");
+    let footer_right = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            ghost_button("update-restart-cancel", "Cancel", None)
+                .size(ButtonSize::Dialog)
+                .track_focus(&state.keep_focus)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.cancel_update_restart(window, cx)
+                })),
+        )
+        .child(
+            primary_button("update-restart-confirm", "Restart", None).size(ButtonSize::Dialog).on_click(
+                cx.listener(|this, _: &ClickEvent, _, cx| this.confirm_update_restart(cx)),
+            ),
+        );
+
+    modal_shell(
+        "update-restart-dialog",
+        size,
+        window.viewport_size(),
+        policy,
+        allow_esc,
+        move |window, cx| {
+            if allow_esc {
+                shell
+                    .update(cx, |this, cx| this.cancel_update_restart(window, cx))
+                    .ok();
+            }
+        },
+        restart_title(&state.reasons),
+        None,
+        body,
+        None,
+        footer_right,
+        cx,
+    )
+    .track_focus(&state.focus)
+    .focus_trap("update-restart-dialog-trap", &state.focus)
+}
+
 /// The open table lifecycle dialog (`Rename`, `Truncate`, or `Drop`); owned by the shell.
 pub struct TableOpConfirm {
     pub state: TableOpState,
@@ -560,5 +633,23 @@ mod close_reason_tests {
             "Closing loses a running agent and its pending approvals, unsaved changes."
         );
         assert_eq!(close, "Close anyway");
+    }
+}
+
+#[cfg(test)]
+mod update_restart_tests {
+    use super::restart_title;
+
+    #[test]
+    fn restart_title_joins_reasons() {
+        let reasons = ["2 agents are working".to_string(), "a query is running".to_string()];
+        assert_eq!(
+            restart_title(&reasons),
+            "2 agents are working, a query is running. Restart anyway?"
+        );
+        assert_eq!(
+            restart_title(&["a query is running".to_string()]),
+            "A query is running. Restart anyway?"
+        );
     }
 }
