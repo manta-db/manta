@@ -509,8 +509,8 @@ pub struct Shell {
     update_kind: InstallKind,
     /// Bumped by each download, so an older download's progress timer stops.
     update_download_gen: u64,
-    /// Agents stopped by Restart to Update, still saved so they resume on the next launch.
-    restart_parked: HashMap<String, manta_core::agent_resume::AgentSessionRecord>,
+    /// Restart to Update is under way: no second restart, and asleep tabs stay asleep.
+    update_restarting: bool,
     /// Bridge event forwarding and the once-a-second card refresh.
     _tasks: Vec<Task<()>>,
     /// Search-field watches of the "+" menu and the palette, and the focus fallback.
@@ -767,7 +767,7 @@ impl Shell {
             update: UpdateModel::default(),
             update_kind: InstallKind::Source,
             update_download_gen: 0,
-            restart_parked: HashMap::new(),
+            update_restarting: false,
             _tasks: Vec::new(),
             _watches: watches,
         };
@@ -800,32 +800,37 @@ impl Shell {
         }));
         self._watches.push(cx.on_app_quit(|shell, _| {
             shell.save_workspace_now();
-            // Quitting with an update staged installs it, without reopening. Restart to
-            // Update leaves the phase `Idle`, so this never swaps twice.
-            if let Phase::Ready { prepared, .. } = &shell.update.phase
-                && matches!(prepared, Prepared::Swap { .. })
-            {
-                install_on_quit(prepared);
-            }
+            shell.install_update_on_quit();
             async {}
         }));
         // Closing the last window (Linux, Windows) drops the shell before quit observers run.
         // Saving twice writes the same file once.
-        self._watches
-            .push(cx.on_release(|shell, _| shell.save_workspace_now()));
+        self._watches.push(cx.on_release(|shell, _| {
+            shell.save_workspace_now();
+            shell.install_update_on_quit();
+        }));
+    }
+
+    /// Quitting with an update staged installs it, without reopening. The phase becomes
+    /// `Idle` (Restart to Update leaves it so too), so this never swaps twice.
+    fn install_update_on_quit(&mut self) {
+        if let Phase::Ready { prepared, .. } = &self.update.phase
+            && matches!(prepared, Prepared::Swap { .. })
+        {
+            install_on_quit(prepared);
+            self.update.phase = Phase::Idle;
+        }
     }
 
     /// Captures the workspace (running agents only) and serializes it for `store`.
     fn workspace_snapshot(&self, store: &WorkspaceStore) -> std::io::Result<Snapshot> {
         let agents = &self.agents;
-        let parked = &self.restart_parked;
         let saved = self.state.capture(
             |_, _, session_id| {
                 agents
                     .get(session_id)
                     .filter(|a| a.exit.is_none())
                     .map(|a| a.record.clone())
-                    .or_else(|| parked.get(session_id).cloned())
             },
             &self.asleep,
         );
@@ -1060,6 +1065,9 @@ impl Shell {
 
     /// Starts the active worktree's asleep Agent and Cli tabs, each once.
     fn ensure_woken_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_restarting {
+            return;
+        }
         // Waits for the connection list: both launches need the connection.
         let Some(key) = self
             .state
@@ -9035,6 +9043,7 @@ impl Shell {
             self.update.checked(Ok(Some(fake_update_manifest())), false);
             return;
         }
+        // A skipped session also skips `cleanup_after_update`, so `*.old` stays for recovery.
         if !is_release_build() || SKIP_THIS_SESSION.load(Ordering::Relaxed) {
             self.update.disabled = true;
             return;
@@ -9325,6 +9334,9 @@ impl Shell {
 
     /// Restart to Update (and Try Again when blocked): asks first while work is running.
     pub fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_restarting {
+            return;
+        }
         let reasons = self.busy_reasons(cx);
         if reasons.is_empty() {
             return self.do_restart_to_update(cx);
@@ -9355,24 +9367,46 @@ impl Shell {
         }
     }
 
-    /// Saves the workspace, stops agents and terminals, then installs and quits. Agents
-    /// stopped here resume on the next launch, even when the install fails.
+    /// Saves the workspace, stops running agents and terminals, then installs and quits.
+    /// Stopped tabs go asleep: saved, so they resume on the next launch, and woken again
+    /// if the install fails.
     fn do_restart_to_update(&mut self, cx: &mut Context<Self>) {
+        if self.update_restarting {
+            return;
+        }
         let (Phase::Ready { m, prepared } | Phase::Blocked { m, prepared }) = &self.update.phase
         else {
             return;
         };
         let (m, prepared) = (m.clone(), prepared.clone());
+        self.update_restarting = true;
         self.save_workspace_now();
-        let agents: Vec<_> = self.agents.drain().collect();
-        for (session, agent) in agents {
-            if agent.exit.is_none() {
-                self.restart_parked.insert(session, agent.record.clone());
+        let running: Vec<String> = self
+            .agents
+            .iter()
+            .filter(|(_, a)| a.exit.is_none())
+            .map(|(session, _)| session.clone())
+            .collect();
+        for session in running {
+            if let Some(agent) = self.agents.remove(&session) {
+                self.asleep.insert(
+                    (agent.worktree.clone(), agent.tab),
+                    Wake::Agent(agent.record.clone()),
+                );
+                self.revoke(agent.token.clone());
+                drop(agent); // Kills the PTY, after the revoke was queued.
             }
-            self.revoke(agent.token.clone());
-            drop(agent); // Kills the PTY, after the revoke was queued.
         }
-        self.cli_tabs.clear();
+        let running: Vec<(WorktreeKey, TabId)> = self
+            .cli_tabs
+            .iter()
+            .filter(|(_, c)| c.exit.is_none())
+            .map(|(slot, _)| slot.clone())
+            .collect();
+        for slot in running {
+            self.cli_tabs.remove(&slot);
+            self.asleep.insert(slot, Wake::Cli);
+        }
         cx.notify();
         // The dropped terminals are released once this update returns; install after that,
         // so their processes no longer hold the install folder.
@@ -9385,9 +9419,11 @@ impl Shell {
                         cx.quit();
                     }
                     Err(e) if e == "in use" => {
+                        shell.update_restarting = false;
                         shell.update.phase = Phase::Blocked { m, prepared };
                     }
                     Err(message) => {
+                        shell.update_restarting = false;
                         shell.update.phase = Phase::Error {
                             message,
                             m: Some(m),
