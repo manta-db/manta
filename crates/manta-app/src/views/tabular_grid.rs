@@ -48,11 +48,11 @@ use manta_app::row_ops::{CellEdits, GridSelection, StagedChanges, parse_new_cell
 use manta_app::state::now_ms;
 use manta_app::table_prefs::{ColumnLayoutPrefs, TablePrefsHandle, table_prefs_key};
 use manta_app::ui::chrome::{
-    ModalKind, TypeStyleExt, access_mode_label, empty_state, modal_shell, modal_spec,
+    ModalKind, TypeStyleExt, empty_state, modal_shell, modal_spec,
     pane_footer_frame, partition_toolbar_actions, segmented_switch, ui_rem,
 };
 use manta_app::ui::components::{
-    access_pill, composite, danger_button, ghost_button, icon_button, outline_button,
+    composite, danger_button, ghost_button, icon_button, outline_button,
     primary_button,
 };
 use manta_app::ui::prefs::PageSize;
@@ -3635,7 +3635,7 @@ impl TableView {
 
     /// The table's controls for its pane header: Data/Structure switch, filter toggle, `+ Row`,
     /// Columns, Commit (only with staged edits) and `⋯`, which holds the rest of the old toolbar
-    /// row (and whatever of the switch and access pill the pane is too narrow for).
+    /// row (and the switch when the pane is too narrow for it).
     pub fn header_controls(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         let density = current_ui_prefs(cx).grid_density;
@@ -3754,7 +3754,7 @@ impl TableView {
         let data_mode = self.mode == Mode::Data;
         let staged = !self.staged.is_empty() || self.committing;
 
-        // Filter, `+ Row`, the switch and the access pill fold into `⋯` (pill first); Columns,
+        // Filter, `+ Row` and the switch fold into `⋯` (switch first); Columns,
         // Commit and `⋯` stay put so the pane's own close button is never pushed out.
         let commit_px = match self.staged.delete_count() {
             0 => 80.0,
@@ -3772,20 +3772,18 @@ impl TableView {
         let data_px = |w: f32| if data_mode { w } else { 0.0 };
         let (_, folded) = partition_toolbar_actions(
             available,
-            &[(data_px(28.0), false), (data_px(74.0), false), (140.0, false), (118.0, false)],
+            &[(data_px(28.0), false), (data_px(74.0), false), (140.0, false)],
             6.0,
             0.0,
         );
         let filter_folded = data_mode && folded.contains(&0);
         let add_folded = data_mode && folded.contains(&1);
         let switch_folded = folded.contains(&2);
-        let pill_folded = folded.contains(&3);
         let show_switch = !self.inspector_only && !switch_folded;
-        let show_more = data_mode || switch_folded || pill_folded;
+        let show_more = data_mode || switch_folded;
         let (switch_in_menu, mode_now) = (switch_folded && !self.inspector_only, self.mode);
         let has_staged = !self.staged.is_empty();
         let filter_on = self.filter_open || self.filter_applied();
-        let access = self.access;
         let find_open = self.find.is_some();
         let has_page = self.page.is_some();
         let inspector_open = self.inspector_open;
@@ -3822,14 +3820,6 @@ impl TableView {
                                 }),
                         );
                     }
-                    menu = menu.separator();
-                }
-                if pill_folded {
-                    menu = menu.item(
-                        MenuItem::new(format!("Access: {}", access_mode_label(access)))
-                            .icon(IconName::Shield)
-                            .disabled(true),
-                    );
                     menu = menu.separator();
                 }
                 if !data_mode {
@@ -4034,7 +4024,6 @@ impl TableView {
                     .child(columns_popover)
                     .children(commit_btn.filter(|_| commit_inline))
             })
-            .when(!pill_folded, |d| d.child(access_pill(access, cx)))
             .when(show_more, |d| d.child(more_menu))
             .into_any_element()
     }
