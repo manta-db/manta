@@ -420,16 +420,21 @@ fn main() {
         }
     }
 
-    let rewind_key = RewindKey::load_or_create(&app_data_dir, Some(&KeyringSecretStore))
-        .unwrap_or_else(|err| {
-            eprintln!("manta: rewind key unavailable, using ephemeral key: {err}");
-            RewindKey::generate().expect("system randomness for rewind key")
-        });
-    let rewind = Arc::new(RewindStore::open(
-        &app_data_dir.join("rewind.db"),
-        rewind_key,
-        now_ms(),
-    ));
+    let rewind = Arc::new(
+        match RewindKey::load_or_create(&app_data_dir, Some(&KeyringSecretStore)) {
+            Ok(key) => RewindStore::open(&app_data_dir.join("rewind.db"), key, now_ms()),
+            Err(err) => {
+                // An ephemeral key cannot decrypt after restart, so keep its snapshots in memory
+                // instead of writing undecryptable rows into rewind.db.
+                eprintln!(
+                    "manta: rewind key unavailable, snapshots kept for this session only: {err}"
+                );
+                RewindStore::open_in_memory(
+                    RewindKey::generate().expect("system randomness for rewind key"),
+                )
+            }
+        },
+    );
 
     let services = Services {
         runtime: runtime.handle().clone(),

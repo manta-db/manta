@@ -73,7 +73,7 @@ impl RewindStore {
         }
     }
 
-    /// In-memory store for unit and integration tests.
+    /// In-memory store for tests, and the session-only fallback when no persistent key exists.
     pub fn open_in_memory(key: RewindKey) -> Self {
         let c = Connection::open_in_memory().expect("in-memory sqlite");
         c.execute_batch(SCHEMA_SQL).expect("init rewind schema");
