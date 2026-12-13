@@ -73,11 +73,13 @@ use manta_app::ui::prefs::{
     AiUsagePrefs, ConnectionViewPrefs, HistoryRetentionDays, PageSize, ThemePref, UiPrefs, UsagePopoverDensity,
     default_ui_prefs_path,
 };
-use manta_app::update::apply::{Prepared, prepare};
+use manta_app::update::apply::{
+    Prepared, SKIP_THIS_SESSION, install_now, install_on_quit, prepare,
+};
 use manta_app::update::fetch::find_offer;
 use manta_app::update::install::{InstallKind, asset_key};
 use manta_app::update::model::{Phase, UpdateModel, effective_channel};
-use manta_app::update::stage::staged_version;
+use manta_app::update::stage::{cleanup_after_update, staged_version};
 use manta_app::update::version::{VERSION, is_release_build};
 use manta_app::usage_state::UsageStore;
 use manta_app::workspace_store::{OpenError, Snapshot, WorkspaceStore};
@@ -146,7 +148,7 @@ use crate::views::update_card;
 use manta_app::license::ProFeature;
 use crate::views::confirm_dialog::{
     self, CloseExportConfirm, CloseReason, DeleteConfirm, GroupDeleteConfirm, TableOpConfirm,
-    close_reason,
+    UpdateRestartConfirm, close_reason,
 };
 use crate::views::connection_form::{ConnectionFormView, FormEvent, FormServices};
 use crate::views::connection_import_dialog::{
@@ -377,6 +379,8 @@ pub struct Shell {
     pub(crate) conn_dragging: Option<String>,
     /// The open "close tab while exporting" confirm dialog.
     close_export_confirm: Option<CloseExportConfirm>,
+    /// The open "restart to update while work runs?" confirm dialog.
+    update_restart_confirm: Option<UpdateRestartConfirm>,
     /// The open table lifecycle confirm dialog (`Rename`, `Truncate`, `Drop`).
     table_confirm: Option<TableOpConfirm>,
     /// Generation counter for table lifecycle DDL jobs, so cancelled/superseded ops cannot
@@ -505,6 +509,8 @@ pub struct Shell {
     update_kind: InstallKind,
     /// Bumped by each download, so an older download's progress timer stops.
     update_download_gen: u64,
+    /// Agents stopped by Restart to Update, still saved so they resume on the next launch.
+    restart_parked: HashMap<String, manta_core::agent_resume::AgentSessionRecord>,
     /// Bridge event forwarding and the once-a-second card refresh.
     _tasks: Vec<Task<()>>,
     /// Search-field watches of the "+" menu and the palette, and the focus fallback.
@@ -701,6 +707,7 @@ impl Shell {
             conn_drop: None,
             conn_dragging: None,
             close_export_confirm: None,
+            update_restart_confirm: None,
             table_confirm: None,
             table_op_generation: 0,
             table_op_abort: None,
@@ -760,6 +767,7 @@ impl Shell {
             update: UpdateModel::default(),
             update_kind: InstallKind::Source,
             update_download_gen: 0,
+            restart_parked: HashMap::new(),
             _tasks: Vec::new(),
             _watches: watches,
         };
@@ -792,6 +800,13 @@ impl Shell {
         }));
         self._watches.push(cx.on_app_quit(|shell, _| {
             shell.save_workspace_now();
+            // Quitting with an update staged installs it, without reopening. Restart to
+            // Update leaves the phase `Idle`, so this never swaps twice.
+            if let Phase::Ready { prepared, .. } = &shell.update.phase
+                && matches!(prepared, Prepared::Swap { .. })
+            {
+                install_on_quit(prepared);
+            }
             async {}
         }));
         // Closing the last window (Linux, Windows) drops the shell before quit observers run.
@@ -803,12 +818,14 @@ impl Shell {
     /// Captures the workspace (running agents only) and serializes it for `store`.
     fn workspace_snapshot(&self, store: &WorkspaceStore) -> std::io::Result<Snapshot> {
         let agents = &self.agents;
+        let parked = &self.restart_parked;
         let saved = self.state.capture(
             |_, _, session_id| {
                 agents
                     .get(session_id)
                     .filter(|a| a.exit.is_none())
                     .map(|a| a.record.clone())
+                    .or_else(|| parked.get(session_id).cloned())
             },
             &self.asleep,
         );
@@ -5232,6 +5249,7 @@ impl Shell {
             || self.pro_gate.is_some()
             || self.group_delete_confirm.is_some()
             || self.close_export_confirm.is_some()
+            || self.update_restart_confirm.is_some()
             || self.table_confirm.is_some()
             || self.has_active_view_modal_open(cx)
     }
@@ -5250,6 +5268,10 @@ impl Shell {
             return;
         }
         if let Some(confirm) = &self.close_export_confirm {
+            confirm.keep_focus.focus(window, cx);
+            return;
+        }
+        if let Some(confirm) = &self.update_restart_confirm {
             confirm.keep_focus.focus(window, cx);
             return;
         }
@@ -5403,6 +5425,8 @@ impl Shell {
             if !confirm.running {
                 self.cancel_table_op(window, cx);
             }
+        } else if self.update_restart_confirm.is_some() {
+            self.cancel_update_restart(window, cx);
         } else if self.palette.open {
             self.close_palette(window, cx);
         } else if self.plus_menu.open {
@@ -9011,7 +9035,7 @@ impl Shell {
             self.update.checked(Ok(Some(fake_update_manifest())), false);
             return;
         }
-        if !is_release_build() {
+        if !is_release_build() || SKIP_THIS_SESSION.load(Ordering::Relaxed) {
             self.update.disabled = true;
             return;
         }
@@ -9022,6 +9046,12 @@ impl Shell {
                 .spawn(async { manta_app::update::install::detect() });
             cx.background_executor().timer(Duration::from_secs(5)).await;
             let kind = detect.await;
+            // The old copy of a swapped-in update is kept until the next start.
+            if let Some(root) = update_stage_root(&kind).map(std::path::Path::to_path_buf) {
+                cx.background_executor()
+                    .spawn(async move { cleanup_after_update(&root) })
+                    .detach();
+            }
             // First run on an rc build saves Beta; afterwards the saved channel wins.
             let ok = this
                 .update(cx, |shell, cx| {
@@ -9247,9 +9277,128 @@ impl Shell {
         }
     }
 
-    pub fn restart_to_update(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
-        // Task 9
-        log::info!("update: restart to update requested");
+    /// What a restart would stop, as count phrases (`"2 agents are working"`).
+    fn busy_reasons(&self, cx: &App) -> Vec<String> {
+        fn count(n: usize, one: &str, many: &str) -> Option<String> {
+            match n {
+                0 => None,
+                1 => Some(format!("1 {one}")),
+                n => Some(format!("{n} {many}")),
+            }
+        }
+        let working = self
+            .agents
+            .values()
+            .filter(|a| a.exit.is_none() && a.tracker.state() == AgentState::Working)
+            .count();
+        // The status bar's "needs you" count.
+        let outside: HashSet<&str> = self
+            .state
+            .ordered_cards()
+            .into_iter()
+            .filter(|r| {
+                r.state == ApprovalState::Pending
+                    && !self.agents.contains_key(&r.request.agent_session_id)
+            })
+            .map(|r| r.request.agent_session_id.as_str())
+            .collect();
+        let waiting = outside.len()
+            + self
+                .agents
+                .values()
+                .filter(|a| a.tracker.state() == AgentState::NeedsYou)
+                .count();
+        let query = self
+            .queries
+            .values()
+            .any(|(q, _)| q.read(cx).is_running())
+            .then(|| "a query is running".to_string());
+        [
+            count(working, "agent is working", "agents are working"),
+            query,
+            count(waiting, "approval is waiting", "approvals are waiting"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// Restart to Update (and Try Again when blocked): asks first while work is running.
+    pub fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let reasons = self.busy_reasons(cx);
+        if reasons.is_empty() {
+            return self.do_restart_to_update(cx);
+        }
+        if self.update_restart_confirm.is_some() {
+            return;
+        }
+        let keep_focus = cx.focus_handle();
+        keep_focus.focus(window, cx);
+        self.update_restart_confirm = Some(UpdateRestartConfirm {
+            reasons,
+            focus: cx.focus_handle(),
+            keep_focus,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_update_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_restart_confirm.take().is_some() {
+            self.focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn confirm_update_restart(&mut self, cx: &mut Context<Self>) {
+        if self.update_restart_confirm.take().is_some() {
+            self.do_restart_to_update(cx);
+        }
+    }
+
+    /// Saves the workspace, stops agents and terminals, then installs and quits. Agents
+    /// stopped here resume on the next launch, even when the install fails.
+    fn do_restart_to_update(&mut self, cx: &mut Context<Self>) {
+        let (Phase::Ready { m, prepared } | Phase::Blocked { m, prepared }) = &self.update.phase
+        else {
+            return;
+        };
+        let (m, prepared) = (m.clone(), prepared.clone());
+        self.save_workspace_now();
+        let agents: Vec<_> = self.agents.drain().collect();
+        for (session, agent) in agents {
+            if agent.exit.is_none() {
+                self.restart_parked.insert(session, agent.record.clone());
+            }
+            self.revoke(agent.token.clone());
+            drop(agent); // Kills the PTY, after the revoke was queued.
+        }
+        self.cli_tabs.clear();
+        cx.notify();
+        // The dropped terminals are released once this update returns; install after that,
+        // so their processes no longer hold the install folder.
+        cx.spawn(async move |this, cx| {
+            this.update(cx, |shell, cx| {
+                // Blocking but fast (a rename and a spawn), right before quitting.
+                match install_now(&prepared, &m.version) {
+                    Ok(()) => {
+                        shell.update.phase = Phase::Idle;
+                        cx.quit();
+                    }
+                    Err(e) if e == "in use" => {
+                        shell.update.phase = Phase::Blocked { m, prepared };
+                    }
+                    Err(message) => {
+                        shell.update.phase = Phase::Error {
+                            message,
+                            m: Some(m),
+                        };
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub(crate) fn refresh_ai_usage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -10349,6 +10498,9 @@ impl Render for Shell {
             })
             .when_some(self.close_export_confirm.as_ref(), |d, confirm| {
                 d.child(confirm_dialog::render_close_export(confirm, window, cx))
+            })
+            .when_some(self.update_restart_confirm.as_ref(), |d, confirm| {
+                d.child(confirm_dialog::render_update_restart(confirm, window, cx))
             })
             .when_some(self.table_confirm.as_ref(), |d, confirm| {
                 d.child(confirm_dialog::render_table_op(confirm, window, cx))

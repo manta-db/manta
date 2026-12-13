@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 use super::fetch::command;
 use super::install::{InstallKind, asset_key, package_command};
@@ -16,6 +16,15 @@ use super::stage::{
 
 /// Set on the relaunched app (and the installer) to the version it should be.
 pub const EXPECTED_ENV: &str = "MANTA_UPDATE_EXPECTED";
+
+/// Set at startup when a relaunch came up as another version than expected:
+/// no update checks this session, so a broken update is not retried in a loop.
+pub static SKIP_THIS_SESSION: AtomicBool = AtomicBool::new(false);
+
+/// Whether a relaunch expecting `expected` came up as `running` instead.
+pub fn skip_after_relaunch(expected: Option<&str>, running: &str) -> bool {
+    expected.is_some_and(|v| v != running)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Prepared {
@@ -306,6 +315,13 @@ mod tests {
     use std::fs;
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn expected_env_mismatch_skips() {
+        assert!(!skip_after_relaunch(None, "0.2.0"));
+        assert!(!skip_after_relaunch(Some("0.2.0"), "0.2.0"));
+        assert!(skip_after_relaunch(Some("0.2.1"), "0.2.0"));
+    }
 
     #[test]
     fn relaunch_script_waits_for_pid() {

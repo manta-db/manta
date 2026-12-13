@@ -304,11 +304,43 @@ fn register_linux_desktop_entry(data_dir: &Path, current_exe: &Path) {
     }
 }
 
+/// Startup after a relaunch, before any thread: drops the expected-version guard so agents and
+/// terminals never inherit it, and skips update checks this session if the relaunch came up as
+/// another version. On Windows, leaves the install folder: a folder that is a process's working
+/// directory cannot be renamed, so no update could be put in place.
+fn after_update_relaunch() {
+    use manta_app::update::apply::{EXPECTED_ENV, SKIP_THIS_SESSION, skip_after_relaunch};
+    use manta_app::update::version::VERSION;
+    let expected = std::env::var(EXPECTED_ENV).ok();
+    if expected.is_some() {
+        // SAFETY: called first in `main`, before any thread is started.
+        unsafe { std::env::remove_var(EXPECTED_ENV) };
+    }
+    if skip_after_relaunch(expected.as_deref(), VERSION) {
+        eprintln!(
+            "manta: update expected v{}, running v{VERSION}; skipping update checks",
+            expected.unwrap_or_default()
+        );
+        SKIP_THIS_SESSION.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(windows)]
+    if let (Some(dir), Ok(cwd)) = (
+        std::env::current_exe().ok().and_then(|e| e.parent()?.canonicalize().ok()),
+        std::env::current_dir(),
+    ) && cwd.canonicalize().is_ok_and(|cwd| cwd.starts_with(&dir))
+        && let Some(home) = dirs::home_dir()
+        && let Err(e) = std::env::set_current_dir(&home)
+    {
+        eprintln!("manta: cannot leave the install folder for {}: {e}", home.display());
+    }
+}
+
 fn main() {
     if std::env::args().skip(1).any(|a| a == "--version") {
         println!("manta-app {}", manta_app::update::version::VERSION);
         return;
     }
+    after_update_relaunch();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
