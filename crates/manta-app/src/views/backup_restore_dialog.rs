@@ -21,9 +21,9 @@ use gpui_kit::*;
 use manta_app::backup::run::{BackupContext, run_backup, run_restore};
 use manta_app::backup::tools::{ToolInfo, ToolKind, detect_tool};
 use manta_app::backup::{
-    BackupFormat, BackupOptions, BackupProgress, BackupSummary, RestoreFileProbe, RestoreFormat,
-    RestoreOptions, RestoreSummary, default_backup_filename, format_bytes, probe_restore_file,
-    rewrite_extension,
+    BackupFormat, BackupOptions, BackupProgress, BackupStrategy, BackupSummary, RestoreFileProbe,
+    RestoreOptions, RestoreSummary, backup_dialect, default_backup_filename, format_bytes,
+    probe_restore_file, rewrite_extension,
 };
 use manta_app::grid::object_ref;
 use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec};
@@ -35,7 +35,7 @@ use manta_app::ui::theme_runtime::{
     current_ui_prefs, mono_font, mono_font_size, palette, save_ui_prefs, with_alpha,
 };
 use manta_app::ui::tokens::TypeRole;
-use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
+use manta_core::connection::{AccessMode, ConnectionConfig, EnvTag, WorktreeKey};
 use manta_core::engine_spec::ConnectionFormKind;
 use manta_core::driver::DriverProvider as _;
 use manta_drivers::manager::ConnectionManager;
@@ -84,7 +84,7 @@ enum RunOutcome {
 }
 
 enum ToolStatus {
-    BuiltIn,
+    BuiltIn(&'static str),
     Checking,
     Ready(ToolInfo),
     Missing { tool: String, hint: String },
@@ -273,28 +273,37 @@ impl BackupRestoreDialog {
     }
 
     fn required_tool_kind(&self) -> Option<ToolKind> {
-        match (self.conn.engine, self.tab) {
-            (EngineKind::Sqlite, _) => None,
-            (EngineKind::Postgres, BackupRestoreTab::Backup) => Some(ToolKind::PgDump),
-            (EngineKind::Postgres, BackupRestoreTab::Restore) => match &self.restore_probe {
-                Some(Ok(p)) if p.format == RestoreFormat::PgArchive => Some(ToolKind::PgRestore),
-                Some(Ok(_)) => Some(ToolKind::Psql),
-                // Before a file is probed, detect both psql and pg_restore in refresh_tool_detection.
-                _ => None,
-            },
-            (EngineKind::MySql | EngineKind::MariaDb, BackupRestoreTab::Backup) => {
-                Some(ToolKind::MysqlDump)
+        let dialect = backup_dialect(self.conn.engine).as_supported()?;
+        match self.tab {
+            BackupRestoreTab::Backup => dialect.backup_tool(),
+            BackupRestoreTab::Restore => {
+                let probe = self.restore_probe.as_ref().and_then(|r| r.as_ref().ok());
+                match dialect.restore_tools(probe) {
+                    [only] => Some(*only),
+                    // Multi-tool restore (e.g. Postgres before probing) checks all candidates in refresh_tool_detection.
+                    _ => None,
+                }
             }
-            (EngineKind::MySql | EngineKind::MariaDb, BackupRestoreTab::Restore) => {
-                Some(ToolKind::MysqlClient)
-            }
-            _ => None,
         }
     }
 
     fn refresh_tool_detection(&mut self, cx: &mut Context<Self>) {
-        if self.conn.engine == EngineKind::Sqlite {
-            self.tool_status = ToolStatus::BuiltIn;
+        let Some(dialect) = backup_dialect(self.conn.engine).as_supported() else {
+            self.tool_status = ToolStatus::Missing {
+                tool: "backup".into(),
+                hint: format!(
+                    "Backup & Restore is not supported for {}.",
+                    self.conn.engine.spec().label
+                ),
+            };
+            return;
+        };
+        if dialect.strategy() == BackupStrategy::BuiltInSqlite {
+            self.tool_status = ToolStatus::BuiltIn(
+                dialect
+                    .built_in_engine_label()
+                    .unwrap_or("Built-in database engine (no external CLI required)"),
+            );
             return;
         }
         self.tool_gen += 1;
@@ -304,49 +313,25 @@ impl BackupRestoreDialog {
         let custom_raw = self.custom_tool_input.read(cx).value().trim().to_string();
         let custom = (!custom_raw.is_empty()).then(|| PathBuf::from(custom_raw));
 
-        // On PostgreSQL Restore before a file is probed, check both `psql` and `pg_restore`.
-        if engine == EngineKind::Postgres
-            && self.tab == BackupRestoreTab::Restore
-            && self.required_tool_kind().is_none()
-        {
+        // When Restore supports multiple candidate tools before a file is probed (e.g. Postgres
+        // `psql` + `pg_restore`), probe each candidate cleanly.
+        let probe = self.restore_probe.as_ref().and_then(|r| r.as_ref().ok());
+        let restore_candidates = dialect.restore_tools(probe);
+        if self.tab == BackupRestoreTab::Restore && restore_candidates.len() > 1 {
+            let candidates: Vec<ToolKind> = restore_candidates.to_vec();
             let job = self.services.runtime.spawn_blocking(move || {
-                let psql = detect_tool(engine, ToolKind::Psql, None);
-                let pg_restore = detect_tool(engine, ToolKind::PgRestore, None);
-                (psql, pg_restore)
+                candidates
+                    .into_iter()
+                    .map(|k| (k, detect_tool(engine, k, None)))
+                    .collect::<Vec<_>>()
             });
             cx.spawn(async move |this, cx| {
-                let (psql, pg_restore) = job.await.unwrap_or((None, None));
+                let found = job.await.unwrap_or_default();
                 this.update(cx, |dialog, cx| {
                     if dialog.tool_gen != current_gen {
                         return;
                     }
-                    let summary = match (psql, pg_restore) {
-                        (Some(a), Some(b)) => ToolStatus::Ready(ToolInfo {
-                            path: a.path,
-                            version_line: Some(format!(
-                                "psql & pg_restore ready ({})",
-                                b.version_line
-                                    .or(a.version_line)
-                                    .unwrap_or_else(|| "detected".into())
-                            )),
-                            mysql_flavor: None,
-                        }),
-                        (Some(a), None) => ToolStatus::Ready(ToolInfo {
-                            path: a.path,
-                            version_line: Some("psql ready (pg_restore not found)".into()),
-                            mysql_flavor: None,
-                        }),
-                        (None, Some(b)) => ToolStatus::Ready(ToolInfo {
-                            path: b.path,
-                            version_line: Some("pg_restore ready (psql not found)".into()),
-                            mysql_flavor: None,
-                        }),
-                        (None, None) => ToolStatus::Missing {
-                            tool: "psql / pg_restore".into(),
-                            hint: ToolKind::Psql.install_hint(engine).to_string(),
-                        },
-                    };
-                    dialog.tool_status = summary;
+                    dialog.tool_status = summarize_multi_tool_status(engine, &found);
                     cx.notify();
                 })
                 .ok();
@@ -356,7 +341,10 @@ impl BackupRestoreDialog {
         }
 
         let Some(kind) = self.required_tool_kind() else {
-            self.tool_status = ToolStatus::BuiltIn;
+            self.tool_status = ToolStatus::Missing {
+                tool: "restore".into(),
+                hint: "No restore CLI tool is registered for this engine.".into(),
+            };
             return;
         };
         let job = self
@@ -841,8 +829,7 @@ impl Render for BackupRestoreDialog {
             BackupRestoreTab::Backup => 0,
             BackupRestoreTab::Restore => 1,
         };
-        let is_sqlite = self.conn.engine == EngineKind::Sqlite;
-        let is_mysql = matches!(self.conn.engine, EngineKind::MySql | EngineKind::MariaDb);
+        let dialect = backup_dialect(self.conn.engine).as_supported();
         let read_only = self.conn.access_mode == AccessMode::ReadOnly;
 
         let target_subtitle = if self.conn.engine.spec().form_kind == ConnectionFormKind::File {
@@ -857,7 +844,7 @@ impl Render for BackupRestoreDialog {
 
         // Tool status banner
         let tool_strip = match &self.tool_status {
-            ToolStatus::BuiltIn => div()
+            ToolStatus::BuiltIn(label) => div()
                 .flex()
                 .items_center()
                 .gap_2()
@@ -872,7 +859,7 @@ impl Render for BackupRestoreDialog {
                     div()
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.text))
-                        .child("SQLite native engine (built-in — no external CLI required)"),
+                        .child(*label),
                 ),
             ToolStatus::Checking => div()
                 .px_2p5()
@@ -1060,6 +1047,9 @@ impl Render for BackupRestoreDialog {
                 BackupRestoreTab::Backup => {
                     let formats = BackupFormat::formats_for(self.conn.engine);
                     let is_sqlite_binary = self.backup_opts.format == BackupFormat::SqliteFile;
+                    let show_single_tx =
+                        dialect.is_some_and(|d| d.supports_backup_single_transaction());
+                    let show_routines = dialect.is_some_and(|d| d.supports_backup_routines());
                     let scope = self.table_scope;
                     let selected_count = self.selected_tables.len();
                     let total_tables = self.available_tables.len();
@@ -1175,7 +1165,7 @@ impl Render for BackupRestoreDialog {
                                                 cx.notify();
                                             })),
                                     )
-                                    .when(is_mysql, |d| {
+                                    .when(show_single_tx, |d| {
                                         d.child(
                                             MantaSwitch::new("bk-single-tx")
                                                 .checked(self.backup_opts.single_transaction)
@@ -1185,7 +1175,9 @@ impl Render for BackupRestoreDialog {
                                                     cx.notify();
                                                 })),
                                         )
-                                        .child(
+                                    })
+                                    .when(show_routines, |d| {
+                                        d.child(
                                             MantaSwitch::new("bk-routines")
                                                 .checked(self.backup_opts.include_routines)
                                                 .disabled(
@@ -1379,17 +1371,13 @@ impl Render for BackupRestoreDialog {
                         .as_ref()
                         .and_then(|r| r.as_ref().ok())
                         .map(|p| p.format);
-                    let show_clean = matches!(
-                        (self.conn.engine, probe_fmt),
-                        (EngineKind::Postgres, Some(RestoreFormat::PgArchive))
-                            | (
-                                EngineKind::Sqlite,
-                                Some(RestoreFormat::SqlPlain | RestoreFormat::SqlGzip)
-                            )
-                    );
-                    let show_stop = probe_fmt != Some(RestoreFormat::SqliteFile);
-                    let show_single = self.conn.engine == EngineKind::Postgres
-                        && probe_fmt.is_some_and(|f| f != RestoreFormat::SqliteFile);
+                    let clean_label =
+                        probe_fmt.and_then(|f| dialect.and_then(|d| d.restore_clean_label(f)));
+                    let show_stop = probe_fmt
+                        .is_none_or(|f| dialect.is_none_or(|d| d.supports_restore_stop_on_error(f)));
+                    let show_single = probe_fmt.is_some_and(|f| {
+                        dialect.is_some_and(|d| d.supports_restore_single_transaction(f))
+                    });
 
                     div()
                         .flex()
@@ -1478,18 +1466,13 @@ impl Render for BackupRestoreDialog {
                                 }),
                         )
                         // Restore options
-                        .when(show_clean || show_stop, |d| {
+                        .when(clean_label.is_some() || show_stop, |d| {
                             d.child(
                                 div()
                                     .flex()
                                     .flex_col()
                                     .gap_2()
-                                    .when(show_clean, |d| {
-                                        let label = if is_sqlite {
-                                            "Start from a clean empty database (replaces all tables)"
-                                        } else {
-                                            "Clean existing objects before restore (--clean --if-exists)"
-                                        };
+                                    .when_some(clean_label, |d, label| {
                                         d.child(
                                             MantaSwitch::new("rs-clean")
                                                 .checked(self.restore_opts.clean_before_restore)
@@ -1853,5 +1836,54 @@ impl Render for BackupRestoreDialog {
         )
         .track_focus(&self.focus)
         .focus_trap("backup-restore-dialog", &self.focus)
+    }
+}
+
+fn summarize_multi_tool_status(
+    engine: manta_core::connection::EngineKind,
+    candidates: &[(ToolKind, Option<ToolInfo>)],
+) -> ToolStatus {
+    let names = candidates
+        .iter()
+        .map(|(k, _)| k.display_name(engine))
+        .collect::<Vec<_>>();
+    let present: Vec<&ToolInfo> = candidates.iter().filter_map(|(_, info)| info.as_ref()).collect();
+    if present.len() == candidates.len() && !present.is_empty() {
+        let ver = candidates
+            .iter()
+            .rev()
+            .filter_map(|(_, info)| info.as_ref().and_then(|i| i.version_line.clone()))
+            .next()
+            .unwrap_or_else(|| "detected".into());
+        return ToolStatus::Ready(ToolInfo {
+            path: present[0].path.clone(),
+            version_line: Some(format!("{} ready ({ver})", names.join(" & "))),
+            mysql_flavor: None,
+        });
+    }
+    if let Some((_, Some(first))) = candidates.iter().find(|(_, info)| info.is_some()) {
+        let ready = candidates
+            .iter()
+            .filter_map(|(k, info)| info.as_ref().map(|_| k.display_name(engine)))
+            .collect::<Vec<_>>()
+            .join(" & ");
+        let missing = candidates
+            .iter()
+            .filter_map(|(k, info)| info.is_none().then_some(k.display_name(engine)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return ToolStatus::Ready(ToolInfo {
+            path: first.path.clone(),
+            version_line: Some(format!("{ready} ready ({missing} not found)")),
+            mysql_flavor: None,
+        });
+    }
+    let hint = candidates
+        .first()
+        .map(|(k, _)| k.install_hint(engine).to_string())
+        .unwrap_or_default();
+    ToolStatus::Missing {
+        tool: names.join(" / "),
+        hint,
     }
 }

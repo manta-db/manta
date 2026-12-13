@@ -1,9 +1,14 @@
 //! GPUI-free database backup & restore engine for PostgreSQL, MySQL, MariaDB, and SQLite.
 
+pub mod dialect;
 pub mod run;
 pub mod sqlite;
 pub mod temp_secrets;
 pub mod tools;
+
+pub use dialect::{
+    BackupDialect, BackupStrategy, InteractiveCliDialect, backup_dialect, interactive_cli_dialect,
+};
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -16,7 +21,6 @@ use chrono::Utc;
 use manta_core::connection::EngineKind;
 
 const MAX_LOG_LINES: usize = 100;
-const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
 /// Supported output formats for database backups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,19 +37,17 @@ pub enum BackupFormat {
 
 impl BackupFormat {
     pub fn formats_for(engine: EngineKind) -> &'static [Self] {
-        match engine {
-            EngineKind::Postgres => &[Self::SqlPlain, Self::SqlGzip, Self::PgCustom],
-            EngineKind::MySql | EngineKind::MariaDb => &[Self::SqlPlain, Self::SqlGzip],
-            EngineKind::Sqlite => &[Self::SqliteFile, Self::SqlPlain, Self::SqlGzip],
-            _ => &[Self::SqlPlain, Self::SqlGzip],
-        }
+        backup_dialect(engine)
+            .as_supported()
+            .map_or(&[Self::SqlPlain, Self::SqlGzip], |d| {
+                d.supported_backup_formats()
+            })
     }
 
     pub fn default_for(engine: EngineKind) -> Self {
-        match engine {
-            EngineKind::Sqlite => Self::SqliteFile,
-            _ => Self::SqlGzip,
-        }
+        backup_dialect(engine)
+            .as_supported()
+            .map_or(Self::SqlGzip, |d| d.default_backup_format())
     }
 
     pub fn label(self) -> &'static str {
@@ -318,6 +320,9 @@ pub fn rewrite_extension(path: &Path, format: BackupFormat) -> PathBuf {
 
 /// Probes `path` to determine its [`RestoreFormat`] and verify compatibility with `engine`.
 pub fn probe_restore_file(path: &Path, engine: EngineKind) -> Result<RestoreFileProbe, String> {
+    let dialect = backup_dialect(engine)
+        .as_supported()
+        .ok_or_else(|| format!("Restore is not supported for {engine:?}"))?;
     let meta = std::fs::metadata(path).map_err(|e| format!("Cannot read file: {e}"))?;
     if !meta.is_file() {
         return Err("Selected path is not a regular file".into());
@@ -327,73 +332,15 @@ pub fn probe_restore_file(path: &Path, engine: EngineKind) -> Result<RestoreFile
         return Err("Backup file is empty (0 bytes)".into());
     }
 
-    let lower_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    if lower_name.ends_with(".tar.gz") || lower_name.ends_with(".tgz") {
-        return Err(
-            "Gzipped tarballs (.tar.gz / .tgz) are not supported; extract first or use .sql.gz / .dump"
-                .into(),
-        );
-    }
-
     let mut f = std::fs::File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
     let mut header = [0u8; 265];
     let n = f
         .read(&mut header)
         .map_err(|e| format!("Cannot read file header: {e}"))?;
-    let sample = &header[..n];
-
-    // 1. PostgreSQL custom archive (`PGDMP`) or POSIX `ustar` tar archive.
-    let is_pgdmp = sample.len() >= 5 && &sample[..5] == b"PGDMP";
-    let is_tar = sample.len() >= 262 && &sample[257..262] == b"ustar";
-    if is_pgdmp || is_tar {
-        if engine != EngineKind::Postgres {
-            return Err("PostgreSQL archive files can only be restored into PostgreSQL".into());
-        }
-        return Ok(RestoreFileProbe {
-            path: path.to_path_buf(),
-            format: RestoreFormat::PgArchive,
-            file_size,
-        });
-    }
-
-    // 2. SQLite binary database file (`SQLite format 3\0`).
-    if sample.len() >= 16 && &sample[..16] == SQLITE_MAGIC {
-        if engine != EngineKind::Sqlite {
-            return Err("SQLite database files can only be restored into SQLite".into());
-        }
-        return Ok(RestoreFileProbe {
-            path: path.to_path_buf(),
-            format: RestoreFormat::SqliteFile,
-            file_size,
-        });
-    }
-
-    // 3. Gzip-compressed SQL script (`\x1f\x8b`).
-    if sample.len() >= 2 && sample[0] == 0x1f && sample[1] == 0x8b {
-        return Ok(RestoreFileProbe {
-            path: path.to_path_buf(),
-            format: RestoreFormat::SqlGzip,
-            file_size,
-        });
-    }
-
-    // 4. Guard against incompatible extensions or binary files being treated as plain SQL.
-    if lower_name.ends_with(".dump") || lower_name.ends_with(".backup") || lower_name.ends_with(".tar") {
-        return Err("File does not have a valid PostgreSQL archive header".into());
-    }
-    if lower_name.ends_with(".db") || lower_name.ends_with(".sqlite") || lower_name.ends_with(".sqlite3") {
-        return Err("File does not have a valid SQLite 3 database header".into());
-    }
-    if sample.contains(&0) {
-        return Err("File appears to be binary and is not a recognized backup archive".into());
-    }
-
+    let format = dialect.probe_restore_file(&header[..n], path)?;
     Ok(RestoreFileProbe {
         path: path.to_path_buf(),
-        format: RestoreFormat::SqlPlain,
+        format,
         file_size,
     })
 }

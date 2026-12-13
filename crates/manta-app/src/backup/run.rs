@@ -13,18 +13,18 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use manta_core::connection::{
-    AccessMode, ConnectionConfig, EngineKind, ResolvedSecrets, WorktreeKey,
+    AccessMode, ConnectionConfig, ResolvedSecrets, WorktreeKey,
 };
 use manta_drivers::manager::ConnectionManager;
 use manta_drivers::ssh::{ActiveTunnel, SshTunnelManager};
 use manta_drivers::store::ConnectionStore;
 
+use super::dialect::{
+    BackupCommandContext, BackupStrategy, RestoreCommandContext, backup_dialect,
+};
 use super::sqlite::{backup_sqlite, restore_sqlite};
 use super::temp_secrets::TempSecretDir;
-use super::tools::{
-    CommandSpec, ToolKind, build_mysql_dump_command, build_mysql_restore_command,
-    build_pg_dump_command, build_pg_restore_command, detect_tool,
-};
+use super::tools::{CommandSpec, detect_tool};
 use super::{
     BackupError, BackupFormat, BackupOptions, BackupProgress, BackupSummary, RestoreFormat,
     RestoreOptions, RestoreSummary, probe_restore_file,
@@ -131,7 +131,13 @@ pub async fn run_backup(
     let (cfg, secrets) =
         load_config_and_secrets(ctx.store.clone(), ctx.worktree.connection_id.clone()).await?;
 
-    if cfg.engine == EngineKind::Sqlite {
+    let dialect = backup_dialect(cfg.engine)
+        .as_supported()
+        .ok_or_else(|| {
+            BackupError::UnsupportedFormat(format!("Backup is not supported for {:?}", cfg.engine))
+        })?;
+
+    if dialect.strategy() == BackupStrategy::BuiltInSqlite {
         let progress = ctx.progress.clone();
         let cancel = ctx.cancel.clone();
         return tokio::task::spawn_blocking(move || {
@@ -170,15 +176,9 @@ pub async fn run_backup(
             return Err(BackupError::Cancelled);
         }
         let started = Instant::now();
-        let tool_kind = match cfg.engine {
-            EngineKind::Postgres => ToolKind::PgDump,
-            EngineKind::MySql | EngineKind::MariaDb => ToolKind::MysqlDump,
-            other => {
-                return Err(BackupError::UnsupportedFormat(format!(
-                    "Backup is not supported for {other:?}"
-                )));
-            }
-        };
+        let tool_kind = dialect.backup_tool().ok_or_else(|| {
+            BackupError::UnsupportedFormat(format!("Backup is not supported for {:?}", cfg.engine))
+        })?;
         let tool = detect_tool(cfg.engine, tool_kind, opts.custom_tool_path.as_deref())
             .ok_or_else(|| BackupError::ToolNotFound {
                 tool: tool_kind.display_name(cfg.engine).to_string(),
@@ -186,28 +186,18 @@ pub async fn run_backup(
             })?;
 
         let mut temp_dir = TempSecretDir::new(&data_dir).map_err(BackupError::Io)?;
-        let spec = match cfg.engine {
-            EngineKind::Postgres => build_pg_dump_command(
-                &tool,
-                &cfg,
-                &secrets,
-                &database,
-                tunnel_port,
-                &opts,
-                &mut temp_dir,
-            ),
-            EngineKind::MySql | EngineKind::MariaDb => build_mysql_dump_command(
-                &tool,
-                &cfg,
-                &secrets,
-                &database,
-                tunnel_port,
-                &opts,
-                &mut temp_dir,
-            ),
-            _ => unreachable!(),
-        }
-        .map_err(BackupError::InvalidOptions)?;
+        let mut cmd_ctx = BackupCommandContext {
+            tool: &tool,
+            cfg: &cfg,
+            secrets: &secrets,
+            database: &database,
+            tunnel_port,
+            opts: &opts,
+            temp_dir: &mut temp_dir,
+        };
+        let spec = dialect
+            .build_backup_command(&mut cmd_ctx)
+            .map_err(BackupError::InvalidOptions)?;
 
         let redact = secret_redactions(&secrets);
         let gzip = opts.format == BackupFormat::SqlGzip;
@@ -230,10 +220,16 @@ pub async fn run_restore(
         return Err(BackupError::ReadOnlyConnection);
     }
 
+    let dialect = backup_dialect(cfg.engine)
+        .as_supported()
+        .ok_or_else(|| {
+            BackupError::UnsupportedFormat(format!("Restore is not supported for {:?}", cfg.engine))
+        })?;
+
     let probe = probe_restore_file(&input_path, cfg.engine)
         .map_err(BackupError::UnsupportedFormat)?;
 
-    if cfg.engine == EngineKind::Sqlite {
+    if dialect.strategy() == BackupStrategy::BuiltInSqlite {
         let guard = ctx
             .manager
             .begin_maintenance(&cfg.id)
@@ -277,16 +273,16 @@ pub async fn run_restore(
             return Err(BackupError::Cancelled);
         }
         let started = Instant::now();
-        let tool_kind = match (cfg.engine, format) {
-            (EngineKind::Postgres, RestoreFormat::PgArchive) => ToolKind::PgRestore,
-            (EngineKind::Postgres, _) => ToolKind::Psql,
-            (EngineKind::MySql | EngineKind::MariaDb, _) => ToolKind::MysqlClient,
-            (other, _) => {
-                return Err(BackupError::UnsupportedFormat(format!(
-                    "Restore is not supported for {other:?}"
-                )));
-            }
-        };
+        let tool_kind = dialect
+            .restore_tools(Some(&probe))
+            .first()
+            .copied()
+            .ok_or_else(|| {
+                BackupError::UnsupportedFormat(format!(
+                    "Restore is not supported for {:?}",
+                    cfg.engine
+                ))
+            })?;
         let tool = detect_tool(cfg.engine, tool_kind, opts.custom_tool_path.as_deref())
             .ok_or_else(|| BackupError::ToolNotFound {
                 tool: tool_kind.display_name(cfg.engine).to_string(),
@@ -294,31 +290,20 @@ pub async fn run_restore(
             })?;
 
         let mut temp_dir = TempSecretDir::new(&data_dir).map_err(BackupError::Io)?;
-        let spec = match cfg.engine {
-            EngineKind::Postgres => build_pg_restore_command(
-                &tool,
-                &cfg,
-                &secrets,
-                &database,
-                tunnel_port,
-                format,
-                &input_path,
-                &opts,
-                &mut temp_dir,
-            ),
-            EngineKind::MySql | EngineKind::MariaDb => build_mysql_restore_command(
-                &tool,
-                &cfg,
-                &secrets,
-                &database,
-                tunnel_port,
-                format,
-                &opts,
-                &mut temp_dir,
-            ),
-            _ => unreachable!(),
-        }
-        .map_err(BackupError::InvalidOptions)?;
+        let mut cmd_ctx = RestoreCommandContext {
+            tool: &tool,
+            cfg: &cfg,
+            secrets: &secrets,
+            database: &database,
+            tunnel_port,
+            format,
+            input_path: &input_path,
+            opts: &opts,
+            temp_dir: &mut temp_dir,
+        };
+        let spec = dialect
+            .build_restore_command(&mut cmd_ctx)
+            .map_err(BackupError::InvalidOptions)?;
 
         let redact = secret_redactions(&secrets);
         let stream_stdin = matches!(format, RestoreFormat::SqlPlain | RestoreFormat::SqlGzip);
@@ -627,7 +612,7 @@ fn execute_restore_process(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use manta_core::connection::EnvTag;
+    use manta_core::connection::{EngineKind, EnvTag};
     use manta_core::driver::DriverRegistry;
     use manta_drivers::store::InMemorySecretStore;
 

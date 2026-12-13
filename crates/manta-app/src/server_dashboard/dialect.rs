@@ -1,0 +1,286 @@
+//! Domain dialect trait and exhaustive 3-state registration for Server Dashboard & Maintenance.
+
+use manta_core::connection::EngineKind;
+use manta_core::driver::QueryResult;
+use manta_core::engine_spec::DialectSupport;
+
+use super::duckdb::DUCKDB_DASHBOARD;
+use super::mysql::{MARIADB_DASHBOARD, MYSQL_DASHBOARD};
+use super::postgres::POSTGRES_DASHBOARD;
+use super::sqlite::SQLITE_DASHBOARD;
+use super::{
+    GrantAction, GrantScopeKind, MaintenanceOp, MaintenanceScope, OpScopeKind, Privilege,
+    ServerMetrics, ServerRole, ServerSession, SessionAction,
+};
+
+/// Builds baseline [`ServerMetrics`] from the parsed session list before adding engine metrics.
+pub(super) fn base_metrics(sessions: &[ServerSession]) -> ServerMetrics {
+    ServerMetrics {
+        active_connections: sessions.iter().filter(|s| s.is_active).count() as u64,
+        total_connections: sessions.len() as u64,
+        ..Default::default()
+    }
+}
+
+/// Engine-specific queries, parsers, maintenance operations, and privilege controls for the
+/// Server Dashboard workspace tab.
+pub trait DashboardDialect: Send + Sync {
+    /// Returns `true` when the engine exposes live server sessions and summary metrics.
+    fn supports_sessions(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` when the engine supports inspecting users/roles and building GRANT/REVOKE SQL.
+    fn supports_users_roles(&self) -> bool {
+        false
+    }
+
+    fn sessions_query(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn metrics_query(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn optional_status_query(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn parse_sessions(&self, _result: &QueryResult) -> Vec<ServerSession> {
+        Vec::new()
+    }
+
+    fn parse_metrics(
+        &self,
+        sessions: &[ServerSession],
+        _primary: Option<&QueryResult>,
+        _status: Option<&QueryResult>,
+    ) -> ServerMetrics {
+        base_metrics(sessions)
+    }
+
+    fn build_session_action_sql(&self, _action: SessionAction, _id: i64) -> Option<String> {
+        None
+    }
+
+    fn available_ops(&self) -> &'static [MaintenanceOp];
+
+    fn maintenance_scope_kind(&self, op: MaintenanceOp) -> OpScopeKind;
+
+    fn build_maintenance_sql(
+        &self,
+        op: MaintenanceOp,
+        scope: &MaintenanceScope,
+        database: &str,
+    ) -> Result<String, String>;
+
+    fn roles_query(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn parse_roles(&self, _result: &QueryResult) -> Vec<ServerRole> {
+        Vec::new()
+    }
+
+    fn role_grants_query(&self, _role: &ServerRole) -> Option<String> {
+        None
+    }
+
+    fn available_privileges(&self, _scope: GrantScopeKind) -> &'static [Privilege] {
+        &[]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_grant_sql(
+        &self,
+        _action: GrantAction,
+        _role: &ServerRole,
+        _scope: GrantScopeKind,
+        _database: &str,
+        _table: Option<&str>,
+        _columns_csv: &str,
+        _privileges: &[Privilege],
+    ) -> Result<String, String> {
+        Err("Users & Roles is not supported for this engine.".into())
+    }
+}
+
+/// Resolves the [`DashboardDialect`] implementation or explicit gap state for `engine`.
+pub fn dashboard_dialect(engine: EngineKind) -> DialectSupport<dyn DashboardDialect> {
+    match engine {
+        EngineKind::Postgres => DialectSupport::Supported(&POSTGRES_DASHBOARD),
+        EngineKind::MySql => DialectSupport::Supported(&MYSQL_DASHBOARD),
+        EngineKind::MariaDb => DialectSupport::Supported(&MARIADB_DASHBOARD),
+        EngineKind::Sqlite => DialectSupport::Supported(&SQLITE_DASHBOARD),
+        EngineKind::DuckDb => DialectSupport::Supported(&DUCKDB_DASHBOARD),
+        EngineKind::MsSql => DialectSupport::Todo("MSSQL server dashboard and maintenance"),
+        EngineKind::ClickHouse => {
+            DialectSupport::Todo("ClickHouse server dashboard and maintenance")
+        }
+        EngineKind::MongoDb => DialectSupport::Todo("MongoDB server dashboard and maintenance"),
+        EngineKind::Redis => DialectSupport::Todo("Redis server dashboard and maintenance"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dashboard_dialect_three_state_registration_and_feature_parity() {
+        let pg = dashboard_dialect(EngineKind::Postgres)
+            .as_supported()
+            .expect("Postgres dashboard supported");
+        assert!(pg.supports_sessions());
+        assert!(pg.supports_users_roles());
+        assert!(pg.sessions_query().is_some());
+        assert!(pg.roles_query().is_some());
+        assert!(!pg.available_ops().is_empty());
+
+        let my = dashboard_dialect(EngineKind::MySql)
+            .as_supported()
+            .expect("MySql dashboard supported");
+        assert!(my.supports_sessions());
+        assert!(my.supports_users_roles());
+        assert!(
+            my.optional_status_query()
+                .unwrap()
+                .contains("performance_schema.global_status")
+        );
+
+        let maria = dashboard_dialect(EngineKind::MariaDb)
+            .as_supported()
+            .expect("MariaDb dashboard supported");
+        assert!(maria.supports_sessions());
+        assert!(maria.supports_users_roles());
+        assert!(
+            maria
+                .optional_status_query()
+                .unwrap()
+                .contains("information_schema.GLOBAL_STATUS")
+        );
+
+        let sqlite = dashboard_dialect(EngineKind::Sqlite)
+            .as_supported()
+            .expect("Sqlite dashboard supported");
+        assert!(!sqlite.supports_sessions());
+        assert!(!sqlite.supports_users_roles());
+        assert!(sqlite.sessions_query().is_none());
+        assert!(sqlite.roles_query().is_none());
+        assert_eq!(
+            sqlite.available_ops(),
+            &[
+                MaintenanceOp::Vacuum,
+                MaintenanceOp::Analyze,
+                MaintenanceOp::IntegrityCheck
+            ]
+        );
+
+        let duckdb = dashboard_dialect(EngineKind::DuckDb)
+            .as_supported()
+            .expect("DuckDb dashboard supported");
+        assert!(!duckdb.supports_sessions());
+        assert!(!duckdb.supports_users_roles());
+        assert!(duckdb.sessions_query().is_none());
+        assert!(duckdb.roles_query().is_none());
+        assert_eq!(
+            duckdb.available_ops(),
+            &[
+                MaintenanceOp::Checkpoint,
+                MaintenanceOp::Vacuum,
+                MaintenanceOp::Analyze
+            ]
+        );
+
+        for engine in [
+            EngineKind::MsSql,
+            EngineKind::ClickHouse,
+            EngineKind::MongoDb,
+            EngineKind::Redis,
+        ] {
+            assert!(
+                matches!(dashboard_dialect(engine), DialectSupport::Todo(_)),
+                "{engine:?} should be Todo"
+            );
+        }
+
+        for &engine in EngineKind::ALL {
+            let features = engine.spec().features;
+            let support = dashboard_dialect(engine);
+            assert_eq!(
+                support.is_supported(),
+                features.supports_sessions || features.supports_maintenance,
+                "{engine:?} dashboard support mismatch"
+            );
+            assert_eq!(
+                support.as_supported().is_some_and(|d| d.supports_sessions()),
+                features.supports_sessions,
+                "{engine:?} sessions mismatch"
+            );
+            assert_eq!(
+                support
+                    .as_supported()
+                    .is_some_and(|d| d.supports_users_roles()),
+                features.supports_users_roles,
+                "{engine:?} users_roles mismatch"
+            );
+            assert_eq!(
+                support
+                    .as_supported()
+                    .is_some_and(|d| !d.available_ops().is_empty()),
+                features.supports_maintenance,
+                "{engine:?} maintenance mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn todo_engines_and_mariadb_shared_dashboard_behave_safely() {
+        for engine in [
+            EngineKind::MsSql,
+            EngineKind::ClickHouse,
+            EngineKind::MongoDb,
+            EngineKind::Redis,
+        ] {
+            assert!(!crate::server_dashboard::supports_sessions(engine));
+            assert!(!crate::server_dashboard::supports_users_roles(engine));
+            assert!(crate::server_dashboard::available_ops(engine).is_empty());
+            assert!(crate::server_dashboard::sessions_query(engine).is_none());
+            assert!(
+                crate::server_dashboard::build_maintenance_sql(
+                    engine,
+                    MaintenanceOp::Vacuum,
+                    &MaintenanceScope::Database,
+                    "db"
+                )
+                .is_err()
+            );
+        }
+
+        let maria = dashboard_dialect(EngineKind::MariaDb).as_supported().unwrap();
+        let role = ServerRole {
+            name: "app".into(),
+            host: Some("localhost".into()),
+            can_login: true,
+            is_superuser: false,
+            can_create_db: false,
+            can_create_role: false,
+            connection_limit: None,
+        };
+        assert_eq!(
+            maria
+                .build_grant_sql(
+                    GrantAction::Grant,
+                    &role,
+                    GrantScopeKind::Database,
+                    "shop",
+                    None,
+                    "",
+                    &[Privilege::Select],
+                )
+                .unwrap(),
+            "GRANT SELECT ON `shop`.* TO 'app'@'localhost';"
+        );
+    }
+}

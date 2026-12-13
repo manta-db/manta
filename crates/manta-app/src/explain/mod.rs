@@ -7,10 +7,12 @@
 //! - SQLite: `EXPLAIN QUERY PLAN` (`id`/`parent`/`detail` rows).
 
 pub mod compare;
+pub mod dialect;
 pub mod format;
 pub mod layout;
 mod parse;
 
+pub use dialect::{ExplainDialect, explain_dialect};
 pub use layout::{Diagram, Placed, card_width, diagram};
 
 use manta_core::classifier::{QueryClassifier, StatementKind};
@@ -108,39 +110,35 @@ pub enum Severity {
 const MEDIUM_SHARE: f64 = 0.10;
 const HIGH_SHARE: f64 = 0.30;
 
-fn rate(engine: EngineKind, node: &mut PlanNode) {
+fn rate_node(node: &mut PlanNode, unweighed_severity: fn(&PlanNode) -> Severity) {
     node.severity = match node.weight {
         Some(w) if w >= HIGH_SHARE => Severity::High,
         Some(w) if w >= MEDIUM_SHARE => Severity::Medium,
         Some(_) => Severity::Low,
-        None if engine == EngineKind::Postgres => Severity::Neutral,
-        None => {
-            let upper = node.title().to_uppercase();
-            let suspicious = match engine {
-                EngineKind::Sqlite => {
-                    (upper.starts_with("SCAN ") && !upper.contains(" USING "))
-                        || upper.starts_with("USE TEMP B-TREE")
-                }
-                _ => {
-                    upper.starts_with("TABLE SCAN")
-                        || upper.contains("TEMPORARY")
-                        || node.op.to_uppercase().ends_with("· ALL")
-                        || node.details.iter().any(|d| {
-                            let d = d.to_uppercase();
-                            d.contains("USING TEMPORARY") || d.contains("USING FILESORT")
-                        })
-                }
-            };
-            if suspicious {
-                Severity::Medium
-            } else {
-                Severity::Low
-            }
-        }
+        None => unweighed_severity(node),
     };
     for child in &mut node.children {
-        rate(engine, child);
+        rate_node(child, unweighed_severity);
     }
+}
+
+pub(super) fn finalize_plan(
+    result: &QueryResult,
+    mut plan: Plan,
+    unweighed_severity: fn(&PlanNode) -> Severity,
+) -> Plan {
+    // A lone node always takes the whole plan: its share says nothing, so it stays neutral.
+    let lone = plan.roots.len() == 1 && plan.roots[0].children.is_empty();
+    for root in &mut plan.roots {
+        rate_node(root, unweighed_severity);
+        flag_misestimates(root);
+        if lone && root.weight.is_some() {
+            root.severity = Severity::Neutral;
+        }
+    }
+    plan.raw = parse::raw_text(result);
+    plan.table = (result.columns.len() > 1).then(|| result.clone());
+    plan
 }
 
 /// A parsed plan: its top-level operations and an optional summary line.
@@ -258,11 +256,16 @@ pub fn strip_explain(sql: &str) -> Option<(&str, bool)> {
 
 /// Whether the engine can EXPLAIN with real measurements (it runs the query, read-only).
 pub fn supports_analyze(engine: EngineKind) -> bool {
-    matches!(engine, EngineKind::Postgres | EngineKind::MySql)
+    explain_dialect(engine)
+        .as_supported()
+        .is_some_and(|d| d.supports_analyze())
 }
 
 /// The EXPLAIN statement for `sql`: exactly one read-only statement (trailing `;` dropped).
 pub fn explain_sql(engine: EngineKind, sql: &str, analyze: bool) -> Result<String, String> {
+    let dialect = explain_dialect(engine)
+        .as_supported()
+        .ok_or_else(|| format!("EXPLAIN is not supported for {engine:?}"))?;
     let sql = sql
         .trim()
         .trim_end_matches(|c: char| c == ';' || c.is_whitespace());
@@ -273,15 +276,8 @@ pub fn explain_sql(engine: EngineKind, sql: &str, analyze: bool) -> Result<Strin
     if class.kind != StatementKind::Read {
         return Err("Explain works on read queries only".into());
     }
-    let analyze = analyze && supports_analyze(engine);
-    Ok(match engine {
-        EngineKind::Postgres if analyze => format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}"),
-        EngineKind::Postgres => format!("EXPLAIN (FORMAT JSON) {sql}"),
-        EngineKind::MySql if analyze => format!("EXPLAIN ANALYZE {sql}"),
-        EngineKind::MySql => format!("EXPLAIN FORMAT=TREE {sql}"),
-        EngineKind::Sqlite => format!("EXPLAIN QUERY PLAN {sql}"),
-        _ => format!("EXPLAIN {sql}"),
-    })
+    let analyze = analyze && dialect.supports_analyze();
+    Ok(dialect.wrap_explain_sql(sql, analyze))
 }
 
 /// Explains `sql` through the read path only (never the write fallback of a normal run).
@@ -304,19 +300,10 @@ pub async fn run_explain(
 
 /// Turns an EXPLAIN result of `engine` into a plan, with each node rated and the raw output.
 pub fn parse_plan(engine: EngineKind, result: &QueryResult) -> Result<Plan, String> {
-    let mut plan = parse::parse_nodes(engine, result)?;
-    // A lone node always takes the whole plan: its share says nothing, so it stays neutral.
-    let lone = plan.roots.len() == 1 && plan.roots[0].children.is_empty();
-    for root in &mut plan.roots {
-        rate(engine, root);
-        flag_misestimates(root);
-        if lone && root.weight.is_some() {
-            root.severity = Severity::Neutral;
-        }
-    }
-    plan.raw = parse::raw_text(result);
-    plan.table = (result.columns.len() > 1).then(|| result.clone());
-    Ok(plan)
+    let dialect = explain_dialect(engine)
+        .as_supported()
+        .ok_or_else(|| format!("EXPLAIN is not supported for {engine:?}"))?;
+    dialect.parse_plan(result)
 }
 
 #[cfg(test)]

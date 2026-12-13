@@ -1,6 +1,5 @@
 //! Turns each engine's EXPLAIN output into plan nodes.
 
-use manta_core::connection::EngineKind;
 use manta_core::driver::{QueryResult, Value};
 use serde_json::Value as Json;
 
@@ -38,14 +37,12 @@ pub(super) fn raw_text(result: &QueryResult) -> String {
     lines.join("\n")
 }
 
-pub(super) fn parse_nodes(engine: EngineKind, result: &QueryResult) -> Result<Plan, String> {
-    match engine {
-        EngineKind::Postgres => parse_postgres(&first_cell_text(result)?),
-        // Classic `EXPLAIN` (no FORMAT=TREE) is tabular.
-        EngineKind::MySql if column(result, "select_type").is_some() => Ok(parse_tabular(result)),
-        EngineKind::MySql => parse_mysql_tree(&first_cell_text(result)?),
-        EngineKind::Sqlite => parse_sqlite(result),
-        _ => Ok(parse_tabular(result)),
+pub(super) fn parse_mysql(result: &QueryResult) -> Result<Plan, String> {
+    // Classic `EXPLAIN` (no FORMAT=TREE) is tabular.
+    if column(result, "select_type").is_some() {
+        Ok(parse_tabular(result))
+    } else {
+        parse_mysql_tree(&first_cell_text(result)?)
     }
 }
 
@@ -59,7 +56,7 @@ fn cell_text(value: &Value) -> String {
     }
 }
 
-fn first_cell_text(result: &QueryResult) -> Result<String, String> {
+pub(super) fn first_cell_text(result: &QueryResult) -> Result<String, String> {
     result
         .rows
         .first()
@@ -142,7 +139,7 @@ fn says_nothing(v: &Json) -> bool {
     }
 }
 
-fn parse_postgres(text: &str) -> Result<Plan, String> {
+pub(super) fn parse_postgres(text: &str) -> Result<Plan, String> {
     let json: Json =
         serde_json::from_str(text).map_err(|e| format!("Unreadable PostgreSQL plan: {e}"))?;
     let top = json.get(0).unwrap_or(&json);
@@ -418,7 +415,7 @@ fn column(result: &QueryResult, name: &str) -> Option<usize> {
 }
 
 /// SQLite `EXPLAIN QUERY PLAN`: rows of `id`, `parent`, `detail`; parent 0 is the top.
-fn parse_sqlite(result: &QueryResult) -> Result<Plan, String> {
+pub(super) fn parse_sqlite(result: &QueryResult) -> Result<Plan, String> {
     let (Some(id), Some(parent), Some(detail)) = (
         column(result, "id"),
         column(result, "parent"),
@@ -475,7 +472,7 @@ fn parse_sqlite(result: &QueryResult) -> Result<Plan, String> {
 }
 
 /// Classic tabular EXPLAIN (MariaDB): one flat node per row.
-fn parse_tabular(result: &QueryResult) -> Plan {
+pub(super) fn parse_tabular(result: &QueryResult) -> Plan {
     let get = |row: &[Value], name: &str| {
         column(result, name)
             .map(|i| cell_text(&row[i]))

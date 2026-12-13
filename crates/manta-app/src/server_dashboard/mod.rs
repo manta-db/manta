@@ -1,6 +1,14 @@
 //! GPUI-free domain logic for the Server Dashboard & Maintenance tab:
 //! dialect SQL builders, session/metric parsers, filters, safety checks, and formatters.
 
+pub mod dialect;
+mod duckdb;
+mod mysql;
+mod postgres;
+mod sqlite;
+
+pub use dialect::{DashboardDialect, dashboard_dialect};
+
 use crate::grid::split_object_ref;
 use manta_core::connection::{AccessMode, EngineKind};
 use manta_core::driver::{QueryResult, Value};
@@ -16,18 +24,16 @@ pub enum DashboardSubTab {
 
 /// Returns true when the engine supports inspecting users/roles and building GRANT/REVOKE SQL.
 pub fn supports_users_roles(engine: EngineKind) -> bool {
-    matches!(
-        engine,
-        EngineKind::Postgres | EngineKind::MySql | EngineKind::MariaDb
-    )
+    dashboard_dialect(engine)
+        .as_supported()
+        .is_some_and(|d| d.supports_users_roles())
 }
 
 /// Returns true when the engine exposes live server sessions and metrics.
 pub fn supports_sessions(engine: EngineKind) -> bool {
-    matches!(
-        engine,
-        EngineKind::Postgres | EngineKind::MySql | EngineKind::MariaDb
-    )
+    dashboard_dialect(engine)
+        .as_supported()
+        .is_some_and(|d| d.supports_sessions())
 }
 
 /// Default sub-tab opened for `engine`.
@@ -100,21 +106,9 @@ pub fn build_session_action_sql(
     if id <= 0 {
         return None;
     }
-    match (engine, action) {
-        (EngineKind::Postgres, SessionAction::CancelQuery) => {
-            Some(format!("SELECT pg_cancel_backend({id});"))
-        }
-        (EngineKind::Postgres, SessionAction::TerminateSession) => {
-            Some(format!("SELECT pg_terminate_backend({id});"))
-        }
-        (EngineKind::MySql | EngineKind::MariaDb, SessionAction::CancelQuery) => {
-            Some(format!("KILL QUERY {id};"))
-        }
-        (EngineKind::MySql | EngineKind::MariaDb, SessionAction::TerminateSession) => {
-            Some(format!("KILL {id};"))
-        }
-        _ => None,
-    }
+    dashboard_dialect(engine)
+        .as_supported()?
+        .build_session_action_sql(action, id)
 }
 
 /// Checks whether a session action may run given the connection's `AccessMode` and `is_self`.
@@ -130,82 +124,23 @@ pub fn check_session_action(access: AccessMode, is_self: bool) -> Result<(), &'s
 
 /// Returns the read-only SQL query listing sessions for `engine`.
 pub fn sessions_query(engine: EngineKind) -> Option<&'static str> {
-    match engine {
-        EngineKind::Postgres => Some(
-            "SELECT \
-                pid::bigint AS id, \
-                COALESCE(usename, '') AS username, \
-                COALESCE(datname, '') AS database_name, \
-                COALESCE(state, '') AS state, \
-                COALESCE(backend_type, '') AS command, \
-                EXTRACT(EPOCH FROM (clock_timestamp() - COALESCE(query_start, state_change, backend_start)))::double precision AS duration_secs, \
-                COALESCE(wait_event_type || ':' || wait_event, '') AS wait_event, \
-                COALESCE(host(client_addr), '') AS client_addr, \
-                COALESCE(query, '') AS query, \
-                (pid = pg_backend_pid()) AS is_self \
-             FROM pg_stat_activity \
-             ORDER BY (COALESCE(state, '') = 'active') DESC, duration_secs DESC NULLS LAST, pid ASC \
-             LIMIT 200",
-        ),
-        EngineKind::MySql | EngineKind::MariaDb => Some(
-            "SELECT \
-                ID AS id, \
-                COALESCE(USER, '') AS username, \
-                COALESCE(DB, '') AS database_name, \
-                COALESCE(STATE, '') AS state, \
-                COALESCE(COMMAND, '') AS command, \
-                CAST(TIME AS DOUBLE) AS duration_secs, \
-                COALESCE(HOST, '') AS client_addr, \
-                COALESCE(INFO, '') AS query, \
-                (ID = CONNECTION_ID()) AS is_self \
-             FROM information_schema.PROCESSLIST \
-             ORDER BY (COALESCE(COMMAND, '') NOT IN ('Sleep', 'Daemon')) DESC, TIME DESC, ID ASC \
-             LIMIT 200",
-        ),
-        _ => None,
-    }
+    dashboard_dialect(engine).as_supported()?.sessions_query()
 }
 
 /// Returns the primary read-only SQL query fetching server metrics for `engine`.
 pub fn metrics_query(engine: EngineKind) -> Option<&'static str> {
-    match engine {
-        EngineKind::Postgres => Some(
-            "SELECT \
-                current_setting('max_connections')::bigint AS max_connections, \
-                EXTRACT(EPOCH FROM (clock_timestamp() - pg_postmaster_start_time()))::bigint AS uptime_secs, \
-                pg_database_size(current_database())::bigint AS db_size_bytes, \
-                COALESCE(ROUND(100.0 * blks_hit / NULLIF(blks_hit + blks_read, 0), 1)::double precision, 100.0) AS cache_hit_pct, \
-                COALESCE(current_setting('server_version'), '') AS server_version \
-             FROM pg_stat_database \
-             WHERE datname = current_database()",
-        ),
-        EngineKind::MySql | EngineKind::MariaDb => Some(
-            "SELECT CAST(@@global.max_connections AS SIGNED) AS max_connections, \
-                    @@version AS server_version",
-        ),
-        _ => None,
-    }
+    dashboard_dialect(engine).as_supported()?.metrics_query()
 }
 
 /// Optional best-effort status query for MySQL/MariaDB (uptime, slow queries, questions).
 /// May fail when `performance_schema` is disabled or privileges are restricted; callers ignore errors.
 pub fn optional_status_query(engine: EngineKind) -> Option<&'static str> {
-    match engine {
-        EngineKind::MySql => Some(
-            "SELECT VARIABLE_NAME, VARIABLE_VALUE \
-             FROM performance_schema.global_status \
-             WHERE VARIABLE_NAME IN ('Uptime', 'Slow_queries', 'Questions')",
-        ),
-        EngineKind::MariaDb => Some(
-            "SELECT VARIABLE_NAME, VARIABLE_VALUE \
-             FROM information_schema.GLOBAL_STATUS \
-             WHERE VARIABLE_NAME IN ('Uptime', 'Slow_queries', 'Questions')",
-        ),
-        _ => None,
-    }
+    dashboard_dialect(engine)
+        .as_supported()?
+        .optional_status_query()
 }
 
-fn val_str(row: &[Value], idx: usize) -> String {
+pub(super) fn val_str(row: &[Value], idx: usize) -> String {
     match row.get(idx) {
         Some(Value::Text(s)) => s.clone(),
         Some(Value::Int(i)) => i.to_string(),
@@ -216,13 +151,13 @@ fn val_str(row: &[Value], idx: usize) -> String {
     }
 }
 
-fn val_non_empty_str(row: &[Value], idx: usize) -> Option<String> {
+pub(super) fn val_non_empty_str(row: &[Value], idx: usize) -> Option<String> {
     let s = val_str(row, idx);
     let trimmed = s.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-fn val_i64(row: &[Value], idx: usize) -> Option<i64> {
+pub(super) fn val_i64(row: &[Value], idx: usize) -> Option<i64> {
     match row.get(idx) {
         Some(Value::Int(i)) => Some(*i),
         Some(Value::Float(f)) if f.is_finite() => Some(*f as i64),
@@ -231,11 +166,11 @@ fn val_i64(row: &[Value], idx: usize) -> Option<i64> {
     }
 }
 
-fn val_u64(row: &[Value], idx: usize) -> Option<u64> {
+pub(super) fn val_u64(row: &[Value], idx: usize) -> Option<u64> {
     val_i64(row, idx).and_then(|v| u64::try_from(v).ok())
 }
 
-fn val_f64(row: &[Value], idx: usize) -> Option<f64> {
+pub(super) fn val_f64(row: &[Value], idx: usize) -> Option<f64> {
     match row.get(idx) {
         Some(Value::Float(f)) if f.is_finite() => Some(*f),
         Some(Value::Int(i)) => Some(*i as f64),
@@ -244,7 +179,7 @@ fn val_f64(row: &[Value], idx: usize) -> Option<f64> {
     }
 }
 
-fn val_bool(row: &[Value], idx: usize) -> bool {
+pub(super) fn val_bool(row: &[Value], idx: usize) -> bool {
     match row.get(idx) {
         Some(Value::Bool(b)) => *b,
         Some(Value::Int(i)) => *i != 0,
@@ -255,54 +190,9 @@ fn val_bool(row: &[Value], idx: usize) -> bool {
 
 /// Parses rows returned by [`sessions_query`] for `engine`.
 pub fn parse_sessions(engine: EngineKind, result: &QueryResult) -> Vec<ServerSession> {
-    match engine {
-        EngineKind::Postgres => result
-            .rows
-            .iter()
-            .filter_map(|row| {
-                let id = val_i64(row, 0)?;
-                let state = val_str(row, 3);
-                let is_active = state.eq_ignore_ascii_case("active");
-                Some(ServerSession {
-                    id,
-                    user: val_str(row, 1),
-                    database: val_str(row, 2),
-                    state,
-                    command: val_str(row, 4),
-                    duration_secs: val_f64(row, 5).map(|d| d.max(0.0)),
-                    wait_event: val_non_empty_str(row, 6),
-                    client_addr: val_non_empty_str(row, 7),
-                    query: val_str(row, 8),
-                    is_self: val_bool(row, 9),
-                    is_active,
-                })
-            })
-            .collect(),
-        EngineKind::MySql | EngineKind::MariaDb => result
-            .rows
-            .iter()
-            .filter_map(|row| {
-                let id = val_i64(row, 0)?;
-                let command = val_str(row, 4);
-                let is_active = !command.eq_ignore_ascii_case("sleep")
-                    && !command.eq_ignore_ascii_case("daemon");
-                Some(ServerSession {
-                    id,
-                    user: val_str(row, 1),
-                    database: val_str(row, 2),
-                    state: val_str(row, 3),
-                    command,
-                    duration_secs: val_f64(row, 5).map(|d| d.max(0.0)),
-                    wait_event: None,
-                    client_addr: val_non_empty_str(row, 6),
-                    query: val_str(row, 7),
-                    is_self: val_bool(row, 8),
-                    is_active,
-                })
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
+    dashboard_dialect(engine)
+        .as_supported()
+        .map_or_else(Vec::new, |d| d.parse_sessions(result))
 }
 
 /// Parses server metrics from [`metrics_query`], optional [`optional_status_query`], and the
@@ -313,49 +203,10 @@ pub fn parse_metrics(
     primary: Option<&QueryResult>,
     status: Option<&QueryResult>,
 ) -> ServerMetrics {
-    let mut metrics = ServerMetrics {
-        active_connections: sessions.iter().filter(|s| s.is_active).count() as u64,
-        total_connections: sessions.len() as u64,
-        ..Default::default()
-    };
-
-    let Some(row) = primary.and_then(|r| r.rows.first()) else {
-        return metrics;
-    };
-
-    match engine {
-        EngineKind::Postgres => {
-            metrics.max_connections = val_u64(row, 0);
-            metrics.uptime_secs = val_u64(row, 1);
-            if let Some(bytes) = val_u64(row, 2) {
-                metrics.extra.push(("DB size".into(), format_bytes(bytes)));
-            }
-            if let Some(pct) = val_f64(row, 3) {
-                metrics
-                    .extra
-                    .push(("Cache hit".into(), format!("{pct:.1}%")));
-            }
-            metrics.server_version = val_non_empty_str(row, 4);
-        }
-        EngineKind::MySql | EngineKind::MariaDb => {
-            metrics.max_connections = val_u64(row, 0);
-            metrics.server_version = val_non_empty_str(row, 1);
-            if let Some(st) = status {
-                for srow in &st.rows {
-                    let name = val_str(srow, 0);
-                    let val = val_str(srow, 1);
-                    match name.to_ascii_lowercase().as_str() {
-                        "uptime" => metrics.uptime_secs = val.trim().parse::<u64>().ok(),
-                        "slow_queries" => metrics.extra.push(("Slow queries".into(), val)),
-                        "questions" => metrics.extra.push(("Queries".into(), val)),
-                        _ => {}
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-    metrics
+    dashboard_dialect(engine).as_supported().map_or_else(
+        || dialect::base_metrics(sessions),
+        |d| d.parse_metrics(sessions, primary, status),
+    )
 }
 
 /// Filters sessions by `active_only` and case-insensitive substring match over id, user,
@@ -443,51 +294,17 @@ impl MaintenanceOp {
 
     /// Scope capability of `self` on `engine`.
     pub fn scope_kind(self, engine: EngineKind) -> OpScopeKind {
-        match (engine, self) {
-            (
-                EngineKind::Postgres,
-                Self::Vacuum | Self::VacuumAnalyze | Self::Analyze | Self::Reindex,
-            ) => OpScopeKind::DatabaseOrTable,
-            (
-                EngineKind::MySql | EngineKind::MariaDb,
-                Self::Analyze | Self::OptimizeTable | Self::CheckTable,
-            ) => OpScopeKind::TableOnly,
-            (EngineKind::Sqlite, Self::Vacuum | Self::Analyze | Self::IntegrityCheck) => {
-                OpScopeKind::DatabaseOnly
-            }
-            (EngineKind::DuckDb, Self::Checkpoint) => OpScopeKind::DatabaseOnly,
-            (EngineKind::DuckDb, Self::Vacuum | Self::Analyze) => OpScopeKind::DatabaseOrTable,
-            _ => OpScopeKind::DatabaseOnly,
-        }
+        dashboard_dialect(engine)
+            .as_supported()
+            .map_or(OpScopeKind::DatabaseOnly, |d| d.maintenance_scope_kind(self))
     }
 }
 
 /// Ordered list of maintenance operations supported by `engine`.
 pub fn available_ops(engine: EngineKind) -> &'static [MaintenanceOp] {
-    match engine {
-        EngineKind::Postgres => &[
-            MaintenanceOp::VacuumAnalyze,
-            MaintenanceOp::Vacuum,
-            MaintenanceOp::Analyze,
-            MaintenanceOp::Reindex,
-        ],
-        EngineKind::MySql | EngineKind::MariaDb => &[
-            MaintenanceOp::Analyze,
-            MaintenanceOp::OptimizeTable,
-            MaintenanceOp::CheckTable,
-        ],
-        EngineKind::Sqlite => &[
-            MaintenanceOp::Vacuum,
-            MaintenanceOp::Analyze,
-            MaintenanceOp::IntegrityCheck,
-        ],
-        EngineKind::DuckDb => &[
-            MaintenanceOp::Checkpoint,
-            MaintenanceOp::Vacuum,
-            MaintenanceOp::Analyze,
-        ],
-        _ => &[],
-    }
+    dashboard_dialect(engine)
+        .as_supported()
+        .map_or(&[], |d| d.available_ops())
 }
 
 /// Concrete target for a maintenance operation.
@@ -497,6 +314,19 @@ pub enum MaintenanceScope {
     Table(String),
 }
 
+pub(super) fn resolve_table_ref(engine: EngineKind, scope: &MaintenanceScope) -> Option<String> {
+    match scope {
+        MaintenanceScope::Table(t) => {
+            let trimmed = t.trim();
+            (!trimmed.is_empty()).then(|| {
+                let (schema, name) = split_object_ref(engine, trimmed);
+                quote_qualified(engine, schema, name)
+            })
+        }
+        MaintenanceScope::Database => None,
+    }
+}
+
 /// Builds the exact SQL statement for a maintenance operation, or explains what is missing.
 pub fn build_maintenance_sql(
     engine: EngineKind,
@@ -504,71 +334,13 @@ pub fn build_maintenance_sql(
     scope: &MaintenanceScope,
     database: &str,
 ) -> Result<String, String> {
-    if !available_ops(engine).contains(&op) {
+    let Some(dialect) = dashboard_dialect(engine).as_supported() else {
+        return Err(format!("{} is not supported on this engine.", op.label()));
+    };
+    if !dialect.available_ops().contains(&op) {
         return Err(format!("{} is not supported on this engine.", op.label()));
     }
-    let table_ref = match scope {
-        MaintenanceScope::Table(t) => {
-            let trimmed = t.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                let (schema, name) = split_object_ref(engine, trimmed);
-                Some(quote_qualified(engine, schema, name))
-            }
-        }
-        MaintenanceScope::Database => None,
-    };
-
-    match (engine, op) {
-        (EngineKind::Postgres, MaintenanceOp::Vacuum) => Ok(match table_ref {
-            Some(t) => format!("VACUUM {t};"),
-            None => "VACUUM;".into(),
-        }),
-        (EngineKind::Postgres, MaintenanceOp::VacuumAnalyze) => Ok(match table_ref {
-            Some(t) => format!("VACUUM ANALYZE {t};"),
-            None => "VACUUM ANALYZE;".into(),
-        }),
-        (EngineKind::Postgres, MaintenanceOp::Analyze) => Ok(match table_ref {
-            Some(t) => format!("ANALYZE {t};"),
-            None => "ANALYZE;".into(),
-        }),
-        (EngineKind::Postgres, MaintenanceOp::Reindex) => match table_ref {
-            Some(t) => Ok(format!("REINDEX TABLE {t};")),
-            None => {
-                let db = database.trim();
-                if db.is_empty() {
-                    Err("Database name is required for REINDEX DATABASE.".into())
-                } else {
-                    Ok(format!("REINDEX DATABASE {};", quote_ident(engine, db)))
-                }
-            }
-        },
-        (EngineKind::MySql | EngineKind::MariaDb, MaintenanceOp::Analyze) => table_ref
-            .map(|t| format!("ANALYZE TABLE {t};"))
-            .ok_or_else(|| "Select a table to run ANALYZE TABLE.".into()),
-        (EngineKind::MySql | EngineKind::MariaDb, MaintenanceOp::OptimizeTable) => table_ref
-            .map(|t| format!("OPTIMIZE TABLE {t};"))
-            .ok_or_else(|| "Select a table to run OPTIMIZE TABLE.".into()),
-        (EngineKind::MySql | EngineKind::MariaDb, MaintenanceOp::CheckTable) => table_ref
-            .map(|t| format!("CHECK TABLE {t};"))
-            .ok_or_else(|| "Select a table to run CHECK TABLE.".into()),
-        (EngineKind::Sqlite, MaintenanceOp::Vacuum) => Ok("VACUUM;".into()),
-        (EngineKind::Sqlite, MaintenanceOp::Analyze) => Ok("ANALYZE;".into()),
-        (EngineKind::Sqlite, MaintenanceOp::IntegrityCheck) => {
-            Ok("PRAGMA integrity_check;".into())
-        }
-        (EngineKind::DuckDb, MaintenanceOp::Checkpoint) => Ok("CHECKPOINT;".into()),
-        (EngineKind::DuckDb, MaintenanceOp::Vacuum) => Ok(match table_ref {
-            Some(t) => format!("VACUUM {t};"),
-            None => "VACUUM;".into(),
-        }),
-        (EngineKind::DuckDb, MaintenanceOp::Analyze) => Ok(match table_ref {
-            Some(t) => format!("ANALYZE {t};"),
-            None => "ANALYZE;".into(),
-        }),
-        _ => Err(format!("{} is not supported on this engine.", op.label())),
-    }
+    dialect.build_maintenance_sql(op, scope, database)
 }
 
 /// Checks whether a maintenance operation is permitted under `access`.
@@ -688,36 +460,13 @@ impl ServerRole {
 
 /// Read-only query listing database roles / users for `engine`.
 pub fn roles_query(engine: EngineKind) -> Option<&'static str> {
-    match engine {
-        EngineKind::Postgres => Some(
-            "SELECT \
-                rolname AS name, \
-                rolcanlogin AS can_login, \
-                rolsuper AS is_superuser, \
-                rolcreatedb AS can_create_db, \
-                rolcreaterole AS can_create_role, \
-                rolconnlimit::bigint AS conn_limit \
-             FROM pg_roles \
-             ORDER BY rolsuper DESC, rolcanlogin DESC, rolname ASC \
-             LIMIT 500",
-        ),
-        EngineKind::MySql | EngineKind::MariaDb => Some(
-            "SELECT \
-                User AS name, \
-                Host AS host, \
-                (Super_priv = 'Y') AS is_superuser, \
-                (Create_priv = 'Y') AS can_create_db, \
-                (Create_user_priv = 'Y') AS can_create_role \
-             FROM mysql.user \
-             ORDER BY User ASC, Host ASC \
-             LIMIT 500",
-        ),
-        _ => None,
-    }
+    dashboard_dialect(engine).as_supported()?.roles_query()
 }
 
-/// Parses [`roles_query`] output into [`ServerRole`] entries.
-pub fn parse_roles(engine: EngineKind, result: &QueryResult) -> Vec<ServerRole> {
+pub(super) fn parse_roles_with_default_login(
+    result: &QueryResult,
+    default_can_login: bool,
+) -> Vec<ServerRole> {
     let idx = |name: &str| {
         result
             .columns
@@ -744,9 +493,7 @@ pub fn parse_roles(engine: EngineKind, result: &QueryResult) -> Vec<ServerRole> 
                 .and_then(|i| row.get(i))
                 .map(val_text)
                 .filter(|s| !s.is_empty());
-            let can_login = i_login
-                .map(|i| val_bool(row, i))
-                .unwrap_or(matches!(engine, EngineKind::MySql | EngineKind::MariaDb));
+            let can_login = i_login.map(|i| val_bool(row, i)).unwrap_or(default_can_login);
             let is_superuser = i_super.is_some_and(|i| val_bool(row, i));
             let can_create_db = i_cdb.is_some_and(|i| val_bool(row, i));
             let can_create_role = i_crole.is_some_and(|i| val_bool(row, i));
@@ -764,39 +511,22 @@ pub fn parse_roles(engine: EngineKind, result: &QueryResult) -> Vec<ServerRole> 
         .collect()
 }
 
-fn quote_sql_string(s: &str) -> String {
+/// Parses [`roles_query`] output into [`ServerRole`] entries.
+pub fn parse_roles(engine: EngineKind, result: &QueryResult) -> Vec<ServerRole> {
+    dashboard_dialect(engine)
+        .as_supported()
+        .map_or_else(Vec::new, |d| d.parse_roles(result))
+}
+
+pub(super) fn quote_sql_string(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
 /// Read-only query listing existing grants for `role`.
 pub fn role_grants_query(engine: EngineKind, role: &ServerRole) -> Option<String> {
-    match engine {
-        EngineKind::Postgres => {
-            let r = quote_sql_string(&role.name);
-            Some(format!(
-                "SELECT \
-                    privilege_type || ' ON TABLE ' || table_schema || '.' || table_name AS grant_line \
-                 FROM information_schema.role_table_grants \
-                 WHERE grantee = {r} \
-                 UNION ALL \
-                 SELECT \
-                    privilege_type || ' (' || column_name || ') ON TABLE ' || table_schema || '.' || table_name AS grant_line \
-                 FROM information_schema.role_column_grants \
-                 WHERE grantee = {r} \
-                 ORDER BY grant_line ASC \
-                 LIMIT 300"
-            ))
-        }
-        EngineKind::MySql | EngineKind::MariaDb => {
-            let host = role.host.as_deref().unwrap_or("%");
-            Some(format!(
-                "SHOW GRANTS FOR {}@{}",
-                quote_sql_string(&role.name),
-                quote_sql_string(host)
-            ))
-        }
-        _ => None,
-    }
+    dashboard_dialect(engine)
+        .as_supported()?
+        .role_grants_query(role)
 }
 
 /// Parses [`role_grants_query`] output into human-readable grant lines.
@@ -879,36 +609,27 @@ impl Privilege {
     }
 }
 
+pub(super) const TABLE_PRIVILEGES: &[Privilege] = &[
+    Privilege::All,
+    Privilege::Select,
+    Privilege::Insert,
+    Privilege::Update,
+    Privilege::Delete,
+    Privilege::References,
+];
+
+pub(super) const COLUMN_PRIVILEGES: &[Privilege] = &[
+    Privilege::Select,
+    Privilege::Insert,
+    Privilege::Update,
+    Privilege::References,
+];
+
 /// Privileges valid for `(engine, scope)`.
 pub fn available_privileges(engine: EngineKind, scope: GrantScopeKind) -> &'static [Privilege] {
-    match (engine, scope) {
-        (EngineKind::Postgres, GrantScopeKind::Database) => {
-            &[Privilege::All, Privilege::Connect, Privilege::Create]
-        }
-        (EngineKind::MySql | EngineKind::MariaDb, GrantScopeKind::Database) => &[
-            Privilege::All,
-            Privilege::Select,
-            Privilege::Insert,
-            Privilege::Update,
-            Privilege::Delete,
-            Privilege::Create,
-        ],
-        (_, GrantScopeKind::Table) => &[
-            Privilege::All,
-            Privilege::Select,
-            Privilege::Insert,
-            Privilege::Update,
-            Privilege::Delete,
-            Privilege::References,
-        ],
-        (_, GrantScopeKind::Columns) => &[
-            Privilege::Select,
-            Privilege::Insert,
-            Privilege::Update,
-            Privilege::References,
-        ],
-        _ => &[],
-    }
+    dashboard_dialect(engine)
+        .as_supported()
+        .map_or(&[], |d| d.available_privileges(scope))
 }
 
 /// Retains only privileges valid for `(engine, scope)`, defaulting to the first valid privilege
@@ -940,22 +661,17 @@ pub fn check_grant_access(access: AccessMode) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Builds a quoted GRANT or REVOKE statement for `role` across Database, Table, or Column scope.
 #[allow(clippy::too_many_arguments)]
-pub fn build_grant_sql(
+pub(super) fn build_grant_sql_with(
     engine: EngineKind,
+    valid: &[Privilege],
     action: GrantAction,
-    role: &ServerRole,
     scope: GrantScopeKind,
-    database: &str,
-    table: Option<&str>,
     columns_csv: &str,
     privileges: &[Privilege],
+    build_target: impl FnOnce() -> Result<String, String>,
+    build_principal: impl FnOnce() -> String,
 ) -> Result<String, String> {
-    if !supports_users_roles(engine) {
-        return Err(format!("Users & Roles is not supported for {engine:?}."));
-    }
-    let valid = available_privileges(engine, scope);
     let chosen: Vec<Privilege> = privileges
         .iter()
         .copied()
@@ -991,53 +707,43 @@ pub fn build_grant_sql(
             .join(", ")
     };
 
-    let target = match (engine, scope) {
-        (EngineKind::Postgres, GrantScopeKind::Database) => {
-            if database.trim().is_empty() {
-                return Err("No active database selected.".into());
-            }
-            format!("DATABASE {}", quote_ident(engine, database.trim()))
-        }
-        (EngineKind::MySql | EngineKind::MariaDb, GrantScopeKind::Database) => {
-            if database.trim().is_empty() {
-                return Err("No active database selected.".into());
-            }
-            format!("{}.*", quote_ident(engine, database.trim()))
-        }
-        (EngineKind::Postgres, GrantScopeKind::Table | GrantScopeKind::Columns) => {
-            let tbl = table
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .ok_or_else(|| "Select a target table.".to_string())?;
-            let (schema, name) = split_object_ref(engine, tbl);
-            format!("TABLE {}", quote_qualified(engine, schema, name))
-        }
-        (EngineKind::MySql | EngineKind::MariaDb, GrantScopeKind::Table | GrantScopeKind::Columns) => {
-            let tbl = table
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .ok_or_else(|| "Select a target table.".to_string())?;
-            let (schema, name) = split_object_ref(engine, tbl);
-            let db = schema.or_else(|| (!database.trim().is_empty()).then_some(database.trim()));
-            quote_qualified(engine, db, name)
-        }
-        _ => unreachable!(),
-    };
-
-    let principal = match engine {
-        EngineKind::Postgres => quote_ident(engine, &role.name),
-        EngineKind::MySql | EngineKind::MariaDb => {
-            let host = role.host.as_deref().unwrap_or("%");
-            format!("{}@{}", quote_sql_string(&role.name), quote_sql_string(host))
-        }
-        _ => unreachable!(),
-    };
+    let target = build_target()?;
+    let principal = build_principal();
 
     let (verb, prep) = match action {
         GrantAction::Grant => ("GRANT", "TO"),
         GrantAction::Revoke => ("REVOKE", "FROM"),
     };
     Ok(format!("{verb} {priv_list} ON {target} {prep} {principal};"))
+}
+
+/// Builds a quoted GRANT or REVOKE statement for `role` across Database, Table, or Column scope.
+#[allow(clippy::too_many_arguments)]
+pub fn build_grant_sql(
+    engine: EngineKind,
+    action: GrantAction,
+    role: &ServerRole,
+    scope: GrantScopeKind,
+    database: &str,
+    table: Option<&str>,
+    columns_csv: &str,
+    privileges: &[Privilege],
+) -> Result<String, String> {
+    let Some(dialect) = dashboard_dialect(engine).as_supported() else {
+        return Err(format!("Users & Roles is not supported for {engine:?}."));
+    };
+    if !dialect.supports_users_roles() {
+        return Err(format!("Users & Roles is not supported for {engine:?}."));
+    }
+    dialect.build_grant_sql(
+        action,
+        role,
+        scope,
+        database,
+        table,
+        columns_csv,
+        privileges,
+    )
 }
 
 fn val_text(v: &Value) -> String {
