@@ -55,12 +55,12 @@ use manta_app::sql_format::format_sql;
 use manta_app::sql_spans::split_statements_with_spans;
 use manta_app::state::now_ms;
 use manta_app::ui::chrome::{
-    TypeStyleExt, access_mode_label, empty_state, partition_toolbar_actions, section_tab_item, sub_strip_frame,
+    TypeStyleExt, empty_state, partition_toolbar_actions, section_tab_item, sub_strip_frame,
     ui_rem,
 };
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use manta_app::ui::components::{
-    access_pill, focus_on_press, ghost_button, icon_button, primary_button,
+    focus_on_press, ghost_button, icon_button, primary_button,
 };
 use manta_app::ui::prefs::{EDITOR_SHARE_MAX, EDITOR_SHARE_MIN};
 use manta_app::ui::shortcuts::{
@@ -1899,10 +1899,9 @@ impl QueryView {
             (82.0, false),   // 4: Format
             (98.0, false),   // 5: Save ▾
             (82.0, false),   // 6: Export
-            (122.0, false),  // 7: access pill
-            (28.0, false),   // 8: Inspector
-            (28.0, true),    // 9: Columns (pinned)
-            (28.0, true),    // 10: More menu (pinned)
+            (28.0, false),   // 7: Inspector
+            (28.0, true),    // 8: Columns (pinned)
+            (28.0, true),    // 9: More menu (pinned)
         ];
         let (inline_indices, overflow_indices) =
             partition_toolbar_actions(available_right, &right_spec, 8.0, 0.0);
@@ -1913,10 +1912,8 @@ impl QueryView {
         let overflow_format = overflow_indices.contains(&4);
         let overflow_save = overflow_indices.contains(&5);
         let overflow_export = overflow_indices.contains(&6);
-        let overflow_pill = overflow_indices.contains(&7);
-        let overflow_inspector = overflow_indices.contains(&8);
+        let overflow_inspector = overflow_indices.contains(&7);
         let has_overflow_actions = !overflow_indices.is_empty();
-        let access = self.access;
         let has_error = self.error.is_some() && self.last_error_is_query;
         let is_running = self.running.is_some();
         let inspector_open = self.grid.inspector_open;
@@ -2040,13 +2037,6 @@ impl QueryView {
                             }),
                     );
                 }
-                if overflow_pill {
-                    menu = menu.item(
-                        MenuItem::new(format!("Access: {}", access_mode_label(access)))
-                            .icon(IconName::Shield)
-                            .disabled(true),
-                    );
-                }
                 if has_overflow_actions {
                     menu = menu.separator();
                 }
@@ -2111,9 +2101,8 @@ impl QueryView {
             .when(is_inline(4), |d| d.child(format_btn))
             .when(is_inline(5), |d| d.child(save))
             .when(is_inline(6), |d| d.child(export))
-            .when(is_inline(7), |d| d.child(access_pill(access, cx)))
             .child(columns_popover)
-            .when(is_inline(8), |d| d.child(inspector_toggle))
+            .when(is_inline(7), |d| d.child(inspector_toggle))
             .child(more_menu)
             .into_any_element()
     }

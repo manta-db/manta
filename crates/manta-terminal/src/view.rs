@@ -583,7 +583,26 @@ impl Render for TerminalView {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, _| this.selecting = false),
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    // Copy on select: a finished drag goes straight to the clipboard.
+                    if std::mem::take(&mut this.selecting) {
+                        this.copy_selection(cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    // Like Windows Terminal: right-click copies a selection, else pastes.
+                    this.focus.focus(window, cx);
+                    if this.session.selection_text().is_some() {
+                        this.copy_selection(cx);
+                        this.session.clear_selection();
+                    } else if this.paste_clipboard(cx) {
+                        cx.emit(TerminalInput);
+                    }
+                    cx.notify();
+                }),
             )
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| this.scroll(event, cx)))
             .child(

@@ -31,7 +31,7 @@ use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spe
 use manta_app::ui::button::ButtonSize;
 use manta_app::ui::components::{
     ACCESS_PILL_ALPHA, composite, danger_button, engine_badge, env_dot, ghost_button, icon_button,
-    primary_button,
+    outline_button, primary_button,
 };
 use manta_app::ui::shortcuts::{
     ConfirmSelection, ENGINE_PICKER, SelectLeft, SelectNext, SelectPrev, SelectRight,
@@ -847,8 +847,9 @@ impl ConnectionFormView {
             .gap_1()
             .child(field_label("Group", p))
             .child(
-                div().child(
-                    ghost_button("form-group", label, Some(IconName::ChevronDown))
+                div().flex().child(
+                    outline_button("form-group", label, None)
+                        .dropdown_caret(true)
                         .dropdown_menu(move |mut m, _, _| {
                             let pick = |this: WeakEntity<Self>, group: Option<String>| {
                                 move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
@@ -2038,10 +2039,11 @@ fn segmented(p: &Palette) -> Div {
         .flex()
         .flex_none()
         .h(ui_rem(28.))
+        .p(px(2.))
+        .gap(px(2.))
         .corner_md()
         .border_1()
         .border_color(rgb(p.border))
-        .overflow_hidden()
 }
 
 /// One choice of a [`segmented`] row; the selected one is tinted with the accent.
@@ -2051,6 +2053,8 @@ fn segment(id: SharedString, selected: bool, p: &Palette) -> Stateful<Div> {
         .flex()
         .items_center()
         .px_2p5()
+        // Inset and rounded so the fill never covers the track's border or corners.
+        .corner_sm()
         .cursor_pointer()
         .when(selected, |d| {
             d.bg(rgb(composite(p.accent, 0.22, p.popover)))
