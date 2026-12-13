@@ -31,6 +31,15 @@ pub struct Probe {
     pub has_uninstaller: bool,
 }
 
+/// Drop the `\\?\` prefix `canonicalize` adds on Windows so paths compare.
+fn strip_verbatim(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) => PathBuf::from(rest),
+        None => p.to_path_buf(),
+    }
+}
+
 pub fn classify(p: &Probe, os: &str) -> InstallKind {
     if p.exe.components().any(|c| c.as_os_str() == "target") {
         return InstallKind::Source;
@@ -42,7 +51,7 @@ pub fn classify(p: &Probe, os: &str) -> InstallKind {
                 let per_user = p
                     .local_app_data
                     .as_ref()
-                    .is_some_and(|l| p.exe.starts_with(l));
+                    .is_some_and(|l| strip_verbatim(&p.exe).starts_with(strip_verbatim(l)));
                 InstallKind::WindowsInstaller { dir, per_user }
             } else {
                 InstallKind::WindowsPortable { dir }
@@ -88,11 +97,14 @@ pub fn detect() -> InstallKind {
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|h| h.join(".local/share")))
         .unwrap_or_default();
+    let xdg_data_home = xdg_data_home.canonicalize().unwrap_or(xdg_data_home);
     let probe = Probe {
         appimage: std::env::var_os("APPIMAGE")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from),
-        local_app_data: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        local_app_data: std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|p| p.canonicalize().unwrap_or(p)),
         xdg_data_home,
         has_uninstaller: exe
             .parent()
@@ -183,6 +195,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn classify_windows_installer_per_user() {
         let mut p = probe(r"C:\Users\u\AppData\Local\Programs\Manta\manta-app.exe");
         p.local_app_data = Some(PathBuf::from(r"C:\Users\u\AppData\Local"));
@@ -197,6 +210,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn classify_windows_admin_installer() {
         let mut p = probe(r"C:\Program Files\Manta\manta-app.exe");
         p.local_app_data = Some(PathBuf::from(r"C:\Users\u\AppData\Local"));
@@ -211,6 +225,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn classify_windows_portable() {
         let p = probe(r"D:\tools\Manta\manta-app.exe");
         assert_eq!(
@@ -271,9 +286,26 @@ mod tests {
     fn classify_target_dir_is_source() {
         let p = probe("/home/u/manta/target/release/manta-app");
         assert_eq!(classify(&p, "linux"), InstallKind::Source);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn classify_windows_target_dir_is_source() {
         let mut w = probe(r"C:\src\manta\target\debug\manta-app.exe");
         w.has_uninstaller = true;
         assert_eq!(classify(&w, "windows"), InstallKind::Source);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn classify_windows_verbatim_exe_is_per_user() {
+        let mut p = probe(r"\\?\C:\Users\u\AppData\Local\Programs\Manta\manta-app.exe");
+        p.local_app_data = Some(PathBuf::from(r"C:\Users\u\AppData\Local"));
+        p.has_uninstaller = true;
+        assert!(matches!(
+            classify(&p, "windows"),
+            InstallKind::WindowsInstaller { per_user: true, .. }
+        ));
     }
 
     #[test]
