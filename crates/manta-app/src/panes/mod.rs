@@ -56,9 +56,11 @@ use manta_app::mcp::{
 };
 use manta_app::sql_complete::CompletionSchema;
 use manta_app::query_library::QueryLibrary;
+use manta_app::layout::{SplitAxis, SplitNode};
 use manta_app::state::{
-    Direction, DropAnchor, DropTarget, LayoutId, PaneDrop, RightDockState, RightDockTab, SplitSide, TabId, TabKind,
-    Wake, WorkspaceState, notification_body, now_ms,
+    ApprovalSheetUiState, Direction, DropAnchor, DropTarget, LayoutId, PaneDrop, RightDockState,
+    RightDockTab, SplitSide, TabId, TabKind, Wake, WorkspaceState, active_docked_card_ids,
+    notification_body, now_ms,
 };
 use manta_app::table_ops::{TableOpKind, TableOpState};
 use manta_app::table_prefs::default_table_prefs_path;
@@ -102,7 +104,7 @@ use manta_core::agent_detect::parse_command_line;
 use manta_core::agent_resume::{SessionStart, fresh_session, is_session_file, stale_session_files};
 use manta_core::agent_usage::{collect_account_usage, now_unix_secs};
 use manta_core::approval::{ApprovalEvent, ApprovalRecord, ApprovalState};
-use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
+use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
 use manta_core::driver::{
     DriverProvider as _, ObjectSchema, RoutineDefinition, RoutineInfo, RoutineKind,
 };
@@ -122,7 +124,9 @@ use crate::views::HoistedModalChanged;
 use crate::views::agent_tab::{
     AgentStatus, AgentTab, CliStatus, CliTab, hook_coverage, style_terminal,
 };
-use crate::views::approval_drawer::{ApprovalCard, CardMeta, DismissCard};
+use crate::views::approval_drawer::{
+    ApprovalCard, CardMeta, CardPresentation, DismissCard, SheetAction,
+};
 use crate::views::backup_restore_dialog::{
     BackupDialogServices, BackupRestoreDialog, BackupRestoreEvent, BackupRestoreTab,
 };
@@ -432,8 +436,12 @@ pub struct Shell {
     saved_delete: Option<(WorktreeKey, String)>,
     /// Views of Result tabs (`manta query --open-tab`), with inspector and density subscriptions.
     results: HashMap<(WorktreeKey, TabId), (Entity<ResultGrid>, Vec<Subscription>)>,
-    /// Approval card views by approval id, with the subscription that dismisses them.
-    pub(crate) cards: HashMap<String, (Entity<ApprovalCard>, Subscription)>,
+    /// Approval card views by approval id, with their dismiss and docked-sheet action subscriptions.
+    pub(crate) cards: HashMap<String, (Entity<ApprovalCard>, [Subscription; 2])>,
+    /// Per-session docked approval sheet pager, collapse state, and off-tab toast dismissals.
+    pub(crate) approval_ui: ApprovalSheetUiState,
+    /// Agent session IDs currently drawn on screen (visible pane or peek overlay) in this frame.
+    pub(crate) docked_approval_sessions: HashSet<String>,
     /// Unified right dock visibility and active tab (`Inspector` | `Approvals`).
     pub(crate) right_dock: RightDockState,
     /// Unified left Explorer sidebar as a cached view, so a re-render of `Shell` caused by a
@@ -715,6 +723,8 @@ impl Shell {
             saved_delete: None,
             results: HashMap::new(),
             cards: HashMap::new(),
+            approval_ui: ApprovalSheetUiState::default(),
+            docked_approval_sessions: HashSet::new(),
             right_dock,
             explorer_slot,
             plus_menu,
@@ -938,7 +948,18 @@ impl Shell {
     }
 
     fn resync_approvals(&mut self, pending: Vec<ApprovalRecord>, cx: &mut Context<Self>) {
+        let existing_ids: HashSet<String> = self
+            .state
+            .all_cards()
+            .map(|r| r.request.id.clone())
+            .collect();
         for record in &pending {
+            if record.state == ApprovalState::Pending
+                && !existing_ids.contains(&record.request.id)
+            {
+                self.approval_ui
+                    .on_new_pending(&record.request.agent_session_id);
+            }
             if let Some((card, _)) = self.cards.get(&record.request.id) {
                 let record = record.clone();
                 card.update(cx, |card, cx| card.set_record(record, cx));
@@ -964,6 +985,10 @@ impl Shell {
         let new = self
             .state
             .apply_approval_event(ApprovalEvent::Changed(record.clone()), now_ms());
+        if new {
+            self.approval_ui
+                .on_new_pending(&record.request.agent_session_id);
+        }
         if new && !window.is_window_active() {
             self.notify_os(&record);
         }
@@ -1020,7 +1045,18 @@ impl Shell {
             .all_cards()
             .map(|r| r.request.id.as_str())
             .collect();
+        let live_sessions: HashSet<&str> = self
+            .agents
+            .keys()
+            .map(String::as_str)
+            .chain(
+                self.state
+                    .all_cards()
+                    .map(|r| r.request.agent_session_id.as_str()),
+            )
+            .collect();
         self.cards.retain(|id, _| live.contains(id.as_str()));
+        self.approval_ui.prune(&live, &live_sessions);
     }
 
     /// Starts the active worktree's asleep Agent and Cli tabs, each once.
@@ -1125,13 +1161,14 @@ impl Shell {
             );
             let meta = CardMeta {
                 access,
-                env_tag: conn.map_or(manta_core::connection::EnvTag::Local, |c| c.env_tag),
+                env_tag: conn.map_or(EnvTag::Local, |c| c.env_tag),
                 agent_icon: self
                     .agents
                     .get(&record.request.agent_session_id)
                     .map_or(IconName::Bot.into(), |a| agent_icon(&a.id)),
                 location,
             };
+            let session_id = record.request.agent_session_id.clone();
             let card = cx.new(|cx| ApprovalCard::new(record, meta, approvals, runtime, window, cx));
             let target = key.clone();
             let dismissed = {
@@ -1142,8 +1179,196 @@ impl Shell {
                     cx.notify();
                 })
             };
-            self.cards.insert(id, (card, dismissed));
+            let sheet_action = cx.subscribe(&card, move |shell, _, action: &SheetAction, cx| {
+                match action {
+                    SheetAction::Collapse => {
+                        shell.toggle_approval_sheet_collapse(session_id.clone(), cx);
+                    }
+                    SheetAction::StepPager(delta) => {
+                        shell.step_approval_sheet(session_id.clone(), *delta, cx);
+                    }
+                }
+            });
+            self.cards.insert(id, (card, [dismissed, sheet_action]));
         }
+    }
+
+    pub(crate) fn connection_env_tag(&self, connection_id: &str) -> EnvTag {
+        self.connection(connection_id)
+            .map_or(EnvTag::Local, |c| c.env_tag)
+    }
+
+    /// Synchronizes which agent sessions are docked on screen in this frame and sets each
+    /// `ApprovalCard`'s `CardPresentation` before `workspace_pane` and `right_dock` paint.
+    fn sync_approval_sheets(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let mut docked_sessions = HashSet::new();
+        if self.data_file_view.is_none() {
+            for session_id in self.agents.keys() {
+                if self.agent_pane_drawn(session_id) {
+                    docked_sessions.insert(session_id.clone());
+                }
+            }
+            if workspace_pane::shown_worktree(self).is_some()
+                && let Some(peek) = &self.peek
+                && self.agents.contains_key(&peek.session)
+            {
+                docked_sessions.insert(peek.session.clone());
+            }
+        }
+
+        let viewport_w = f32::from(window.viewport_size().width);
+        let scale = ui_scale_factor(cx);
+        let sidebar_w = if self.ui_prefs.explorer_collapsed {
+            0.0
+        } else {
+            EXPLORER_DEFAULT_WIDTH * scale
+        };
+        let dock_w = if self.right_dock.open {
+            RIGHT_DOCK_DEFAULT_WIDTH * scale
+        } else {
+            0.0
+        };
+        let stage_w = (viewport_w - sidebar_w - dock_w).max(0.0);
+
+        let ordered = self.state.ordered_cards();
+        let active_ids = active_docked_card_ids(&ordered, &docked_sessions, &self.approval_ui);
+        let mut presentations: HashMap<String, CardPresentation> = HashMap::new();
+        for session_id in &docked_sessions {
+            if self.approval_ui.is_collapsed(session_id) {
+                continue;
+            }
+            let Some((active, index, total)) =
+                self.approval_ui.active_for_session(session_id, &ordered)
+            else {
+                continue;
+            };
+            let pane_w = if self.peek.as_ref().is_some_and(|p| p.session == *session_id)
+                && !self.agent_pane_drawn(session_id)
+            {
+                (stage_w - 68.0).max(0.0)
+            } else if let Some(agent) = self.agents.get(session_id)
+                && let Some((_, wt)) = workspace_pane::shown_worktree(self)
+            {
+                let share = wt
+                    .layouts()
+                    .active()
+                    .and_then(|id| wt.layouts().visible_root(id))
+                    .and_then(|root| Self::horizontal_share_of_tab(root, agent.tab))
+                    .unwrap_or(1.0);
+                stage_w * share
+            } else {
+                stage_w
+            };
+            presentations.insert(
+                active.request.id.clone(),
+                CardPresentation::Docked {
+                    wide: pane_w >= 720.0,
+                    index,
+                    total,
+                },
+            );
+        }
+
+        for (id, (card, _)) in &self.cards {
+            let presentation = if active_ids.contains(id) {
+                presentations
+                    .get(id)
+                    .copied()
+                    .unwrap_or(CardPresentation::Drawer)
+            } else {
+                CardPresentation::Drawer
+            };
+            card.update(cx, |c, _| c.set_presentation(presentation));
+        }
+        self.docked_approval_sessions = docked_sessions;
+    }
+
+    fn horizontal_share_of_tab(node: &SplitNode, tab: TabId) -> Option<f32> {
+        match node {
+            SplitNode::Leaf(t) => (*t == tab).then_some(1.0),
+            SplitNode::Split {
+                axis,
+                sizes,
+                children,
+            } => {
+                let fallback = 1.0 / children.len().max(1) as f32;
+                for (i, child) in children.iter().enumerate() {
+                    if let Some(sub) = Self::horizontal_share_of_tab(child, tab) {
+                        return Some(if *axis == SplitAxis::Horizontal {
+                            sub * sizes.get(i).copied().unwrap_or(fallback)
+                        } else {
+                            sub
+                        });
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    pub(crate) fn toggle_approval_sheet_collapse(
+        &mut self,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.approval_ui.toggle_collapsed(&session_id);
+        cx.notify();
+    }
+
+    pub(crate) fn step_approval_sheet(
+        &mut self,
+        session_id: String,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) {
+        let ordered = self.state.ordered_cards();
+        self.approval_ui.step_session(&session_id, &ordered, delta);
+        cx.notify();
+    }
+
+    pub(crate) fn focus_docked_approval(
+        &mut self,
+        session_id: String,
+        approval_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.approval_ui.select_approval(&session_id, approval_id);
+        let is_peeked = self.data_file_view.is_none()
+            && workspace_pane::shown_worktree(self).is_some()
+            && self.peek.as_ref().is_some_and(|p| p.session == session_id);
+        if self.data_file_view.is_some() || (!self.agent_pane_drawn(&session_id) && !is_peeked) {
+            self.focus_agent(&session_id, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn review_toast_approval(
+        &mut self,
+        approval_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session_id = self
+            .state
+            .ordered_cards()
+            .into_iter()
+            .find(|r| r.request.id == approval_id)
+            .map(|r| r.request.agent_session_id.clone());
+        let Some(session_id) = session_id else {
+            return;
+        };
+        if self.data_file_view.is_some() || !self.agents.contains_key(&session_id) {
+            self.review_approval(approval_id, cx);
+        } else {
+            self.focus_docked_approval(session_id, approval_id, window, cx);
+        }
+    }
+
+    pub(crate) fn dismiss_approval_toast(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        self.approval_ui.dismiss_toast(ids);
+        cx.notify();
     }
 
     /// Creates the views of the active worktree's Result tabs that have none yet.
@@ -9736,6 +9961,7 @@ impl Render for Shell {
         self.ensure_query_views(window, cx);
         self.ensure_result_views(window, cx);
         self.ensure_cards(window, cx);
+        self.sync_approval_sheets(window, cx);
         self.ensure_woken_tabs(window, cx);
         // Every input change notified first, so the cached sidebar, which renders after this,
         // is dirty too and reads the synced status.
