@@ -25,9 +25,13 @@ use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::license;
+use manta_app::update::fetch::Channel;
+use manta_app::update::model::effective_channel;
+use manta_app::update::version::VERSION;
 use manta_app::account_login::LoginView;
 use manta_app::mcp::{McpClientPreset, client_snippet};
 use manta_app::settings_state::{
+    UpdateStatusLine,
     RevertAction, SettingsRoute, SettingsSection, ThemeEditorDraftState, agent_to_commit,
     escape_settings_route,
     format_hex_rgb, navigate_settings_route, parse_hex_rgb, step_mono_font_size,
@@ -139,6 +143,9 @@ pub struct McpSectionProps {
 }
 
 pub enum SettingsEvent {
+    UpdateAutoCheck(bool),
+    UpdateChannel(Channel),
+    CheckForUpdates,
     SetTheme(ThemePref),
     SetThemeSelection {
         id: String,
@@ -202,6 +209,9 @@ pub struct SettingsPage {
     history_retention_days: HistoryRetentionDays,
     ai_agents: AiAgentPrefs,
     ai_usage: AiUsagePrefs,
+    update_auto_check: bool,
+    update_channel: Channel,
+    update_status: UpdateStatusLine,
     usage_store: UsageStore,
     detected_agents: HashMap<BuiltInAgent, Option<PathBuf>>,
     builtin_bin_input: Entity<InputState>,
@@ -304,6 +314,9 @@ impl SettingsPage {
             history_retention_days: prefs.history_retention_days,
             ai_agents: prefs.ai_agents.clone(),
             ai_usage: prefs.ai_usage,
+            update_auto_check: prefs.updates.auto_check,
+            update_channel: effective_channel(prefs.updates.channel, VERSION).0,
+            update_status: UpdateStatusLine::default(),
             usage_store,
             detected_agents,
             builtin_bin_input,
@@ -908,6 +921,11 @@ impl SettingsPage {
 
     pub fn sync_usage_prefs(&mut self, ai_usage: AiUsagePrefs, cx: &mut Context<Self>) {
         self.ai_usage = ai_usage;
+        cx.notify();
+    }
+
+    pub fn sync_update_status(&mut self, status: UpdateStatusLine, cx: &mut Context<Self>) {
+        self.update_status = status;
         cx.notify();
     }
 
@@ -3901,8 +3919,7 @@ impl SettingsPage {
             })
     }
 
-    /// Updates page. Update checks are not built yet: the controls show, dimmed and inert.
-    fn render_updates_page(&self, p: &Palette) -> Div {
+    fn render_updates_page(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let version = Self::card(p).child(Self::card_row(
             format!("Version {}", manta_app::update::version::display_version()),
             Some(format!("{} {}", std::env::consts::OS, std::env::consts::ARCH).into()),
@@ -3910,22 +3927,46 @@ impl SettingsPage {
             false,
             p,
         ));
+        let disabled = self.update_status.disabled;
+        let auto = MantaSwitch::new("settings-update-auto")
+            .checked(self.update_auto_check)
+            .disabled(disabled)
+            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                this.update_auto_check = *checked;
+                cx.emit(SettingsEvent::UpdateAutoCheck(*checked));
+                cx.notify();
+            }));
+        let channel = Self::segmented(
+            "update-channel",
+            vec![
+                (Channel::Stable, "Stable".into()),
+                (Channel::Beta, "Beta".into()),
+            ],
+            self.update_channel,
+            Rc::new(cx.listener(|this, c: &Channel, _, cx| {
+                if this.update_status.disabled {
+                    return;
+                }
+                this.update_channel = *c;
+                cx.emit(SettingsEvent::UpdateChannel(*c));
+                cx.notify();
+            })),
+            p,
+        );
+        let check = outline_button("settings-update-check", "Check now", None)
+            .disabled(disabled || self.update_status.checking)
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::CheckForUpdates)));
         let checks = Self::card(p)
-            .opacity(0.55)
+            .when(disabled, |d| d.opacity(0.55))
             .child(Self::card_row(
-                "Check automatically",
-                Some("Once a day.".into()),
-                MantaSwitch::new("settings-update-auto").checked(false).disabled(true),
+                "Check for updates automatically",
+                None,
+                auto,
                 false,
                 p,
             ))
-            .child(Self::card_row(
-                "Check now",
-                None,
-                outline_button("settings-update-check", "Check now", None).disabled(true),
-                true,
-                p,
-            ));
+            .child(Self::card_row("Channel", None, channel, true, p))
+            .child(Self::card_row("Check now", None, check, true, p));
         div()
             .flex()
             .flex_col()
@@ -3943,10 +3984,7 @@ impl SettingsPage {
                     .flex_col()
                     .child(Self::heading("Checking for updates", None, None, p))
                     .child(checks)
-                    .child(Self::caption(
-                        "Update checks are not in this build yet. New versions are on the Releases page.",
-                        p,
-                    )),
+                    .child(Self::caption(self.update_status.text.clone(), p)),
             )
     }
 }
@@ -3983,7 +4021,7 @@ impl Render for SettingsPage {
             SettingsSection::Mcp => self.render_mcp_section(&p, cx),
             SettingsSection::Data => self.render_data_page(&p, cx),
             SettingsSection::License => self.render_license_page(&p, window, cx),
-            SettingsSection::Updates => self.render_updates_page(&p),
+            SettingsSection::Updates => self.render_updates_page(&p, cx),
         };
 
         div()

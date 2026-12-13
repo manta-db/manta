@@ -73,6 +73,7 @@ use manta_app::ui::prefs::{
     AiUsagePrefs, ConnectionViewPrefs, HistoryRetentionDays, PageSize, ThemePref, UiPrefs, UsagePopoverDensity,
     default_ui_prefs_path,
 };
+use manta_app::settings_state::{UpdateStatusLine, status_text};
 use manta_app::update::apply::{
     Prepared, SKIP_THIS_SESSION, install_now, install_on_quit, prepare,
 };
@@ -8941,6 +8942,7 @@ impl Shell {
         self.settings_restore_focus = window.focused(cx);
         page.update(cx, |p, cx| p.focus_initial(window, cx));
         self.settings_page = Some((page, sub));
+        self.sync_update_status_to_settings(cx);
         self.sync_login_to_settings(None, cx);
         cx.notify();
     }
@@ -9046,6 +9048,7 @@ impl Shell {
         // A skipped session also skips `cleanup_after_update`, so `*.old` stays for recovery.
         if !is_release_build() || SKIP_THIS_SESSION.load(Ordering::Relaxed) {
             self.update.disabled = true;
+            self.sync_update_status_to_settings(cx);
             return;
         }
         self._tasks.push(cx.spawn(async move |this, cx| {
@@ -9067,6 +9070,7 @@ impl Shell {
                     shell.update_kind = kind;
                     if shell.update_kind == InstallKind::Source {
                         shell.update.disabled = true;
+                        shell.sync_update_status_to_settings(cx);
                         cx.notify();
                         return false;
                     }
@@ -9100,6 +9104,30 @@ impl Shell {
         }));
     }
 
+    /// Pushes the checker's state into an open Settings page.
+    fn sync_update_status_to_settings(&self, cx: &mut Context<Self>) {
+        let Some((page, _)) = &self.settings_page else {
+            return;
+        };
+        let u = &self.update;
+        let available = match &u.phase {
+            Phase::Available(m)
+            | Phase::Downloading { m, .. }
+            | Phase::Ready { m, .. }
+            | Phase::Manual { m, .. }
+            | Phase::Blocked { m, .. }
+            | Phase::Error { m: Some(m), .. } => Some(m.version.as_str()),
+            _ => None,
+        };
+        let last = u.last_checked.map(|t| t.format("%H:%M").to_string());
+        let status = UpdateStatusLine {
+            disabled: u.disabled,
+            checking: u.phase == Phase::Checking,
+            text: status_text(u.disabled, u.last_error.as_deref(), last.as_deref(), available),
+        };
+        page.update(cx, |p, cx| p.sync_update_status(status, cx));
+    }
+
     /// Looks for a newer release off the UI thread. `manual` (Check now) surfaces errors.
     pub fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
         #[cfg(debug_assertions)]
@@ -9122,6 +9150,7 @@ impl Shell {
             Phase::Idle | Phase::UpToDate | Phase::Error { m: None, .. }
         ) {
             self.update.phase = Phase::Checking;
+            self.sync_update_status_to_settings(cx);
             cx.notify();
         }
         let kind = self.update_kind.clone();
@@ -9153,6 +9182,7 @@ impl Shell {
                         prepared,
                     };
                 }
+                shell.sync_update_status_to_settings(cx);
                 cx.notify();
             })
             .ok();
@@ -9930,6 +9960,19 @@ impl Shell {
             SettingsEvent::ToggleMcpEnabled(on) => self.set_mcp_enabled(*on, cx),
             SettingsEvent::ToggleMcpConnection(id) => self.toggle_mcp_connection(id.clone(), cx),
             SettingsEvent::RegenerateMcpToken => self.regenerate_mcp_token_now(cx),
+            SettingsEvent::UpdateAutoCheck(v) => {
+                let v = *v;
+                self.ui_prefs.updates.auto_check = v;
+                save_ui_prefs(cx, move |p| p.updates.auto_check = v);
+                cx.notify();
+            }
+            SettingsEvent::UpdateChannel(c) => {
+                let c = *c;
+                self.ui_prefs.updates.channel = Some(c);
+                save_ui_prefs(cx, move |p| p.updates.channel = Some(c));
+                cx.notify();
+            }
+            SettingsEvent::CheckForUpdates => self.check_for_updates(true, cx),
             SettingsEvent::Closed => self.close_settings_page(window, cx),
         }
     }
