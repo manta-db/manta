@@ -289,23 +289,20 @@ fn resync_replaces_pending_cards() {
 fn card_status_text() {
     let key = db("a");
     let mut r = record("ap-1", &key, "s1", ApprovalState::Pending);
-    assert_eq!(
-        card_status(&r, NOW),
-        "Agent paused — it gets the result when it returns"
-    );
+    assert_eq!(card_status(&r, NOW), "Agent paused · Expires in 30:00");
 
     r.active_waiters = 1;
     r.waiting_since_ms = Some(NOW);
-    assert_eq!(card_status(&r, NOW), "Agent waiting (90s left)");
-    assert_eq!(card_status(&r, NOW + 45_500), "Agent waiting (45s left)");
-    assert_eq!(card_status(&r, NOW + 200_000), "Agent waiting (0s left)");
+    assert_eq!(card_status(&r, NOW), "Agent waiting · 90s");
+    assert_eq!(card_status(&r, NOW + 45_500), "Agent waiting · 45s");
+    assert_eq!(card_status(&r, NOW + 200_000), "Agent waiting · 0s");
     // Without a start time the window counts from the request.
     r.waiting_since_ms = None;
-    assert_eq!(card_status(&r, NOW + 30_000), "Agent waiting (60s left)");
+    assert_eq!(card_status(&r, NOW + 30_000), "Agent waiting · 60s");
     // The countdown follows the wait the agent actually asked for (clamped by the bridge).
     r.request.wait_secs = 20;
     r.waiting_since_ms = Some(NOW);
-    assert_eq!(card_status(&r, NOW + 5_000), "Agent waiting (15s left)");
+    assert_eq!(card_status(&r, NOW + 5_000), "Agent waiting · 15s");
 
     r.state = ApprovalState::Expired;
     assert_eq!(card_status(&r, NOW), "Expired");
@@ -313,6 +310,88 @@ fn card_status_text() {
     assert_eq!(card_status(&r, NOW), "✓ 3 rows affected");
     r.state = executed(1);
     assert_eq!(card_status(&r, NOW), "✓ 1 row affected");
+}
+
+#[test]
+fn classify_approval_risk_handles_verbs_comments_ctes_nosql_and_prod() {
+    use manta_app::state::classify_approval_risk;
+    use manta_core::connection::EnvTag;
+
+    let key = db("a");
+    let mk = |sql: &str, kind: StatementKind| {
+        let mut r = record("ap", &key, "s1", ApprovalState::Pending).request;
+        r.statement = sql.into();
+        r.statement_kind = kind;
+        r
+    };
+
+    // Routine local write
+    let r = classify_approval_risk(
+        &mk("UPDATE users SET a=1", StatementKind::Write),
+        EnvTag::Local,
+    );
+    assert!(!r.high_risk && !r.is_prod && !r.destructive);
+    assert_eq!(r.verb, "UPDATE");
+    assert_eq!(r.title(), "Approval required");
+    assert_eq!(r.approve_label(), "Approve & Run");
+
+    // Non-destructive write on Prod
+    let r = classify_approval_risk(
+        &mk("INSERT INTO t VALUES (1)", StatementKind::Write),
+        EnvTag::Prod,
+    );
+    assert!(r.high_risk && r.is_prod && !r.destructive);
+    assert_eq!(r.verb, "INSERT");
+    assert_eq!(r.title(), "Write approval on Production");
+    assert_eq!(r.approve_label(), "Approve & Run on PROD");
+
+    // Destructive write off-Prod
+    let r = classify_approval_risk(
+        &mk("DELETE FROM users WHERE id=1", StatementKind::Write),
+        EnvTag::Staging,
+    );
+    assert!(r.high_risk && !r.is_prod && r.destructive);
+    assert_eq!(r.verb, "DELETE");
+    assert_eq!(r.title(), "Destructive write approval");
+    assert_eq!(r.approve_label(), "Approve & Run");
+
+    // Destructive on Prod
+    let r = classify_approval_risk(
+        &mk("DROP TABLE sessions", StatementKind::Ddl),
+        EnvTag::Prod,
+    );
+    assert!(r.high_risk && r.is_prod && r.destructive);
+    assert_eq!(r.verb, "DROP");
+    assert_eq!(r.title(), "Destructive write on Production");
+    assert_eq!(r.approve_label(), "Approve & Run on PROD");
+
+    // Review Focus #1: comments, CTEs, Mongo, Redis
+    for (sql, kind, expected_verb) in [
+        ("-- clean old rows\nDELETE FROM logs", StatementKind::Write, "DELETE"),
+        ("/* urgent */ TRUNCATE TABLE cache", StatementKind::Ddl, "TRUNCATE"),
+        (
+            "WITH old AS (SELECT id FROM t) DELETE FROM t WHERE id IN (SELECT id FROM old)",
+            StatementKind::Write,
+            "DELETE",
+        ),
+        ("db.users.deleteMany({ active: false })", StatementKind::Write, "DELETE"),
+        ("db.dropDatabase()", StatementKind::Ddl, "DROP"),
+        ("FLUSHALL", StatementKind::Write, "FLUSHALL"),
+        ("DEL session:42", StatementKind::Write, "DEL"),
+    ] {
+        let risk = classify_approval_risk(&mk(sql, kind), EnvTag::Local);
+        assert!(risk.high_risk && risk.destructive, "{sql}");
+        assert_eq!(risk.verb, expected_verb, "{sql}");
+    }
+}
+
+#[test]
+fn docked_sql_height_fits_single_line_and_caps_tall_statements() {
+    use manta_app::state::{DOCKED_SQL_MAX_H, DOCKED_SQL_MIN_H, docked_sql_height};
+    let short = docked_sql_height("UPDATE users SET name='x' WHERE id=1", 13.0);
+    assert!(short >= DOCKED_SQL_MIN_H && short <= 46.0, "short={short}");
+    let tall = docked_sql_height(&"UPDATE t SET a = 1;\n".repeat(30), 13.0);
+    assert_eq!(tall, DOCKED_SQL_MAX_H);
 }
 
 #[test]

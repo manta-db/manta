@@ -23,7 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use manta_core::agent_resume::AgentSessionRecord;
 use manta_core::approval::{ApprovalEvent, ApprovalRecord, ApprovalRequest, ApprovalState};
 use manta_core::classifier::StatementKind;
-use manta_core::connection::{EngineKind, WorktreeKey};
+use manta_core::connection::{EngineKind, EnvTag, WorktreeKey};
 use manta_core::driver::{CellEdit, QueryResult, RoutineInfo, Value};
 use manta_core::ipc::UiEvent;
 use manta_drivers::sql_util::{build_edit_sql, build_edit_sql_in};
@@ -1259,7 +1259,257 @@ impl WorkspaceState {
     }
 }
 
-/// The card's status line: how long the agent still waits on it, or its outcome.
+/// Risk profile of a pending write approval, shared by the docked sheet, right-dock cards,
+/// and off-tab floating toast.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalRisk {
+    pub high_risk: bool,
+    pub is_prod: bool,
+    pub destructive: bool,
+    pub verb: String,
+}
+
+impl ApprovalRisk {
+    pub fn title(&self) -> &'static str {
+        match (self.is_prod, self.destructive) {
+            (true, true) => "Destructive write on Production",
+            (true, false) => "Write approval on Production",
+            (false, true) => "Destructive write approval",
+            (false, false) => "Approval required",
+        }
+    }
+
+    pub fn approve_label(&self) -> &'static str {
+        if self.is_prod {
+            "Approve & Run on PROD"
+        } else {
+            "Approve & Run"
+        }
+    }
+}
+
+/// Strips leading whitespace, `--` line comments, and `/* ... */` block comments.
+fn strip_leading_sql_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("--") {
+            match rest.find('\n') {
+                Some(nl) => s = &rest[nl + 1..],
+                None => return "",
+            }
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            match rest.find("*/") {
+                Some(end) => s = &rest[end + 2..],
+                None => return "",
+            }
+        } else {
+            return s;
+        }
+    }
+}
+
+/// Extracts the operation verb from a MongoDB shell call (`db.<coll>.<method>(...)` or `db.<method>(...)`).
+fn mongo_verb(s: &str) -> Option<&'static str> {
+    let rest = s.strip_prefix("db.")?;
+    // Scan at paren depth 0 to find the final `.method(` or leading `method(`.
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut last_method: Option<&str> = None;
+    let mut seg_start = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => in_quote = Some(b),
+            b'(' => {
+                if depth == 0 {
+                    let candidate = rest[seg_start..i].trim();
+                    if !candidate.is_empty() && candidate.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                        last_method = Some(candidate);
+                    }
+                }
+                depth += 1;
+            }
+            b')' => depth = depth.saturating_sub(1),
+            b'.' if depth == 0 => seg_start = i + 1,
+            b';' if depth == 0 => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    let method = last_method?.to_ascii_lowercase();
+    match method.as_str() {
+        "deleteone" | "deletemany" | "findoneanddelete" | "remove" => Some("DELETE"),
+        "drop" | "dropdatabase" | "dropindex" | "dropindexes" => Some("DROP"),
+        m if m.starts_with("insert") => Some("INSERT"),
+        m if m.starts_with("update")
+            || m.starts_with("replace")
+            || m == "findoneandupdate"
+            || m == "findoneandreplace" =>
+        {
+            Some("UPDATE")
+        }
+        _ => None,
+    }
+}
+
+/// Scans a `WITH ...` CTE statement at parenthesis depth 0 for its main DML verb.
+fn cte_main_verb(s: &str) -> Option<&'static str> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            q @ (b'\'' | b'"') => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == q {
+                        if bytes.get(i + 1) == Some(&q) {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b';' if depth == 0 => break,
+            b if depth == 0 && (b.is_ascii_alphabetic() || b == b'_') => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &s[start..i];
+                if word.eq_ignore_ascii_case("DELETE") {
+                    return Some("DELETE");
+                } else if word.eq_ignore_ascii_case("UPDATE") {
+                    return Some("UPDATE");
+                } else if word.eq_ignore_ascii_case("INSERT") {
+                    return Some("INSERT");
+                } else if word.eq_ignore_ascii_case("MERGE") {
+                    return Some("MERGE");
+                } else if word.eq_ignore_ascii_case("REPLACE") {
+                    return Some("REPLACE");
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn extract_approval_verb(request: &ApprovalRequest) -> String {
+    let stripped = strip_leading_sql_comments(&request.statement);
+    if let Some(verb) = mongo_verb(stripped) {
+        return verb.to_string();
+    }
+    let token_end = stripped
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count();
+    if token_end > 0 {
+        let first = stripped[..token_end].to_ascii_uppercase();
+        if first == "WITH" {
+            if let Some(verb) = cte_main_verb(&stripped[token_end..]) {
+                return verb.to_string();
+            }
+        }
+        if matches!(
+            first.as_str(),
+            "INSERT"
+                | "UPDATE"
+                | "DELETE"
+                | "MERGE"
+                | "REPLACE"
+                | "CREATE"
+                | "ALTER"
+                | "DROP"
+                | "TRUNCATE"
+                | "GRANT"
+                | "REVOKE"
+                | "SET"
+                | "HSET"
+                | "MSET"
+                | "RPUSH"
+                | "LPUSH"
+                | "SADD"
+                | "ZADD"
+                | "INCR"
+                | "DECR"
+                | "EXPIRE"
+                | "RENAME"
+                | "DEL"
+                | "UNLINK"
+                | "FLUSHDB"
+                | "FLUSHALL"
+                | "UPSERT"
+                | "CALL"
+                | "EXEC"
+                | "EXECUTE"
+                | "COPY"
+                | "VACUUM"
+                | "REINDEX"
+                | "COMMENT"
+        ) {
+            return first;
+        }
+    }
+    statement_kind_label(request.statement_kind).to_ascii_uppercase()
+}
+
+/// Classifies an approval's risk level and display verb from its statement, kind, and environment.
+pub fn classify_approval_risk(request: &ApprovalRequest, env_tag: EnvTag) -> ApprovalRisk {
+    let verb = extract_approval_verb(request);
+    let destructive = request.statement_kind == StatementKind::Ddl
+        || matches!(
+            verb.as_str(),
+            "DELETE" | "DROP" | "TRUNCATE" | "DEL" | "UNLINK" | "FLUSHDB" | "FLUSHALL"
+        );
+    let is_prod = env_tag == EnvTag::Prod;
+    ApprovalRisk {
+        high_risk: is_prod || destructive,
+        is_prod,
+        destructive,
+        verb,
+    }
+}
+
+/// The card's single priority status line: agent wait countdown while an agent is actively
+/// waiting, paused + expiry countdown otherwise, or its terminal outcome.
 pub fn card_status(record: &ApprovalRecord, now_ms: u64) -> String {
     match &record.state {
         ApprovalState::Pending if record.active_waiters > 0 => {
@@ -1268,11 +1518,11 @@ pub fn card_status(record: &ApprovalRecord, now_ms: u64) -> String {
                 .unwrap_or(record.request.created_at_ms);
             let waited = now_ms.saturating_sub(since) / 1000;
             format!(
-                "Agent waiting ({}s left)",
+                "Agent waiting · {}s",
                 u64::from(record.request.wait_secs).saturating_sub(waited)
             )
         }
-        ApprovalState::Pending => "Agent paused — it gets the result when it returns".into(),
+        ApprovalState::Pending => format!("Agent paused · {}", expiry_text(record, now_ms)),
         state => outcome_text(state),
     }
 }
@@ -1343,6 +1593,24 @@ pub fn sql_block_height(sql: &str, mono_font_size: f32) -> f32 {
         .sum();
     let line_h = mono_font_size * EDITOR_LINE_HEIGHT;
     (rows.max(1) as f32 * line_h + SQL_PAD_Y).clamp(SQL_MIN_H, SQL_MAX_H)
+}
+
+/// Shortest a docked approval sheet's read-only SQL block gets (fits a 1-line query).
+pub const DOCKED_SQL_MIN_H: f32 = 36.;
+/// Tallest a docked approval sheet's read-only SQL block grows before scrolling internally.
+pub const DOCKED_SQL_MAX_H: f32 = 120.;
+const DOCKED_SQL_TEXT_W: f32 = 540.;
+const DOCKED_SQL_PAD_Y: f32 = 12.;
+
+/// Height of a docked approval sheet's read-only SQL block at `mono_font_size`.
+pub fn docked_sql_height(sql: &str, mono_font_size: f32) -> f32 {
+    let cols = ((DOCKED_SQL_TEXT_W / (mono_font_size * MONO_ADVANCE)) as usize).max(1);
+    let rows: usize = sql
+        .lines()
+        .map(|line| line.chars().count().div_ceil(cols).max(1))
+        .sum();
+    let line_h = mono_font_size * EDITOR_LINE_HEIGHT;
+    (rows.max(1) as f32 * line_h + DOCKED_SQL_PAD_Y).clamp(DOCKED_SQL_MIN_H, DOCKED_SQL_MAX_H)
 }
 
 /// Time left before a pending card expires, e.g. `Expires in 29:41`.
