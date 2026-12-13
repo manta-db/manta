@@ -577,7 +577,27 @@ impl DriverAdapter for MsSqlDriver {
     ) -> Result<QueryResult> {
         let mut client = self.client.lock().await;
         Self::use_database(&mut client, database).await?;
-        Self::run_select(&mut client, query, limit).await
+        // SQL Server has no read-only transaction: run inside one and always roll back, so a
+        // write the classifier missed is undone. Weaker than PG/MySQL: a batch with its own
+        // COMMIT escapes, so classification stays the primary guard.
+        client
+            .simple_query("BEGIN TRANSACTION")
+            .await
+            .map_err(mssql_err)?
+            .into_results()
+            .await
+            .map_err(mssql_err)?;
+        let result = Self::run_select(&mut client, query, limit).await;
+        let rollback = match client
+            .simple_query("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION")
+            .await
+        {
+            Ok(stream) => stream.into_results().await.map(|_| ()),
+            Err(e) => Err(e),
+        };
+        let result = result?;
+        rollback.map_err(mssql_err)?;
+        Ok(result)
     }
 
     async fn execute_write(&self, database: &str, statement: &str) -> Result<QueryResult> {
