@@ -51,13 +51,11 @@ pub enum SyncCapability {
 /// Returns `true` when `source` and `target` share a compatible SQL DDL dialect for automated schema sync.
 pub fn engines_schema_sync_compatible(source: EngineKind, target: EngineKind) -> bool {
     matches!(
-        (source, target),
-        (EngineKind::Postgres, EngineKind::Postgres)
-            | (EngineKind::Sqlite, EngineKind::Sqlite)
-            | (
-                EngineKind::MySql | EngineKind::MariaDb,
-                EngineKind::MySql | EngineKind::MariaDb
-            )
+        (
+            source.spec().sql.and_then(|s| s.ddl_sync_group),
+            target.spec().sql.and_then(|s| s.ddl_sync_group),
+        ),
+        (Some(a), Some(b)) if a == b
     )
 }
 

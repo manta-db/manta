@@ -4,6 +4,7 @@ use manta_core::connection::EngineKind;
 use manta_core::driver::{ColumnInfo, ForeignKeyInfo, IndexInfo, ObjectSchema};
 
 use crate::compare::{DiffStatus, engines_schema_sync_compatible};
+use crate::ddl::{collapse_type_whitespace, ddl_dialect};
 use crate::schema_edit::FkAction;
 
 /// Category of a non-table DDL object compared by normalized SQL definition.
@@ -531,151 +532,9 @@ pub fn diff_ddl_lines(source: &str, target: &str) -> (Vec<DdlDiffLine>, Vec<DdlD
 
 /// Normalizes a column SQL data type string per dialect to avoid false diffs across aliases.
 pub fn normalize_type(engine: EngineKind, raw: &str) -> String {
-    let cleaned = collapse_type_whitespace(raw);
-    if cleaned.is_empty() {
-        return cleaned;
-    }
-    match engine {
-        EngineKind::Postgres => normalize_postgres_type(&cleaned),
-        EngineKind::MySql | EngineKind::MariaDb => normalize_mysql_type(&cleaned),
-        _ => cleaned,
-    }
-}
-
-fn collapse_type_whitespace(raw: &str) -> String {
-    let mut collapsed = String::with_capacity(raw.len());
-    let mut prev_space = false;
-    for ch in raw.trim().chars() {
-        if ch.is_whitespace() {
-            if !prev_space {
-                collapsed.push(' ');
-                prev_space = true;
-            }
-        } else {
-            collapsed.push(ch.to_ascii_lowercase());
-            prev_space = false;
-        }
-    }
-    let mut out = String::with_capacity(collapsed.len());
-    let chars: Vec<char> = collapsed.chars().collect();
-    for (i, &ch) in chars.iter().enumerate() {
-        let prev = i.checked_sub(1).and_then(|j| chars.get(j)).copied();
-        let next = chars.get(i + 1).copied();
-        if ch == ' ' {
-            let drop_for_paren = matches!(next, Some('(' | ')' | ',' | '['))
-                || matches!(prev, Some('(' | ','));
-            if drop_for_paren {
-                continue;
-            }
-        }
-        out.push(ch);
-    }
-    out
-}
-
-fn split_type_args(s: &str) -> (&str, Option<&str>) {
-    if let Some(open) = s.find('(')
-        && s.ends_with(')')
-    {
-        return (&s[..open], Some(&s[open..]));
-    }
-    (s, None)
-}
-
-fn normalize_postgres_type(cleaned: &str) -> String {
-    let mut base = cleaned;
-    let mut array_suffix = String::new();
-    while let Some(stripped) = base.strip_suffix("[]") {
-        array_suffix.push_str("[]");
-        base = stripped.trim_end();
-    }
-
-    let mapped = if let Some(rest) = base.strip_prefix("timestamptz") {
-        let args = rest.trim();
-        if args.is_empty() {
-            "timestamp with time zone".to_string()
-        } else {
-            format!("timestamp{args} with time zone")
-        }
-    } else if let Some(prefix) = base.strip_suffix(" without time zone") {
-        prefix.trim().to_string()
-    } else if let Some(rest) = base.strip_prefix("timetz") {
-        let args = rest.trim();
-        if args.is_empty() {
-            "time with time zone".to_string()
-        } else {
-            format!("time{args} with time zone")
-        }
-    } else {
-        let (head, args) = split_type_args(base);
-        let canonical_head = match head {
-            "int2" => "smallint",
-            "int4" | "int" => "integer",
-            "int8" => "bigint",
-            "serial2" => "smallserial",
-            "serial4" => "serial",
-            "serial8" => "bigserial",
-            "bool" => "boolean",
-            "float4" => "real",
-            "float8" => "double precision",
-            "character varying" => "varchar",
-            "character" => "char",
-            "decimal" => "numeric",
-            other => other,
-        };
-        match args {
-            Some(a) => format!("{canonical_head}{a}"),
-            None => canonical_head.to_string(),
-        }
-    };
-
-    format!("{mapped}{array_suffix}")
-}
-
-fn normalize_mysql_type(cleaned: &str) -> String {
-    let mut parts: Vec<&str> = cleaned.split(' ').collect();
-    let mut modifiers: Vec<&str> = Vec::new();
-    while let Some(&last) = parts.last() {
-        if matches!(last, "unsigned" | "zerofill" | "signed") && parts.len() > 1 {
-            modifiers.push(parts.pop().expect("checked non-empty"));
-        } else {
-            break;
-        }
-    }
-    modifiers.reverse();
-
-    let base_joined = parts.join(" ");
-    let normalized_base = if base_joined == "tinyint(1)" && modifiers.is_empty() {
-        "boolean".to_string()
-    } else if base_joined == "double precision" || base_joined == "real" {
-        "double".to_string()
-    } else {
-        let (head, args) = split_type_args(&base_joined);
-        match head {
-            "bool" | "boolean" => "boolean".to_string(),
-            "tinyint" if args != Some("(1)") => "tinyint".to_string(),
-            "smallint" | "mediumint" | "bigint" => head.to_string(),
-            "int" | "integer" => "int".to_string(),
-            "dec" | "numeric" | "fixed" => match args {
-                Some(a) => format!("decimal{a}"),
-                None => "decimal".to_string(),
-            },
-            "character varying" => match args {
-                Some(a) => format!("varchar{a}"),
-                None => "varchar".to_string(),
-            },
-            "character" => match args {
-                Some(a) => format!("char{a}"),
-                None => "char".to_string(),
-            },
-            _ => base_joined,
-        }
-    };
-
-    if modifiers.is_empty() {
-        normalized_base
-    } else {
-        format!("{normalized_base} {}", modifiers.join(" "))
+    match ddl_dialect(engine).as_supported() {
+        Some(dialect) => dialect.normalize_type(raw),
+        None => collapse_type_whitespace(raw),
     }
 }
 
@@ -765,8 +624,18 @@ fn normalize_on_update(raw: Option<&str>) -> Option<String> {
     }
 }
 
+/// Returns `true` when unquoted identifiers should be compared case-sensitively across both engines.
+pub fn identifiers_case_sensitive(source_engine: EngineKind, target_engine: EngineKind) -> bool {
+    let is_cs = |e: EngineKind| {
+        e.spec()
+            .sql
+            .is_some_and(|s| !s.case_insensitive_unquoted_idents)
+    };
+    is_cs(source_engine) && is_cs(target_engine)
+}
+
 fn is_case_sensitive(source_engine: EngineKind, target_engine: EngineKind) -> bool {
-    source_engine == EngineKind::Postgres && target_engine == EngineKind::Postgres
+    identifiers_case_sensitive(source_engine, target_engine)
 }
 
 fn ident_key(case_sensitive: bool, ident: &str) -> String {
@@ -983,14 +852,16 @@ fn diff_columns(
                     "Adding a primary-key or auto-generated column to an existing table is not supported"
                         .to_string(),
                 )
-            } else if target_engine == EngineKind::Sqlite
-                && !src.nullable
+            } else if !src.nullable
                 && src
                     .default_value
                     .as_deref()
                     .is_none_or(|d| d.trim().is_empty())
+                && let Some(reason) = ddl_dialect(target_engine)
+                    .as_supported()
+                    .and_then(|d| d.add_not_null_without_default_reason())
             {
-                Some("SQLite ADD COLUMN with NOT NULL requires a DEFAULT value".to_string())
+                Some(reason.trim_end_matches('.').to_string())
             } else {
                 None
             };
@@ -1065,10 +936,16 @@ fn diff_column_pair(
         return None;
     }
 
+    let target_dialect = ddl_dialect(target_engine).as_supported();
     let unsupported_reason = if src.is_generated || tgt.is_generated {
         Some("Generated columns cannot be altered (generation expression unavailable)".to_string())
-    } else if target_engine == EngineKind::Sqlite {
-        Some("SQLite does not support ALTER COLUMN on existing tables".to_string())
+    } else if target_dialect.is_none_or(|d| !d.schema_capabilities(false).can_alter_column_def) {
+        Some(
+            target_dialect
+                .and_then(|d| d.alter_column_def_unsupported_reason())
+                .unwrap_or("Target engine does not support ALTER COLUMN on existing tables")
+                .to_string(),
+        )
     } else if pk_changed {
         Some("Primary key membership changes on existing tables require manual SQL migration".to_string())
     } else if auto_changed {
@@ -1099,12 +976,9 @@ fn diff_column_pair(
 
 fn is_immutable_index(engine: EngineKind, idx: &IndexInfo) -> bool {
     idx.is_immutable
-        || (engine == EngineKind::Sqlite
-            && idx
-                .name
-                .as_bytes()
-                .get(..17)
-                .is_some_and(|b| b.eq_ignore_ascii_case(b"sqlite_autoindex_")))
+        || ddl_dialect(engine)
+            .as_supported()
+            .is_some_and(|d| d.is_engine_managed_index(&idx.name))
 }
 
 fn index_signature(case_sensitive: bool, idx: &IndexInfo) -> (Vec<String>, bool) {
@@ -1381,9 +1255,16 @@ fn diff_foreign_keys(
                             tgt: Option<&ForeignKeyInfo>| {
         let name = fk_display_name(src, tgt);
         let destructive = matches!(status, DiffStatus::OnlyTarget | DiffStatus::Different);
-        let unsupported_reason = if target_engine == EngineKind::Sqlite {
+        let target_dialect = ddl_dialect(target_engine).as_supported();
+        let unsupported_reason = if target_dialect
+            .is_none_or(|d| !d.schema_capabilities(false).can_alter_foreign_keys)
+        {
             Some(
-                "SQLite does not support adding or dropping foreign keys on existing tables"
+                target_dialect
+                    .and_then(|d| d.alter_fk_unsupported_reason())
+                    .unwrap_or(
+                        "Target engine does not support adding or dropping foreign keys on existing tables",
+                    )
                     .to_string(),
             )
         } else {

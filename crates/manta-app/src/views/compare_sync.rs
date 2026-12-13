@@ -39,12 +39,14 @@ use manta_app::compare::row_sql::compile_row_sync;
 use manta_app::compare::schema_diff::{
     DdlObjectDiff, DdlObjectInput, DdlObjectKind, DiffLineKind, SchemaDiff, SchemaDiffItem,
     SchemaItemKind, TableSchemaDiff, diff_ddl_lines, diff_ddl_objects, diff_schemas,
+    identifiers_case_sensitive,
 };
 use manta_app::compare::schema_sql::{CompiledSyncScript, compile_schema_sync};
 use manta_app::compare::{
     CompareMode, DiffStatus, EndpointSpec, SyncCapability, engines_schema_sync_compatible,
     sync_capability,
 };
+use manta_app::ddl::ddl_dialect;
 use manta_app::form::engine_label;
 use manta_app::grid::{cell_preview, check_filter, column_width_with_metrics, object_ref};
 use manta_app::ui::chrome::{
@@ -63,7 +65,7 @@ use manta_app::ui::tokens::{
     GridMetrics, PANE_FOOTER_HEIGHT, Palette, SUB_STRIP_HEIGHT, TypeRole, env_color,
 };
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
-use manta_core::engine_spec::ConnectionFormKind;
+use manta_core::engine_spec::{ConnectionFormKind, SqlParserDialectKind};
 use manta_core::driver::{
     DriverAdapter, DriverProvider as _, ObjectSchema, QueryResult, RoutineKind, ScriptRunResult,
     Value,
@@ -2561,17 +2563,24 @@ impl CompareSyncView {
             DiffStatus::Identical => "No changes",
             DiffStatus::OnlySource => "CREATE",
             DiffStatus::OnlyTarget => "DROP IF EXISTS",
-            DiffStatus::Different => match obj.kind {
-                DdlObjectKind::View if target_engine == EngineKind::Sqlite => "DROP + CREATE VIEW",
-                DdlObjectKind::View => "CREATE OR REPLACE VIEW",
-                DdlObjectKind::Trigger => "DROP + CREATE TRIGGER",
-                DdlObjectKind::Function | DdlObjectKind::Procedure
-                    if target_engine == EngineKind::Postgres =>
-                {
-                    "CREATE OR REPLACE"
+            DiffStatus::Different => {
+                let dialect = ddl_dialect(target_engine).as_supported();
+                match obj.kind {
+                    DdlObjectKind::View
+                        if dialect.is_some_and(|d| !d.supports_create_or_replace_view()) =>
+                    {
+                        "DROP + CREATE VIEW"
+                    }
+                    DdlObjectKind::View => "CREATE OR REPLACE VIEW",
+                    DdlObjectKind::Trigger => "DROP + CREATE TRIGGER",
+                    DdlObjectKind::Function | DdlObjectKind::Procedure
+                        if dialect.is_some_and(|d| d.supports_create_or_replace_routine()) =>
+                    {
+                        "CREATE OR REPLACE"
+                    }
+                    DdlObjectKind::Function | DdlObjectKind::Procedure => "DROP + CREATE",
                 }
-                DdlObjectKind::Function | DdlObjectKind::Procedure => "DROP + CREATE",
-            },
+            }
         };
 
         let src_text = obj
@@ -5418,7 +5427,11 @@ mod helpers {
         {
             return pg.clone();
         }
-        if matches!(spec.engine, EngineKind::MySql | EngineKind::MariaDb)
+        if spec
+            .engine
+            .spec()
+            .sql
+            .is_some_and(|s| s.parser_dialect == SqlParserDialectKind::MySql)
             && let Some(user_db) = databases.iter().find(|d| {
                 !matches!(
                     d.as_str(),
@@ -5683,7 +5696,11 @@ mod helpers {
         engine: EngineKind,
         database: &str,
     ) -> Vec<String> {
-        if engine == EngineKind::Postgres {
+        if engine
+            .spec()
+            .sql
+            .is_some_and(|s| s.parser_dialect == SqlParserDialectKind::Postgres)
+        {
             return fetch_pg_schemas(driver, database).await;
         }
         let default_schema = engine.spec().default_schema.unwrap_or("public");
@@ -5748,8 +5765,7 @@ mod helpers {
         target_schema: Option<&str>,
         target_objects: &[ObjectSchema],
     ) -> Vec<CommonTableInfo> {
-        let case_sensitive =
-            source_engine == EngineKind::Postgres && target_engine == EngineKind::Postgres;
+        let case_sensitive = identifiers_case_sensitive(source_engine, target_engine);
 
         let src_tables = filter_tables_in_scope(source_objects, source_schema);
         let tgt_tables = filter_tables_in_scope(target_objects, target_schema);

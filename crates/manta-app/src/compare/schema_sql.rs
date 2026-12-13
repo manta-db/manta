@@ -11,12 +11,11 @@ use crate::compare::schema_diff::{
     TableSchemaDiff, normalize_type,
 };
 use crate::compare::{DiffStatus, engines_schema_sync_compatible};
+use crate::ddl::{DdlDialect, ddl_dialect, table_ident};
 use crate::grid::{object_ref, split_object_ref};
 use crate::schema_edit::ddl::{build_ddl, build_drop_table_sql};
 use crate::schema_edit::{FkAction, SchemaEditorState, validate};
 
-const NOTE_TRANSACTIONAL: &str = "Runs atomically in one transaction";
-const NOTE_MYSQL_IMPLICIT: &str = "MySQL/MariaDB DDL commits implicitly per statement";
 const NOTE_CROSS_ENGINE: &str =
     "Cross-engine schema sync is read-only; write migration SQL manually";
 
@@ -57,6 +56,18 @@ struct PendingAddFk {
     fk: ForeignKeyInfo,
 }
 
+pub(crate) fn cross_engine_readonly_script() -> CompiledSyncScript {
+    CompiledSyncScript {
+        statements: Vec::new(),
+        sql: String::new(),
+        wrap_tx: false,
+        note: NOTE_CROSS_ENGINE,
+        destructive_count: 0,
+        skipped_unsupported: 0,
+        validation_issues: Vec::new(),
+    }
+}
+
 /// Compiles checked schema diff items into a 5-phase FK-safe DDL script for `target_engine`.
 pub fn compile_schema_sync(
     diff: &SchemaDiff,
@@ -64,18 +75,31 @@ pub fn compile_schema_sync(
     target_schema: Option<&str>,
 ) -> CompiledSyncScript {
     if !engines_schema_sync_compatible(diff.source_engine, target_engine) {
-        return CompiledSyncScript {
-            statements: Vec::new(),
-            sql: String::new(),
-            wrap_tx: false,
-            note: NOTE_CROSS_ENGINE,
-            destructive_count: 0,
-            skipped_unsupported: 0,
-            validation_issues: Vec::new(),
-        };
+        return cross_engine_readonly_script();
     }
+    let Some(dialect) = ddl_dialect(target_engine).as_supported() else {
+        return cross_engine_readonly_script();
+    };
+    if dialect.sync_group().is_none() {
+        return cross_engine_readonly_script();
+    }
+    if diff.target_engine == target_engine {
+        dialect.compile_schema_sync(diff, target_schema)
+    } else {
+        compile_schema_sync_with(dialect, diff, target_engine, target_schema)
+    }
+}
 
-    let case_sensitive = target_engine == EngineKind::Postgres;
+pub(crate) fn compile_schema_sync_with(
+    dialect: &dyn DdlDialect,
+    diff: &SchemaDiff,
+    target_engine: EngineKind,
+    target_schema: Option<&str>,
+) -> CompiledSyncScript {
+    let case_sensitive = target_engine
+        .spec()
+        .sql
+        .is_some_and(|s| !s.case_insensitive_unquoted_idents);
     let resolved_target_schema = resolve_target_schema(diff, target_engine, target_schema);
 
     let mut destructive_count = 0usize;
@@ -177,6 +201,7 @@ pub fn compile_schema_sync(
                 } = &item.payload
             {
                 emit_drop_fk(
+                    dialect,
                     target_engine,
                     tbl_schema,
                     target_table_name(table),
@@ -202,13 +227,14 @@ pub fn compile_schema_sync(
             resolved_target_schema,
             src.schema.as_deref(),
         );
-        if !deferred_fk_indices.is_empty() && target_engine == EngineKind::Sqlite {
+        if !deferred_fk_indices.is_empty() && !dialect.schema_capabilities(false).can_alter_foreign_keys {
             validation_issues.push(format!(
-                "Table \"{}\": cyclic foreign keys between new tables cannot be created on SQLite (ALTER TABLE ADD FOREIGN KEY is unsupported).",
+                "Table \"{}\": cyclic foreign keys between new tables cannot be created (ALTER TABLE ADD FOREIGN KEY is unsupported).",
                 table.table_name
             ));
         }
         compile_create_table(
+            dialect,
             diff,
             target_engine,
             tbl_schema,
@@ -259,6 +285,7 @@ pub fn compile_schema_sync(
     // Phase 4: Add FKs (deferred cyclic FKs from Phase 2 + Different table FK additions).
     for pending in pending_phase4_fks {
         emit_add_fk(
+            dialect,
             target_engine,
             diff.source_schema.as_deref(),
             pending.source_table_schema.as_deref(),
@@ -272,6 +299,7 @@ pub fn compile_schema_sync(
 
     // Phase 5: Drop Tables (reverse topological child-before-parent, never CASCADE).
     let drop_order = topo_sort_drops(
+        dialect,
         diff,
         target_engine,
         case_sensitive,
@@ -308,6 +336,7 @@ pub fn compile_schema_sync(
                 && kind_pass.contains(&o.kind)
         }) {
             phase0_drop_routines_triggers.push(build_drop_ddl_object_sql(
+                dialect,
                 target_engine,
                 resolved_target_schema,
                 obj,
@@ -322,6 +351,7 @@ pub fn compile_schema_sync(
             && o.kind == DdlObjectKind::View
     }) {
         phase0_drop_views.push(build_drop_ddl_object_sql(
+            dialect,
             target_engine,
             resolved_target_schema,
             obj,
@@ -343,9 +373,10 @@ pub fn compile_schema_sync(
             .to_ascii_uppercase()
             .starts_with("CREATE OR REPLACE");
         if obj.status == DiffStatus::Different
-            && (target_engine == EngineKind::Sqlite || !has_or_replace)
+            && (!dialect.supports_create_or_replace_view() || !has_or_replace)
         {
             phase6_create_views.push(build_drop_ddl_object_sql(
+                dialect,
                 target_engine,
                 resolved_target_schema,
                 obj,
@@ -374,10 +405,11 @@ pub fn compile_schema_sync(
                 .starts_with("CREATE OR REPLACE");
             let needs_drop = obj.status == DiffStatus::Different
                 && (obj.kind == DdlObjectKind::Trigger
-                    || target_engine != EngineKind::Postgres
+                    || !dialect.supports_create_or_replace_routine()
                     || !has_or_replace);
             if needs_drop {
                 phase7_create_routines_triggers.push(build_drop_ddl_object_sql(
+                    dialect,
                     target_engine,
                     resolved_target_schema,
                     obj,
@@ -408,12 +440,8 @@ pub fn compile_schema_sync(
     statements.extend(phase6_create_views);
     statements.extend(phase7_create_routines_triggers);
 
-    let wrap_tx = matches!(target_engine, EngineKind::Postgres | EngineKind::Sqlite);
-    let note = match target_engine {
-        EngineKind::Postgres | EngineKind::Sqlite => NOTE_TRANSACTIONAL,
-        EngineKind::MySql | EngineKind::MariaDb => NOTE_MYSQL_IMPLICIT,
-        _ => "",
-    };
+    let wrap_tx = dialect.transactional_ddl();
+    let note = dialect.sync_note();
     let sql = if wrap_tx && statements.len() > 1 {
         format!("BEGIN;\n{}\nCOMMIT;", statements.join("\n"))
     } else {
@@ -441,6 +469,7 @@ fn ensure_semicolon(sql: &str) -> String {
 }
 
 fn build_drop_ddl_object_sql(
+    dialect: &dyn DdlDialect,
     engine: EngineKind,
     resolved_target_schema: Option<&str>,
     obj: &DdlObjectDiff,
@@ -454,44 +483,10 @@ fn build_drop_ddl_object_sql(
             )
         }
         DdlObjectKind::Trigger => {
-            if engine == EngineKind::Postgres {
-                let table_q = match obj.table.as_deref() {
-                    Some(tbl) => {
-                        let (t_schema, t_name) = split_object_ref(engine, tbl);
-                        quote_qualified(engine, t_schema.or(schema), t_name)
-                    }
-                    None => quote_qualified(engine, schema, ""),
-                };
-                format!(
-                    "DROP TRIGGER IF EXISTS {} ON {};",
-                    quote_ident(engine, &obj.name),
-                    table_q
-                )
-            } else {
-                format!(
-                    "DROP TRIGGER IF EXISTS {};",
-                    quote_qualified(engine, schema, &obj.name)
-                )
-            }
+            dialect.build_drop_trigger_sql(engine, schema, &obj.name, obj.table.as_deref())
         }
         DdlObjectKind::Function | DdlObjectKind::Procedure => {
-            let kw = obj.kind.sql_keyword();
-            if engine == EngineKind::Postgres {
-                let (bare, sig) = match obj.name.find('(') {
-                    Some(idx) => (&obj.name[..idx], &obj.name[idx..]),
-                    None => (obj.name.as_str(), "()"),
-                };
-                format!(
-                    "DROP {kw} IF EXISTS {}{sig};",
-                    quote_qualified(engine, schema, bare)
-                )
-            } else {
-                let bare = obj.name.split('(').next().unwrap_or(&obj.name);
-                format!(
-                    "DROP {kw} IF EXISTS {};",
-                    quote_qualified(engine, schema, bare)
-                )
-            }
+            dialect.build_drop_routine_sql(engine, obj.kind, schema, &obj.name)
         }
     }
 }
@@ -525,7 +520,7 @@ fn resolve_target_schema<'a>(
     target_engine: EngineKind,
     target_schema: Option<&'a str>,
 ) -> Option<&'a str> {
-    if target_engine != EngineKind::Postgres {
+    if !target_engine.spec().uses_schema_namespace {
         return None;
     }
     target_schema
@@ -544,12 +539,13 @@ fn effective_table_schema<'a>(
     override_schema: Option<&'a str>,
     table_schema: Option<&'a str>,
 ) -> Option<&'a str> {
-    if target_engine != EngineKind::Postgres {
+    let spec = target_engine.spec();
+    if !spec.uses_schema_namespace {
         return None;
     }
     override_schema
         .or_else(|| table_schema.map(str::trim).filter(|s| !s.is_empty()))
-        .or(Some("public"))
+        .or(spec.default_schema)
 }
 
 fn normalize_ref_table_key(
@@ -582,7 +578,7 @@ fn remap_fk_referenced_table(
     referenced_table: &str,
 ) -> String {
     let trimmed = referenced_table.trim();
-    if target_engine != EngineKind::Postgres {
+    if !target_engine.spec().uses_schema_namespace {
         return trimmed.to_string();
     }
     let Some(ts) = target_schema.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -601,25 +597,6 @@ fn remap_fk_referenced_table(
         }
     } else {
         format!("{ts}.{trimmed}")
-    }
-}
-
-fn is_sqlite_autoindex(name: &str) -> bool {
-    let bytes = name.trim().as_bytes();
-    bytes.len() >= 17 && bytes[..17].eq_ignore_ascii_case(b"sqlite_autoindex_")
-}
-
-fn table_ident(engine: EngineKind, schema: Option<&str>, table: &str) -> String {
-    let name = table.trim();
-    match engine {
-        EngineKind::Postgres => {
-            let s = schema
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .unwrap_or("public");
-            quote_qualified(engine, Some(s), name)
-        }
-        _ => quote_ident(engine, name),
     }
 }
 
@@ -823,6 +800,7 @@ fn topo_sort_creates(
 
 #[allow(clippy::too_many_arguments)]
 fn compile_create_table(
+    dialect: &dyn DdlDialect,
     diff: &SchemaDiff,
     target_engine: EngineKind,
     tbl_schema: Option<&str>,
@@ -870,7 +848,7 @@ fn compile_create_table(
             }
             continue;
         }
-        if target_engine == EngineKind::Sqlite && is_sqlite_autoindex(&idx.name) {
+        if dialect.is_engine_managed_index(&idx.name) {
             continue;
         }
         full_state.add_index();
@@ -959,7 +937,7 @@ fn compile_alter_table(
     validation_issues: &mut Vec<String>,
 ) {
     let mut remapped_tgt = tgt.clone();
-    if target_engine == EngineKind::Postgres {
+    if target_engine.spec().uses_schema_namespace {
         remapped_tgt.schema = tbl_schema.map(str::to_string);
     }
     let mut state = SchemaEditorState::new_alter(target_engine, remapped_tgt);
@@ -1196,6 +1174,7 @@ fn fk_matches(case_sensitive: bool, a: &ForeignKeyInfo, b: &ForeignKeyInfo) -> b
 }
 
 fn emit_drop_fk(
+    dialect: &dyn DdlDialect,
     target_engine: EngineKind,
     tbl_schema: Option<&str>,
     table_name: &str,
@@ -1216,24 +1195,15 @@ fn emit_drop_fk(
         return;
     };
     let table_sql = table_ident(target_engine, tbl_schema, table_name);
-    let fk_q = quote_ident(target_engine, fk_name);
-    match target_engine {
-        EngineKind::Postgres => {
-            phase1_drop_fks.push(format!("ALTER TABLE {table_sql} DROP CONSTRAINT {fk_q};"));
-        }
-        EngineKind::MySql | EngineKind::MariaDb => {
-            phase1_drop_fks.push(format!("ALTER TABLE {table_sql} DROP FOREIGN KEY {fk_q};"));
-        }
-        _ => {
-            validation_issues.push(format!(
-                "{table_name}: Dropping foreign key \"{fk_name}\" is not supported on {target_engine:?}."
-            ));
-        }
+    match dialect.build_drop_fk_sql(target_engine, &table_sql, table_name, fk_name) {
+        Ok(stmt) => phase1_drop_fks.push(stmt),
+        Err(err) => validation_issues.push(err),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn emit_add_fk(
+    dialect: &dyn DdlDialect,
     target_engine: EngineKind,
     source_schema: Option<&str>,
     source_table_schema: Option<&str>,
@@ -1243,10 +1213,7 @@ fn emit_add_fk(
     phase4_add_fks: &mut Vec<String>,
     validation_issues: &mut Vec<String>,
 ) {
-    if !matches!(
-        target_engine,
-        EngineKind::Postgres | EngineKind::MySql | EngineKind::MariaDb
-    ) {
+    if !dialect.schema_capabilities(false).can_alter_foreign_keys {
         validation_issues.push(format!(
             "{table_name}: Adding foreign key via ALTER TABLE is not supported on {target_engine:?}."
         ));
@@ -1269,13 +1236,8 @@ fn emit_add_fk(
         tbl_schema,
         &fk.referenced_table,
     );
-    let ref_sql = match target_engine {
-        EngineKind::Postgres => {
-            let (s, n) = split_object_ref(target_engine, remapped_ref.trim());
-            quote_qualified(target_engine, s, n)
-        }
-        _ => quote_ident(target_engine, remapped_ref.trim()),
-    };
+    let (s, n) = split_object_ref(target_engine, remapped_ref.trim());
+    let ref_sql = quote_qualified(target_engine, s, n);
 
     let join_cols = |cols: &[String]| -> String {
         cols.iter()
@@ -1298,10 +1260,15 @@ fn emit_add_fk(
         clause.push_str(&format!(" ON UPDATE {}", on_update.as_sql()));
     }
 
-    phase4_add_fks.push(format!("ALTER TABLE {table_sql} ADD {clause};"));
+    match dialect.build_add_fk_sql(&table_sql, table_name, &clause) {
+        Ok(stmt) => phase4_add_fks.push(stmt),
+        Err(err) => validation_issues.push(err),
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn topo_sort_drops(
+    dialect: &dyn DdlDialect,
     diff: &SchemaDiff,
     target_engine: EngineKind,
     case_sensitive: bool,
@@ -1368,9 +1335,9 @@ fn topo_sort_drops(
                 .filter(|&i| !emitted[i])
                 .min_by_key(|&i| (in_degree[i], sort_key(i)))
                 .expect("remaining un-emitted nodes exist");
-            if target_engine == EngineKind::Sqlite {
+            if !dialect.schema_capabilities(false).can_alter_foreign_keys {
                 validation_issues.push(format!(
-                    "Table \"{}\": cyclic foreign keys between dropped tables cannot be resolved on SQLite without CASCADE.",
+                    "Table \"{}\": cyclic foreign keys between dropped tables cannot be resolved without CASCADE.",
                     drop_tables[u].table_name
                 ));
             } else {
@@ -1383,6 +1350,7 @@ fn topo_sort_drops(
                             c_table.target.as_ref().and_then(|t| t.schema.as_deref()),
                         );
                         emit_drop_fk(
+                            dialect,
                             target_engine,
                             c_schema,
                             &c_table.table_name,
@@ -1417,6 +1385,8 @@ fn topo_sort_drops(
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    const NOTE_MYSQL_IMPLICIT: &str = "MySQL/MariaDB DDL commits implicitly per statement";
 
     use manta_core::connection::{ConnectionConfig, EngineKind, EnvTag, ResolvedSecrets};
     use manta_core::driver::{

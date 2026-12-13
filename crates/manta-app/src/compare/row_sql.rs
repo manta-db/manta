@@ -2,6 +2,7 @@
 
 use manta_core::connection::EngineKind;
 use manta_core::driver::{ColumnInfo, Value};
+use manta_core::engine_spec::SqlParserDialectKind;
 use manta_drivers::sql_util::{quote_ident, quote_qualified};
 
 use crate::compare::DiffStatus;
@@ -75,7 +76,14 @@ pub fn coerce_and_format_literal(
         return "NULL".to_string();
     }
 
-    if target_engine == EngineKind::Postgres && is_pg_bool_type(&target_col.data_type) {
+    let target_sql = target_engine.spec().sql;
+    if target_sql.is_some_and(|s| {
+        matches!(
+            s.parser_dialect,
+            SqlParserDialectKind::Postgres | SqlParserDialectKind::DuckDb
+        )
+    }) && is_pg_bool_type(&target_col.data_type)
+    {
         match value {
             Value::Bool(true) | Value::Int(1) => return "TRUE".to_string(),
             Value::Bool(false) | Value::Int(0) => return "FALSE".to_string(),
@@ -90,6 +98,7 @@ pub fn coerce_and_format_literal(
     }
 
     if is_json_type(&target_col.data_type)
+        && !target_sql.is_some_and(|s| s.json_stored_as_text)
         && let Value::Text(raw) = value
         && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw)
     {
@@ -293,7 +302,7 @@ pub fn compile_row_sync(
         }
     }
 
-    let wrap_tx = true;
+    let wrap_tx = target_engine.spec().sql.is_some();
     let sql = if wrap_tx && statements.len() > 1 {
         format!("BEGIN;\n{}\nCOMMIT;", statements.join("\n"))
     } else {
