@@ -364,17 +364,30 @@ jobs:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          set +x
+          if [ -z "$UPDATE_SIGNING_KEY" ]; then
+            echo "::error::secret UPDATE_SIGNING_KEY is not set"
+            exit 1
+          fi
           pre=false
           if [[ "$TAG" == *-* ]]; then pre=true; fi
           scripts/update-manifest.sh "${TAG#v}" release-assets "$pre"
           umask 077
           key="$(mktemp)"
           trap 'rm -f "$key"' EXIT
-          printf '%s' "$UPDATE_SIGNING_KEY" > "$key"
+          printf '%s\n' "$UPDATE_SIGNING_KEY" > "$key"
           openssl pkeyutl -sign -rawin -inkey "$key" \
             -in release-assets/manifest.json -out release-assets/manifest.json.sig
           rm -f "$key"
+          # The app only trusts the keys built into it: check the signature with k1 from the source.
+          k1="$(python3 -c 'import re,sys; s=open(sys.argv[1]).read(); b=re.findall(r"0x([0-9a-f]{2})", s[s.index("\"k1\""):])[:32]; print("".join(b))' crates/manta-app/src/update/manifest.rs)"
+          pub="$(mktemp)"
+          { printf '302a300506032b6570032100'; printf '%s' "$k1"; } | xxd -r -p > "$pub.der"
+          openssl pkey -pubin -inform DER -in "$pub.der" -out "$pub"
+          if ! openssl pkeyutl -verify -pubin -inkey "$pub" -rawin \
+              -in release-assets/manifest.json -sigfile release-assets/manifest.json.sig; then
+            echo "::error::UPDATE_SIGNING_KEY does not match k1 in crates/manta-app/src/update/manifest.rs"
+            exit 1
+          fi
           cd release-assets
           sha256sum manifest.json manifest.json.sig >> SHA256SUMS.txt
           cat SHA256SUMS.txt
