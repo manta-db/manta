@@ -2595,7 +2595,6 @@ impl Shell {
             connection_name: conn.name.clone(),
             tool_name: label,
             tunneled: tunnel.is_some(),
-            access_mode: conn.access_mode,
             env_tag: conn.env_tag,
         };
         self.cli_tabs.insert(
@@ -2844,9 +2843,6 @@ impl Shell {
         };
         let status = AgentStatus {
             connection_name: conn.name.clone(),
-            cwd: launched.spec.cwd.clone(),
-            in_repo: request.uses_repo(),
-            access_mode: conn.access_mode,
             env_tag: conn.env_tag,
             cli_missing: !manta_cli_present(&request.cli_bin_dir),
             account_label,

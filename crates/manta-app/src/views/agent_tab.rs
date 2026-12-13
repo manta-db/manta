@@ -1,27 +1,23 @@
 //! An embedded AI agent: its terminal, the bridge token it was launched with, and the status
-//! controls (working directory, access mode, environment) shown in its pane header.
+//! controls (account, environment) shown in its pane header.
 
 use manta_app::ui::chrome::CornerExt as _;
-use manta_app::ui::components::tooltip_sized;
 use std::path::PathBuf;
 
-use gpui_kit::assets::IconName;
-use gpui_kit::component::Icon;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::agent_status::{HookCoverage, StatusTracker};
 use manta_app::backup::temp_secrets::TempSecretDir;
 use manta_app::state::TabId;
 use manta_app::ui::chrome::TypeStyleExt as _;
-use manta_app::ui::components::{access_pill, env_dot, pill};
+use manta_app::ui::components::{env_dot, pill};
 use manta_app::ui::theme_runtime::{
     mono_font, mono_font_size, palette, terminal_font, terminal_palette, with_alpha,
 };
 use manta_app::ui::tokens::{Palette, TypeRole};
 use manta_core::agent::{AgentId, BuiltInAgent};
 use manta_core::agent_resume::AgentSessionRecord;
-use manta_core::connection::{AccessMode, ConnectionConfig, EnvTag, WorktreeKey};
+use manta_core::connection::{ConnectionConfig, EnvTag, WorktreeKey};
 use manta_drivers::ssh::ActiveTunnel;
 use manta_terminal::view::TerminalView;
 
@@ -29,10 +25,6 @@ use manta_terminal::view::TerminalView;
 /// connection is edited.
 pub struct AgentStatus {
     pub connection_name: String,
-    pub cwd: PathBuf,
-    /// The agent runs in the connection's bound repository (else a scratch directory).
-    pub in_repo: bool,
-    pub access_mode: AccessMode,
     pub env_tag: EnvTag,
     /// No `manta` binary next to the app, so the agent cannot reach the bridge.
     pub cli_missing: bool,
@@ -103,10 +95,9 @@ pub fn hook_coverage(id: &AgentId, status_hooks: bool) -> HookCoverage {
 }
 
 impl AgentTab {
-    /// Shows the edited connection's name, access mode and environment on the status strip.
+    /// Shows the edited connection's name and environment on the status strip.
     pub fn set_connection(&mut self, connection: &ConnectionConfig) {
         self.status.connection_name = connection.name.clone();
-        self.status.access_mode = connection.access_mode;
         self.status.env_tag = connection.env_tag;
     }
 
@@ -129,47 +120,10 @@ impl AgentTab {
             .child(self.terminal.clone())
     }
 
-    /// Header controls: the working-directory chip (full path in its tooltip), the account
-    /// label, the access pill, the environment dot and the missing-CLI warning.
+    /// Header controls: the account label, the environment dot and the missing-CLI warning.
     pub fn header_controls(&self, cx: &App) -> Div {
         let p = palette(cx);
         let s = &self.status;
-        let path: SharedString = s.cwd.display().to_string().into();
-        let tip = path.clone();
-        let cwd = div()
-            .id(SharedString::from(format!("agent-cwd-{}", self.tab.0)))
-            .flex()
-            .items_center()
-            .gap_1()
-            .min_w_0()
-            .overflow_hidden()
-            .px_1p5()
-            .corner_md()
-            .border_1()
-            .border_color(rgb(p.border))
-            .tooltip(move |window, cx| tooltip_sized(Tooltip::new(tip.clone())).build(window, cx))
-            .child(
-                Icon::new(if s.in_repo {
-                    IconName::FolderGit2
-                } else {
-                    IconName::Folder
-                })
-                .size_3()
-                .flex_none(),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(rgb(p.text))
-                    .child(if s.in_repo { "repo" } else { "scratch" }),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .font_family(mono_font(cx))
-                    .child(path),
-            );
         controls_row(&p)
             .when(s.cli_missing, |d| {
                 d.child(
@@ -179,12 +133,9 @@ impl AgentTab {
                         .child("`manta` CLI not found — build it with `cargo build -p manta-cli`"),
                 )
             })
-            .child(cwd)
             .when_some(s.account_label.clone(), |d, acct| {
-                // Short label: let the cwd chip (which ellipsizes) give up the space instead.
                 d.child(pill(acct, None, p.muted, with_alpha(p.muted, 0.16)).flex_none())
             })
-            .child(access_pill(s.access_mode, cx))
             .child(env_dot(s.env_tag, cx).flex_none())
     }
 }
@@ -206,7 +157,6 @@ pub struct CliStatus {
     pub connection_name: String,
     pub tool_name: String,
     pub tunneled: bool,
-    pub access_mode: AccessMode,
     pub env_tag: EnvTag,
 }
 
@@ -224,7 +174,6 @@ pub struct CliTab {
 impl CliTab {
     pub fn set_connection(&mut self, connection: &ConnectionConfig) {
         self.status.connection_name = connection.name.clone();
-        self.status.access_mode = connection.access_mode;
         self.status.env_tag = connection.env_tag;
     }
 
@@ -272,7 +221,6 @@ impl CliTab {
                         .child("SSH tunnel"),
                 )
             })
-            .child(access_pill(s.access_mode, cx))
             .child(env_dot(s.env_tag, cx).flex_none())
     }
 }
