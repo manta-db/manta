@@ -5,6 +5,7 @@ use manta_core::connection::{AccessMode, EngineKind};
 use manta_core::driver::{
     DriverAdapter, ObjectSchema, QueryResult, ScriptStatementOutcome, script_sql_preview,
 };
+use manta_core::engine_spec::{ClassifierKind, IdentQuoteStyle, SqlParserDialectKind};
 use manta_core::policy::{ExecutionIntent, check_execution};
 use manta_core::{MantaError, Result};
 
@@ -160,6 +161,50 @@ fn is_mongo_read_query(sql: &str) -> bool {
     manta_drivers::mongodb::is_read_only_mql(sql)
 }
 
+enum NonSqlOutcome {
+    Read,
+    Write,
+}
+
+fn check_non_sql(
+    engine: EngineKind,
+    access: AccessMode,
+    text: &str,
+) -> Option<Result<NonSqlOutcome>> {
+    let is_read = match engine.spec().classifier {
+        ClassifierKind::Sql => return None,
+        ClassifierKind::MongoMql => is_mongo_read_query(text),
+        ClassifierKind::RedisCli => is_redis_read_query(text),
+    };
+    if is_read {
+        Some(Ok(NonSqlOutcome::Read))
+    } else if access == AccessMode::ReadOnly {
+        Some(Err(MantaError::ReadOnlyBlocked(format!(
+            "Connection is Read-Only: mutating {:?} commands are blocked",
+            engine
+        ))))
+    } else {
+        Some(Ok(NonSqlOutcome::Write))
+    }
+}
+
+fn supports_driver_execute_script(engine: EngineKind) -> bool {
+    match engine.spec().sql.map(|s| s.parser_dialect) {
+        Some(
+            SqlParserDialectKind::Postgres
+            | SqlParserDialectKind::MySql
+            | SqlParserDialectKind::Sqlite
+            | SqlParserDialectKind::DuckDb,
+        ) => true,
+        Some(
+            SqlParserDialectKind::MsSql
+            | SqlParserDialectKind::ClickHouse
+            | SqlParserDialectKind::Generic,
+        )
+        | None => false,
+    }
+}
+
 pub async fn run_query(
     driver: &dyn DriverAdapter,
     engine: EngineKind,
@@ -180,30 +225,21 @@ pub async fn run_query_with_limit(
     row_limit: usize,
 ) -> Result<QueryRun> {
     let cap = row_limit.clamp(1, 500_000);
-    if engine == EngineKind::Redis || engine == EngineKind::MongoDb {
-        let is_read = if engine == EngineKind::Redis {
-            is_redis_read_query(sql)
-        } else {
-            is_mongo_read_query(sql)
-        };
-        if is_read {
+    match check_non_sql(engine, access, sql) {
+        Some(Ok(NonSqlOutcome::Read)) => {
             return Ok(QueryRun {
                 write: false,
-                result: driver
-                    .execute_read(database, sql, Some(cap))
-                    .await?,
+                result: driver.execute_read(database, sql, Some(cap)).await?,
             });
         }
-        if access == AccessMode::ReadOnly {
-            return Err(MantaError::ReadOnlyBlocked(format!(
-                "Connection is Read-Only: mutating {:?} commands are blocked",
-                engine
-            )));
+        Some(Ok(NonSqlOutcome::Write)) => {
+            return Ok(QueryRun {
+                write: true,
+                result: driver.execute_write(database, sql).await?,
+            });
         }
-        return Ok(QueryRun {
-            write: true,
-            result: driver.execute_write(database, sql).await?,
-        });
+        Some(Err(err)) => return Err(err),
+        None => {}
     }
     match check_execution(engine, access, ExecutionIntent::Read, sql) {
         Ok(_) => Ok(QueryRun {
@@ -335,14 +371,20 @@ impl ScriptRun {
 /// Extracts uppercase ASCII identifier words from `sql`, skipping string literals, quoted
 /// identifiers, and SQL comments.
 fn unquoted_keywords(engine: EngineKind, sql: &str) -> Vec<String> {
-    let is_mysql = matches!(engine, EngineKind::MySql | EngineKind::MariaDb);
-    let nested_pg = engine == EngineKind::Postgres;
+    let sql_spec = engine.spec().sql;
+    let hash_comments = sql_spec.is_some_and(|s| s.supports_hash_comments);
+    let dollar_quoting = sql_spec.is_some_and(|s| s.supports_dollar_quoting);
+    let backtick_ident = sql_spec.is_some_and(|s| s.quote_style == IdentQuoteStyle::Backtick);
+    let is_mysql_dialect =
+        sql_spec.is_some_and(|s| s.parser_dialect == SqlParserDialectKind::MySql);
+    let is_pg_dialect =
+        sql_spec.is_some_and(|s| s.parser_dialect == SqlParserDialectKind::Postgres);
     let bytes = sql.as_bytes();
     let mut i = 0;
     let mut words = Vec::new();
 
     while i < bytes.len() {
-        if bytes[i..].starts_with(b"--") || (is_mysql && bytes[i] == b'#') {
+        if bytes[i..].starts_with(b"--") || (hash_comments && bytes[i] == b'#') {
             i = bytes[i..]
                 .iter()
                 .position(|&b| b == b'\n')
@@ -351,7 +393,7 @@ fn unquoted_keywords(engine: EngineKind, sql: &str) -> Vec<String> {
             let mut depth = 1usize;
             i += 2;
             while i < bytes.len() && depth > 0 {
-                if nested_pg && bytes[i..].starts_with(b"/*") {
+                if is_pg_dialect && bytes[i..].starts_with(b"/*") {
                     depth += 1;
                     i += 2;
                 } else if bytes[i..].starts_with(b"*/") {
@@ -361,7 +403,7 @@ fn unquoted_keywords(engine: EngineKind, sql: &str) -> Vec<String> {
                     i += 1;
                 }
             }
-        } else if engine == EngineKind::Postgres && bytes[i] == b'$' {
+        } else if dollar_quoting && bytes[i] == b'$' {
             let mut j = i + 1;
             if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
                 j += 1;
@@ -384,10 +426,8 @@ fn unquoted_keywords(engine: EngineKind, sql: &str) -> Vec<String> {
                 i += 1;
             }
         } else if bytes[i] == b'\'' {
-            let esc = is_mysql
-                || (engine == EngineKind::Postgres
-                    && i > 0
-                    && matches!(bytes[i - 1], b'E' | b'e'));
+            let esc = is_mysql_dialect
+                || (is_pg_dialect && i > 0 && matches!(bytes[i - 1], b'E' | b'e'));
             i += 1;
             while i < bytes.len() {
                 if esc && bytes[i] == b'\\' && i + 1 < bytes.len() {
@@ -405,7 +445,7 @@ fn unquoted_keywords(engine: EngineKind, sql: &str) -> Vec<String> {
                     i += ch.len_utf8();
                 }
             }
-        } else if bytes[i] == b'"' || (is_mysql && bytes[i] == b'`') {
+        } else if bytes[i] == b'"' || (backtick_ident && bytes[i] == b'`') {
             let q = bytes[i];
             i += 1;
             while i < bytes.len() {
@@ -452,6 +492,10 @@ pub fn script_has_explicit_tx(engine: EngineKind, stmts: &[String]) -> bool {
 /// (`VACUUM`, `CREATE/DROP/ALTER DATABASE`, `ALTER SYSTEM`, `CREATE/DROP TABLESPACE`,
 /// `DISCARD`, or PostgreSQL `CONCURRENTLY` / `CLUSTER` / `REINDEX DATABASE|SYSTEM`).
 pub fn script_has_non_tx_statement(engine: EngineKind, stmts: &[String]) -> bool {
+    let is_pg_dialect = engine
+        .spec()
+        .sql
+        .is_some_and(|s| s.parser_dialect == SqlParserDialectKind::Postgres);
     stmts.iter().any(|stmt| {
         let words = unquoted_keywords(engine, stmt);
         let first = words.first().map(String::as_str);
@@ -460,12 +504,10 @@ pub fn script_has_non_tx_statement(engine: EngineKind, stmts: &[String]) -> bool
             (Some("VACUUM" | "DISCARD"), _) => true,
             (Some("CREATE" | "DROP" | "ALTER"), Some("DATABASE" | "TABLESPACE")) => true,
             (Some("ALTER"), Some("SYSTEM")) => true,
-            (Some("CLUSTER"), _) if engine == EngineKind::Postgres => true,
-            (Some("REINDEX"), Some("DATABASE" | "SYSTEM")) if engine == EngineKind::Postgres => {
-                true
-            }
+            (Some("CLUSTER"), _) if is_pg_dialect => true,
+            (Some("REINDEX"), Some("DATABASE" | "SYSTEM")) if is_pg_dialect => true,
             _ => {
-                engine == EngineKind::Postgres
+                is_pg_dialect
                     && matches!(first, Some("CREATE" | "DROP" | "REINDEX" | "REFRESH"))
                     && words.iter().any(|w| w == "CONCURRENTLY")
             }
@@ -519,19 +561,8 @@ pub async fn run_script_with_limit(
     // cannot sneak in after earlier statements have already run.
     let mut any_write = false;
     for stmt in &non_empty {
-        if engine == EngineKind::Redis || engine == EngineKind::MongoDb {
-            let is_read = if engine == EngineKind::Redis {
-                is_redis_read_query(stmt)
-            } else {
-                is_mongo_read_query(stmt)
-            };
-            if !is_read {
-                if access == AccessMode::ReadOnly {
-                    return Err(MantaError::ReadOnlyBlocked(format!(
-                        "Connection is Read-Only: mutating {:?} commands are blocked",
-                        engine
-                    )));
-                }
+        if let Some(res) = check_non_sql(engine, access, stmt) {
+            if matches!(res?, NonSqlOutcome::Write) {
                 any_write = true;
             }
             continue;
@@ -584,10 +615,7 @@ pub async fn run_script_with_limit(
         });
     }
 
-    if matches!(
-        engine,
-        EngineKind::Redis | EngineKind::MongoDb | EngineKind::ClickHouse | EngineKind::MsSql
-    ) {
+    if !supports_driver_execute_script(engine) {
         let mut total_ms = 0u64;
         let mut total_affected = 0u64;
         let mut last_result = None;
@@ -828,5 +856,20 @@ mod tests {
         assert_eq!(editor_share_at(1200.0, 100.0, 800.0), EDITOR_SHARE_MAX);
         assert_eq!(editor_share_at(10.0, 0.0, 0.0), DEFAULT_EDITOR_SHARE);
         assert_eq!(editor_share_at(10.0, 0.0, f32::NAN), DEFAULT_EDITOR_SHARE);
+    }
+
+    #[test]
+    fn unquoted_keywords_respects_clickhouse_backticks_and_mariadb_comments() {
+        assert!(!script_has_explicit_tx(
+            EngineKind::ClickHouse,
+            &["SELECT `BEGIN` FROM `events`".into()]
+        ));
+        assert!(script_has_explicit_tx(
+            EngineKind::MariaDb,
+            &["# comment\nBEGIN".into()]
+        ));
+        assert!(!supports_driver_execute_script(EngineKind::ClickHouse));
+        assert!(!supports_driver_execute_script(EngineKind::MsSql));
+        assert!(supports_driver_execute_script(EngineKind::DuckDb));
     }
 }

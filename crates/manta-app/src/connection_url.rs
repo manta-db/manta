@@ -4,6 +4,7 @@
 use std::fmt;
 
 use manta_core::connection::{ConnectionConfig, EngineKind};
+use manta_core::engine_spec::{ConnectionFormKind, DdlSyncGroup};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
 use crate::form::{ConnectionForm, FormKind, SshAuth, TunnelMode, engine_label, form_kind};
@@ -94,6 +95,13 @@ fn scheme(text: &str) -> Option<String> {
     valid.then(|| scheme.to_ascii_lowercase())
 }
 
+fn engine_for_scheme(base_scheme: &str) -> Option<EngineKind> {
+    EngineKind::ALL
+        .iter()
+        .copied()
+        .find(|e| e.spec().url_schemes.contains(&base_scheme))
+}
+
 pub fn parse_connection_url(text: &str) -> Result<UrlFill, UrlError> {
     let text = text.trim();
     // A JDBC URL is the plain URL behind a `jdbc:` prefix.
@@ -106,31 +114,32 @@ pub fn parse_connection_url(text: &str) -> Result<UrlFill, UrlError> {
         Some(base) => (base, true),
         None => (raw_scheme.as_str(), false),
     };
-    let engine = match base_scheme {
-        "postgres" | "postgresql" => EngineKind::Postgres,
-        "mysql" => EngineKind::MySql,
-        "mariadb" => EngineKind::MariaDb,
-        "mssql" | "sqlserver" => EngineKind::MsSql,
-        "clickhouse" | "clickhouses" => EngineKind::ClickHouse,
-        "mongodb" | "mongodb+srv" => EngineKind::MongoDb,
-        "redis" | "rediss" => EngineKind::Redis,
-        "sqlite" | "file" if !has_ssh_suffix => {
-            let rest = &text[raw_scheme.len() + 1..];
-            // Support double-scheme `jdbc:sqlite:file:/path/to/db`.
-            let rest = rest
-                .strip_prefix("file:")
-                .or_else(|| rest.strip_prefix("FILE:"))
-                .unwrap_or(rest);
-            return parse_file_url(EngineKind::Sqlite, rest);
+    let after_scheme = &text[raw_scheme.len() + 1..];
+    let engine = match engine_for_scheme(base_scheme) {
+        Some(engine) if engine.spec().form_kind == ConnectionFormKind::File => {
+            if !has_ssh_suffix {
+                // Support double-scheme `jdbc:sqlite:file:/path/to/db` for file engines with `file` scheme.
+                let rest = if engine.spec().url_schemes.contains(&"file") {
+                    after_scheme
+                        .strip_prefix("file:")
+                        .or_else(|| after_scheme.strip_prefix("FILE:"))
+                        .unwrap_or(after_scheme)
+                } else {
+                    after_scheme
+                };
+                return parse_file_url(engine, rest);
+            }
+            if !after_scheme.starts_with("//") {
+                return Err(UrlError::NotAUrl);
+            }
+            return Err(UrlError::Unsupported(raw_scheme));
         }
-        "duckdb" if !has_ssh_suffix => {
-            return parse_file_url(EngineKind::DuckDb, &text[raw_scheme.len() + 1..]);
-        }
+        Some(engine) => engine,
         // `user:pass@host` and the like: without `//` the "scheme" is not one.
-        _ if !text[raw_scheme.len() + 1..].starts_with("//") => return Err(UrlError::NotAUrl),
-        _ => return Err(UrlError::Unsupported(raw_scheme)),
+        None if !after_scheme.starts_with("//") => return Err(UrlError::NotAUrl),
+        None => return Err(UrlError::Unsupported(raw_scheme)),
     };
-    if !text[raw_scheme.len() + 1..].starts_with("//") {
+    if !after_scheme.starts_with("//") {
         return Err(UrlError::NotAUrl);
     }
     let url = url::Url::parse(text).map_err(|e| match e {
@@ -273,16 +282,10 @@ fn parse_compact_ssh_spec(spec: &str, out: &mut UrlSshFill) -> Result<(), UrlErr
 
 /// The scheme a URL for `engine` is written with (servers with a driver only).
 fn url_scheme(engine: EngineKind) -> Option<&'static str> {
-    match engine {
-        EngineKind::Postgres => Some("postgresql"),
-        EngineKind::MySql => Some("mysql"),
-        EngineKind::MariaDb => Some("mariadb"),
-        EngineKind::MsSql => Some("mssql"),
-        EngineKind::ClickHouse => Some("clickhouse"),
-        EngineKind::MongoDb => Some("mongodb"),
-        EngineKind::Redis => Some("redis"),
-        _ => None,
-    }
+    let spec = engine.spec();
+    (spec.form_kind == ConnectionFormKind::Server)
+        .then(|| spec.url_schemes.first().copied())
+        .flatten()
 }
 
 /// The URL of the form's server fields (`postgresql://host:port/db`), without username or
@@ -329,11 +332,12 @@ pub fn copy_text(cfg: &ConnectionConfig) -> Option<String> {
 /// scheme; the fill then carries `engine`.
 pub fn parse_for_engine(text: &str, engine: EngineKind) -> Result<UrlFill, UrlError> {
     let mut fill = parse_connection_url(text)?;
-    let family = |e: EngineKind| match e {
-        EngineKind::MariaDb => EngineKind::MySql,
-        e => e,
+    let is_mysql_family = |e: EngineKind| {
+        e.spec()
+            .sql
+            .is_some_and(|s| s.ddl_sync_group == Some(DdlSyncGroup::MySql))
     };
-    if family(fill.engine) != family(engine) {
+    if fill.engine != engine && !(is_mysql_family(fill.engine) && is_mysql_family(engine)) {
         return Err(UrlError::WrongEngine(engine));
     }
     fill.engine = engine;
@@ -448,5 +452,31 @@ mod tests {
     #[test]
     fn copy_text_blank_host_is_none() {
         assert_eq!(copy_text(&cfg(EngineKind::Postgres)), None);
+    }
+
+    #[test]
+    fn connection_url_and_parse_for_engine_cover_all_engines_via_spec() {
+        for &engine in EngineKind::ALL {
+            let mut f = ConnectionForm::new(engine);
+            f.host = "db.internal".into();
+            f.database = "app".into();
+            f.file_path = "/tmp/test.db".into();
+            if form_kind(engine) == FormKind::Server {
+                let built = connection_url(&f).expect("server engine builds url");
+                let parsed = parse_for_engine(&built, engine).expect("built url parses back");
+                assert_eq!(parsed.engine, engine);
+                assert_eq!(parsed.host.as_deref(), Some("db.internal"));
+            } else {
+                assert_eq!(connection_url(&f), None);
+            }
+        }
+        assert_eq!(
+            parse_for_engine("mongodb://h/app", EngineKind::Redis).err(),
+            Some(UrlError::WrongEngine(EngineKind::Redis))
+        );
+        assert_eq!(
+            parse_for_engine("redis://h/0", EngineKind::MongoDb).err(),
+            Some(UrlError::WrongEngine(EngineKind::MongoDb))
+        );
     }
 }

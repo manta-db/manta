@@ -5,6 +5,7 @@
 //! quoted identifiers, and post-dot identifiers (`u.order`) verbatim, and is idempotent.
 
 use manta_core::connection::EngineKind;
+use manta_core::engine_spec::{BindParamStyle, IdentQuoteStyle, SqlParserDialectKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TokKind {
@@ -218,8 +219,15 @@ fn space_before_lparen_keyword(w: &str) -> bool {
 }
 
 fn tokenize(engine: EngineKind, input: &str) -> Vec<Tok> {
-    let is_mysql = matches!(engine, EngineKind::MySql | EngineKind::MariaDb);
-    let nested_pg = engine == EngineKind::Postgres;
+    let sql_spec = engine.spec().sql;
+    let hash_comments = sql_spec.is_some_and(|s| s.supports_hash_comments);
+    let dollar_quoting = sql_spec.is_some_and(|s| s.supports_dollar_quoting);
+    let dollar_params = sql_spec.is_some_and(|s| s.param_style == BindParamStyle::DollarNumbered);
+    let backtick_ident = sql_spec.is_some_and(|s| s.quote_style == IdentQuoteStyle::Backtick);
+    let is_mysql_dialect =
+        sql_spec.is_some_and(|s| s.parser_dialect == SqlParserDialectKind::MySql);
+    let is_pg_dialect =
+        sql_spec.is_some_and(|s| s.parser_dialect == SqlParserDialectKind::Postgres);
     let bytes = input.as_bytes();
     let mut i = 0usize;
     let mut tokens = Vec::new();
@@ -237,7 +245,7 @@ fn tokenize(engine: EngineKind, input: &str) -> Vec<Tok> {
         saw_newline = false;
 
         // Line comment (`--` or MySQL `#`)
-        if bytes[i..].starts_with(b"--") || (is_mysql && bytes[i] == b'#') {
+        if bytes[i..].starts_with(b"--") || (hash_comments && bytes[i] == b'#') {
             let start = i;
             while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
                 i += 1;
@@ -256,7 +264,7 @@ fn tokenize(engine: EngineKind, input: &str) -> Vec<Tok> {
             let mut depth = 1usize;
             i += 2;
             while i < bytes.len() && depth > 0 {
-                if nested_pg && bytes[i..].starts_with(b"/*") {
+                if is_pg_dialect && bytes[i..].starts_with(b"/*") {
                     depth += 1;
                     i += 2;
                 } else if bytes[i..].starts_with(b"*/") {
@@ -276,8 +284,8 @@ fn tokenize(engine: EngineKind, input: &str) -> Vec<Tok> {
         }
 
         // PostgreSQL dollar-quoted string (`$tag$...$tag$`) or positional param (`$1`, `$2`)
-        if engine == EngineKind::Postgres && bytes[i] == b'$' {
-            if bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+        if bytes[i] == b'$' {
+            if dollar_params && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
                 let start = i;
                 i += 2;
                 while i < bytes.len() && bytes[i].is_ascii_digit() {
@@ -290,36 +298,38 @@ fn tokenize(engine: EngineKind, input: &str) -> Vec<Tok> {
                 });
                 continue;
             }
-            let mut j = i + 1;
-            if j < bytes.len() && is_word_start(bytes[j]) {
-                j += 1;
-                while j < bytes.len() && is_word_cont(bytes[j]) {
+            if dollar_quoting {
+                let mut j = i + 1;
+                if j < bytes.len() && is_word_start(bytes[j]) {
                     j += 1;
+                    while j < bytes.len() && is_word_cont(bytes[j]) {
+                        j += 1;
+                    }
                 }
-            }
-            if bytes.get(j) == Some(&b'$') {
-                let start = i;
-                let tag = &bytes[i..=j];
-                let mut k = j + 1;
-                while k < bytes.len() && !bytes[k..].starts_with(tag) {
-                    k += 1;
+                if bytes.get(j) == Some(&b'$') {
+                    let start = i;
+                    let tag = &bytes[i..=j];
+                    let mut k = j + 1;
+                    while k < bytes.len() && !bytes[k..].starts_with(tag) {
+                        k += 1;
+                    }
+                    i = if k < bytes.len() {
+                        k + tag.len()
+                    } else {
+                        bytes.len()
+                    };
+                    tokens.push(Tok {
+                        kind: TokKind::DollarString,
+                        text: input[start..i].to_string(),
+                        preceded_by_newline,
+                    });
+                    continue;
                 }
-                i = if k < bytes.len() {
-                    k + tag.len()
-                } else {
-                    bytes.len()
-                };
-                tokens.push(Tok {
-                    kind: TokKind::DollarString,
-                    text: input[start..i].to_string(),
-                    preceded_by_newline,
-                });
-                continue;
             }
         }
 
         // MySQL / MariaDB user & system variables (`@var`, `@@var`)
-        if is_mysql && bytes[i] == b'@' {
+        if is_mysql_dialect && bytes[i] == b'@' {
             let start = i;
             let next_after_at = if bytes.get(i + 1) == Some(&b'@') {
                 i + 2
@@ -347,8 +357,8 @@ fn tokenize(engine: EngineKind, input: &str) -> Vec<Tok> {
         ) && bytes.get(i + 1) == Some(&b'\'')
         {
             let start = i;
-            let pg_e = engine == EngineKind::Postgres && matches!(bytes[i], b'E' | b'e');
-            let esc = is_mysql || pg_e;
+            let pg_e = is_pg_dialect && matches!(bytes[i], b'E' | b'e');
+            let esc = is_mysql_dialect || pg_e;
             i += 2;
             while i < bytes.len() {
                 if esc && bytes[i] == b'\\' && i + 1 < bytes.len() {
@@ -379,7 +389,7 @@ fn tokenize(engine: EngineKind, input: &str) -> Vec<Tok> {
             let start = i;
             i += 1;
             while i < bytes.len() {
-                if is_mysql && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                if is_mysql_dialect && bytes[i] == b'\\' && i + 1 < bytes.len() {
                     let ch = input[i + 1..].chars().next().unwrap();
                     i += 1 + ch.len_utf8();
                 } else if bytes[i] == b'\'' {
@@ -402,8 +412,8 @@ fn tokenize(engine: EngineKind, input: &str) -> Vec<Tok> {
             continue;
         }
 
-        // Quoted identifier (`"..."` or MySQL `` `...` ``)
-        if bytes[i] == b'"' || (is_mysql && bytes[i] == b'`') {
+        // Quoted identifier (`"..."` or backtick `` `...` ``)
+        if bytes[i] == b'"' || (backtick_ident && bytes[i] == b'`') {
             let q = bytes[i];
             let start = i;
             i += 1;
@@ -702,8 +712,11 @@ pub fn format_sql(engine: EngineKind, input: &str) -> String {
 
         // Block comment (`/* ... */` or MySQL `/*! ... */`)
         if tok.kind == TokKind::BlockComment {
-            let is_mysql_cond =
-                matches!(engine, EngineKind::MySql | EngineKind::MariaDb) && tok.text.starts_with("/*!");
+            let is_mysql_cond = engine
+                .spec()
+                .sql
+                .is_some_and(|s| s.parser_dialect == SqlParserDialectKind::MySql)
+                && tok.text.starts_with("/*!");
             if at_line_start {
                 let ind = if !is_mysql_cond
                     && matches!(level.clause, Clause::Select | Clause::Where | Clause::Set)
@@ -1200,5 +1213,17 @@ mod tests {
             "{my_out}"
         );
         assert_eq!(format_sql(EngineKind::MySql, &my_out), my_out);
+    }
+
+    #[test]
+    fn preserves_clickhouse_backticks_and_mariadb_comments() {
+        let ch = format_sql(
+            EngineKind::ClickHouse,
+            "select `select` from `events` where `from` = 1;",
+        );
+        assert_eq!(ch, "SELECT `select`\nFROM `events`\nWHERE `from` = 1;");
+
+        let maria = format_sql(EngineKind::MariaDb, "# note\nselect 1;");
+        assert_eq!(maria, "# note\nSELECT 1;");
     }
 }

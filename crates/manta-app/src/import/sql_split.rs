@@ -5,6 +5,7 @@ use std::io::BufRead;
 
 use manta_core::connection::EngineKind;
 use manta_core::driver::SqlChunk;
+use manta_core::engine_spec::{IdentQuoteStyle, SqlParserDialectKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SqlSplitError {
@@ -12,28 +13,49 @@ pub struct SqlSplitError {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SplitSyntax {
+    hash_comments: bool,
+    delimiter_directive: bool,
+    dollar_quoting: bool,
+    backtick_ident: bool,
+    is_mysql_dialect: bool,
+    is_pg_dialect: bool,
+}
+
+fn split_syntax(engine: EngineKind) -> SplitSyntax {
+    let sql = engine.spec().sql;
+    SplitSyntax {
+        hash_comments: sql.is_some_and(|s| s.supports_hash_comments),
+        delimiter_directive: sql.is_some_and(|s| s.supports_delimiter_directive),
+        dollar_quoting: sql.is_some_and(|s| s.supports_dollar_quoting),
+        backtick_ident: sql.is_some_and(|s| s.quote_style == IdentQuoteStyle::Backtick),
+        is_mysql_dialect: sql.is_some_and(|s| s.parser_dialect == SqlParserDialectKind::MySql),
+        is_pg_dialect: sql.is_some_and(|s| s.parser_dialect == SqlParserDialectKind::Postgres),
+    }
+}
+
 /// Strips leading whitespace and non-executable SQL comments (`--`, `#` on MySQL, `/* ... */`
 /// with nested tracking on PostgreSQL). Preserves MySQL conditional comments (`/*!...*/`).
 fn strip_leading_comments(engine: EngineKind, mut s: &str) -> &str {
-    let is_mysql = matches!(engine, EngineKind::MySql | EngineKind::MariaDb);
-    let nested_pg = engine == EngineKind::Postgres;
+    let syntax = split_syntax(engine);
     loop {
         s = s.trim_start();
-        if s.starts_with("--") || (is_mysql && s.starts_with('#')) {
+        if s.starts_with("--") || (syntax.hash_comments && s.starts_with('#')) {
             s = match s.find('\n') {
                 Some(i) => &s[i + 1..],
                 None => return "",
             };
         } else if s.starts_with("/*") {
             // MySQL executable conditional comment `/*!...*/` is executable SQL, NOT a comment!
-            if is_mysql && s.starts_with("/*!") {
+            if syntax.is_mysql_dialect && s.starts_with("/*!") {
                 return s;
             }
             let bytes = s.as_bytes();
             let mut i = 2usize;
             let mut depth = 1usize;
             while i + 1 < bytes.len() && depth > 0 {
-                if nested_pg && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                if syntax.is_pg_dialect && bytes[i] == b'/' && bytes[i + 1] == b'*' {
                     depth += 1;
                     i += 2;
                 } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
@@ -56,7 +78,7 @@ fn strip_leading_comments(engine: EngineKind, mut s: &str) -> &str {
 /// If `body` is a MySQL conditional comment (`/*!40101 ... */`), unwraps the `/*![digits]` prefix
 /// and trailing `*/` so scope checks inspect the inner executable SQL.
 fn unwrap_mysql_conditional(engine: EngineKind, body: &str) -> &str {
-    if !matches!(engine, EngineKind::MySql | EngineKind::MariaDb) {
+    if !split_syntax(engine).is_mysql_dialect {
         return body;
     }
     let Some(rest) = body.strip_prefix("/*!") else {
@@ -245,10 +267,12 @@ impl<R: BufRead> SqlStatementStream<R> {
             line
         };
 
+        let syntax = split_syntax(self.engine);
+
         // MySQL `DELIMITER <tok>` directive when outside quotes/comments and buffer holds at
         // most whitespace/comments (e.g. `-- Dumping routines` right before `DELIMITER ;;`).
         if self.state == LexState::Normal
-            && matches!(self.engine, EngineKind::MySql | EngineKind::MariaDb)
+            && syntax.delimiter_directive
             && strip_leading_comments(self.engine, &self.buf).is_empty()
         {
             let trimmed = line.trim();
@@ -268,7 +292,7 @@ impl<R: BufRead> SqlStatementStream<R> {
 
         // psql meta-command line (`\connect ...`, `\c ...`) when outside quotes/comments.
         if self.state == LexState::Normal
-            && self.engine == EngineKind::Postgres
+            && syntax.is_pg_dialect
             && strip_leading_comments(self.engine, &self.buf).is_empty()
         {
             let trimmed = line.trim();
@@ -287,7 +311,6 @@ impl<R: BufRead> SqlStatementStream<R> {
 
         let bytes = line.as_bytes();
         let mut i = 0usize;
-        let backslash_escape = matches!(self.engine, EngineKind::MySql | EngineKind::MariaDb);
 
         while i < bytes.len() {
             if self.buf.is_empty() && !bytes[i].is_ascii_whitespace() {
@@ -304,7 +327,7 @@ impl<R: BufRead> SqlStatementStream<R> {
                     }
                     // Line comments: `--` or `#` (MySQL/MariaDB)
                     if bytes[i..].starts_with(b"--")
-                        || (backslash_escape && bytes[i] == b'#')
+                        || (syntax.hash_comments && bytes[i] == b'#')
                     {
                         self.buf.push_str(&line[i..]);
                         break;
@@ -317,7 +340,7 @@ impl<R: BufRead> SqlStatementStream<R> {
                         continue;
                     }
                     // PostgreSQL dollar-quoting `$tag$`
-                    if self.engine == EngineKind::Postgres
+                    if syntax.dollar_quoting
                         && bytes[i] == b'$'
                         && let Some((tag, next_i)) = try_dollar_tag(bytes, i)
                     {
@@ -328,13 +351,13 @@ impl<R: BufRead> SqlStatementStream<R> {
                     }
                     match bytes[i] {
                         b'\'' => {
-                            let pg_e_escape = self.engine == EngineKind::Postgres
+                            let pg_e_escape = syntax.is_pg_dialect
                                 && i > 0
                                 && matches!(bytes[i - 1], b'E' | b'e')
                                 && !(i > 1 && is_ident_cont(bytes[i - 2]));
                             self.buf.push('\'');
                             self.state = LexState::SingleQuote {
-                                escape_backslash: backslash_escape || pg_e_escape,
+                                escape_backslash: syntax.is_mysql_dialect || pg_e_escape,
                             };
                             i += 1;
                         }
@@ -343,7 +366,7 @@ impl<R: BufRead> SqlStatementStream<R> {
                             self.state = LexState::DoubleQuote;
                             i += 1;
                         }
-                        b'`' if backslash_escape => {
+                        b'`' if syntax.backtick_ident => {
                             self.buf.push('`');
                             self.state = LexState::BacktickQuote;
                             i += 1;
@@ -409,7 +432,7 @@ impl<R: BufRead> SqlStatementStream<R> {
                     }
                 }
                 LexState::BlockComment { depth } => {
-                    if self.engine == EngineKind::Postgres && bytes[i..].starts_with(b"/*") {
+                    if syntax.is_pg_dialect && bytes[i..].starts_with(b"/*") {
                         self.buf.push_str("/*");
                         *depth += 1;
                         i += 2;
@@ -600,5 +623,24 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn clickhouse_backticks_and_mariadb_delimiters_split_cleanly() {
+        let ch_sql = "SELECT `a;b`, 1 FROM `events`;\nSELECT 2;";
+        let ch_stmts: Vec<SqlChunk> =
+            SqlStatementStream::new(Cursor::new(ch_sql), EngineKind::ClickHouse)
+                .map(|r| r.unwrap())
+                .collect();
+        assert_eq!(ch_stmts.len(), 2, "{ch_stmts:?}");
+        assert_eq!(ch_stmts[0].sql, "SELECT `a;b`, 1 FROM `events`");
+        assert_eq!(ch_stmts[1].sql, "SELECT 2");
+
+        let maria_sql = "# maria comment\nDELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END$$\nDELIMITER ;\nSELECT 2;";
+        let maria_stmts: Vec<SqlChunk> =
+            SqlStatementStream::new(Cursor::new(maria_sql), EngineKind::MariaDb)
+                .map(|r| r.unwrap())
+                .collect();
+        assert_eq!(maria_stmts.len(), 2, "{maria_stmts:?}");
     }
 }

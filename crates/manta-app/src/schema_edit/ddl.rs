@@ -5,6 +5,7 @@
 //! previewed SQL and executed DDL.
 
 use manta_core::connection::EngineKind;
+use manta_core::engine_spec::SqlParserDialectKind;
 use manta_drivers::sql_util::{quote_ident, quote_qualified};
 
 use crate::grid::split_object_ref;
@@ -72,21 +73,30 @@ pub fn build_rename_table_sql(engine: EngineKind, object: &str, new_name: &str) 
     let (schema, name) = split_object_ref(engine, object.trim());
     let qualified = quote_qualified(engine, schema, name);
     let new_ident = quote_ident(engine, new_name.trim());
-    match engine {
-        EngineKind::MySql | EngineKind::MariaDb => {
+    match engine.spec().sql.map(|s| s.parser_dialect) {
+        Some(SqlParserDialectKind::MySql) => {
             format!("RENAME TABLE {qualified} TO {new_ident};")
         }
-        _ => format!("ALTER TABLE {qualified} RENAME TO {new_ident};"),
+        Some(
+            SqlParserDialectKind::Postgres
+            | SqlParserDialectKind::Sqlite
+            | SqlParserDialectKind::MsSql
+            | SqlParserDialectKind::ClickHouse
+            | SqlParserDialectKind::DuckDb
+            | SqlParserDialectKind::Generic,
+        )
+        | None => format!("ALTER TABLE {qualified} RENAME TO {new_ident};"),
     }
 }
 
-/// Builds a dialect-specific table truncate statement (`DELETE FROM` on SQLite).
+/// Builds a dialect-specific table truncate statement (`DELETE FROM` when `supports_truncate == false`).
 pub fn build_truncate_table_sql(engine: EngineKind, object: &str) -> String {
     let (schema, name) = split_object_ref(engine, object.trim());
     let qualified = quote_qualified(engine, schema, name);
-    match engine {
-        EngineKind::Sqlite => format!("DELETE FROM {qualified};"),
-        _ => format!("TRUNCATE TABLE {qualified};"),
+    if engine.spec().sql.is_some_and(|s| !s.supports_truncate) {
+        format!("DELETE FROM {qualified};")
+    } else {
+        format!("TRUNCATE TABLE {qualified};")
     }
 }
 

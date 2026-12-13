@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 
 use manta_core::connection::EngineKind;
 use manta_core::driver::{ColumnInfo, Value};
+use manta_core::engine_spec::{FilterSyntax, SqlParserDialectKind};
 use manta_drivers::sql_util::quote_ident;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -260,7 +261,7 @@ pub fn compile_filter_sql(
     columns: &[ColumnInfo],
     rules: &[FilterRule],
 ) -> Result<Option<String>, String> {
-    if matches!(engine, EngineKind::MongoDb | EngineKind::Redis) {
+    if engine.spec().filter_syntax != FilterSyntax::SqlWhere {
         return Err(format!("{engine:?} does not support SQL filter compilation"));
     }
 
@@ -453,13 +454,12 @@ fn compile_rule(
                 ""
             };
             let cast_col = cast_as_text(engine, &col);
-            match engine {
-                EngineKind::Postgres | EngineKind::DuckDb => {
-                    Ok(format!("{cast_col} {not}ILIKE {pat_sql} {esc_clause}"))
-                }
-                _ => Ok(format!(
+            if engine.spec().sql.is_some_and(|s| s.supports_ilike) {
+                Ok(format!("{cast_col} {not}ILIKE {pat_sql} {esc_clause}"))
+            } else {
+                Ok(format!(
                     "LOWER({cast_col}) {not}LIKE LOWER({pat_sql}) {esc_clause}"
-                )),
+                ))
             }
         }
         FilterOp::In | FilterOp::NotIn => {
@@ -508,28 +508,43 @@ fn compile_rule(
                 ));
             }
             let pat = quote_sql_string(engine, &rule.value);
-            match engine {
-                EngineKind::Postgres | EngineKind::DuckDb => {
+            match parser_dialect(engine) {
+                Some(SqlParserDialectKind::Postgres | SqlParserDialectKind::DuckDb) => {
                     Ok(format!("{} ~* {pat}", cast_as_text(engine, &col)))
                 }
-                EngineKind::MySql | EngineKind::MariaDb => {
+                Some(SqlParserDialectKind::MySql) => {
                     Ok(format!("{} REGEXP {pat}", cast_as_text(engine, &col)))
                 }
-                _ => Ok(format!("{col} REGEXP {pat}")),
+                Some(
+                    SqlParserDialectKind::Sqlite
+                    | SqlParserDialectKind::MsSql
+                    | SqlParserDialectKind::ClickHouse
+                    | SqlParserDialectKind::Generic,
+                )
+                | None => Ok(format!("{col} REGEXP {pat}")),
             }
         }
     }
 }
 
+fn parser_dialect(engine: EngineKind) -> Option<SqlParserDialectKind> {
+    engine.spec().sql.map(|s| s.parser_dialect)
+}
+
+fn is_mysql_dialect(engine: EngineKind) -> bool {
+    parser_dialect(engine) == Some(SqlParserDialectKind::MySql)
+}
+
 fn cast_as_text(engine: EngineKind, quoted_col: &str) -> String {
-    match engine {
-        EngineKind::MySql | EngineKind::MariaDb => format!("CAST({quoted_col} AS CHAR)"),
-        _ => format!("CAST({quoted_col} AS TEXT)"),
+    if is_mysql_dialect(engine) {
+        format!("CAST({quoted_col} AS CHAR)")
+    } else {
+        format!("CAST({quoted_col} AS TEXT)")
     }
 }
 
 fn like_escape_clause(engine: EngineKind) -> &'static str {
-    if matches!(engine, EngineKind::MySql | EngineKind::MariaDb) {
+    if is_mysql_dialect(engine) {
         // MySQL parses '\' inside single-quoted literals as an escape character.
         r"ESCAPE '\\'"
     } else {
@@ -553,7 +568,7 @@ fn escape_like_pattern(s: &str) -> String {
 
 fn quote_sql_string(engine: EngineKind, s: &str) -> String {
     let mut escaped = s.replace('\'', "''");
-    if matches!(engine, EngineKind::MySql | EngineKind::MariaDb) {
+    if is_mysql_dialect(engine) {
         escaped = escaped.replace('\\', "\\\\");
     }
     format!("'{escaped}'")
@@ -600,16 +615,25 @@ fn format_sql_literal(
 }
 
 fn format_bool_literal(engine: EngineKind, b: bool) -> String {
-    match (b, engine) {
-        (true, EngineKind::MySql | EngineKind::MariaDb | EngineKind::Sqlite | EngineKind::MsSql) => {
-            "1".into()
-        }
-        (
-            false,
-            EngineKind::MySql | EngineKind::MariaDb | EngineKind::Sqlite | EngineKind::MsSql,
-        ) => "0".into(),
-        (true, _) => "TRUE".into(),
-        (false, _) => "FALSE".into(),
+    let numeric_bool = match parser_dialect(engine) {
+        Some(
+            SqlParserDialectKind::MySql
+            | SqlParserDialectKind::Sqlite
+            | SqlParserDialectKind::MsSql,
+        ) => true,
+        Some(
+            SqlParserDialectKind::Postgres
+            | SqlParserDialectKind::DuckDb
+            | SqlParserDialectKind::ClickHouse
+            | SqlParserDialectKind::Generic,
+        )
+        | None => false,
+    };
+    match (numeric_bool, b) {
+        (true, true) => "1".into(),
+        (true, false) => "0".into(),
+        (false, true) => "TRUE".into(),
+        (false, false) => "FALSE".into(),
     }
 }
 
@@ -1341,5 +1365,38 @@ mod tests {
         );
         assert_eq!(compiled.resolve(&cols, &low_row, 0), None);
         assert_eq!(compiled.resolve(&cols, &low_row, 1), None);
+    }
+
+    #[test]
+    fn compile_handles_duckdb_mssql_clickhouse_and_rejects_non_sql() {
+        let cols = vec![
+            col("name", "text"),
+            col("active", "boolean"),
+        ];
+        let rules = vec![
+            rule(1, "name", FilterOp::Contains, "ada"),
+            rule(2, "active", FilterOp::Eq, "true"),
+        ];
+
+        let dk = compile_filter_sql(EngineKind::DuckDb, &cols, &rules)
+            .unwrap()
+            .unwrap();
+        assert!(dk.contains("ILIKE '%ada%'"), "{dk}");
+        assert!(dk.contains("\"active\" = TRUE"), "{dk}");
+
+        let ms = compile_filter_sql(EngineKind::MsSql, &cols, &rules)
+            .unwrap()
+            .unwrap();
+        assert!(ms.contains("LOWER(CAST([name] AS TEXT)) LIKE LOWER('%ada%')"), "{ms}");
+        assert!(ms.contains("[active] = 1"), "{ms}");
+
+        let ch = compile_filter_sql(EngineKind::ClickHouse, &cols, &rules)
+            .unwrap()
+            .unwrap();
+        assert!(ch.contains("LOWER(CAST(`name` AS TEXT)) LIKE LOWER('%ada%')"), "{ch}");
+        assert!(ch.contains("`active` = TRUE"), "{ch}");
+
+        assert!(compile_filter_sql(EngineKind::MongoDb, &cols, &rules).is_err());
+        assert!(compile_filter_sql(EngineKind::Redis, &cols, &rules).is_err());
     }
 }

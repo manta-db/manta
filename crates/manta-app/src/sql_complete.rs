@@ -8,6 +8,7 @@ use std::collections::HashSet;
 
 use manta_core::connection::EngineKind;
 use manta_core::driver::ObjectSchema;
+use manta_core::engine_spec::{IdentQuoteStyle, SqlParserDialectKind};
 
 use crate::sql_spans::{clamp_char_boundary, statement_at_cursor};
 
@@ -276,9 +277,28 @@ fn is_clause_stop_keyword(word: &str) -> bool {
     )
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LexFlags {
+    hash_comments: bool,
+    dollar_quoting: bool,
+    backtick_ident: bool,
+    is_mysql_dialect: bool,
+    is_pg_dialect: bool,
+}
+
+fn lex_flags(engine: EngineKind) -> LexFlags {
+    let sql = engine.spec().sql;
+    LexFlags {
+        hash_comments: sql.is_some_and(|s| s.supports_hash_comments),
+        dollar_quoting: sql.is_some_and(|s| s.supports_dollar_quoting),
+        backtick_ident: sql.is_some_and(|s| s.quote_style == IdentQuoteStyle::Backtick),
+        is_mysql_dialect: sql.is_some_and(|s| s.parser_dialect == SqlParserDialectKind::MySql),
+        is_pg_dialect: sql.is_some_and(|s| s.parser_dialect == SqlParserDialectKind::Postgres),
+    }
+}
+
 fn scan_tokens(engine: EngineKind, sql: &str) -> Vec<Tok> {
-    let is_mysql = matches!(engine, EngineKind::MySql | EngineKind::MariaDb);
-    let nested_pg = engine == EngineKind::Postgres;
+    let flags = lex_flags(engine);
     let bytes = sql.as_bytes();
     let mut i = 0usize;
     let mut out = Vec::new();
@@ -289,7 +309,7 @@ fn scan_tokens(engine: EngineKind, sql: &str) -> Vec<Tok> {
             continue;
         }
         // Line comment
-        if bytes[i..].starts_with(b"--") || (is_mysql && bytes[i] == b'#') {
+        if bytes[i..].starts_with(b"--") || (flags.hash_comments && bytes[i] == b'#') {
             i = bytes[i..]
                 .iter()
                 .position(|&b| b == b'\n')
@@ -301,7 +321,7 @@ fn scan_tokens(engine: EngineKind, sql: &str) -> Vec<Tok> {
             let mut depth = 1usize;
             i += 2;
             while i < bytes.len() && depth > 0 {
-                if nested_pg && bytes[i..].starts_with(b"/*") {
+                if flags.is_pg_dialect && bytes[i..].starts_with(b"/*") {
                     depth += 1;
                     i += 2;
                 } else if bytes[i..].starts_with(b"*/") {
@@ -314,7 +334,7 @@ fn scan_tokens(engine: EngineKind, sql: &str) -> Vec<Tok> {
             continue;
         }
         // PG dollar string
-        if engine == EngineKind::Postgres && bytes[i] == b'$' {
+        if flags.dollar_quoting && bytes[i] == b'$' {
             let mut j = i + 1;
             if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
                 j += 1;
@@ -345,10 +365,8 @@ fn scan_tokens(engine: EngineKind, sql: &str) -> Vec<Tok> {
         // Single-quoted string literal
         if bytes[i] == b'\'' {
             let start = i;
-            let esc = is_mysql
-                || (engine == EngineKind::Postgres
-                    && i > 0
-                    && matches!(bytes[i - 1], b'E' | b'e'));
+            let esc = flags.is_mysql_dialect
+                || (flags.is_pg_dialect && i > 0 && matches!(bytes[i - 1], b'E' | b'e'));
             i += 1;
             while i < bytes.len() {
                 if esc && bytes[i] == b'\\' {
@@ -372,7 +390,7 @@ fn scan_tokens(engine: EngineKind, sql: &str) -> Vec<Tok> {
             continue;
         }
         // Quoted identifier ("..." or `...`)
-        if bytes[i] == b'"' || (is_mysql && bytes[i] == b'`') {
+        if bytes[i] == b'"' || (flags.backtick_ident && bytes[i] == b'`') {
             let q = bytes[i];
             let start = i;
             i += 1;
@@ -561,14 +579,13 @@ fn find_matching_rparen(tokens: &[Tok], lparen_idx: usize) -> usize {
 /// Returns true if `cursor` lies inside a string literal, dollar-quoted string, line comment,
 /// or block comment in `sql`.
 fn cursor_in_literal_or_comment(engine: EngineKind, sql: &str, cursor: usize) -> bool {
-    let is_mysql = matches!(engine, EngineKind::MySql | EngineKind::MariaDb);
-    let nested_pg = engine == EngineKind::Postgres;
+    let flags = lex_flags(engine);
     let bytes = sql.as_bytes();
     let mut i = 0usize;
 
     while i < cursor && i < bytes.len() {
         // Line comment (`--` or MySQL `#`)
-        if bytes[i..].starts_with(b"--") || (is_mysql && bytes[i] == b'#') {
+        if bytes[i..].starts_with(b"--") || (flags.hash_comments && bytes[i] == b'#') {
             let end = bytes[i..]
                 .iter()
                 .position(|&b| b == b'\n')
@@ -585,7 +602,7 @@ fn cursor_in_literal_or_comment(engine: EngineKind, sql: &str, cursor: usize) ->
             let mut depth = 1usize;
             i += 2;
             while i < bytes.len() && depth > 0 {
-                if nested_pg && bytes[i..].starts_with(b"/*") {
+                if flags.is_pg_dialect && bytes[i..].starts_with(b"/*") {
                     depth += 1;
                     i += 2;
                 } else if bytes[i..].starts_with(b"*/") {
@@ -602,7 +619,7 @@ fn cursor_in_literal_or_comment(engine: EngineKind, sql: &str, cursor: usize) ->
             continue;
         }
         // PostgreSQL dollar-quoted string (`$tag$...$tag$`)
-        if engine == EngineKind::Postgres && bytes[i] == b'$' {
+        if flags.dollar_quoting && bytes[i] == b'$' {
             let mut j = i + 1;
             if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
                 j += 1;
@@ -629,8 +646,8 @@ fn cursor_in_literal_or_comment(engine: EngineKind, sql: &str, cursor: usize) ->
         // Single-quoted string literal
         if bytes[i] == b'\'' {
             let start = i;
-            let esc = is_mysql
-                || (engine == EngineKind::Postgres
+            let esc = flags.is_mysql_dialect
+                || (flags.is_pg_dialect
                     && i > 0
                     && matches!(bytes[i - 1], b'E' | b'e')
                     && !(i > 1 && is_word_byte(bytes[i - 2])));
@@ -659,7 +676,7 @@ fn cursor_in_literal_or_comment(engine: EngineKind, sql: &str, cursor: usize) ->
             continue;
         }
         // Skip quoted identifiers so `'` inside `"a'b"` doesn't start a string
-        if bytes[i] == b'"' || (is_mysql && bytes[i] == b'`') {
+        if bytes[i] == b'"' || (flags.backtick_ident && bytes[i] == b'`') {
             let q = bytes[i];
             i += 1;
             while i < bytes.len() {
@@ -1108,11 +1125,18 @@ fn object_kind(obj: &CompletionObject) -> SuggestionKind {
     }
 }
 
+fn is_default_namespace(engine: EngineKind, schema_name: &str) -> bool {
+    engine
+        .spec()
+        .default_schema
+        .is_some_and(|def| schema_name.eq_ignore_ascii_case(def))
+}
+
 fn unqualified_object_label(engine: EngineKind, obj: &CompletionObject) -> String {
-    if engine == EngineKind::Postgres
+    if engine.spec().uses_schema_namespace
         && let Some(s) = &obj.schema
         && !s.is_empty()
-        && !s.eq_ignore_ascii_case("public")
+        && !is_default_namespace(engine, s)
     {
         return format!("{s}.{}", obj.name);
     }
@@ -1305,7 +1329,11 @@ pub fn complete_sql(
                         let kind = object_kind(obj);
                         let label = unqualified_object_label(schema.engine, obj);
                         let detail = match &obj.schema {
-                            Some(s) if !s.is_empty() && s != "public" && s != "main" => {
+                            Some(s)
+                                if !s.is_empty()
+                                    && !is_default_namespace(schema.engine, s)
+                                    && s != "main" =>
+                            {
                                 format!("{s} · {}", obj.kind)
                             }
                             _ => obj.kind.clone(),
@@ -1686,5 +1714,30 @@ mod tests {
         let got = labels(&items2);
         assert!(got.contains(&"events"), "{got:?}");
         assert!(got.contains(&"analytics.events"), "{got:?}");
+    }
+
+    #[test]
+    fn mssql_default_dbo_omits_prefix_and_non_default_schema_qualifies() {
+        let schema = CompletionSchema {
+            engine: EngineKind::MsSql,
+            objects: vec![
+                CompletionObject {
+                    schema: Some("dbo".into()),
+                    name: "orders".into(),
+                    kind: "table".into(),
+                    columns: vec![],
+                },
+                CompletionObject {
+                    schema: Some("sales".into()),
+                    name: "orders".into(),
+                    kind: "table".into(),
+                    columns: vec![],
+                },
+            ],
+        };
+        let items = complete_sql(&schema, "SELECT * FROM ord", "SELECT * FROM ord".len());
+        let got = labels(&items);
+        assert!(got.contains(&"orders"), "{got:?}");
+        assert!(got.contains(&"sales.orders"), "{got:?}");
     }
 }

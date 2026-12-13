@@ -5,6 +5,7 @@
 //! MySQL `DELIMITER`.
 
 use manta_core::connection::EngineKind;
+use manta_core::engine_spec::{IdentQuoteStyle, SqlParserDialectKind};
 
 /// One executable SQL statement located within the original source string.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,27 +67,48 @@ fn try_dollar_tag(bytes: &[u8], i: usize) -> Option<(String, usize)> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SpanSyntax {
+    hash_comments: bool,
+    delimiter_directive: bool,
+    dollar_quoting: bool,
+    backtick_ident: bool,
+    is_mysql_dialect: bool,
+    is_pg_dialect: bool,
+}
+
+fn span_syntax(engine: EngineKind) -> SpanSyntax {
+    let sql = engine.spec().sql;
+    SpanSyntax {
+        hash_comments: sql.is_some_and(|s| s.supports_hash_comments),
+        delimiter_directive: sql.is_some_and(|s| s.supports_delimiter_directive),
+        dollar_quoting: sql.is_some_and(|s| s.supports_dollar_quoting),
+        backtick_ident: sql.is_some_and(|s| s.quote_style == IdentQuoteStyle::Backtick),
+        is_mysql_dialect: sql.is_some_and(|s| s.parser_dialect == SqlParserDialectKind::MySql),
+        is_pg_dialect: sql.is_some_and(|s| s.parser_dialect == SqlParserDialectKind::Postgres),
+    }
+}
+
 /// Strips leading whitespace and non-executable SQL comments (`--`, `#` on MySQL/MariaDB,
 /// `/* ... */` nested on PostgreSQL). Preserves MySQL conditional comments (`/*!...*/`).
 pub(crate) fn strip_leading_comments(engine: EngineKind, mut s: &str) -> &str {
-    let is_mysql = matches!(engine, EngineKind::MySql | EngineKind::MariaDb);
-    let nested_pg = engine == EngineKind::Postgres;
+    let syntax = span_syntax(engine);
     loop {
         s = s.trim_start();
-        if s.starts_with("--") || (is_mysql && s.starts_with('#')) {
+        if s.starts_with("--") || (syntax.hash_comments && s.starts_with('#')) {
             s = match s.find('\n') {
                 Some(i) => &s[i + 1..],
                 None => return "",
             };
         } else if s.starts_with("/*") {
-            if is_mysql && s.starts_with("/*!") {
+            if syntax.is_mysql_dialect && s.starts_with("/*!") {
                 return s;
             }
             let bytes = s.as_bytes();
             let mut i = 2usize;
             let mut depth = 1usize;
             while i + 1 < bytes.len() && depth > 0 {
-                if nested_pg && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                if syntax.is_pg_dialect && bytes[i] == b'/' && bytes[i + 1] == b'*' {
                     depth += 1;
                     i += 2;
                 } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
@@ -132,8 +154,7 @@ fn trim_span(sql: &str, raw_start: usize, raw_end: usize) -> Option<(usize, usiz
 }
 
 fn split_with_windows(engine: EngineKind, sql: &str) -> Vec<SpanWindow> {
-    let is_mysql = matches!(engine, EngineKind::MySql | EngineKind::MariaDb);
-    let nested_pg = engine == EngineKind::Postgres;
+    let syntax = span_syntax(engine);
     let bytes = sql.as_bytes();
     let mut delimiter = ";".to_string();
     let mut state = LexState::Normal;
@@ -176,7 +197,7 @@ fn split_with_windows(engine: EngineKind, sql: &str) -> Vec<SpanWindow> {
                 // and current chunk has at most whitespace/comments.
                 let at_line_start = i == content_start || (i > 0 && bytes[i - 1] == b'\n');
                 if at_line_start
-                    && is_mysql
+                    && syntax.delimiter_directive
                     && strip_leading_comments(engine, &sql[stmt_raw_start..i]).is_empty()
                 {
                     let line_end = bytes[i..]
@@ -212,7 +233,7 @@ fn split_with_windows(engine: EngineKind, sql: &str) -> Vec<SpanWindow> {
                 }
 
                 // Line comments: `--` or MySQL `#`.
-                if bytes[i..].starts_with(b"--") || (is_mysql && bytes[i] == b'#') {
+                if bytes[i..].starts_with(b"--") || (syntax.hash_comments && bytes[i] == b'#') {
                     i = bytes[i..]
                         .iter()
                         .position(|&b| b == b'\n')
@@ -228,7 +249,7 @@ fn split_with_windows(engine: EngineKind, sql: &str) -> Vec<SpanWindow> {
                 }
 
                 // PostgreSQL dollar-quoting `$tag$`.
-                if engine == EngineKind::Postgres
+                if syntax.dollar_quoting
                     && bytes[i] == b'$'
                     && let Some((tag, next_i)) = try_dollar_tag(bytes, i)
                 {
@@ -239,12 +260,12 @@ fn split_with_windows(engine: EngineKind, sql: &str) -> Vec<SpanWindow> {
 
                 match bytes[i] {
                     b'\'' => {
-                        let pg_e_escape = engine == EngineKind::Postgres
+                        let pg_e_escape = syntax.is_pg_dialect
                             && i > 0
                             && matches!(bytes[i - 1], b'E' | b'e')
                             && !(i > 1 && is_ident_cont(bytes[i - 2]));
                         state = LexState::SingleQuote {
-                            escape_backslash: is_mysql || pg_e_escape,
+                            escape_backslash: syntax.is_mysql_dialect || pg_e_escape,
                         };
                         i += 1;
                     }
@@ -252,7 +273,7 @@ fn split_with_windows(engine: EngineKind, sql: &str) -> Vec<SpanWindow> {
                         state = LexState::DoubleQuote;
                         i += 1;
                     }
-                    b'`' if is_mysql => {
+                    b'`' if syntax.backtick_ident => {
                         state = LexState::BacktickQuote;
                         i += 1;
                     }
@@ -305,7 +326,7 @@ fn split_with_windows(engine: EngineKind, sql: &str) -> Vec<SpanWindow> {
                 }
             }
             LexState::BlockComment { depth } => {
-                if nested_pg && bytes[i..].starts_with(b"/*") {
+                if syntax.is_pg_dialect && bytes[i..].starts_with(b"/*") {
                     *depth += 1;
                     i += 2;
                 } else if bytes[i..].starts_with(b"*/") {
@@ -519,5 +540,19 @@ mod tests {
         assert_eq!(spans.len(), 2, "{spans:?}");
         assert!(spans[0].sql.contains("CREATE PROCEDURE"));
         assert_eq!(spans[1].sql, "SELECT 2");
+    }
+
+    #[test]
+    fn clickhouse_backticks_and_mariadb_delimiters_preserve_spans() {
+        let ch_sql = "SELECT `a;b` FROM `events`;\nSELECT 2;";
+        let ch_spans = split_statements_with_spans(EngineKind::ClickHouse, ch_sql);
+        assert_eq!(ch_spans.len(), 2, "{ch_spans:?}");
+        assert_eq!(ch_spans[0].sql, "SELECT `a;b` FROM `events`");
+        assert_eq!(ch_spans[1].sql, "SELECT 2");
+
+        let maria_sql = "# maria comment\nDELIMITER $$\nSELECT 1; SELECT 2$$\nDELIMITER ;\nSELECT 3;";
+        let maria_spans = split_statements_with_spans(EngineKind::MariaDb, maria_sql);
+        assert_eq!(maria_spans.len(), 2, "{maria_spans:?}");
+        assert_eq!(maria_spans[1].sql, "SELECT 3");
     }
 }
