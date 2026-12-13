@@ -395,6 +395,102 @@ fn docked_sql_height_fits_single_line_and_caps_tall_statements() {
 }
 
 #[test]
+fn approval_sheet_pager_collapse_and_stale_fallback() {
+    use manta_app::state::ApprovalSheetUiState;
+    use std::collections::HashSet;
+
+    let key = db("a");
+    let p1 = record("p1", &key, "s1", ApprovalState::Pending);
+    let p2 = record("p2", &key, "s1", ApprovalState::Pending);
+    let exp = record("exp", &key, "s1", ApprovalState::Expired);
+    let all = [&p1, &p2, &exp];
+
+    let mut ui = ApprovalSheetUiState::default();
+    // Review Focus #2: active_for_session skips Expired when pending exists.
+    let (cur, idx, total) = ui.active_for_session("s1", &all).unwrap();
+    assert_eq!((cur.request.id.as_str(), idx, total), ("p1", 0, 2));
+
+    // Step forward and wrap around.
+    ui.step_session("s1", &all, 1);
+    assert_eq!(ui.active_for_session("s1", &all).unwrap().0.request.id, "p2");
+    ui.step_session("s1", &all, 1);
+    assert_eq!(ui.active_for_session("s1", &all).unwrap().0.request.id, "p1");
+    ui.step_session("s1", &all, -1);
+    assert_eq!(ui.active_for_session("s1", &all).unwrap().0.request.id, "p2");
+
+    // Review Focus #3: selected "p2" removed after decision/resync -> falls back to "p1" (idx 0).
+    let after = [&p1, &exp];
+    let (cur, idx, total) = ui.active_for_session("s1", &after).unwrap();
+    assert_eq!((cur.request.id.as_str(), idx, total), ("p1", 0, 1));
+
+    // Collapse toggle and auto-expand when a new pending arrives.
+    ui.toggle_collapsed("s1");
+    assert!(ui.is_collapsed("s1"));
+    ui.on_new_pending("s1");
+    assert!(!ui.is_collapsed("s1"));
+
+    // select_approval expands collapsed session and pins the chosen approval.
+    ui.set_collapsed("s1", true);
+    ui.select_approval("s1", "p2".into());
+    assert!(!ui.is_collapsed("s1"));
+    assert_eq!(ui.active_for_session("s1", &all).unwrap().0.request.id, "p2");
+
+    // prune drops stale session/approval state.
+    ui.set_collapsed("gone-session", true);
+    ui.dismiss_toast(["gone-ap".to_string(), "p1".to_string()]);
+    ui.prune(&HashSet::from(["p1"]), &HashSet::from(["s1"]));
+    assert!(!ui.is_collapsed("gone-session"));
+}
+
+#[test]
+fn single_paint_partition_and_offscreen_toast_rules() {
+    use manta_app::state::{
+        ApprovalSheetUiState, active_docked_card_ids, is_docked_session, select_offscreen_toast,
+    };
+    use manta_core::connection::EnvTag;
+    use std::collections::HashSet;
+
+    let key = db("a");
+    let s1_a = record("s1-a", &key, "s1", ApprovalState::Pending);
+    let s1_b = record("s1-b", &key, "s1", ApprovalState::Pending);
+    let mut mcp = record("mcp-1", &key, "ext-mcp", ApprovalState::Pending);
+    mcp.request.statement = "DELETE FROM orders".into();
+    let ordered = [&s1_a, &s1_b, &mcp];
+    let docked: HashSet<String> = ["s1".to_string()].into();
+
+    assert!(is_docked_session("s1", &docked));
+    assert!(!is_docked_session("ext-mcp", &docked));
+
+    let mut ui = ApprovalSheetUiState::default();
+    // Only the active card of expanded docked session s1 is painted in the sheet.
+    assert_eq!(
+        active_docked_card_ids(&ordered, &docked, &ui),
+        HashSet::from(["s1-a".to_string()])
+    );
+
+    // Review Focus #5: collapsing s1 paints 0 docked card entities, yet s1 stays excluded from off-tab toast.
+    ui.set_collapsed("s1", true);
+    assert!(active_docked_card_ids(&ordered, &docked, &ui).is_empty());
+    let toast = select_offscreen_toast(&ordered, &docked, false, &ui, |_| EnvTag::Local).unwrap();
+    assert_eq!(toast.primary.request.id, "mcp-1");
+    assert_eq!(toast.extra_count, 0);
+    assert!(toast.any_high_risk);
+
+    // Hidden while RightDock::Approvals is open.
+    assert!(select_offscreen_toast(&ordered, &docked, true, &ui, |_| EnvTag::Local).is_none());
+
+    // Review Focus #4: dismiss silences current IDs, but a new off-screen approval brings toast back.
+    ui.dismiss_toast(toast.all_ids);
+    assert!(select_offscreen_toast(&ordered, &docked, false, &ui, |_| EnvTag::Local).is_none());
+
+    let mcp2 = record("mcp-2", &key, "ext-mcp", ApprovalState::Pending);
+    let ordered2 = [&s1_a, &s1_b, &mcp, &mcp2];
+    let toast2 = select_offscreen_toast(&ordered2, &docked, false, &ui, |_| EnvTag::Local).unwrap();
+    assert_eq!(toast2.primary.request.id, "mcp-2");
+    assert_eq!(toast2.extra_count, 1);
+}
+
+#[test]
 fn notification_never_shows_sql() {
     let r = record("ap-1", &db("shop"), "s1", ApprovalState::Pending);
     let body = notification_body(&r, "demo");

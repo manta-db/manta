@@ -1568,6 +1568,189 @@ pub fn approval_strip_text(request: &ApprovalRequest) -> String {
     out
 }
 
+/// Pure UI state for docked approval sheets (per-session pager & collapse) and off-tab toast
+/// dismissals.
+#[derive(Debug, Default, Clone)]
+pub struct ApprovalSheetUiState {
+    collapsed_sessions: HashSet<String>,
+    selected_by_session: HashMap<String, String>,
+    dismissed_toast_ids: HashSet<String>,
+}
+
+impl ApprovalSheetUiState {
+    /// Automatically expands a session's docked sheet whenever a new pending approval arrives.
+    pub fn on_new_pending(&mut self, session_id: &str) {
+        self.collapsed_sessions.remove(session_id);
+    }
+
+    pub fn is_collapsed(&self, session_id: &str) -> bool {
+        self.collapsed_sessions.contains(session_id)
+    }
+
+    pub fn set_collapsed(&mut self, session_id: &str, collapsed: bool) {
+        if collapsed {
+            self.collapsed_sessions.insert(session_id.to_string());
+        } else {
+            self.collapsed_sessions.remove(session_id);
+        }
+    }
+
+    pub fn toggle_collapsed(&mut self, session_id: &str) {
+        if !self.collapsed_sessions.remove(session_id) {
+            self.collapsed_sessions.insert(session_id.to_string());
+        }
+    }
+
+    /// Expands `session_id`'s docked sheet and selects `approval_id` in its pager.
+    pub fn select_approval(&mut self, session_id: &str, approval_id: String) {
+        self.collapsed_sessions.remove(session_id);
+        self.selected_by_session
+            .insert(session_id.to_string(), approval_id);
+    }
+
+    /// The currently active (Pending or Executing) approval for `session_id`, with its 0-based
+    /// index and total active count. Falls back to index 0 if the saved selection disappeared.
+    pub fn active_for_session<'a>(
+        &self,
+        session_id: &str,
+        records: &'a [&'a ApprovalRecord],
+    ) -> Option<(&'a ApprovalRecord, usize, usize)> {
+        let active: Vec<&'a ApprovalRecord> = records
+            .iter()
+            .copied()
+            .filter(|r| {
+                r.request.agent_session_id == session_id
+                    && matches!(
+                        r.state,
+                        ApprovalState::Pending | ApprovalState::Executing { .. }
+                    )
+            })
+            .collect();
+        if active.is_empty() {
+            return None;
+        }
+        let idx = self
+            .selected_by_session
+            .get(session_id)
+            .and_then(|id| active.iter().position(|r| r.request.id == *id))
+            .unwrap_or(0);
+        Some((active[idx], idx, active.len()))
+    }
+
+    /// Steps `session_id`'s pager by `delta` (wrapping around).
+    pub fn step_session(&mut self, session_id: &str, records: &[&ApprovalRecord], delta: isize) {
+        let active: Vec<&ApprovalRecord> = records
+            .iter()
+            .copied()
+            .filter(|r| {
+                r.request.agent_session_id == session_id
+                    && matches!(
+                        r.state,
+                        ApprovalState::Pending | ApprovalState::Executing { .. }
+                    )
+            })
+            .collect();
+        if active.len() <= 1 {
+            return;
+        }
+        let cur = self
+            .selected_by_session
+            .get(session_id)
+            .and_then(|id| active.iter().position(|r| r.request.id == *id))
+            .unwrap_or(0);
+        let next = (cur as isize + delta).rem_euclid(active.len() as isize) as usize;
+        self.selected_by_session
+            .insert(session_id.to_string(), active[next].request.id.clone());
+    }
+
+    /// Records the currently shown off-screen approval IDs as dismissed from the floating toast.
+    pub fn dismiss_toast(&mut self, pending_ids: impl IntoIterator<Item = String>) {
+        self.dismissed_toast_ids.extend(pending_ids);
+    }
+
+    /// Drops state for approvals and sessions that are no longer live.
+    pub fn prune(&mut self, live_approval_ids: &HashSet<&str>, live_sessions: &HashSet<&str>) {
+        self.collapsed_sessions
+            .retain(|s| live_sessions.contains(s.as_str()));
+        self.selected_by_session.retain(|s, id| {
+            live_sessions.contains(s.as_str()) && live_approval_ids.contains(id.as_str())
+        });
+        self.dismissed_toast_ids
+            .retain(|id| live_approval_ids.contains(id.as_str()));
+    }
+}
+
+/// Summary of off-screen (other-tab / external-MCP) pending approvals for the floating toast.
+pub struct OffScreenToastSummary<'a> {
+    pub primary: &'a ApprovalRecord,
+    pub extra_count: usize,
+    pub any_high_risk: bool,
+    pub all_ids: Vec<String>,
+}
+
+/// Exact `Entity<ApprovalCard>` IDs painted inside expanded docked sheets (at most one per
+/// docked session).
+pub fn active_docked_card_ids(
+    ordered: &[&ApprovalRecord],
+    docked_sessions: &HashSet<String>,
+    ui: &ApprovalSheetUiState,
+) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for session_id in docked_sessions {
+        if ui.is_collapsed(session_id) {
+            continue;
+        }
+        if let Some((active, _, _)) = ui.active_for_session(session_id, ordered) {
+            ids.insert(active.request.id.clone());
+        }
+    }
+    ids
+}
+
+/// Whether `session_id` is currently docked on screen (visible agent pane or peek overlay).
+pub fn is_docked_session(session_id: &str, docked_sessions: &HashSet<String>) -> bool {
+    docked_sessions.contains(session_id)
+}
+
+/// Selects the floating workspace toast payload when at least one undismissed off-screen
+/// pending approval exists and `RightDock::Approvals` is not open.
+pub fn select_offscreen_toast<'a, F>(
+    ordered: &'a [&'a ApprovalRecord],
+    docked_sessions: &HashSet<String>,
+    right_dock_approvals_open: bool,
+    ui: &ApprovalSheetUiState,
+    env_of: F,
+) -> Option<OffScreenToastSummary<'a>>
+where
+    F: Fn(&str) -> EnvTag,
+{
+    if right_dock_approvals_open {
+        return None;
+    }
+    let offscreen: Vec<&'a ApprovalRecord> = ordered
+        .iter()
+        .copied()
+        .filter(|r| {
+            r.state == ApprovalState::Pending
+                && !is_docked_session(&r.request.agent_session_id, docked_sessions)
+        })
+        .collect();
+    let primary = offscreen
+        .iter()
+        .copied()
+        .find(|r| !ui.dismissed_toast_ids.contains(&r.request.id))?;
+    let any_high_risk = offscreen.iter().any(|r| {
+        classify_approval_risk(&r.request, env_of(&r.request.worktree.connection_id)).high_risk
+    });
+    let all_ids = offscreen.iter().map(|r| r.request.id.clone()).collect();
+    Some(OffScreenToastSummary {
+        primary,
+        extra_count: offscreen.len() - 1,
+        any_high_risk,
+        all_ids,
+    })
+}
+
 /// Shortest an approval card's read-only SQL block gets (Phase 1's fixed height).
 pub const SQL_MIN_H: f32 = 96.;
 /// Tallest the block grows with the statement before it scrolls.
