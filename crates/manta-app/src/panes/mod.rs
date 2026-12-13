@@ -500,8 +500,11 @@ pub struct Shell {
     age_ticks: u8,
     /// In-app update state, shown by the update card, the status-bar chip and Settings.
     pub(crate) update: UpdateModel,
-    /// How this copy was installed; `Source` never checks for updates.
+    /// How this copy was installed, detected off the UI thread by `start_update_checks`;
+    /// `Source` until then, and for good in builds that never check.
     update_kind: InstallKind,
+    /// Bumped by each download, so an older download's progress timer stops.
+    update_download_gen: u64,
     /// Bridge event forwarding and the once-a-second card refresh.
     _tasks: Vec<Task<()>>,
     /// Search-field watches of the "+" menu and the palette, and the focus fallback.
@@ -755,11 +758,8 @@ impl Shell {
             status_tick: false,
             age_ticks: 0,
             update: UpdateModel::default(),
-            update_kind: if is_release_build() {
-                manta_app::update::install::detect()
-            } else {
-                InstallKind::Source
-            },
+            update_kind: InstallKind::Source,
+            update_download_gen: 0,
             _tasks: Vec::new(),
             _watches: watches,
         };
@@ -9011,23 +9011,35 @@ impl Shell {
             self.update.checked(Ok(Some(fake_update_manifest())), false);
             return;
         }
-        if !is_release_build() || self.update_kind == InstallKind::Source {
+        if !is_release_build() {
             self.update.disabled = true;
             return;
         }
         self._tasks.push(cx.spawn(async move |this, cx| {
+            // Detection may spawn package-manager probes on Linux: keep it off the UI thread.
+            let detect = cx
+                .background_executor()
+                .spawn(async { manta_app::update::install::detect() });
             cx.background_executor().timer(Duration::from_secs(5)).await;
+            let kind = detect.await;
             // First run on an rc build saves Beta; afterwards the saved channel wins.
             let ok = this
                 .update(cx, |shell, cx| {
+                    shell.update_kind = kind;
+                    if shell.update_kind == InstallKind::Source {
+                        shell.update.disabled = true;
+                        cx.notify();
+                        return false;
+                    }
                     let (channel, save) =
                         effective_channel(current_ui_prefs(cx).updates.channel, VERSION);
                     if save {
                         shell.ui_prefs.updates.channel = Some(channel);
                         save_ui_prefs(cx, move |p| p.updates.channel = Some(channel));
                     }
+                    true
                 })
-                .is_ok();
+                .unwrap_or(false);
             if !ok {
                 return;
             }
@@ -9057,7 +9069,11 @@ impl Shell {
             cx.notify();
             return;
         }
-        if self.update.disabled || self.update.phase == Phase::Checking {
+        // `Source` also covers the first seconds, before detection has finished.
+        if self.update.disabled
+            || self.update_kind == InstallKind::Source
+            || self.update.phase == Phase::Checking
+        {
             return;
         }
         // Before any check has landed, a verified stage on disk is offered as Ready.
@@ -9129,6 +9145,8 @@ impl Shell {
         };
         cx.notify();
         let progress = Arc::new(AtomicU64::new(0));
+        self.update_download_gen += 1;
+        let generation = self.update_download_gen;
         let job = {
             let (kind, m, progress) = (self.update_kind.clone(), m.clone(), progress.clone());
             cx.background_executor().spawn(async move {
@@ -9149,6 +9167,7 @@ impl Shell {
                     .await;
                 let going = this
                     .update(cx, |shell, cx| match &mut shell.update.phase {
+                        _ if shell.update_download_gen != generation => false,
                         Phase::Downloading { received, .. } => {
                             *received = progress.load(Ordering::Relaxed);
                             cx.notify();
@@ -9190,9 +9209,9 @@ impl Shell {
         .detach();
     }
 
-    /// × (or – while downloading): the status-bar chip takes over.
+    /// × (or – while downloading): the status-bar chip takes over; × on an error clears it.
     pub(crate) fn hide_update_card(&mut self, cx: &mut Context<Self>) {
-        self.update.hidden = true;
+        self.update.dismiss();
         cx.notify();
     }
 

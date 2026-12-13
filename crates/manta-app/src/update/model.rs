@@ -113,6 +113,17 @@ impl UpdateModel {
         }
     }
 
+    /// The card's × (or –). An error has no chip, so dismissing it goes back to
+    /// `Idle` and the next check offers again; anything else hides behind the chip.
+    pub fn dismiss(&mut self) {
+        if matches!(self.phase, Phase::Error { .. }) {
+            self.phase = Phase::Idle;
+            self.hidden = false;
+        } else {
+            self.hidden = true;
+        }
+    }
+
     pub fn percent(&self) -> Option<u8> {
         match &self.phase {
             Phase::Downloading {
@@ -285,6 +296,24 @@ mod tests {
         assert!(m.hidden);
         m.checked(Ok(Some(man("0.4.0"))), false);
         assert!(!m.hidden);
+    }
+
+    #[test]
+    fn dismissed_error_lets_next_offer_show() {
+        let mut m = UpdateModel {
+            phase: err_card(),
+            ..Default::default()
+        };
+        m.dismiss();
+        assert_eq!(m.phase, Phase::Idle);
+        assert!(!m.hidden);
+        m.checked(Ok(Some(man("0.3.0"))), false);
+        assert_eq!(m.phase, Phase::Available(man("0.3.0")));
+        assert!(m.card_visible());
+        // Dismissing an offer only hides it behind the chip.
+        m.dismiss();
+        assert!(m.hidden);
+        assert_eq!(m.phase, Phase::Available(man("0.3.0")));
     }
 
     #[test]
