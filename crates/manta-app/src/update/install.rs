@@ -41,17 +41,19 @@ fn strip_verbatim(p: &Path) -> PathBuf {
 }
 
 pub fn classify(p: &Probe, os: &str) -> InstallKind {
-    if p.exe.components().any(|c| c.as_os_str() == "target") {
+    // Stored paths go to Inno `/DIR=` and `Start-Process`, which reject `\\?\`.
+    let exe = strip_verbatim(&p.exe);
+    if exe.components().any(|c| c.as_os_str() == "target") {
         return InstallKind::Source;
     }
-    let dir = p.exe.parent().map(Path::to_path_buf).unwrap_or_default();
+    let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     match os {
         "windows" => {
             if p.has_uninstaller {
                 let per_user = p
                     .local_app_data
                     .as_ref()
-                    .is_some_and(|l| strip_verbatim(&p.exe).starts_with(strip_verbatim(l)));
+                    .is_some_and(|l| exe.starts_with(strip_verbatim(l)));
                 InstallKind::WindowsInstaller { dir, per_user }
             } else {
                 InstallKind::WindowsPortable { dir }
@@ -75,9 +77,9 @@ pub fn classify(p: &Probe, os: &str) -> InstallKind {
         "linux" => {
             if let Some(file) = &p.appimage {
                 InstallKind::AppImage { file: file.clone() }
-            } else if p.exe.starts_with(p.xdg_data_home.join("manta")) {
+            } else if exe.starts_with(p.xdg_data_home.join("manta")) {
                 InstallKind::LinuxTarball { dir }
-            } else if p.exe == Path::new("/usr/bin/manta-app") {
+            } else if exe == Path::new("/usr/bin/manta-app") {
                 InstallKind::LinuxPackage { manager: None }
             } else {
                 InstallKind::Source
@@ -306,6 +308,27 @@ mod tests {
             classify(&p, "windows"),
             InstallKind::WindowsInstaller { per_user: true, .. }
         ));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn classify_windows_verbatim_exe_strips_prefix() {
+        let mut p = probe(r"\\?\C:\Program Files\Manta\manta-app.exe");
+        p.has_uninstaller = true;
+        assert_eq!(
+            classify(&p, "windows"),
+            InstallKind::WindowsInstaller {
+                dir: PathBuf::from(r"C:\Program Files\Manta"),
+                per_user: false
+            }
+        );
+        let p = probe(r"\\?\D:\tools\Manta\manta-app.exe");
+        assert_eq!(
+            classify(&p, "windows"),
+            InstallKind::WindowsPortable {
+                dir: PathBuf::from(r"D:\tools\Manta")
+            }
+        );
     }
 
     #[test]

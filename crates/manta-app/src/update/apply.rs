@@ -151,24 +151,28 @@ fn installer_args(dir: &Path, per_user: bool) -> Vec<String> {
     ]
 }
 
-/// Once this process has exited, runs the setup silently over `dir`; the
+/// Waits for `pid` to exit, then runs the setup silently over `dir`; the
 /// setup relaunches the app (`/RELAUNCH=1`).
+fn installer_script(pid: u32, setup: &Path, dir: &Path, per_user: bool) -> String {
+    let list: Vec<String> = installer_args(dir, per_user)
+        .iter()
+        .map(|a| ps_quote(a))
+        .collect();
+    format!(
+        "{}; Start-Process {} -ArgumentList {}",
+        ps_wait(pid),
+        ps_quote(&setup.to_string_lossy()),
+        list.join(",")
+    )
+}
+
 pub fn run_installer_after_exit(
     setup: &Path,
     dir: &Path,
     per_user: bool,
     expected: &str,
 ) -> Result<(), String> {
-    let list: Vec<String> = installer_args(dir, per_user)
-        .iter()
-        .map(|a| ps_quote(a))
-        .collect();
-    let script = format!(
-        "{}; Start-Process {} -ArgumentList {}",
-        ps_wait(std::process::id()),
-        ps_quote(&setup.to_string_lossy()),
-        list.join(",")
-    );
+    let script = installer_script(std::process::id(), setup, dir, per_user);
     spawn_detached(powershell(), ps_args(script), expected)
         .map_err(|e| format!("cannot start the installer: {e}"))
 }
@@ -258,7 +262,8 @@ pub(crate) fn prepare_with(
 }
 
 /// Applies the update now; the caller quits the app right after `Ok`.
-/// A swap that fails (files in use) returns `Err("in use")`.
+/// A swap that fails (files in use) returns `Err("in use")`; a relaunch
+/// that fails after a good swap is only logged.
 pub fn install_now(p: &Prepared, version: &str) -> Result<(), String> {
     match p {
         Prepared::Swap {
@@ -267,7 +272,11 @@ pub fn install_now(p: &Prepared, version: &str) -> Result<(), String> {
             bundle,
         } => {
             swap(root).map_err(|_| "in use".to_string())?;
-            spawn_relaunch(relaunch, *bundle, version)
+            // The update is in place; if Manta cannot reopen, the user does.
+            if let Err(e) = spawn_relaunch(relaunch, *bundle, version) {
+                log::warn!("update: {e}");
+            }
+            Ok(())
         }
         Prepared::Installer {
             setup,
@@ -355,6 +364,25 @@ mod tests {
         let all = installer_args(dir, false);
         assert!(all.iter().any(|a| a == "/ALLUSERS"));
         assert!(!all.iter().any(|a| a == "/CURRENTUSER"));
+    }
+
+    #[test]
+    fn installer_script_waits_then_runs_setup() {
+        let script = installer_script(
+            4242,
+            Path::new(
+                r"C:\Users\u\AppData\Local\manta\updates\manta-0.2.0-windows-x86_64-setup.exe",
+            ),
+            Path::new(r"C:\Program Files\Manta"),
+            false,
+        );
+        assert_eq!(
+            script,
+            "Wait-Process -Id 4242 -ErrorAction SilentlyContinue; \
+             Start-Process 'C:\\Users\\u\\AppData\\Local\\manta\\updates\\manta-0.2.0-windows-x86_64-setup.exe' \
+             -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/RELAUNCH=1',\
+             '/DIR=\"C:\\Program Files\\Manta\"','/ALLUSERS'"
+        );
     }
 
     #[test]
