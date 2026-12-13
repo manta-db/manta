@@ -20,7 +20,8 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::popover::Popover;
 use manta_app::agent_status::AgentState;
 use gpui_kit::component::input::Input;
-use manta_app::ui::components::{InputSize, MantaInputExt as _, logo_or};
+use gpui_kit::component::tooltip::Tooltip;
+use manta_app::ui::components::{InputSize, MantaInputExt as _, logo_or, tooltip_sized};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::db_tree::{RowKind, TreeRow};
@@ -36,7 +37,7 @@ use manta_app::ui::chrome::{
 };
 use manta_app::ui::button::ButtonSize;
 use manta_app::ui::components::{
-    card, empty_view, engine_badge, error_state, pill, focus_on_press, ghost_button, icon_button, tab_row_button,
+    card, empty_view, engine_badge, env_dot, error_state, pill, focus_on_press, ghost_button, icon_button, tab_row_button,
     outline_button, popover_frame, primary_button,
 };
 use manta_app::ui::shortcuts::{effective_shortcut_label, shortcut_reference_entries};
@@ -851,17 +852,29 @@ pub(super) fn status_glyph(state: AgentState, p: &Palette) -> Div {
     }
 }
 
-/// An agent pane header's status: the glyph, or a `Needs you` pill. `None` for other panes.
-fn pane_status(shell: &Shell, tab: &TabState, p: &Palette) -> Option<Div> {
+/// An agent pane header's status: the glyph, or a `Needs you` pill, named in a tooltip.
+/// `None` for other panes.
+fn pane_status(shell: &Shell, tab: &TabState, p: &Palette) -> Option<Stateful<Div>> {
     let TabKind::Agent { agent_session_id } = &tab.kind else {
         return None;
     };
-    Some(match shell.agent_state(agent_session_id)? {
-        AgentState::NeedsYou => {
-            pill("Needs you", None, p.warning, with_alpha(p.warning, 0.15)).flex_none()
-        }
+    let state = shell.agent_state(agent_session_id)?;
+    let tip = match state {
+        AgentState::Working => "Working",
+        AgentState::NeedsYou => "Needs you",
+        AgentState::Done => "Finished",
+        AgentState::Idle => "Idle",
+        AgentState::Exited => "Exited",
+    };
+    let mark = match state {
+        AgentState::NeedsYou => pill("Needs you", None, p.warning, with_alpha(p.warning, 0.15)),
         state => status_glyph(state, p),
-    })
+    };
+    Some(
+        mark.flex_none()
+            .id(SharedString::from(format!("pane-status-{}", tab.id.0)))
+            .tooltip(move |window, cx| tooltip_sized(Tooltip::new(tip)).build(window, cx)),
+    )
 }
 
 /// Spec Call 5: a tab's status is its most urgent agent's.
@@ -2161,6 +2174,9 @@ fn pane_header(
                     .text_color(rgb(p.muted))
                     .child(place),
             )
+        })
+        .when(matches!(tab.kind, TabKind::Agent { .. } | TabKind::Cli { .. }), |d| {
+            d.child(env_dot(shell.connection_env_tag(&key.connection_id), cx).flex_none())
         })
         .child(div().flex_1())
         .child(

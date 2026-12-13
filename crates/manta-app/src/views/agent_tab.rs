@@ -10,14 +10,14 @@ use manta_app::agent_status::{HookCoverage, StatusTracker};
 use manta_app::backup::temp_secrets::TempSecretDir;
 use manta_app::state::TabId;
 use manta_app::ui::chrome::TypeStyleExt as _;
-use manta_app::ui::components::{env_dot, pill};
+use manta_app::ui::components::pill;
 use manta_app::ui::theme_runtime::{
     mono_font, mono_font_size, palette, terminal_font, terminal_palette, with_alpha,
 };
 use manta_app::ui::tokens::{Palette, TypeRole};
 use manta_core::agent::{AgentId, BuiltInAgent};
 use manta_core::agent_resume::AgentSessionRecord;
-use manta_core::connection::{ConnectionConfig, EnvTag, WorktreeKey};
+use manta_core::connection::{ConnectionConfig, WorktreeKey};
 use manta_drivers::ssh::ActiveTunnel;
 use manta_terminal::view::TerminalView;
 
@@ -25,7 +25,6 @@ use manta_terminal::view::TerminalView;
 /// connection is edited.
 pub struct AgentStatus {
     pub connection_name: String,
-    pub env_tag: EnvTag,
     /// No `manta` binary next to the app, so the agent cannot reach the bridge.
     pub cli_missing: bool,
     /// Optional isolated account profile label (e.g. `"Team · Clearer"` or `"System"`).
@@ -98,7 +97,6 @@ impl AgentTab {
     /// Shows the edited connection's name and environment on the status strip.
     pub fn set_connection(&mut self, connection: &ConnectionConfig) {
         self.status.connection_name = connection.name.clone();
-        self.status.env_tag = connection.env_tag;
     }
 
     /// Tab label: `name` (the agent name, numbered within its worktree), plus how it exited
@@ -120,7 +118,7 @@ impl AgentTab {
             .child(self.terminal.clone())
     }
 
-    /// Header controls: the account label, the environment dot and the missing-CLI warning.
+    /// Header controls: the account label and the missing-CLI warning.
     pub fn header_controls(&self, cx: &App) -> Div {
         let p = palette(cx);
         let s = &self.status;
@@ -136,7 +134,6 @@ impl AgentTab {
             .when_some(s.account_label.clone(), |d, acct| {
                 d.child(pill(acct, None, p.muted, with_alpha(p.muted, 0.16)).flex_none())
             })
-            .child(env_dot(s.env_tag, cx).flex_none())
     }
 }
 
@@ -157,7 +154,6 @@ pub struct CliStatus {
     pub connection_name: String,
     pub tool_name: String,
     pub tunneled: bool,
-    pub env_tag: EnvTag,
 }
 
 /// An interactive native database CLI running on a PTY, owning its optional SSH tunnel and
@@ -174,7 +170,6 @@ pub struct CliTab {
 impl CliTab {
     pub fn set_connection(&mut self, connection: &ConnectionConfig) {
         self.status.connection_name = connection.name.clone();
-        self.status.env_tag = connection.env_tag;
     }
 
     pub fn label(&self) -> String {
@@ -195,7 +190,7 @@ impl CliTab {
             .child(self.terminal.clone())
     }
 
-    /// Header controls: the tool chip, an SSH-tunnel tag, the access pill and the environment dot.
+    /// Header controls: the tool chip and an SSH-tunnel tag.
     pub fn header_controls(&self, cx: &App) -> Div {
         let p = palette(cx);
         let s = &self.status;
@@ -221,7 +216,6 @@ impl CliTab {
                         .child("SSH tunnel"),
                 )
             })
-            .child(env_dot(s.env_tag, cx).flex_none())
     }
 }
 
