@@ -10,6 +10,7 @@ pub mod classifier;
 pub mod codex_notify;
 pub mod connection;
 pub mod driver;
+pub mod engine_spec;
 pub mod error;
 pub mod ipc;
 pub mod policy;
