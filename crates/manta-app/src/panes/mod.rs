@@ -1125,6 +1125,7 @@ impl Shell {
             );
             let meta = CardMeta {
                 access,
+                env_tag: conn.map_or(manta_core::connection::EnvTag::Local, |c| c.env_tag),
                 agent_icon: self
                     .agents
                     .get(&record.request.agent_session_id)

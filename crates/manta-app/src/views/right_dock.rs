@@ -144,7 +144,10 @@ pub fn render(shell: &Shell, inspector: Option<AnyElement>, cx: &mut Context<She
                 .filter(|id| shell.state.review_target_index(id).is_some());
             approval_drawer::content(
                 cx,
-                cards,
+                cards
+                    .into_iter()
+                    .map(|(id, card)| (id, card.into_any_element()))
+                    .collect(),
                 highlighted,
                 &shell.approvals_scroll,
                 APPROVALS_EMPTY_TEXT,
