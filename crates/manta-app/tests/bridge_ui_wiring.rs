@@ -289,23 +289,20 @@ fn resync_replaces_pending_cards() {
 fn card_status_text() {
     let key = db("a");
     let mut r = record("ap-1", &key, "s1", ApprovalState::Pending);
-    assert_eq!(
-        card_status(&r, NOW),
-        "Agent paused — it gets the result when it returns"
-    );
+    assert_eq!(card_status(&r, NOW), "Agent paused · Expires in 30:00");
 
     r.active_waiters = 1;
     r.waiting_since_ms = Some(NOW);
-    assert_eq!(card_status(&r, NOW), "Agent waiting (90s left)");
-    assert_eq!(card_status(&r, NOW + 45_500), "Agent waiting (45s left)");
-    assert_eq!(card_status(&r, NOW + 200_000), "Agent waiting (0s left)");
+    assert_eq!(card_status(&r, NOW), "Agent waiting · 90s");
+    assert_eq!(card_status(&r, NOW + 45_500), "Agent waiting · 45s");
+    assert_eq!(card_status(&r, NOW + 200_000), "Agent waiting · 0s");
     // Without a start time the window counts from the request.
     r.waiting_since_ms = None;
-    assert_eq!(card_status(&r, NOW + 30_000), "Agent waiting (60s left)");
+    assert_eq!(card_status(&r, NOW + 30_000), "Agent waiting · 60s");
     // The countdown follows the wait the agent actually asked for (clamped by the bridge).
     r.request.wait_secs = 20;
     r.waiting_since_ms = Some(NOW);
-    assert_eq!(card_status(&r, NOW + 5_000), "Agent waiting (15s left)");
+    assert_eq!(card_status(&r, NOW + 5_000), "Agent waiting · 15s");
 
     r.state = ApprovalState::Expired;
     assert_eq!(card_status(&r, NOW), "Expired");
@@ -313,6 +310,227 @@ fn card_status_text() {
     assert_eq!(card_status(&r, NOW), "✓ 3 rows affected");
     r.state = executed(1);
     assert_eq!(card_status(&r, NOW), "✓ 1 row affected");
+}
+
+#[test]
+fn classify_approval_risk_handles_verbs_comments_ctes_nosql_and_prod() {
+    use manta_app::state::classify_approval_risk;
+    use manta_core::connection::EnvTag;
+
+    let key = db("a");
+    let mk = |sql: &str, kind: StatementKind| {
+        let mut r = record("ap", &key, "s1", ApprovalState::Pending).request;
+        r.statement = sql.into();
+        r.statement_kind = kind;
+        r
+    };
+
+    // Routine local write
+    let r = classify_approval_risk(
+        &mk("UPDATE users SET a=1", StatementKind::Write),
+        EnvTag::Local,
+    );
+    assert!(!r.high_risk && !r.is_prod && !r.destructive);
+    assert_eq!(r.verb, "UPDATE");
+    assert_eq!(r.title(), "Approval required");
+    assert_eq!(r.approve_label(), "Approve & Run");
+
+    // Non-destructive write on Prod
+    let r = classify_approval_risk(
+        &mk("INSERT INTO t VALUES (1)", StatementKind::Write),
+        EnvTag::Prod,
+    );
+    assert!(r.high_risk && r.is_prod && !r.destructive);
+    assert_eq!(r.verb, "INSERT");
+    assert_eq!(r.title(), "Write approval on Production");
+    assert_eq!(r.approve_label(), "Approve & Run on PROD");
+
+    // Destructive write off-Prod
+    let r = classify_approval_risk(
+        &mk("DELETE FROM users WHERE id=1", StatementKind::Write),
+        EnvTag::Staging,
+    );
+    assert!(r.high_risk && !r.is_prod && r.destructive);
+    assert_eq!(r.verb, "DELETE");
+    assert_eq!(r.title(), "Destructive write approval");
+    assert_eq!(r.approve_label(), "Approve & Run");
+
+    // Destructive on Prod
+    let r = classify_approval_risk(
+        &mk("DROP TABLE sessions", StatementKind::Ddl),
+        EnvTag::Prod,
+    );
+    assert!(r.high_risk && r.is_prod && r.destructive);
+    assert_eq!(r.verb, "DROP");
+    assert_eq!(r.title(), "Destructive write on Production");
+    assert_eq!(r.approve_label(), "Approve & Run on PROD");
+
+    // Review Focus #1: comments, CTEs, Mongo, Redis
+    for (sql, kind, expected_verb) in [
+        ("-- clean old rows\nDELETE FROM logs", StatementKind::Write, "DELETE"),
+        ("/* urgent */ TRUNCATE TABLE cache", StatementKind::Ddl, "TRUNCATE"),
+        (
+            "WITH old AS (SELECT id FROM t) DELETE FROM t WHERE id IN (SELECT id FROM old)",
+            StatementKind::Write,
+            "DELETE",
+        ),
+        ("db.users.deleteMany({ active: false })", StatementKind::Write, "DELETE"),
+        ("db.dropDatabase()", StatementKind::Ddl, "DROP"),
+        ("FLUSHALL", StatementKind::Write, "FLUSHALL"),
+        ("DEL session:42", StatementKind::Write, "DEL"),
+    ] {
+        let risk = classify_approval_risk(&mk(sql, kind), EnvTag::Local);
+        assert!(risk.high_risk && risk.destructive, "{sql}");
+        assert_eq!(risk.verb, expected_verb, "{sql}");
+    }
+}
+
+#[test]
+fn docked_sql_height_fits_single_line_and_caps_tall_statements() {
+    use manta_app::state::{DOCKED_SQL_MAX_H, DOCKED_SQL_MIN_H, docked_sql_height};
+    let short = docked_sql_height("UPDATE users SET name='x' WHERE id=1", 13.0);
+    assert!(short >= DOCKED_SQL_MIN_H && short <= 46.0, "short={short}");
+    let tall = docked_sql_height(&"UPDATE t SET a = 1;\n".repeat(30), 13.0);
+    assert_eq!(tall, DOCKED_SQL_MAX_H);
+}
+
+#[test]
+fn approval_sheet_pager_collapse_and_stale_fallback() {
+    use manta_app::state::ApprovalSheetUiState;
+    use std::collections::HashSet;
+
+    let key = db("a");
+    let p1 = record("p1", &key, "s1", ApprovalState::Pending);
+    let p2 = record("p2", &key, "s1", ApprovalState::Pending);
+    let exp = record("exp", &key, "s1", ApprovalState::Expired);
+    let all = [&p1, &p2, &exp];
+
+    let mut ui = ApprovalSheetUiState::default();
+    // Review Focus #2: active_for_session skips Expired when pending exists.
+    let (cur, idx, total) = ui.active_for_session("s1", &all).unwrap();
+    assert_eq!((cur.request.id.as_str(), idx, total), ("p1", 0, 2));
+
+    // Step forward and wrap around.
+    ui.step_session("s1", &all, 1);
+    assert_eq!(ui.active_for_session("s1", &all).unwrap().0.request.id, "p2");
+    ui.step_session("s1", &all, 1);
+    assert_eq!(ui.active_for_session("s1", &all).unwrap().0.request.id, "p1");
+    ui.step_session("s1", &all, -1);
+    assert_eq!(ui.active_for_session("s1", &all).unwrap().0.request.id, "p2");
+
+    // Review Focus #3: selected "p2" removed after decision/resync -> falls back to "p1" (idx 0).
+    let after = [&p1, &exp];
+    let (cur, idx, total) = ui.active_for_session("s1", &after).unwrap();
+    assert_eq!((cur.request.id.as_str(), idx, total), ("p1", 0, 1));
+
+    // Collapse toggle and auto-expand when a new pending arrives.
+    ui.toggle_collapsed("s1");
+    assert!(ui.is_collapsed("s1"));
+    ui.on_new_pending("s1");
+    assert!(!ui.is_collapsed("s1"));
+
+    // select_approval expands collapsed session and pins the chosen approval.
+    ui.set_collapsed("s1", true);
+    ui.select_approval("s1", "p2".into());
+    assert!(!ui.is_collapsed("s1"));
+    assert_eq!(ui.active_for_session("s1", &all).unwrap().0.request.id, "p2");
+
+    // prune drops stale session/approval state.
+    ui.set_collapsed("gone-session", true);
+    ui.dismiss_toast(["gone-ap".to_string(), "p1".to_string()]);
+    ui.prune(&HashSet::from(["p1"]), &HashSet::from(["s1"]));
+    assert!(!ui.is_collapsed("gone-session"));
+}
+
+#[test]
+fn single_paint_partition_and_offscreen_toast_rules() {
+    use manta_app::state::{
+        ApprovalSheetUiState, active_docked_card_ids, is_docked_session, select_offscreen_toast,
+    };
+    use manta_core::connection::EnvTag;
+    use std::collections::HashSet;
+
+    let key = db("a");
+    let s1_a = record("s1-a", &key, "s1", ApprovalState::Pending);
+    let s1_b = record("s1-b", &key, "s1", ApprovalState::Pending);
+    let mut mcp = record("mcp-1", &key, "ext-mcp", ApprovalState::Pending);
+    mcp.request.statement = "DELETE FROM orders".into();
+    let ordered = [&s1_a, &s1_b, &mcp];
+    let docked: HashSet<String> = ["s1".to_string()].into();
+
+    assert!(is_docked_session("s1", &docked));
+    assert!(!is_docked_session("ext-mcp", &docked));
+
+    let mut ui = ApprovalSheetUiState::default();
+    // Only the active card of expanded docked session s1 is painted in the sheet.
+    assert_eq!(
+        active_docked_card_ids(&ordered, &docked, &ui),
+        HashSet::from(["s1-a".to_string()])
+    );
+
+    // Review Focus #5: collapsing s1 paints 0 docked card entities, yet s1 stays excluded from off-tab toast.
+    ui.set_collapsed("s1", true);
+    assert!(active_docked_card_ids(&ordered, &docked, &ui).is_empty());
+    let toast = select_offscreen_toast(&ordered, &docked, false, &ui, |_| EnvTag::Local).unwrap();
+    assert_eq!(toast.primary.request.id, "mcp-1");
+    assert_eq!(toast.extra_count, 0);
+    assert!(toast.any_high_risk);
+
+    // Hidden while RightDock::Approvals is open.
+    assert!(select_offscreen_toast(&ordered, &docked, true, &ui, |_| EnvTag::Local).is_none());
+
+    // Review Focus #4: dismiss silences current IDs, but a new off-screen approval brings toast back.
+    ui.dismiss_toast(toast.all_ids);
+    assert!(select_offscreen_toast(&ordered, &docked, false, &ui, |_| EnvTag::Local).is_none());
+
+    let mcp2 = record("mcp-2", &key, "ext-mcp", ApprovalState::Pending);
+    let ordered2 = [&s1_a, &s1_b, &mcp, &mcp2];
+    let toast2 = select_offscreen_toast(&ordered2, &docked, false, &ui, |_| EnvTag::Local).unwrap();
+    assert_eq!(toast2.primary.request.id, "mcp-2");
+    assert_eq!(toast2.extra_count, 1);
+}
+
+#[test]
+fn classify_approval_risk_detects_writable_cte_delete_inside_select_and_insert() {
+    use manta_app::state::classify_approval_risk;
+    use manta_core::connection::EnvTag;
+
+    let key = db("a");
+    let mk = |sql: &str| {
+        let mut r = record("ap", &key, "s1", ApprovalState::Pending).request;
+        r.statement = sql.into();
+        r.statement_kind = StatementKind::Write;
+        r
+    };
+
+    let del_select = classify_approval_risk(
+        &mk("WITH deleted AS (DELETE FROM users WHERE active = false RETURNING *) SELECT * FROM deleted"),
+        EnvTag::Local,
+    );
+    assert!(del_select.high_risk && del_select.destructive);
+    assert_eq!(del_select.verb, "DELETE");
+
+    let del_insert = classify_approval_risk(
+        &mk("WITH moved AS (DELETE FROM orders WHERE old = true RETURNING *) INSERT INTO archive SELECT * FROM moved"),
+        EnvTag::Local,
+    );
+    assert!(del_insert.high_risk && del_insert.destructive);
+    assert_eq!(del_insert.verb, "DELETE");
+
+    let upd_select = classify_approval_risk(
+        &mk("WITH updated AS (UPDATE users SET seen = true RETURNING id) SELECT * FROM updated"),
+        EnvTag::Local,
+    );
+    assert!(!upd_select.high_risk && !upd_select.destructive);
+    assert_eq!(upd_select.verb, "UPDATE");
+}
+
+#[test]
+fn docked_sheet_max_height_respects_short_panes_and_caps_tall_panes() {
+    use manta_app::state::docked_sheet_max_height;
+    assert_eq!(docked_sheet_max_height(800.0), 300.0);
+    assert_eq!(docked_sheet_max_height(400.0), 220.0);
+    assert_eq!(docked_sheet_max_height(200.0), 140.0);
 }
 
 #[test]

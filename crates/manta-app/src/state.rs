@@ -23,7 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use manta_core::agent_resume::AgentSessionRecord;
 use manta_core::approval::{ApprovalEvent, ApprovalRecord, ApprovalRequest, ApprovalState};
 use manta_core::classifier::StatementKind;
-use manta_core::connection::{EngineKind, WorktreeKey};
+use manta_core::connection::{EngineKind, EnvTag, WorktreeKey};
 use manta_core::driver::{CellEdit, QueryResult, RoutineInfo, Value};
 use manta_core::ipc::UiEvent;
 use manta_drivers::sql_util::{build_edit_sql, build_edit_sql_in};
@@ -1259,7 +1259,270 @@ impl WorkspaceState {
     }
 }
 
-/// The card's status line: how long the agent still waits on it, or its outcome.
+/// Risk profile of a pending write approval, shared by the docked sheet, right-dock cards,
+/// and off-tab floating toast.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalRisk {
+    pub high_risk: bool,
+    pub is_prod: bool,
+    pub destructive: bool,
+    pub verb: String,
+}
+
+impl ApprovalRisk {
+    pub fn title(&self) -> &'static str {
+        match (self.is_prod, self.destructive) {
+            (true, true) => "Destructive write on Production",
+            (true, false) => "Write approval on Production",
+            (false, true) => "Destructive write approval",
+            (false, false) => "Approval required",
+        }
+    }
+
+    pub fn approve_label(&self) -> &'static str {
+        if self.is_prod {
+            "Approve & Run on PROD"
+        } else {
+            "Approve & Run"
+        }
+    }
+}
+
+/// Strips leading whitespace, `--` line comments, and `/* ... */` block comments.
+fn strip_leading_sql_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("--") {
+            match rest.find('\n') {
+                Some(nl) => s = &rest[nl + 1..],
+                None => return "",
+            }
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            match rest.find("*/") {
+                Some(end) => s = &rest[end + 2..],
+                None => return "",
+            }
+        } else {
+            return s;
+        }
+    }
+}
+
+/// Extracts the operation verb from a MongoDB shell call (`db.<coll>.<method>(...)` or `db.<method>(...)`).
+fn mongo_verb(s: &str) -> Option<&'static str> {
+    let rest = s.strip_prefix("db.")?;
+    // Scan at paren depth 0 to find the final `.method(` or leading `method(`.
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut last_method: Option<&str> = None;
+    let mut seg_start = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => in_quote = Some(b),
+            b'(' => {
+                if depth == 0 {
+                    let candidate = rest[seg_start..i].trim();
+                    if !candidate.is_empty() && candidate.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                        last_method = Some(candidate);
+                    }
+                }
+                depth += 1;
+            }
+            b')' => depth = depth.saturating_sub(1),
+            b'.' if depth == 0 => seg_start = i + 1,
+            b';' if depth == 0 => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    let method = last_method?.to_ascii_lowercase();
+    match method.as_str() {
+        "deleteone" | "deletemany" | "findoneanddelete" | "remove" => Some("DELETE"),
+        "drop" | "dropdatabase" | "dropindex" | "dropindexes" => Some("DROP"),
+        m if m.starts_with("insert") => Some("INSERT"),
+        m if m.starts_with("update")
+            || m.starts_with("replace")
+            || m == "findoneandupdate"
+            || m == "findoneandreplace" =>
+        {
+            Some("UPDATE")
+        }
+        _ => None,
+    }
+}
+
+/// Scans a `WITH ...` CTE statement for its DML verb, checking both the outer query (`depth == 0`)
+/// and writable CTE bodies (`depth == 1`). Any `DELETE` anywhere in the CTE wins so destructive
+/// data-modifying CTEs (`WITH d AS (DELETE ... RETURNING *) SELECT ...`) stay high-risk.
+fn cte_main_verb(s: &str) -> Option<&'static str> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut outer_dml: Option<&'static str> = None;
+    let mut nested_dml: Option<&'static str> = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            q @ (b'\'' | b'"') => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == q {
+                        if bytes.get(i + 1) == Some(&q) {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b';' if depth == 0 => break,
+            b if depth <= 1 && (b.is_ascii_alphabetic() || b == b'_') => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &s[start..i];
+                let dml = if word.eq_ignore_ascii_case("DELETE") {
+                    return Some("DELETE");
+                } else if word.eq_ignore_ascii_case("UPDATE") {
+                    Some("UPDATE")
+                } else if word.eq_ignore_ascii_case("INSERT") {
+                    Some("INSERT")
+                } else if word.eq_ignore_ascii_case("MERGE") {
+                    Some("MERGE")
+                } else if word.eq_ignore_ascii_case("REPLACE") {
+                    Some("REPLACE")
+                } else {
+                    None
+                };
+                if let Some(verb) = dml {
+                    if depth == 0 && outer_dml.is_none() {
+                        outer_dml = Some(verb);
+                    } else if depth == 1 && nested_dml.is_none() {
+                        nested_dml = Some(verb);
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    outer_dml.or(nested_dml)
+}
+
+fn extract_approval_verb(request: &ApprovalRequest) -> String {
+    let stripped = strip_leading_sql_comments(&request.statement);
+    if let Some(verb) = mongo_verb(stripped) {
+        return verb.to_string();
+    }
+    let token_end = stripped
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count();
+    if token_end > 0 {
+        let first = stripped[..token_end].to_ascii_uppercase();
+        if first == "WITH" {
+            if let Some(verb) = cte_main_verb(&stripped[token_end..]) {
+                return verb.to_string();
+            }
+        }
+        if matches!(
+            first.as_str(),
+            "INSERT"
+                | "UPDATE"
+                | "DELETE"
+                | "MERGE"
+                | "REPLACE"
+                | "CREATE"
+                | "ALTER"
+                | "DROP"
+                | "TRUNCATE"
+                | "GRANT"
+                | "REVOKE"
+                | "SET"
+                | "HSET"
+                | "MSET"
+                | "RPUSH"
+                | "LPUSH"
+                | "SADD"
+                | "ZADD"
+                | "INCR"
+                | "DECR"
+                | "EXPIRE"
+                | "RENAME"
+                | "DEL"
+                | "UNLINK"
+                | "FLUSHDB"
+                | "FLUSHALL"
+                | "UPSERT"
+                | "CALL"
+                | "EXEC"
+                | "EXECUTE"
+                | "COPY"
+                | "VACUUM"
+                | "REINDEX"
+                | "COMMENT"
+        ) {
+            return first;
+        }
+    }
+    statement_kind_label(request.statement_kind).to_ascii_uppercase()
+}
+
+/// Classifies an approval's risk level and display verb from its statement, kind, and environment.
+pub fn classify_approval_risk(request: &ApprovalRequest, env_tag: EnvTag) -> ApprovalRisk {
+    let verb = extract_approval_verb(request);
+    let destructive = request.statement_kind == StatementKind::Ddl
+        || matches!(
+            verb.as_str(),
+            "DELETE" | "DROP" | "TRUNCATE" | "DEL" | "UNLINK" | "FLUSHDB" | "FLUSHALL"
+        );
+    let is_prod = env_tag == EnvTag::Prod;
+    ApprovalRisk {
+        high_risk: is_prod || destructive,
+        is_prod,
+        destructive,
+        verb,
+    }
+}
+
+/// The card's single priority status line: agent wait countdown while an agent is actively
+/// waiting, paused + expiry countdown otherwise, or its terminal outcome.
 pub fn card_status(record: &ApprovalRecord, now_ms: u64) -> String {
     match &record.state {
         ApprovalState::Pending if record.active_waiters > 0 => {
@@ -1268,11 +1531,11 @@ pub fn card_status(record: &ApprovalRecord, now_ms: u64) -> String {
                 .unwrap_or(record.request.created_at_ms);
             let waited = now_ms.saturating_sub(since) / 1000;
             format!(
-                "Agent waiting ({}s left)",
+                "Agent waiting · {}s",
                 u64::from(record.request.wait_secs).saturating_sub(waited)
             )
         }
-        ApprovalState::Pending => "Agent paused — it gets the result when it returns".into(),
+        ApprovalState::Pending => format!("Agent paused · {}", expiry_text(record, now_ms)),
         state => outcome_text(state),
     }
 }
@@ -1318,6 +1581,189 @@ pub fn approval_strip_text(request: &ApprovalRequest) -> String {
     out
 }
 
+/// Pure UI state for docked approval sheets (per-session pager & collapse) and off-tab toast
+/// dismissals.
+#[derive(Debug, Default, Clone)]
+pub struct ApprovalSheetUiState {
+    collapsed_sessions: HashSet<String>,
+    selected_by_session: HashMap<String, String>,
+    dismissed_toast_ids: HashSet<String>,
+}
+
+impl ApprovalSheetUiState {
+    /// Automatically expands a session's docked sheet whenever a new pending approval arrives.
+    pub fn on_new_pending(&mut self, session_id: &str) {
+        self.collapsed_sessions.remove(session_id);
+    }
+
+    pub fn is_collapsed(&self, session_id: &str) -> bool {
+        self.collapsed_sessions.contains(session_id)
+    }
+
+    pub fn set_collapsed(&mut self, session_id: &str, collapsed: bool) {
+        if collapsed {
+            self.collapsed_sessions.insert(session_id.to_string());
+        } else {
+            self.collapsed_sessions.remove(session_id);
+        }
+    }
+
+    pub fn toggle_collapsed(&mut self, session_id: &str) {
+        if !self.collapsed_sessions.remove(session_id) {
+            self.collapsed_sessions.insert(session_id.to_string());
+        }
+    }
+
+    /// Expands `session_id`'s docked sheet and selects `approval_id` in its pager.
+    pub fn select_approval(&mut self, session_id: &str, approval_id: String) {
+        self.collapsed_sessions.remove(session_id);
+        self.selected_by_session
+            .insert(session_id.to_string(), approval_id);
+    }
+
+    /// The currently active (Pending or Executing) approval for `session_id`, with its 0-based
+    /// index and total active count. Falls back to index 0 if the saved selection disappeared.
+    pub fn active_for_session<'a>(
+        &self,
+        session_id: &str,
+        records: &'a [&'a ApprovalRecord],
+    ) -> Option<(&'a ApprovalRecord, usize, usize)> {
+        let active: Vec<&'a ApprovalRecord> = records
+            .iter()
+            .copied()
+            .filter(|r| {
+                r.request.agent_session_id == session_id
+                    && matches!(
+                        r.state,
+                        ApprovalState::Pending | ApprovalState::Executing { .. }
+                    )
+            })
+            .collect();
+        if active.is_empty() {
+            return None;
+        }
+        let idx = self
+            .selected_by_session
+            .get(session_id)
+            .and_then(|id| active.iter().position(|r| r.request.id == *id))
+            .unwrap_or(0);
+        Some((active[idx], idx, active.len()))
+    }
+
+    /// Steps `session_id`'s pager by `delta` (wrapping around).
+    pub fn step_session(&mut self, session_id: &str, records: &[&ApprovalRecord], delta: isize) {
+        let active: Vec<&ApprovalRecord> = records
+            .iter()
+            .copied()
+            .filter(|r| {
+                r.request.agent_session_id == session_id
+                    && matches!(
+                        r.state,
+                        ApprovalState::Pending | ApprovalState::Executing { .. }
+                    )
+            })
+            .collect();
+        if active.len() <= 1 {
+            return;
+        }
+        let cur = self
+            .selected_by_session
+            .get(session_id)
+            .and_then(|id| active.iter().position(|r| r.request.id == *id))
+            .unwrap_or(0);
+        let next = (cur as isize + delta).rem_euclid(active.len() as isize) as usize;
+        self.selected_by_session
+            .insert(session_id.to_string(), active[next].request.id.clone());
+    }
+
+    /// Records the currently shown off-screen approval IDs as dismissed from the floating toast.
+    pub fn dismiss_toast(&mut self, pending_ids: impl IntoIterator<Item = String>) {
+        self.dismissed_toast_ids.extend(pending_ids);
+    }
+
+    /// Drops state for approvals and sessions that are no longer live.
+    pub fn prune(&mut self, live_approval_ids: &HashSet<&str>, live_sessions: &HashSet<&str>) {
+        self.collapsed_sessions
+            .retain(|s| live_sessions.contains(s.as_str()));
+        self.selected_by_session.retain(|s, id| {
+            live_sessions.contains(s.as_str()) && live_approval_ids.contains(id.as_str())
+        });
+        self.dismissed_toast_ids
+            .retain(|id| live_approval_ids.contains(id.as_str()));
+    }
+}
+
+/// Summary of off-screen (other-tab / external-MCP) pending approvals for the floating toast.
+pub struct OffScreenToastSummary<'a> {
+    pub primary: &'a ApprovalRecord,
+    pub extra_count: usize,
+    pub any_high_risk: bool,
+    pub all_ids: Vec<String>,
+}
+
+/// Exact `Entity<ApprovalCard>` IDs painted inside expanded docked sheets (at most one per
+/// docked session).
+pub fn active_docked_card_ids(
+    ordered: &[&ApprovalRecord],
+    docked_sessions: &HashSet<String>,
+    ui: &ApprovalSheetUiState,
+) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for session_id in docked_sessions {
+        if ui.is_collapsed(session_id) {
+            continue;
+        }
+        if let Some((active, _, _)) = ui.active_for_session(session_id, ordered) {
+            ids.insert(active.request.id.clone());
+        }
+    }
+    ids
+}
+
+/// Whether `session_id` is currently docked on screen (visible agent pane or peek overlay).
+pub fn is_docked_session(session_id: &str, docked_sessions: &HashSet<String>) -> bool {
+    docked_sessions.contains(session_id)
+}
+
+/// Selects the floating workspace toast payload when at least one undismissed off-screen
+/// pending approval exists and `RightDock::Approvals` is not open.
+pub fn select_offscreen_toast<'a, F>(
+    ordered: &'a [&'a ApprovalRecord],
+    docked_sessions: &HashSet<String>,
+    right_dock_approvals_open: bool,
+    ui: &ApprovalSheetUiState,
+    env_of: F,
+) -> Option<OffScreenToastSummary<'a>>
+where
+    F: Fn(&str) -> EnvTag,
+{
+    if right_dock_approvals_open {
+        return None;
+    }
+    let offscreen: Vec<&'a ApprovalRecord> = ordered
+        .iter()
+        .copied()
+        .filter(|r| {
+            r.state == ApprovalState::Pending
+                && !is_docked_session(&r.request.agent_session_id, docked_sessions)
+        })
+        .collect();
+    let primary = offscreen
+        .iter()
+        .copied()
+        .find(|r| !ui.dismissed_toast_ids.contains(&r.request.id))?;
+    let any_high_risk = offscreen.iter().any(|r| {
+        classify_approval_risk(&r.request, env_of(&r.request.worktree.connection_id)).high_risk
+    });
+    let all_ids = offscreen.iter().map(|r| r.request.id.clone()).collect();
+    Some(OffScreenToastSummary {
+        primary,
+        extra_count: offscreen.len() - 1,
+        any_high_risk,
+        all_ids,
+    })
+}
+
 /// Shortest an approval card's read-only SQL block gets (Phase 1's fixed height).
 pub const SQL_MIN_H: f32 = 96.;
 /// Tallest the block grows with the statement before it scrolls.
@@ -1343,6 +1789,31 @@ pub fn sql_block_height(sql: &str, mono_font_size: f32) -> f32 {
         .sum();
     let line_h = mono_font_size * EDITOR_LINE_HEIGHT;
     (rows.max(1) as f32 * line_h + SQL_PAD_Y).clamp(SQL_MIN_H, SQL_MAX_H)
+}
+
+/// Shortest a docked approval sheet's read-only SQL block gets (fits a 1-line query).
+pub const DOCKED_SQL_MIN_H: f32 = 36.;
+/// Tallest a docked approval sheet's read-only SQL block grows before scrolling internally.
+pub const DOCKED_SQL_MAX_H: f32 = 120.;
+const DOCKED_SQL_TEXT_W: f32 = 540.;
+const DOCKED_SQL_PAD_Y: f32 = 12.;
+
+/// Height of a docked approval sheet's read-only SQL block at `mono_font_size`.
+pub fn docked_sql_height(sql: &str, mono_font_size: f32) -> f32 {
+    let cols = ((DOCKED_SQL_TEXT_W / (mono_font_size * MONO_ADVANCE)) as usize).max(1);
+    let rows: usize = sql
+        .lines()
+        .map(|line| line.chars().count().div_ceil(cols).max(1))
+        .sum();
+    let line_h = mono_font_size * EDITOR_LINE_HEIGHT;
+    (rows.max(1) as f32 * line_h + DOCKED_SQL_PAD_Y).clamp(DOCKED_SQL_MIN_H, DOCKED_SQL_MAX_H)
+}
+
+/// Maximum height of a docked approval sheet inside a pane of `pane_height_px`: takes at most
+/// 55% of the pane so the terminal above stays usable and footer buttons never clip, capped at
+/// 300px and floored at 140px.
+pub fn docked_sheet_max_height(pane_height_px: f32) -> f32 {
+    (pane_height_px * 0.55).clamp(140.0, 300.0)
 }
 
 /// Time left before a pending card expires, e.g. `Expires in 29:41`.

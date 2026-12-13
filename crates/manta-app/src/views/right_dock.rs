@@ -4,30 +4,68 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use manta_app::state::{APPROVALS_EMPTY_TEXT, HistoryEntry, RightDockTab, waiting_count};
-use manta_app::ui::chrome::{CornerExt as _, TypeStyleExt as _, pane_header_frame, ui_rem};
+use manta_app::state::{
+    APPROVALS_EMPTY_TEXT, HistoryEntry, RightDockTab, is_docked_session, waiting_count,
+};
+use manta_app::ui::brand::{IconRef, agent_icon};
 use manta_app::ui::button::ButtonSize;
+use manta_app::ui::chrome::{CornerExt as _, TypeStyleExt as _, pane_header_frame, ui_rem};
 use manta_app::ui::components::{empty_view, icon_button};
 use manta_app::ui::shortcuts::CloseOverlay;
 use manta_app::ui::theme_runtime::palette;
 use manta_app::ui::tokens::TypeRole;
+use manta_core::approval::ApprovalRecord;
+use manta_core::connection::EnvTag;
 
 use crate::panes::Shell;
 use crate::panes::workspace_pane::CARD_CONTENT_INSET;
 use crate::views::approval_drawer::{self, ApprovalCard};
 
-/// Every pending card, active worktree first, paired with the waiting count.
-fn collect_approvals(shell: &Shell) -> (Vec<(String, Entity<ApprovalCard>)>, usize) {
+enum ApprovalDrawerEntry {
+    Card {
+        id: String,
+        card: Entity<ApprovalCard>,
+    },
+    DockedPlaceholder {
+        record: ApprovalRecord,
+        env_tag: EnvTag,
+        agent_icon: IconRef,
+    },
+}
+
+/// Every pending/flashing card, active worktree first, paired with the global waiting count.
+/// Docked agent sessions yield clickable placeholder rows so their live `Entity<ApprovalCard>`
+/// is never painted twice in the same frame.
+fn collect_approvals(shell: &Shell) -> (Vec<ApprovalDrawerEntry>, usize) {
     let records = shell.state.ordered_cards();
     let waiting = waiting_count(records.iter().copied());
-    let cards = records
+    let entries = records
         .into_iter()
         .filter_map(|r| {
-            let id = r.request.id.clone();
-            shell.cards.get(&id).map(|(card, _)| (id, card.clone()))
+            if is_docked_session(&r.request.agent_session_id, &shell.docked_approval_sessions) {
+                let env_tag = shell.connection_env_tag(&r.request.worktree.connection_id);
+                let icon = shell
+                    .agents
+                    .get(&r.request.agent_session_id)
+                    .map_or(IconName::Bot.into(), |a| agent_icon(&a.id));
+                Some(ApprovalDrawerEntry::DockedPlaceholder {
+                    record: r.clone(),
+                    env_tag,
+                    agent_icon: icon,
+                })
+            } else {
+                let id = r.request.id.clone();
+                shell
+                    .cards
+                    .get(&id)
+                    .map(|(card, _)| ApprovalDrawerEntry::Card {
+                        id,
+                        card: card.clone(),
+                    })
+            }
         })
         .collect();
-    (cards, waiting)
+    (entries, waiting)
 }
 
 /// The agent audit trail: the active worktree's, or every worktree's with none active; entries
@@ -142,9 +180,40 @@ pub fn render(shell: &Shell, inspector: Option<AnyElement>, cx: &mut Context<She
                 .highlighted_approval
                 .as_deref()
                 .filter(|id| shell.state.review_target_index(id).is_some());
+            let items = cards
+                .into_iter()
+                .map(|entry| match entry {
+                    ApprovalDrawerEntry::Card { id, card } => (id, card.into_any_element()),
+                    ApprovalDrawerEntry::DockedPlaceholder {
+                        record,
+                        env_tag,
+                        agent_icon,
+                    } => {
+                        let id = record.request.id.clone();
+                        let session_id = record.request.agent_session_id.clone();
+                        let click_id = id.clone();
+                        let row = approval_drawer::docked_placeholder_row(
+                            &record,
+                            env_tag,
+                            agent_icon,
+                            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.focus_docked_approval(
+                                    session_id.clone(),
+                                    click_id.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }),
+                            cx,
+                        )
+                        .into_any_element();
+                        (id, row)
+                    }
+                })
+                .collect();
             approval_drawer::content(
                 cx,
-                cards,
+                items,
                 highlighted,
                 &shell.approvals_scroll,
                 APPROVALS_EMPTY_TEXT,
