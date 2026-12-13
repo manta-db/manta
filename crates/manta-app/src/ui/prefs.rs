@@ -187,6 +187,24 @@ impl Default for AiUsagePrefs {
     }
 }
 
+/// In-app update preferences.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdatePrefs {
+    #[serde(default = "default_true_bool")]
+    pub auto_check: bool,
+    #[serde(default)]
+    pub channel: Option<crate::update::fetch::Channel>,
+}
+
+impl Default for UpdatePrefs {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            channel: None,
+        }
+    }
+}
+
 /// Connections sidebar View options (grouping, sorting, favorite filter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionViewPrefs {
@@ -418,6 +436,8 @@ pub struct UiPrefs {
     pub ai_agents: AiAgentPrefs,
     /// Status bar usage meters and floating popover display preferences.
     pub ai_usage: AiUsagePrefs,
+    /// In-app update preferences.
+    pub updates: UpdatePrefs,
     /// Connections sidebar View options popover state.
     pub connection_view: ConnectionViewPrefs,
 }
@@ -456,6 +476,7 @@ impl Default for UiPrefs {
             linked_connection_folders: Vec::new(),
             ai_agents: AiAgentPrefs::default(),
             ai_usage: AiUsagePrefs::default(),
+            updates: UpdatePrefs::default(),
             connection_view: ConnectionViewPrefs::default(),
         }
     }
@@ -744,6 +765,12 @@ impl UiPrefs {
             .and_then(|v| serde_json::from_value::<AiUsagePrefs>(v.clone()).ok())
         {
             prefs.ai_usage = usage;
+        }
+        if let Some(updates) = value
+            .get("updates")
+            .and_then(|v| serde_json::from_value::<UpdatePrefs>(v.clone()).ok())
+        {
+            prefs.updates = updates;
         }
         // Per-field so one bad value keeps the rest.
         if let Some(cv) = value.get("connection_view").and_then(|v| v.as_object()) {
@@ -1194,6 +1221,21 @@ mod tests {
         assert!(!prefs.has_account(BuiltInAgent::Codex, "work"));
         prefs.remove_managed_account(BuiltInAgent::ClaudeCode, "work");
         assert!(!prefs.has_account(BuiltInAgent::ClaudeCode, "work"));
+    }
+
+    #[test]
+    fn prefs_roundtrip_updates() {
+        let legacy = load_text(r#"{"theme":"dark"}"#);
+        assert!(legacy.updates.auto_check);
+        assert_eq!(legacy.updates.channel, None);
+
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("ui.json");
+        let mut prefs = UiPrefs::default();
+        prefs.updates.auto_check = false;
+        prefs.updates.channel = Some(crate::update::fetch::Channel::Beta);
+        prefs.save(&p).unwrap();
+        assert_eq!(UiPrefs::load(&p).updates, prefs.updates);
     }
 
     #[test]
