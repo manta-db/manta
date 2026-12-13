@@ -20,6 +20,7 @@ use gpui_kit::base::actions::Cancel;
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::popover::Popover;
 use manta_app::ui::switch::MantaSwitch;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -31,17 +32,15 @@ use manta_app::update::version::VERSION;
 use manta_app::account_login::LoginView;
 use manta_app::mcp::{McpClientPreset, client_snippet};
 use manta_app::settings_state::{
-    UpdateStatusLine,
-    RevertAction, SettingsRoute, SettingsSection, ThemeEditorDraftState, agent_to_commit,
-    escape_settings_route,
-    format_hex_rgb, navigate_settings_route, parse_hex_rgb, step_mono_font_size,
-    step_ui_scale,
+    RevertAction, SettingsRoute, SettingsSection, ThemeEditorDraftState, UpdateStatusLine,
+    agent_to_commit, default_agent_options, escape_settings_route, format_hex_rgb,
+    navigate_settings_route, parse_hex_rgb, step_mono_font_size, step_ui_scale,
 };
-use manta_app::ui::brand::agent_icon;
+use manta_app::ui::brand::{agent_accent_color, agent_icon};
 use manta_app::ui::chrome::{BACKDROP_RGBA, TypeStyleExt as _, ui_rem};
 use manta_app::ui::components::{
     access_pill, danger_button, engine_badge, env_dot, ghost_button, icon_button, outline_button,
-    pill, primary_button,
+    pill, popover_frame, primary_button,
 };
 use manta_app::ui::prefs::{
     AiAgentPrefs, AiUsagePrefs, HistoryRetentionDays, PageSize, QueryRowLimit, ThemePref, UiPrefs,
@@ -70,7 +69,10 @@ use manta_app::usage_state::{
     UsageStore, format_snapshot_compact, headline_metric_badge, meter_tone,
     visual_fill_fraction,
 };
-use manta_core::agent::{AgentId, BuiltInAgent, BuiltInAgentOverride, CustomAgentProfile};
+use manta_core::agent::{
+    AgentId, AgentPermissionMode, BuiltInAgent, BuiltInAgentOverride, CustomAgentProfile,
+    builtin_command_preview, permission_launch_effect,
+};
 use manta_core::agent_account::{
     current_user_home, isolation_env_label, resolve_provider_accounts, supports_multi_account,
 };
@@ -81,8 +83,17 @@ use crate::views::usage_bar::{
 };
 use crate::views::window_frame;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentsPopover {
+    DefaultAgent,
+    GlobalPermissions,
+    AgentPermissions(BuiltInAgent),
+}
+
 /// Called with the segment a `segmented` picker was clicked on.
 type OnPick<T> = Rc<dyn Fn(&T, &mut Window, &mut App)>;
+type OnPickPermission =
+    Rc<dyn Fn(Option<AgentPermissionMode>, &mut SettingsPage, &mut Context<SettingsPage>)>;
 
 const SIDEBAR_WIDTH: f32 = 190.;
 const DIALOG_WIDTH: f32 = 880.;
@@ -220,6 +231,8 @@ pub struct SettingsPage {
     _cli_subs: [Subscription; 2],
     /// Not installed shows its first rows until "more" is clicked.
     show_all_not_installed: bool,
+    /// Open dropdown popover on the Agents page (at most one at a time).
+    agents_popover: Option<AgentsPopover>,
     page_scroll: ScrollHandle,
     /// Set when an agent is opened; the expanded block scrolls itself into view once.
     reveal_agent: Rc<Cell<bool>>,
@@ -323,6 +336,7 @@ impl SettingsPage {
             builtin_args_input,
             _cli_subs,
             show_all_not_installed: false,
+            agents_popover: None,
             page_scroll: ScrollHandle::new(),
             reveal_agent: Rc::new(Cell::new(initial_route.agent_detail.is_some())),
             new_profile_name,
@@ -382,6 +396,7 @@ impl SettingsPage {
             clear_preview_theme(window, cx);
         }
         self.commit_rename(cx);
+        self.agents_popover = None;
         self.confirm_reset_layouts = false;
         self.confirm_delete_theme = None;
         self.mcp_confirm_regen = false;
@@ -411,6 +426,7 @@ impl SettingsPage {
     }
 
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.agents_popover = None;
         if let Some(agent) = self.route.agent_detail {
             self.commit_cli_inputs(agent, cx);
         }
@@ -957,6 +973,10 @@ impl SettingsPage {
                 return true;
             }
         }
+        if self.agents_popover.take().is_some() {
+            cx.notify();
+            return true;
+        }
         if self.renaming.take().is_some() {
             cx.notify();
             return true;
@@ -1040,6 +1060,7 @@ impl SettingsPage {
     /// Expands `agent`'s row on Agents, or collapses it if it is the expanded one. The row being
     /// left commits its inputs first.
     fn toggle_agent(&mut self, agent: BuiltInAgent, window: &mut Window, cx: &mut Context<Self>) {
+        self.agents_popover = None;
         if let Some(open) = self.route.agent_detail {
             self.commit_cli_inputs(open, cx);
         }
@@ -1060,6 +1081,7 @@ impl SettingsPage {
         if let Some(ov) = self.ai_agents.builtin_overrides.get_mut(&agent) {
             ov.binary_path = None;
             ov.extra_args.clear();
+            ov.permission_mode = None;
         }
         self.load_agent_inputs(agent, window, cx);
         self.emit_ai_agents(cx);
@@ -1460,35 +1482,333 @@ impl SettingsPage {
 
     // ─── Agents ───────────────────────────────────────────────────────────────
 
+    fn permission_icon(mode: AgentPermissionMode) -> IconName {
+        match mode {
+            AgentPermissionMode::Ask => IconName::Shield,
+            AgentPermissionMode::ApproveForMe => IconName::ShieldCheck,
+            AgentPermissionMode::FullAccess => IconName::ShieldAlert,
+            AgentPermissionMode::AgentDefault => IconName::Terminal,
+        }
+    }
+
+    fn permission_color(mode: AgentPermissionMode, p: &Palette) -> u32 {
+        match mode {
+            AgentPermissionMode::FullAccess => p.warning,
+            _ => p.text,
+        }
+    }
+
+    fn render_default_agent_popover(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.agents_popover == Some(AgentsPopover::DefaultAgent);
+        let options = default_agent_options(&self.ai_agents, &self.detected_agents);
+        let selected_opt = options
+            .iter()
+            .find(|o| o.id == self.ai_agents.default_agent)
+            .unwrap_or(&options[0]);
+        let trigger_icon = match &selected_opt.id {
+            Some(AgentId::BuiltIn(b)) => {
+                Icon::new(agent_icon(&AgentId::BuiltIn(*b))).text_color(rgb(agent_accent_color(*b)))
+            }
+            Some(id) => Icon::new(agent_icon(id)).text_color(rgb(p.muted)),
+            None => Icon::new(IconName::Bot).text_color(rgb(p.muted)),
+        };
+        let trigger = MantaButton::new("settings-default-agent-trigger")
+            .outline()
+            .icon(trigger_icon)
+            .label(selected_opt.label.clone())
+            .dropdown_caret(true)
+            .selected(open)
+            .min_w(ui_rem(180.));
+
+        let weak = cx.entity().downgrade();
+        Popover::new("settings-default-agent-popover")
+            .anchor(Anchor::TopRight)
+            .open(open)
+            .on_open_change(move |is_open, _, cx| {
+                weak.update(cx, |this, cx| {
+                    this.agents_popover = (*is_open).then_some(AgentsPopover::DefaultAgent);
+                    cx.notify();
+                })
+                .ok();
+            })
+            .trigger(trigger)
+            .map(|pop| popover_frame(pop, cx))
+            .when(open, |pop| {
+                let mut rows: Vec<AnyElement> = Vec::with_capacity(options.len() + 1);
+                for (idx, opt) in options.into_iter().enumerate() {
+                    if idx == 1 {
+                        rows.push(
+                            div()
+                                .my_1()
+                                .h(px(1.))
+                                .bg(rgb(dialog_border(p)))
+                                .into_any_element(),
+                        );
+                    }
+                    let is_active = opt.id == self.ai_agents.default_agent;
+                    let target = opt.id.clone();
+                    let row_icon = match &opt.id {
+                        Some(AgentId::BuiltIn(b)) => Icon::new(agent_icon(&AgentId::BuiltIn(*b)))
+                            .size_3p5()
+                            .flex_none()
+                            .text_color(rgb(agent_accent_color(*b)))
+                            .into_any_element(),
+                        Some(id) => Icon::new(agent_icon(id))
+                            .size_3p5()
+                            .flex_none()
+                            .text_color(rgb(p.muted))
+                            .into_any_element(),
+                        None => Icon::new(IconName::Bot)
+                            .size_3p5()
+                            .flex_none()
+                            .text_color(rgb(p.muted))
+                            .into_any_element(),
+                    };
+                    rows.push(
+                        div()
+                            .id(("settings-default-agent-opt", idx))
+                            .px_2p5()
+                            .py_1p5()
+                            .corner_md()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(dialog_hover(p))))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.ai_agents.default_agent = target.clone();
+                                this.agents_popover = None;
+                                this.emit_ai_agents(cx);
+                            }))
+                            .child(
+                                div()
+                                    .w(px(6.))
+                                    .h(px(6.))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .when(is_active, |d| d.bg(rgb(p.text))),
+                            )
+                            .child(row_icon)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .type_role(TypeRole::Secondary)
+                                    .text_color(rgb(p.text))
+                                    .truncate()
+                                    .child(opt.label),
+                            )
+                            .when_some(opt.note, |d, note| {
+                                d.child(
+                                    div()
+                                        .type_role(TypeRole::Micro)
+                                        .text_color(rgb(p.muted))
+                                        .child(note),
+                                )
+                            })
+                            .into_any_element(),
+                    );
+                }
+                pop.child(
+                    div()
+                        .w(ui_rem(240.))
+                        .flex()
+                        .flex_col()
+                        .children(rows),
+                )
+            })
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_permission_popover(
+        &self,
+        id: &'static str,
+        key: AgentsPopover,
+        selected: Option<AgentPermissionMode>,
+        inherit_global: Option<AgentPermissionMode>,
+        on_pick: OnPickPermission,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let open = self.agents_popover == Some(key);
+        let effective = selected.or(inherit_global).unwrap_or_default();
+        let trigger_label = match (selected, inherit_global) {
+            (None, Some(global)) => format!("Use default ({})", global.label()),
+            (Some(mode), _) => mode.label().to_string(),
+            (None, None) => AgentPermissionMode::AgentDefault.label().to_string(),
+        };
+        let tone = Self::permission_color(effective, p);
+        let trigger = MantaButton::new((id, 0usize))
+            .outline()
+            .icon(Icon::new(Self::permission_icon(effective)).text_color(rgb(tone)))
+            .label(trigger_label)
+            .dropdown_caret(true)
+            .selected(open)
+            .when(effective == AgentPermissionMode::FullAccess, |b| {
+                b.text_color(rgb(p.warning))
+            });
+
+        let weak = cx.entity().downgrade();
+        Popover::new(id)
+            .anchor(Anchor::TopRight)
+            .open(open)
+            .on_open_change(move |is_open, _, cx| {
+                weak.update(cx, |this, cx| {
+                    this.agents_popover = (*is_open).then_some(key);
+                    cx.notify();
+                })
+                .ok();
+            })
+            .trigger(trigger)
+            .map(|pop| popover_frame(pop, cx))
+            .when(open, |pop| {
+                let mut rows: Vec<AnyElement> = Vec::new();
+                if let Some(global) = inherit_global {
+                    let is_active = selected.is_none();
+                    let on_pick_inherit = on_pick.clone();
+                    rows.push(
+                        div()
+                            .id((id, 100usize))
+                            .px_2p5()
+                            .py_1p5()
+                            .corner_md()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(dialog_hover(p))))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.agents_popover = None;
+                                on_pick_inherit(None, this, cx);
+                            }))
+                            .child(
+                                div()
+                                    .w(px(6.))
+                                    .h(px(6.))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .when(is_active, |d| d.bg(rgb(p.text))),
+                            )
+                            .child(
+                                Icon::new(Self::permission_icon(global))
+                                    .size_3p5()
+                                    .flex_none()
+                                    .text_color(rgb(p.muted)),
+                            )
+                            .child(
+                                div()
+                                    .type_role(TypeRole::Secondary)
+                                    .text_color(rgb(p.text))
+                                    .child(format!("Use default ({})", global.label())),
+                            )
+                            .into_any_element(),
+                    );
+                    rows.push(
+                        div()
+                            .my_1()
+                            .h(px(1.))
+                            .bg(rgb(dialog_border(p)))
+                            .into_any_element(),
+                    );
+                }
+
+                for (idx, mode) in AgentPermissionMode::ALL_MENU_ORDER.into_iter().enumerate() {
+                    if mode == AgentPermissionMode::AgentDefault {
+                        rows.push(
+                            div()
+                                .my_1()
+                                .h(px(1.))
+                                .bg(rgb(dialog_border(p)))
+                                .into_any_element(),
+                        );
+                    }
+                    let is_active = selected == Some(mode);
+                    let color = Self::permission_color(mode, p);
+                    let on_pick_mode = on_pick.clone();
+                    rows.push(
+                        div()
+                            .id((id, idx + 1))
+                            .px_2p5()
+                            .py_1p5()
+                            .corner_md()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(dialog_hover(p))))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.agents_popover = None;
+                                on_pick_mode(Some(mode), this, cx);
+                            }))
+                            .child(
+                                div()
+                                    .w(px(6.))
+                                    .h(px(6.))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .when(is_active, |d| d.bg(rgb(p.text))),
+                            )
+                            .child(
+                                Icon::new(Self::permission_icon(mode))
+                                    .size_3p5()
+                                    .flex_none()
+                                    .text_color(rgb(color)),
+                            )
+                            .child(
+                                div()
+                                    .type_role(TypeRole::Secondary)
+                                    .text_color(rgb(color))
+                                    .child(mode.label()),
+                            )
+                            .into_any_element(),
+                    );
+                }
+
+                pop.child(
+                    div()
+                        .min_w(ui_rem(240.))
+                        .flex()
+                        .flex_col()
+                        .children(rows),
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_agents_page(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let mono = mono_font(cx);
-        let default_label = match &self.ai_agents.default_agent {
-            Some(AgentId::BuiltIn(b)) => b.display_name().to_string(),
-            Some(AgentId::CustomProfile(id)) => self
-                .ai_agents
-                .custom_profile(id)
-                .map(|pr| pr.name.clone())
-                .unwrap_or_else(|| "Auto (first installed)".into()),
-            _ => "Auto (first installed)".into(),
-        };
-
         let (installed, available) = agent_groups(&self.detected_agents);
+
+        let global_perm_popover = self.render_permission_popover(
+            "settings-global-perm-popover",
+            AgentsPopover::GlobalPermissions,
+            Some(self.ai_agents.permission_mode),
+            None,
+            Rc::new(|picked, this, cx| {
+                this.ai_agents.permission_mode = picked.unwrap_or_default();
+                this.emit_ai_agents(cx);
+            }),
+            p,
+            cx,
+        );
 
         let defaults_card = Self::card(p)
             .child(Self::card_row(
-                "Default Agent",
+                "Default agent",
                 Some("Opened first when clicking + or launching an AI agent tab.".into()),
-                div()
-                    .px_2p5()
-                    .py_1()
-                    .corner_md()
-                    .bg(rgb(dialog_hover(p)))
-                    .border_1()
-                    .border_color(rgb(dialog_border(p)))
-                    .type_role(TypeRole::Secondary)
-                    .text_color(rgb(p.text))
-                    .child(default_label),
+                self.render_default_agent_popover(p, cx),
                 false,
+                p,
+            ))
+            .child(Self::card_row(
+                "Permissions",
+                Some(
+                    "What every agent may do without asking. You can set one agent differently below."
+                        .into(),
+                ),
+                global_perm_popover,
+                true,
                 p,
             ));
 
@@ -1496,22 +1816,8 @@ impl SettingsPage {
             let enabled = self.ai_agents.is_builtin_enabled(agent);
             let is_default = self.ai_agents.default_agent == Some(AgentId::BuiltIn(agent));
             let ov = self.ai_agents.builtin_override(agent);
-            let cmd_preview = {
-                let bin = ov
-                    .binary_path
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| agent.default_binary().to_string());
-                if ov.extra_args.trim().is_empty() {
-                    if dimmed {
-                        format!("{bin} · Not found on PATH")
-                    } else {
-                        bin
-                    }
-                } else {
-                    format!("{bin} {}", ov.extra_args.trim())
-                }
-            };
+            let effective_mode = self.ai_agents.effective_permission_mode(agent);
+            let cmd_preview = builtin_command_preview(agent, &ov, effective_mode, !dimmed);
             let acct_id = self.ai_agents.active_account_id(agent).to_string();
             let acct_label = self.ai_agents.active_account_label(agent);
             let snap = self.usage_store.get(agent, &acct_id);
@@ -1953,6 +2259,25 @@ impl SettingsPage {
     fn render_agent_expanded(&self, agent: BuiltInAgent, p: &Palette, cx: &mut Context<Self>) -> Div {
         let mono = mono_font(cx);
         let is_default = self.ai_agents.default_agent == Some(AgentId::BuiltIn(agent));
+        let ov = self.ai_agents.builtin_override(agent);
+        let effective_mode = self.ai_agents.effective_permission_mode(agent);
+        let perm_unsupported = !permission_launch_effect(agent, effective_mode).supported;
+        let agent_perm_popover = self.render_permission_popover(
+            "settings-detail-perm-popover",
+            AgentsPopover::AgentPermissions(agent),
+            ov.permission_mode,
+            Some(self.ai_agents.permission_mode),
+            Rc::new(move |picked, this, cx| {
+                this.ai_agents
+                    .builtin_overrides
+                    .entry(agent)
+                    .or_default()
+                    .permission_mode = picked;
+                this.emit_ai_agents(cx);
+            }),
+            p,
+            cx,
+        );
         let detected = self.detected_agents.get(&agent).and_then(Option::as_ref).cloned();
         let field = |input: &Entity<InputState>| {
             div()
@@ -2012,6 +2337,15 @@ impl SettingsPage {
                     this.emit_ai_agents(cx);
                 })),
                 false,
+                p,
+            ))
+            .child(Self::card_row(
+                "Permissions",
+                perm_unsupported.then(|| {
+                    "This CLI has no permission flag; the preset is ignored.".into()
+                }),
+                agent_perm_popover,
+                true,
                 p,
             ))
             .when_some(detected, |d, path| {

@@ -1,10 +1,86 @@
 //! Pure routing and theme-editor state for Settings (GPUI-free for unit testing).
 
-use manta_core::agent::BuiltInAgent;
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use manta_core::agent::{AgentId, BuiltInAgent};
+
+use crate::ui::prefs::AiAgentPrefs;
 
 use crate::ui::theme_catalog::{CoreColorField, ThemeDefinition, ThemeKind, apply_core_edit};
 use crate::ui::theme_store::slugify_theme_id;
 use crate::ui::tokens::{MAX_MONO_FONT_SIZE, MIN_MONO_FONT_SIZE, UiScale, clamp_mono_font_size};
+
+/// One entry in the Settings → Agents → Default agent dropdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultAgentOption {
+    pub id: Option<AgentId>,
+    pub label: String,
+    pub note: Option<&'static str>,
+}
+
+/// Ordered options for the Default agent dropdown: `Auto (first installed)`, enabled installed
+/// built-in agents, enabled custom profiles, plus the currently saved default if it is currently
+/// disabled or not found so the dropdown stays consistent with the trigger label.
+pub fn default_agent_options(
+    prefs: &AiAgentPrefs,
+    detected: &HashMap<BuiltInAgent, Option<PathBuf>>,
+) -> Vec<DefaultAgentOption> {
+    let mut out = vec![DefaultAgentOption {
+        id: None,
+        label: "Auto (first installed)".into(),
+        note: None,
+    }];
+    for agent in BuiltInAgent::ALL {
+        let installed = detected.get(&agent).and_then(Option::as_ref).is_some();
+        if prefs.is_builtin_enabled(agent) && installed {
+            out.push(DefaultAgentOption {
+                id: Some(AgentId::BuiltIn(agent)),
+                label: agent.display_name().into(),
+                note: None,
+            });
+        }
+    }
+    for prof in &prefs.custom_profiles {
+        if prof.enabled && !prof.name.trim().is_empty() && !prof.command.trim().is_empty() {
+            out.push(DefaultAgentOption {
+                id: Some(AgentId::CustomProfile(prof.id.clone())),
+                label: prof.name.clone(),
+                note: None,
+            });
+        }
+    }
+    if let Some(selected) = &prefs.default_agent
+        && !out.iter().any(|o| o.id.as_ref() == Some(selected))
+    {
+        match selected {
+            AgentId::BuiltIn(agent) => {
+                let installed = detected.get(agent).and_then(Option::as_ref).is_some();
+                let note = if !installed {
+                    Some("not found")
+                } else {
+                    Some("disabled")
+                };
+                out.push(DefaultAgentOption {
+                    id: Some(selected.clone()),
+                    label: agent.display_name().into(),
+                    note,
+                });
+            }
+            AgentId::CustomProfile(id) => {
+                if let Some(prof) = prefs.custom_profile(id) {
+                    out.push(DefaultAgentOption {
+                        id: Some(selected.clone()),
+                        label: prof.name.clone(),
+                        note: Some("disabled"),
+                    });
+                }
+            }
+            AgentId::AdHocCustom => {}
+        }
+    }
+    out
+}
 
 /// Top-level pages of Settings, in nav order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -503,5 +579,55 @@ mod tests {
         assert_eq!(parse_hex_rgb("#abc", true), Some(0xaabbcc));
         let sample = 0xa1b2c3;
         assert_eq!(format_hex_rgb(sample), "#A1B2C3");
+    }
+
+    #[test]
+    fn default_agent_options_lists_auto_installed_custom_and_retains_unavailable_selected() {
+        let mut detected = std::collections::HashMap::new();
+        detected.insert(
+            BuiltInAgent::ClaudeCode,
+            Some(std::path::PathBuf::from("/bin/claude")),
+        );
+        detected.insert(
+            BuiltInAgent::Antigravity,
+            Some(std::path::PathBuf::from("/bin/agy")),
+        );
+        detected.insert(BuiltInAgent::Codex, None);
+
+        let mut prefs = crate::ui::prefs::AiAgentPrefs {
+            default_agent: Some(manta_core::agent::AgentId::BuiltIn(BuiltInAgent::Codex)),
+            ..Default::default()
+        };
+        prefs.builtin_overrides.insert(
+            BuiltInAgent::Antigravity,
+            manta_core::agent::BuiltInAgentOverride {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        prefs.custom_profiles.push(manta_core::agent::CustomAgentProfile {
+            id: "p1".into(),
+            name: "My CLI".into(),
+            command: "my-cli".into(),
+            enabled: true,
+        });
+
+        let opts = default_agent_options(&prefs, &detected);
+        assert_eq!(opts[0].id, None);
+        assert_eq!(opts[0].label, "Auto (first installed)");
+        assert!(opts
+            .iter()
+            .any(|o| o.id == Some(manta_core::agent::AgentId::BuiltIn(BuiltInAgent::ClaudeCode))));
+        assert!(!opts
+            .iter()
+            .any(|o| o.id == Some(manta_core::agent::AgentId::BuiltIn(BuiltInAgent::Antigravity))));
+        assert!(opts
+            .iter()
+            .any(|o| o.id == Some(manta_core::agent::AgentId::CustomProfile("p1".into()))));
+        let codex = opts
+            .iter()
+            .find(|o| o.id == Some(manta_core::agent::AgentId::BuiltIn(BuiltInAgent::Codex)))
+            .unwrap();
+        assert_eq!(codex.note, Some("not found"));
     }
 }
