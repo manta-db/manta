@@ -29,6 +29,9 @@ const FONT_FALLBACKS: &[&str] = &[
     "Noto Sans Mono",
     "Menlo",
     "Consolas",
+    // Windows: text-presentation symbols the mono fonts lack (e.g. U+23F8 ⏸) would otherwise
+    // fall through to Segoe UI Emoji and draw as colour emoji.
+    "Segoe UI Symbol",
 ];
 const DEFAULT_FONT_SIZE: f32 = 13.0;
 const PADDING_X: f32 = 10.;
