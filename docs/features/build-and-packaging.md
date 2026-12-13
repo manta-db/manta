@@ -1,0 +1,99 @@
+# Build, Packaging and CI
+
+Manta is a Cargo workspace with seven crates. Two binaries ship together: `manta-app` (GPUI desktop app) and `manta` (agent CLI from `manta-cli`). The app expects `manta` in its own directory. This doc covers local builds, Cargo features, per-OS packaging, the release flow (version bump, signed update manifest), the CI workflows, the vendored crates, and how to run tests.
+
+## Key files
+
+- `Cargo.toml` (root): workspace members, `[workspace.dependencies]`, `[patch.crates-io]` for vendored XIM crates, `[profile.dev]` debug settings.
+- `crates/manta-app/Cargo.toml`: app deps (gpui-kit with `tree-sitter-sql`, rusqlite, ring, resvg, ...). It has no features of its own.
+- `crates/manta-drivers/Cargo.toml`: engine feature flags (`sqlite`, `sqlcipher`, `postgres`, `mysql`, `duckdb`, `clickhouse`, `mssql`, `redis`, `mongodb`).
+- `crates/manta-e2e/`: test-only crate (`publish = false`, empty `src/lib.rs`). Its test is `tests/sqlite_agent_flow.rs`.
+- `crates/manta-app/examples/license.rs`: offline tool to `keygen` and `issue` Pro license keys.
+- `.github/workflows/ci.yml`: build, test and clippy on Linux, macOS and Windows.
+- `.github/workflows/release.yml`: release packaging and GitHub Release publishing.
+- `scripts/release.sh`: version bump, `RELEASE_DATE`, CHANGELOG, commit and tag (never pushes).
+- `scripts/update-manifest.sh`: writes `manifest.json` (asset name, sha256 and size per update key).
+- `packaging/linux/nfpm.yaml`: `.deb`, `.rpm` and Arch `.pkg.tar.zst` via nFPM.
+- `packaging/macos/Info.plist`: bundle template (`__VERSION__` placeholder, id `dev.manta-db.manta`, min macOS 13.0).
+- `packaging/windows/manta.iss`: Inno Setup script (per-user by default, optional silent relaunch).
+- `packaging/windows/make_ico.py`: builds a multi-size `.ico` from the PNGs.
+- `packaging/install.sh` (Linux/macOS) and `packaging/install.ps1` (Windows): one-line installers, attached to each release.
+- `crates/manta-app/assets/logo/`: `manta.desktop` and `desktop/manta-{16,24,32,48,64,128,256,512}.png`, used by every package.
+- `vendor/xim-ctext`, `vendor/zed-xim`, `vendor/PATCHES.md`: patched crates.io copies and their patch ledger.
+
+## Core types & functions
+
+- Workspace members: `manta-core`, `manta-bridge`, `manta-cli`, `manta-drivers`, `manta-e2e`, `manta-terminal`, `manta-app`. Edition 2024, license `AGPL-3.0-or-later`.
+- `manta_app::update::version::VERSION = env!("CARGO_PKG_VERSION")`. The update checker is compiled in only when `option_env!("MANTA_RELEASE") == Some("1")`.
+- `manta_app::license::RELEASE_DATE` lives in `crates/manta-app/src/license/mod.rs`.
+- Update manifest asset keys (`scripts/update-manifest.sh`): `windows-x86_64-setup`, `windows-x86_64-portable`, `macos-arm64`, `macos-x86_64`, `linux-x86_64-tar`, `linux-x86_64-appimage`, `linux-amd64-deb`, `linux-x86_64-rpm`, `linux-x86_64-arch`.
+- `manta_cli::run(argv, &vars, &mut out, &mut err)`: called in-process by the e2e test.
+
+## How it works
+
+Local build:
+1. Linux deps: `build-essential pkg-config libxkbcommon-x11-dev libx11-xcb-dev libvulkan-dev libdbus-1-dev libfontconfig-dev libfreetype-dev`. macOS needs the Xcode CLT. Windows needs the VS C++ Build Tools.
+2. Run `cargo build -p manta-app -p manta-cli`, then `target/debug/manta-app`. Build both, so `manta` sits beside `manta-app`. Without it, agent tabs warn and agents cannot reach the DB.
+3. Source builds on Linux create `~/.local/share/applications/manta.desktop` and a 256px icon on first launch (`ensure_linux_desktop_entry` in `main.rs`), unless a system `manta.desktop` exists.
+4. Dev profile: `debug = "line-tables-only"` for workspace crates and `debug = false` for deps, which keeps test binaries small.
+
+Cargo features:
+- `manta-drivers` defaults to all engines with `sqlite` (`rusqlite/bundled`).
+- `sqlcipher` (`rusqlite/bundled-sqlcipher-vendored-openssl`) cannot be combined with `sqlite`. It needs `perl` for the vendored OpenSSL build. Example: `cargo build -p manta-drivers --no-default-features --features sqlcipher,postgres,mysql`.
+- To ship the app with SQLCipher, change the `manta-drivers` dependency features in `crates/manta-app/Cargo.toml`. CI does not build or verify the `sqlcipher` feature.
+
+Release flow:
+1. On a clean `main`, run `scripts/release.sh X.Y.Z[-rc.N]`. It bumps the first `version =` in every `crates/*/Cargo.toml`, runs `cargo update --workspace`, sets `RELEASE_DATE`, dates the top `## [..] - Unreleased` CHANGELOG heading (an rc keeps a fresh Unreleased above it), then commits `release: vX` and tags `vX` (annotated).
+2. Run `git push origin main vX`. A `v*` tag push starts `release.yml` with `MANTA_RELEASE=1`. Pushes to `main` and `workflow_dispatch` produce dev builds: packages without update checks and no publish.
+3. The `meta` job runs three guards on tags. The license guard checks for no `PLACEHOLDER` and a `RELEASE_DATE` within 7 days of the tag commit. The version guard checks that the tag equals the `manta-app` version. The update key guard checks for no `UPDATE_KEY_PLACEHOLDER` in `update/manifest.rs`. The job also outputs `version`.
+4. `build-linux` (ubuntu, `x86_64-unknown-linux-gnu`) does `cargo build --release --locked`. It copies the binaries to `build/linux-bin/` (nFPM does not expand env vars in `contents.src`), then runs nFPM for deb, rpm and archlinux. It builds an AppImage with `appimagetool` (custom `AppRun`, hicolor icons) and a portable `.tar.gz` (binaries, `.desktop`, `icons/`).
+5. `build-macos` (matrix: arm64 and x86_64) builds an iconset and `.icns`, assembles `Manta.app` with both binaries in `Contents/MacOS`, ad-hoc signs it (`codesign --sign -`), and creates a UDZO `.dmg`. It is not notarized.
+6. `build-windows` creates the portable zip. It runs `make_ico.py`, then Inno Setup `iscc` with `/DMyAppVersion /DBinDir /DOutputDir /DIconPath`, installing it via choco if missing. There is no Authenticode signing.
+7. `publish` (tags only) downloads all artifacts, adds `install.sh`/`install.ps1`, and writes `SHA256SUMS.txt`. It runs `update-manifest.sh` (prerelease when the tag contains `-`) and signs `manifest.json` with `openssl pkeyutl -sign -rawin` (Ed25519) using secret `UPDATE_SIGNING_KEY`. It re-verifies the signature against the `k1` public key bytes parsed from `crates/manta-app/src/update/manifest.rs`, appends both files to `SHA256SUMS.txt`, and runs `gh release create` (`--prerelease` for `-rc` tags).
+
+Artifact names: `manta-<v>-linux-amd64.deb`, `manta-<v>-linux-x86_64.{rpm,pkg.tar.zst,AppImage,tar.gz}`, `Manta-<v>-macos-{arm64,x86_64}.dmg`, `manta-<v>-windows-x86_64-{setup.exe,portable.zip}`.
+
+Installers:
+- `install.sh` resolves the version from the `/releases/latest` redirect (or `MANTA_VERSION`). It verifies sha256 against `SHA256SUMS.txt`. On Linux (x86_64 only) it installs into `${XDG_DATA_HOME:-~/.local/share}/manta`, symlinks into `~/.local/bin`, and writes a `.desktop` with an absolute `Exec`. On macOS it copies `Manta.app` into `~/Applications` from the dmg (copying out first so a failure never removes the old app). Under Rosetta it prefers arm64.
+- `install.ps1` runs inside `& { }` and throws rather than exits (it runs under `irm | iex`). It verifies the sha256 with .NET and runs setup with `/VERYSILENT /CURRENTUSER /DIR=%LOCALAPPDATA%\Programs\Manta`. It appends that dir to the raw user `Path`, keeping the `REG_EXPAND_SZ` kind, then broadcasts an env change.
+- `manta.iss`: `PrivilegesRequired=lowest`. The `[Run]` entry relaunches the app after a silent install when `/RELAUNCH=1` (`ShouldRelaunch`); the in-app updater uses this.
+
+## Persistence & config
+
+- Build-time env: `MANTA_RELEASE=1` enables update checks (set only for tag builds). `MANTA_UPDATE_REPO` overrides `manta-db/manta` in `update/fetch.rs`. `MANTA_LICENSE_API_URL` (compile-time `option_env!`, or runtime env) sets the license API base.
+- CI env: `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_{DEV,TEST}_DEBUG=0` (ci.yml), `CARGO_PROFILE_RELEASE_STRIP=symbols` (release.yml), `NFPM_VERSION=2.49.0`, `APPIMAGETOOL_VERSION=1.9.1`.
+- Installer env: `MANTA_VERSION`, `MANTA_RELEASES_URL`.
+- Secrets: `UPDATE_SIGNING_KEY` (the `k1` Ed25519 private key PEM) is in repo secrets. The spare `k2` key stays offline. Never commit a private key.
+- Test env: `MANTA_TEST_PG_URL`, `MANTA_TEST_MYSQL_URL` (and `MANTA_TEST_MYSQL_ENGINE` in drivers) enable `#[ignore]`d live-DB tests.
+
+## Invariants & gotchas
+
+- **Hard-coded path.** `scripts/release.sh` and the `license guard` step in `release.yml` both point at `crates/manta-app/src/license/mod.rs` (`RELEASE_DATE`). If that file moves, `perl -i` on a missing file only warns (exit 0), so `release.sh` silently skips the bump, and the guard's `grep -oP ... "$f"` exits 2 under `set -euo pipefail`, failing tag builds. `CONTRIBUTING.md` cites the path too.
+- The tag must equal the `manta-app` crate version, and `RELEASE_DATE` must be within ±7 days of the tag commit date.
+- The `k1` public key in `update/manifest.rs` must match `UPDATE_SIGNING_KEY`. The publish step parses the first 32 `0x..` bytes after the `"k1"` literal, so keep that layout.
+- `update-manifest.sh` requires exactly one file per asset pattern. A renamed artifact breaks publishing and the in-app updater's asset lookup. Change both together.
+- Always pass `--locked` in CI. Commit `Cargo.lock` changes.
+- Do not run a workspace-wide `cargo test` locally. It needs a lot of disk; test per crate.
+- ci.yml ignores `**/*.md`, `docs/**`, `packaging/**` and `release.yml` changes. Packaging changes are only exercised by `release.yml` (main push or dispatch).
+- The release concurrency group cancels superseded main and dispatch dev builds, but never tag builds.
+- Vendored crates are excluded from the workspace and tested separately. Every patch carries a `// MANTA:` comment and a row in `vendor/PATCHES.md`.
+- The macOS and Windows binaries are unsigned (ad-hoc codesign only). The Linux AppImage needs `APPIMAGE_EXTRACT_AND_RUN=1` in CI (no FUSE).
+- `nfpm.yaml` reads `ARCH` and `VERSION` from env. `contents.src` paths must be literal.
+
+## Tests
+
+- Per crate: `cargo test -p manta-core`, `-p manta-cli`, `-p manta-app`, `-p manta-drivers`, `-p manta-bridge`, `-p manta-terminal`.
+- CI-equivalent: `cargo test --locked --lib --bins --tests -p manta-core -p manta-bridge -p manta-cli -p manta-drivers -p manta-terminal -p manta-app`, then `cargo test --locked --tests -p manta-e2e`.
+- E2E: `crates/manta-e2e/tests/sqlite_agent_flow.rs` (`agent_flow_with_resumable_approval`). It starts a real `BridgeServer` with in-memory secrets and a SQLite DB, runs the CLI in-process via `manta_cli::run` on a blocking thread, and covers the approval and wait flow. It uses SQLite only (`default-features = false, features = ["sqlite"]`).
+- Vendored (Linux): `cargo test --manifest-path vendor/xim-ctext/Cargo.toml` and `cargo test --manifest-path vendor/zed-xim/Cargo.toml --lib --features x11rb-client`.
+- Lint (Linux in CI): `cargo clippy --locked -p manta-core -p manta-bridge -p manta-cli -p manta-drivers -p manta-terminal -p manta-app --all-targets`.
+- Live DB tests: set `MANTA_TEST_PG_URL` / `MANTA_TEST_MYSQL_URL` and run with `-- --ignored`, e.g. `cargo test -p manta-app --test server_dashboard -- --ignored`.
+
+## Common changes
+
+- **New release artifact**: add the build step in `release.yml`, upload it in that job's `upload-artifact` paths, and add a key pattern in `update-manifest.sh` if the updater should offer it. Then teach `update/install.rs`/`stage.rs` the key (see `updater.md`).
+- **New Linux runtime dependency**: add it to all three `overrides` blocks in `nfpm.yaml` (deb package name, rpm soname, arch package). Add any build dep to the apt lists in both workflows and to the README.
+- **New engine feature**: add the feature to `manta-drivers/Cargo.toml` and include it in `default` if it should ship. CI builds the default features only.
+- **Bump vendored crate**: follow the replay rule in `vendor/PATCHES.md`.
+- **Cut a release candidate**: `scripts/release.sh 0.2.0-rc.1 && git push origin main v0.2.0-rc.1`. It publishes as a GitHub pre-release, which only the Beta update channel sees.
+- **Dry-run packaging**: Actions, then Release, then Run workflow (`workflow_dispatch`). It builds all packages without publishing.

@@ -5,3 +5,5 @@ docs/superpowers/
 spikes/
 /vendor/*/target/
 /vendor/*/Cargo.lock
+
+graphify-out/
