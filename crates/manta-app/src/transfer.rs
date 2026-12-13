@@ -1,6 +1,7 @@
 //! GPUI-free cross-database / cross-engine table Copy & Transfer engine:
-//! - maps column types across PostgreSQL, MySQL/MariaDB, SQLite, and DuckDB with explicit
-//!   warnings for lossy conversions (e.g. ENUM -> VARCHAR, arrays -> TEXT/JSONB);
+//! - maps column types across PostgreSQL, MySQL/MariaDB, SQLite, DuckDB, SQL Server, and
+//!   ClickHouse via an O(N) `CanonicalType` + `TypeMapper` pipeline with explicit warnings for
+//!   lossy conversions (e.g. ENUM -> VARCHAR, arrays -> TEXT/JSONB);
 //! - compiles `CREATE TABLE` DDL for the target dialect;
 //! - streams source rows in batches via `DriverAdapter::stream_read` and inserts them into the
 //!   target via `DriverAdapter::execute_write` with progress & cancellation support.
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use manta_core::connection::{AccessMode, EngineKind, EnvTag};
 use manta_core::driver::{DriverAdapter, ObjectSchema, ReadBatch, ReadSource};
+use manta_core::engine_spec::{DialectSupport, TypeFamilyGroup};
 use manta_drivers::sql_util::{quote_ident, quote_qualified};
 use tokio::sync::mpsc;
 
@@ -51,11 +53,571 @@ pub struct TransferPlan {
 
 /// Whether two engines share the same native DDL type system.
 pub fn same_type_family(src: EngineKind, dst: EngineKind) -> bool {
-    src == dst
+    matches!(
+        (
+            src.spec().sql.and_then(|s| s.type_family_group),
+            dst.spec().sql.and_then(|s| s.type_family_group),
+        ),
+        (Some(a), Some(b)) if a == b
+    )
+}
+
+/// Engine-independent intermediate column type for the O(N) cross-engine transfer pipeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CanonicalType {
+    Bool,
+    SmallInt,
+    Int,
+    BigInt,
+    Float,
+    Double,
+    Decimal {
+        precision: Option<u16>,
+        scale: Option<u16>,
+    },
+    Text,
+    VarChar(Option<u32>),
+    Char(Option<u32>),
+    Binary,
+    Date,
+    Time,
+    Timestamp {
+        with_tz: bool,
+    },
+    Json {
+        binary: bool,
+    },
+    Uuid,
+    Array {
+        element: Box<CanonicalType>,
+    },
+    Enum,
+    Unknown(String),
+}
+
+/// Engine-specific target column type renderer used by [`map_column_type`].
+pub trait TypeMapper: Send + Sync {
+    /// Renders `canonical` (parsed from `original_raw`) into a target DDL type and optional
+    /// lossy-conversion warning.
+    fn render_type(&self, canonical: &CanonicalType, original_raw: &str) -> MappedType;
+}
+
+pub struct PostgresTypeMapper;
+pub struct MySqlTypeMapper;
+pub struct SqliteTypeMapper;
+pub struct DuckDbTypeMapper;
+pub struct MsSqlTypeMapper;
+pub struct ClickHouseTypeMapper;
+
+static POSTGRES_TYPE_MAPPER: PostgresTypeMapper = PostgresTypeMapper;
+static MYSQL_TYPE_MAPPER: MySqlTypeMapper = MySqlTypeMapper;
+static SQLITE_TYPE_MAPPER: SqliteTypeMapper = SqliteTypeMapper;
+static DUCKDB_TYPE_MAPPER: DuckDbTypeMapper = DuckDbTypeMapper;
+static MSSQL_TYPE_MAPPER: MsSqlTypeMapper = MsSqlTypeMapper;
+static CLICKHOUSE_TYPE_MAPPER: ClickHouseTypeMapper = ClickHouseTypeMapper;
+
+/// Resolves the [`TypeMapper`] dialect implementation or explicit gap state for `engine`.
+pub fn type_mapper(engine: EngineKind) -> DialectSupport<dyn TypeMapper> {
+    match engine {
+        EngineKind::Postgres => DialectSupport::Supported(&POSTGRES_TYPE_MAPPER),
+        EngineKind::MySql | EngineKind::MariaDb => DialectSupport::Supported(&MYSQL_TYPE_MAPPER),
+        EngineKind::Sqlite => DialectSupport::Supported(&SQLITE_TYPE_MAPPER),
+        EngineKind::DuckDb => DialectSupport::Supported(&DUCKDB_TYPE_MAPPER),
+        EngineKind::MsSql => DialectSupport::Supported(&MSSQL_TYPE_MAPPER),
+        EngineKind::ClickHouse => DialectSupport::Supported(&CLICKHOUSE_TYPE_MAPPER),
+        EngineKind::MongoDb => {
+            DialectSupport::NotApplicable("MongoDB is schemaless and has no SQL DDL types")
+        }
+        EngineKind::Redis => {
+            DialectSupport::NotApplicable("Redis is key-value and has no SQL DDL types")
+        }
+    }
+}
+
+fn unwrap_outer_parens(trimmed: &str) -> Option<&str> {
+    let open = trimmed.find('(')?;
+    let close = trimmed.rfind(')')?;
+    (close > open).then(|| trimmed[open + 1..close].trim())
+}
+
+fn parse_first_paren_args(trimmed: &str) -> Option<&str> {
+    let open = trimmed.find('(')?;
+    let rest = &trimmed[open + 1..];
+    let close = rest.find(')')?;
+    Some(rest[..close].trim())
+}
+
+fn parse_single_u32_arg(trimmed: &str) -> Option<u32> {
+    parse_first_paren_args(trimmed)?.parse::<u32>().ok()
+}
+
+fn parse_decimal_args(trimmed: &str) -> (Option<u16>, Option<u16>) {
+    let Some(args) = parse_first_paren_args(trimmed) else {
+        return (None, None);
+    };
+    let mut parts = args.split(',').map(|s| s.trim().parse::<u16>().ok());
+    let precision = parts.next().flatten();
+    let scale = parts.next().flatten();
+    (precision, scale)
+}
+
+/// Parses a raw column type string from `src_engine` into an engine-independent [`CanonicalType`].
+pub fn parse_canonical_type(src_engine: EngineKind, raw: &str) -> CanonicalType {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return CanonicalType::Text;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let base = lower.split('(').next().unwrap_or("").trim();
+
+    // Unwrap ClickHouse type modifiers (`Nullable(Int32)`, `LowCardinality(String)`).
+    if matches!(base, "nullable" | "lowcardinality")
+        && let Some(inner) = unwrap_outer_parens(trimmed)
+    {
+        return parse_canonical_type(src_engine, inner);
+    }
+
+    // Array types (PostgreSQL `text[]`/`_int4`, DuckDB `INTEGER[]`, ClickHouse `Array(String)`).
+    if let Some(inner) = trimmed.strip_suffix("[]") {
+        let element = if inner.trim().is_empty() {
+            CanonicalType::Text
+        } else {
+            parse_canonical_type(src_engine, inner)
+        };
+        return CanonicalType::Array {
+            element: Box::new(element),
+        };
+    }
+    if let Some(elem_raw) = trimmed.strip_prefix('_')
+        && !elem_raw.is_empty()
+    {
+        return CanonicalType::Array {
+            element: Box::new(parse_canonical_type(src_engine, elem_raw)),
+        };
+    }
+    if base == "array" {
+        let element = unwrap_outer_parens(trimmed)
+            .map(|inner| parse_canonical_type(src_engine, inner))
+            .unwrap_or(CanonicalType::Text);
+        return CanonicalType::Array {
+            element: Box::new(element),
+        };
+    }
+
+    // ENUM / SET types.
+    if matches!(base, "enum" | "set" | "enum8" | "enum16") {
+        return CanonicalType::Enum;
+    }
+
+    // Booleans.
+    if matches!(base, "bool" | "boolean")
+        || lower == "tinyint(1)"
+        || lower == "bit"
+        || lower == "bit(1)"
+    {
+        return CanonicalType::Bool;
+    }
+
+    // Integers (`int8` is 8-bit in ClickHouse, 64-bit elsewhere).
+    let is_clickhouse = src_engine
+        .spec()
+        .sql
+        .and_then(|s| s.type_family_group)
+        == Some(TypeFamilyGroup::ClickHouse);
+    if base == "int8" {
+        return if is_clickhouse {
+            CanonicalType::SmallInt
+        } else {
+            CanonicalType::BigInt
+        };
+    }
+    if matches!(
+        base,
+        "smallint" | "int2" | "smallserial" | "tinyint" | "int1" | "utinyint" | "int16" | "uint8"
+    ) || base.starts_with("smallint ")
+        || base.starts_with("tinyint ")
+    {
+        return CanonicalType::SmallInt;
+    }
+    if matches!(
+        base,
+        "int" | "integer" | "int4" | "mediumint" | "serial" | "uinteger" | "usmallint" | "int32"
+            | "uint16"
+    ) || base.starts_with("int ")
+        || base.starts_with("integer ")
+        || base.starts_with("mediumint ")
+    {
+        return CanonicalType::Int;
+    }
+    if matches!(
+        base,
+        "bigint" | "bigserial" | "hugeint" | "uhugeint" | "ubigint" | "int64" | "uint32" | "uint64"
+            | "int128" | "uint128" | "int256" | "uint256"
+    ) || base.starts_with("bigint ")
+    {
+        return CanonicalType::BigInt;
+    }
+
+    // Exact decimals / numerics.
+    if matches!(base, "numeric" | "decimal" | "newdecimal" | "money" | "smallmoney") {
+        let (precision, scale) = if matches!(base, "money" | "smallmoney") {
+            (None, None)
+        } else {
+            parse_decimal_args(trimmed)
+        };
+        return CanonicalType::Decimal { precision, scale };
+    }
+    if matches!(base, "decimal32" | "decimal64" | "decimal128" | "decimal256") {
+        let precision = match base {
+            "decimal32" => Some(9),
+            "decimal64" => Some(18),
+            "decimal128" => Some(38),
+            _ => Some(76),
+        };
+        let scale = parse_single_u32_arg(trimmed).map(|s| s as u16);
+        return CanonicalType::Decimal { precision, scale };
+    }
+
+    // Floating-point numbers.
+    if matches!(base, "float4" | "real" | "float32" | "binary_float") {
+        return CanonicalType::Float;
+    }
+    if matches!(
+        base,
+        "float" | "float8" | "double" | "double precision" | "float64" | "binary_double"
+    ) {
+        return CanonicalType::Double;
+    }
+
+    // JSON / JSONB.
+    if matches!(base, "json" | "jsonb") {
+        return CanonicalType::Json {
+            binary: base == "jsonb",
+        };
+    }
+
+    // Binary / BLOB.
+    if matches!(
+        base,
+        "bytea" | "blob" | "tinyblob" | "mediumblob" | "longblob" | "binary" | "varbinary"
+            | "image"
+    ) {
+        return CanonicalType::Binary;
+    }
+
+    // UUID.
+    if matches!(base, "uuid" | "uniqueidentifier") {
+        return CanonicalType::Uuid;
+    }
+
+    // Date / Timestamp / Time.
+    if matches!(base, "date" | "date32") {
+        return CanonicalType::Date;
+    }
+    if base.starts_with("timestamp")
         || matches!(
-            (src, dst),
-            (EngineKind::MySql, EngineKind::MariaDb) | (EngineKind::MariaDb, EngineKind::MySql)
+            base,
+            "datetime" | "datetime2" | "smalldatetime" | "datetimeoffset" | "datetime64"
+                | "timestamptz"
         )
+    {
+        let with_tz = !lower.contains("without time zone")
+            && (lower.contains("with time zone")
+                || matches!(base, "timestamptz" | "datetimeoffset")
+                || (matches!(base, "datetime" | "datetime64") && lower.contains('\'')));
+        return CanonicalType::Timestamp { with_tz };
+    }
+    if base.starts_with("time") {
+        return CanonicalType::Time;
+    }
+
+    // Text / Strings.
+    if matches!(
+        base,
+        "varchar" | "character varying" | "nvarchar" | "varchar2" | "nvarchar2"
+    ) {
+        let len = parse_single_u32_arg(trimmed).filter(|&n| n > 0);
+        return CanonicalType::VarChar(len);
+    }
+    if matches!(base, "char" | "character" | "bpchar" | "nchar" | "fixedstring") {
+        let len = parse_single_u32_arg(trimmed).filter(|&n| n > 0);
+        return CanonicalType::Char(len);
+    }
+    if matches!(
+        base,
+        "text" | "tinytext" | "mediumtext" | "longtext" | "citext" | "clob" | "ntext" | "string"
+    ) {
+        return CanonicalType::Text;
+    }
+
+    CanonicalType::Unknown(trimmed.to_string())
+}
+
+fn ok_type(target: impl Into<String>) -> MappedType {
+    MappedType {
+        target_type: target.into(),
+        warning: None,
+    }
+}
+
+fn array_mapped(original_raw: &str, target: &str) -> MappedType {
+    MappedType {
+        target_type: target.into(),
+        warning: Some(format!(
+            "Array type `{original_raw}` mapped to `{target}` (serialized as JSON/text)"
+        )),
+    }
+}
+
+fn enum_mapped(original_raw: &str, target: &str) -> MappedType {
+    MappedType {
+        target_type: target.into(),
+        warning: Some(format!(
+            "`{original_raw}` mapped to `{target}` — allowed values constraint not preserved"
+        )),
+    }
+}
+
+fn unknown_mapped(original_raw: &str, target: &str, engine_label: &str) -> MappedType {
+    MappedType {
+        target_type: target.into(),
+        warning: Some(format!(
+            "Unrecognized type `{original_raw}` mapped to `{target}` on {engine_label}"
+        )),
+    }
+}
+
+fn render_decimal(
+    keyword: &str,
+    precision: Option<u16>,
+    scale: Option<u16>,
+    default_unbounded: &str,
+    max_precision: u16,
+) -> String {
+    match (precision, scale) {
+        (Some(p), Some(s)) => {
+            let p = p.clamp(1, max_precision);
+            let s = s.min(p);
+            format!("{keyword}({p}, {s})")
+        }
+        (Some(p), None) => format!("{keyword}({})", p.clamp(1, max_precision)),
+        (None, _) => default_unbounded.into(),
+    }
+}
+
+impl TypeMapper for PostgresTypeMapper {
+    fn render_type(&self, canonical: &CanonicalType, original_raw: &str) -> MappedType {
+        match canonical {
+            CanonicalType::Bool => ok_type("BOOLEAN"),
+            CanonicalType::SmallInt => ok_type("SMALLINT"),
+            CanonicalType::Int => ok_type("INTEGER"),
+            CanonicalType::BigInt => ok_type("BIGINT"),
+            CanonicalType::Float => ok_type("REAL"),
+            CanonicalType::Double => ok_type("DOUBLE PRECISION"),
+            CanonicalType::Decimal { precision, scale } => {
+                ok_type(render_decimal("NUMERIC", *precision, *scale, "NUMERIC", 1000))
+            }
+            CanonicalType::Text => ok_type("TEXT"),
+            CanonicalType::VarChar(Some(n)) if *n <= 10_485_760 => ok_type(format!("VARCHAR({n})")),
+            CanonicalType::VarChar(_) => ok_type("TEXT"),
+            CanonicalType::Char(Some(n)) if *n <= 10_485_760 => ok_type(format!("CHAR({n})")),
+            CanonicalType::Char(_) => ok_type("TEXT"),
+            CanonicalType::Binary => ok_type("BYTEA"),
+            CanonicalType::Date => ok_type("DATE"),
+            CanonicalType::Time => ok_type("TIME"),
+            CanonicalType::Timestamp { with_tz: true } => ok_type("TIMESTAMPTZ"),
+            CanonicalType::Timestamp { with_tz: false } => ok_type("TIMESTAMP"),
+            CanonicalType::Json { .. } => ok_type("JSONB"),
+            CanonicalType::Uuid => ok_type("UUID"),
+            CanonicalType::Array { .. } => array_mapped(original_raw, "JSONB"),
+            CanonicalType::Enum => enum_mapped(original_raw, "VARCHAR(255)"),
+            CanonicalType::Unknown(_) => unknown_mapped(original_raw, "TEXT", "PostgreSQL"),
+        }
+    }
+}
+
+impl TypeMapper for MySqlTypeMapper {
+    fn render_type(&self, canonical: &CanonicalType, original_raw: &str) -> MappedType {
+        match canonical {
+            CanonicalType::Bool => ok_type("TINYINT(1)"),
+            CanonicalType::SmallInt => ok_type("SMALLINT"),
+            CanonicalType::Int => ok_type("INTEGER"),
+            CanonicalType::BigInt => ok_type("BIGINT"),
+            CanonicalType::Float => ok_type("FLOAT"),
+            CanonicalType::Double => ok_type("DOUBLE"),
+            CanonicalType::Decimal { precision, scale } => ok_type(render_decimal(
+                "DECIMAL",
+                *precision,
+                *scale,
+                "DECIMAL(38, 10)",
+                65,
+            )),
+            CanonicalType::Text => ok_type("TEXT"),
+            CanonicalType::VarChar(Some(n)) if *n <= 16_383 => ok_type(format!("VARCHAR({n})")),
+            CanonicalType::VarChar(Some(_)) => ok_type("LONGTEXT"),
+            CanonicalType::VarChar(None) => ok_type("TEXT"),
+            CanonicalType::Char(Some(n)) if *n <= 255 => ok_type(format!("CHAR({n})")),
+            CanonicalType::Char(Some(n)) if *n <= 16_383 => ok_type(format!("VARCHAR({n})")),
+            CanonicalType::Char(Some(_)) => ok_type("LONGTEXT"),
+            CanonicalType::Char(None) => ok_type("TEXT"),
+            CanonicalType::Binary => ok_type("LONGBLOB"),
+            CanonicalType::Date => ok_type("DATE"),
+            CanonicalType::Time => ok_type("TIME"),
+            CanonicalType::Timestamp { with_tz } => MappedType {
+                target_type: "DATETIME".into(),
+                warning: with_tz.then(|| {
+                    format!("`{original_raw}` mapped to `DATETIME` (timezone offset not stored)")
+                }),
+            },
+            CanonicalType::Json { .. } => ok_type("JSON"),
+            CanonicalType::Uuid => ok_type("CHAR(36)"),
+            CanonicalType::Array { .. } => array_mapped(original_raw, "JSON"),
+            CanonicalType::Enum => enum_mapped(original_raw, "VARCHAR(255)"),
+            CanonicalType::Unknown(_) => unknown_mapped(original_raw, "TEXT", "MySQL"),
+        }
+    }
+}
+
+impl TypeMapper for SqliteTypeMapper {
+    fn render_type(&self, canonical: &CanonicalType, original_raw: &str) -> MappedType {
+        match canonical {
+            CanonicalType::Bool
+            | CanonicalType::SmallInt
+            | CanonicalType::Int
+            | CanonicalType::BigInt => ok_type("INTEGER"),
+            CanonicalType::Float | CanonicalType::Double => ok_type("REAL"),
+            CanonicalType::Decimal { .. } => MappedType {
+                target_type: "REAL".into(),
+                warning: Some(format!(
+                    "Exact decimal `{original_raw}` mapped to SQLite `REAL` (floating-point)"
+                )),
+            },
+            CanonicalType::Text
+            | CanonicalType::VarChar(_)
+            | CanonicalType::Char(_)
+            | CanonicalType::Date
+            | CanonicalType::Time
+            | CanonicalType::Timestamp { .. }
+            | CanonicalType::Json { .. }
+            | CanonicalType::Uuid => ok_type("TEXT"),
+            CanonicalType::Binary => ok_type("BLOB"),
+            CanonicalType::Array { .. } => array_mapped(original_raw, "TEXT"),
+            CanonicalType::Enum => enum_mapped(original_raw, "TEXT"),
+            CanonicalType::Unknown(_) => unknown_mapped(original_raw, "TEXT", "SQLite"),
+        }
+    }
+}
+
+impl TypeMapper for DuckDbTypeMapper {
+    fn render_type(&self, canonical: &CanonicalType, original_raw: &str) -> MappedType {
+        match canonical {
+            CanonicalType::Bool => ok_type("BOOLEAN"),
+            CanonicalType::SmallInt => ok_type("SMALLINT"),
+            CanonicalType::Int => ok_type("INTEGER"),
+            CanonicalType::BigInt => ok_type("BIGINT"),
+            CanonicalType::Float => ok_type("REAL"),
+            CanonicalType::Double => ok_type("DOUBLE PRECISION"),
+            CanonicalType::Decimal { precision, scale } => {
+                ok_type(render_decimal("NUMERIC", *precision, *scale, "NUMERIC", 38))
+            }
+            CanonicalType::Text => ok_type("TEXT"),
+            CanonicalType::VarChar(Some(n)) => ok_type(format!("VARCHAR({n})")),
+            CanonicalType::VarChar(None) => ok_type("TEXT"),
+            CanonicalType::Char(Some(n)) => ok_type(format!("CHAR({n})")),
+            CanonicalType::Char(None) => ok_type("TEXT"),
+            CanonicalType::Binary => ok_type("BLOB"),
+            CanonicalType::Date => ok_type("DATE"),
+            CanonicalType::Time => ok_type("TIME"),
+            CanonicalType::Timestamp { with_tz: true } => ok_type("TIMESTAMPTZ"),
+            CanonicalType::Timestamp { with_tz: false } => ok_type("TIMESTAMP"),
+            CanonicalType::Json { .. } => ok_type("JSON"),
+            CanonicalType::Uuid => ok_type("UUID"),
+            CanonicalType::Array { .. } => array_mapped(original_raw, "JSON"),
+            CanonicalType::Enum => enum_mapped(original_raw, "TEXT"),
+            CanonicalType::Unknown(_) => unknown_mapped(original_raw, "TEXT", "DuckDB"),
+        }
+    }
+}
+
+impl TypeMapper for MsSqlTypeMapper {
+    fn render_type(&self, canonical: &CanonicalType, original_raw: &str) -> MappedType {
+        match canonical {
+            CanonicalType::Bool => ok_type("BIT"),
+            CanonicalType::SmallInt => ok_type("SMALLINT"),
+            CanonicalType::Int => ok_type("INT"),
+            CanonicalType::BigInt => ok_type("BIGINT"),
+            CanonicalType::Float => ok_type("REAL"),
+            CanonicalType::Double => ok_type("FLOAT"),
+            CanonicalType::Decimal { precision, scale } => ok_type(render_decimal(
+                "DECIMAL",
+                *precision,
+                *scale,
+                "DECIMAL(38, 10)",
+                38,
+            )),
+            CanonicalType::Text => ok_type("NVARCHAR(MAX)"),
+            CanonicalType::VarChar(Some(n)) if *n <= 4000 => ok_type(format!("NVARCHAR({n})")),
+            CanonicalType::VarChar(_) => ok_type("NVARCHAR(MAX)"),
+            CanonicalType::Char(Some(n)) if *n <= 4000 => ok_type(format!("NCHAR({n})")),
+            CanonicalType::Char(_) => ok_type("NVARCHAR(MAX)"),
+            CanonicalType::Binary => ok_type("VARBINARY(MAX)"),
+            CanonicalType::Date => ok_type("DATE"),
+            CanonicalType::Time => ok_type("TIME"),
+            CanonicalType::Timestamp { with_tz: true } => ok_type("DATETIMEOFFSET"),
+            CanonicalType::Timestamp { with_tz: false } => ok_type("DATETIME2"),
+            CanonicalType::Json { .. } => ok_type("NVARCHAR(MAX)"),
+            CanonicalType::Uuid => ok_type("UNIQUEIDENTIFIER"),
+            CanonicalType::Array { .. } => array_mapped(original_raw, "NVARCHAR(MAX)"),
+            CanonicalType::Enum => enum_mapped(original_raw, "NVARCHAR(255)"),
+            CanonicalType::Unknown(_) => {
+                unknown_mapped(original_raw, "NVARCHAR(MAX)", "SQL Server")
+            }
+        }
+    }
+}
+
+impl TypeMapper for ClickHouseTypeMapper {
+    fn render_type(&self, canonical: &CanonicalType, original_raw: &str) -> MappedType {
+        match canonical {
+            CanonicalType::Bool => ok_type("Bool"),
+            CanonicalType::SmallInt => ok_type("Int16"),
+            CanonicalType::Int => ok_type("Int32"),
+            CanonicalType::BigInt => ok_type("Int64"),
+            CanonicalType::Float => ok_type("Float32"),
+            CanonicalType::Double => ok_type("Float64"),
+            CanonicalType::Decimal { precision, scale } => {
+                let target = match precision {
+                    Some(p) => {
+                        let p = (*p).clamp(1, 76);
+                        let s = scale.unwrap_or(0).min(p);
+                        format!("Decimal({p}, {s})")
+                    }
+                    None => "Decimal(38, 10)".into(),
+                };
+                ok_type(target)
+            }
+            CanonicalType::Text
+            | CanonicalType::VarChar(_)
+            | CanonicalType::Char(_)
+            | CanonicalType::Binary
+            | CanonicalType::Time
+            | CanonicalType::Json { .. } => ok_type("String"),
+            CanonicalType::Date => ok_type("Date"),
+            CanonicalType::Timestamp { with_tz } => MappedType {
+                target_type: "DateTime64(3)".into(),
+                warning: with_tz.then(|| {
+                    format!(
+                        "`{original_raw}` mapped to `DateTime64(3)` (per-row timezone offset not stored)"
+                    )
+                }),
+            },
+            CanonicalType::Uuid => ok_type("UUID"),
+            CanonicalType::Array { .. } => array_mapped(original_raw, "String"),
+            CanonicalType::Enum => enum_mapped(original_raw, "String"),
+            CanonicalType::Unknown(_) => unknown_mapped(original_raw, "String", "ClickHouse"),
+        }
+    }
 }
 
 /// Maps `source_type` from `src_engine` to `dst_engine`, returning a warning when constraints or
@@ -73,244 +635,16 @@ pub fn map_column_type(
         };
     }
 
-    let lower = trimmed.to_ascii_lowercase();
-    let base = lower.split('(').next().unwrap_or("").trim();
-
-    // Array types (PostgreSQL `text[]`, `int4[]`, `_int4`, or DuckDB `INTEGER[]`).
-    if lower.ends_with("[]") || lower.starts_with('_') || base == "array" {
-        let target = match dst_engine {
-            EngineKind::Postgres => "JSONB",
-            EngineKind::MySql | EngineKind::MariaDb => "JSON",
-            EngineKind::Sqlite => "TEXT",
-            EngineKind::DuckDb => "JSON",
-            _ => "TEXT",
-        };
-        return MappedType {
-            target_type: target.into(),
-            warning: Some(format!(
-                "Array type `{trimmed}` mapped to `{target}` (serialized as JSON/text)"
-            )),
-        };
-    }
-
-    // ENUM / SET types.
-    if base == "enum" || base == "set" {
-        let target = match dst_engine {
-            EngineKind::Postgres | EngineKind::MySql | EngineKind::MariaDb => "VARCHAR(255)",
-            EngineKind::Sqlite | EngineKind::DuckDb => "TEXT",
-            _ => "VARCHAR(255)",
-        };
-        return MappedType {
-            target_type: target.into(),
-            warning: Some(format!(
-                "`{trimmed}` mapped to `{target}` — allowed values constraint not preserved"
-            )),
-        };
-    }
-
-    // Booleans.
-    if matches!(base, "bool" | "boolean") || lower == "tinyint(1)" {
-        let target = match dst_engine {
-            EngineKind::Postgres | EngineKind::DuckDb => "BOOLEAN",
-            EngineKind::MySql | EngineKind::MariaDb => "TINYINT(1)",
-            EngineKind::Sqlite => "INTEGER",
-            _ => "BOOLEAN",
-        };
-        return MappedType {
-            target_type: target.into(),
-            warning: None,
-        };
-    }
-
-    // Integers.
-    if matches!(
-        base,
-        "int" | "integer" | "int2" | "int4" | "int8" | "smallint" | "mediumint" | "bigint"
-            | "tinyint" | "serial" | "bigserial" | "smallserial" | "hugeint" | "ubigint"
-            | "uinteger"
-    ) || base.starts_with("int ")
-        || base.starts_with("bigint ")
-    {
-        let is_big = matches!(
-            base,
-            "int8" | "bigint" | "bigserial" | "hugeint" | "ubigint"
-        ) || base.starts_with("bigint");
-        let target = match (dst_engine, is_big) {
-            (EngineKind::Sqlite, _) => "INTEGER",
-            (_, true) => "BIGINT",
-            (_, false) => "INTEGER",
-        };
-        return MappedType {
-            target_type: target.into(),
-            warning: None,
-        };
-    }
-
-    // Exact decimals / numerics.
-    if matches!(base, "numeric" | "decimal" | "newdecimal" | "money") {
-        let target = match dst_engine {
-            EngineKind::Sqlite => "REAL",
-            EngineKind::Postgres | EngineKind::DuckDb => {
-                if lower.contains('(') && base != "money" {
-                    return MappedType {
-                        target_type: trimmed.to_ascii_uppercase(),
-                        warning: None,
-                    };
-                }
-                "NUMERIC"
-            }
-            EngineKind::MySql | EngineKind::MariaDb => {
-                if lower.contains('(') && base != "money" {
-                    return MappedType {
-                        target_type: trimmed.to_ascii_uppercase(),
-                        warning: None,
-                    };
-                }
-                "DECIMAL(38, 10)"
-            }
-            _ => "NUMERIC",
-        };
-        let warning = (dst_engine == EngineKind::Sqlite).then(|| {
-            format!("Exact decimal `{trimmed}` mapped to SQLite `REAL` (floating-point)")
-        });
-        return MappedType {
-            target_type: target.into(),
-            warning,
-        };
-    }
-
-    // Floating-point numbers.
-    if matches!(
-        base,
-        "float" | "float4" | "float8" | "double" | "double precision" | "real"
-    ) {
-        let target = match dst_engine {
-            EngineKind::Postgres | EngineKind::DuckDb => "DOUBLE PRECISION",
-            EngineKind::MySql | EngineKind::MariaDb => "DOUBLE",
-            EngineKind::Sqlite => "REAL",
-            _ => "DOUBLE PRECISION",
-        };
-        return MappedType {
-            target_type: target.into(),
-            warning: None,
-        };
-    }
-
-    // JSON / JSONB.
-    if matches!(base, "json" | "jsonb") {
-        let target = match dst_engine {
-            EngineKind::Postgres => "JSONB",
-            EngineKind::MySql | EngineKind::MariaDb | EngineKind::DuckDb => "JSON",
-            EngineKind::Sqlite => "TEXT",
-            _ => "TEXT",
-        };
-        return MappedType {
-            target_type: target.into(),
-            warning: None,
-        };
-    }
-
-    // Binary / BLOB.
-    if matches!(
-        base,
-        "bytea" | "blob" | "tinyblob" | "mediumblob" | "longblob" | "binary" | "varbinary"
-    ) {
-        let target = match dst_engine {
-            EngineKind::Postgres => "BYTEA",
-            EngineKind::MySql | EngineKind::MariaDb => "LONGBLOB",
-            EngineKind::Sqlite | EngineKind::DuckDb => "BLOB",
-            _ => "BLOB",
-        };
-        return MappedType {
-            target_type: target.into(),
-            warning: None,
-        };
-    }
-
-    // UUID.
-    if base == "uuid" {
-        let target = match dst_engine {
-            EngineKind::Postgres | EngineKind::DuckDb => "UUID",
-            EngineKind::MySql | EngineKind::MariaDb => "CHAR(36)",
-            EngineKind::Sqlite => "TEXT",
-            _ => "VARCHAR(36)",
-        };
-        return MappedType {
-            target_type: target.into(),
-            warning: None,
-        };
-    }
-
-    // Date / Time / Timestamp.
-    if base == "date" {
-        let target = match dst_engine {
-            EngineKind::Sqlite => "TEXT",
-            _ => "DATE",
-        };
-        return MappedType {
-            target_type: target.into(),
-            warning: None,
-        };
-    }
-    if base.starts_with("timestamp") || base == "datetime" || base == "timestamptz" {
-        let has_tz = lower.contains("with time zone") || base == "timestamptz";
-        let target = match (dst_engine, has_tz) {
-            (EngineKind::Postgres, true) => "TIMESTAMPTZ",
-            (EngineKind::Postgres, false) => "TIMESTAMP",
-            (EngineKind::MySql | EngineKind::MariaDb, _) => "DATETIME",
-            (EngineKind::Sqlite, _) => "TEXT",
-            (EngineKind::DuckDb, true) => "TIMESTAMPTZ",
-            (EngineKind::DuckDb, false) => "TIMESTAMP",
-            _ => "TIMESTAMP",
-        };
-        let warning = (has_tz && matches!(dst_engine, EngineKind::MySql | EngineKind::MariaDb))
-            .then(|| format!("`{trimmed}` mapped to `DATETIME` (timezone offset not stored)"));
-        return MappedType {
-            target_type: target.into(),
-            warning,
-        };
-    }
-    if base.starts_with("time") {
-        let target = match dst_engine {
-            EngineKind::Sqlite => "TEXT",
-            _ => "TIME",
-        };
-        return MappedType {
-            target_type: target.into(),
-            warning: None,
-        };
-    }
-
-    // Text / Strings (default fallback).
-    if matches!(
-        base,
-        "text"
-            | "varchar"
-            | "character varying"
-            | "char"
-            | "character"
-            | "bpchar"
-            | "tinytext"
-            | "mediumtext"
-            | "longtext"
-            | "citext"
-            | "clob"
-            | "nvarchar"
-            | "string"
-    ) || trimmed.is_empty()
-    {
-        return MappedType {
+    let canonical = parse_canonical_type(src_engine, trimmed);
+    match type_mapper(dst_engine) {
+        DialectSupport::Supported(mapper) => mapper.render_type(&canonical, trimmed),
+        DialectSupport::NotApplicable(reason) | DialectSupport::Todo(reason) => MappedType {
             target_type: "TEXT".into(),
-            warning: None,
-        };
-    }
-
-    // Unknown engine-specific type (e.g. PostGIS geometry, PG inet/tsvector): safe TEXT fallback.
-    MappedType {
-        target_type: "TEXT".into(),
-        warning: Some(format!(
-            "Unrecognized type `{trimmed}` mapped to `TEXT` on {dst_engine:?}"
-        )),
+            warning: Some(format!(
+                "Target engine `{}` does not support SQL type mapping ({reason}); falling back to `TEXT`",
+                dst_engine.spec().label
+            )),
+        },
     }
 }
 
@@ -323,6 +657,12 @@ pub fn build_transfer_plan(
     target_table_ref: &str,
     if_not_exists: bool,
 ) -> Result<TransferPlan, String> {
+    if !type_mapper(dst_engine).is_supported() {
+        return Err(format!(
+            "{} does not support table transfer.",
+            dst_engine.spec().label
+        ));
+    }
     let target_trimmed = target_table_ref.trim();
     if target_trimmed.is_empty() {
         return Err("Enter a target table name.".into());
@@ -1145,5 +1485,250 @@ mod tests {
             .unwrap();
         assert_eq!(check.rows.len(), 2);
         assert_eq!(check.rows[0][0], manta_core::driver::Value::Text("Alice".into()));
+    }
+
+    #[test]
+    fn type_mapper_covers_all_engines_and_matches_spec_features() {
+        use manta_core::engine_spec::DialectSupport;
+
+        for &engine in EngineKind::ALL {
+            let support = type_mapper(engine);
+            assert_eq!(
+                support.is_supported(),
+                engine.spec().features.supports_transfer,
+                "{engine:?} type_mapper support must match features.supports_transfer"
+            );
+            match engine {
+                EngineKind::Postgres
+                | EngineKind::MySql
+                | EngineKind::MariaDb
+                | EngineKind::Sqlite
+                | EngineKind::DuckDb
+                | EngineKind::MsSql
+                | EngineKind::ClickHouse => {
+                    assert!(matches!(support, DialectSupport::Supported(_)), "{engine:?}");
+                }
+                EngineKind::MongoDb | EngineKind::Redis => {
+                    assert!(
+                        matches!(support, DialectSupport::NotApplicable(_)),
+                        "{engine:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_type_mapping_covers_all_sql_targets_without_panics() {
+        let sql_targets = [
+            EngineKind::Sqlite,
+            EngineKind::Postgres,
+            EngineKind::MySql,
+            EngineKind::MariaDb,
+            EngineKind::MsSql,
+            EngineKind::DuckDb,
+            EngineKind::ClickHouse,
+        ];
+
+        for dst in sql_targets {
+            let mapper = type_mapper(dst).as_supported().expect("SQL mapper");
+
+            // Arrays -> explicit lossy warning across all SQL targets.
+            let arr = parse_canonical_type(EngineKind::Postgres, "text[]");
+            assert!(matches!(arr, CanonicalType::Array { .. }));
+            let mapped_arr = mapper.render_type(&arr, "text[]");
+            assert!(!mapped_arr.target_type.is_empty());
+            assert!(mapped_arr.warning.is_some(), "array warning missing on {dst:?}");
+
+            // Enums -> explicit lossy warning across all SQL targets.
+            let en = parse_canonical_type(EngineKind::MySql, "enum('a','b')");
+            assert_eq!(en, CanonicalType::Enum);
+            let mapped_en = mapper.render_type(&en, "enum('a','b')");
+            assert!(!mapped_en.target_type.is_empty());
+            assert!(mapped_en.warning.is_some(), "enum warning missing on {dst:?}");
+
+            // Core types map cleanly without panics.
+            for (src, raw) in [
+                (EngineKind::Postgres, "jsonb"),
+                (EngineKind::MySql, "json"),
+                (EngineKind::Postgres, "uuid"),
+                (EngineKind::Postgres, "bool"),
+                (EngineKind::Postgres, "smallint"),
+                (EngineKind::Postgres, "int"),
+                (EngineKind::Postgres, "bigint"),
+                (EngineKind::Postgres, "decimal(10,2)"),
+                (EngineKind::Postgres, "timestamp"),
+                (EngineKind::Postgres, "timestamptz"),
+                (EngineKind::Postgres, "bytea"),
+                (EngineKind::MySql, "blob"),
+                (EngineKind::Postgres, "varchar(255)"),
+                (EngineKind::ClickHouse, "Nullable(Int32)"),
+                (EngineKind::ClickHouse, "Int8"),
+            ] {
+                let c = parse_canonical_type(src, raw);
+                let out = mapper.render_type(&c, raw);
+                assert!(!out.target_type.is_empty(), "{raw} -> {dst:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn same_type_family_uses_engine_spec_group() {
+        assert!(same_type_family(EngineKind::MySql, EngineKind::MariaDb));
+        assert!(same_type_family(EngineKind::MariaDb, EngineKind::MySql));
+        assert!(same_type_family(EngineKind::Postgres, EngineKind::Postgres));
+        assert!(same_type_family(EngineKind::MsSql, EngineKind::MsSql));
+        assert!(same_type_family(EngineKind::ClickHouse, EngineKind::ClickHouse));
+        assert!(!same_type_family(EngineKind::Postgres, EngineKind::MsSql));
+        assert!(!same_type_family(EngineKind::MongoDb, EngineKind::MongoDb));
+        assert!(!same_type_family(EngineKind::Redis, EngineKind::Redis));
+    }
+
+    #[test]
+    fn parse_canonical_type_and_target_renderings_preserve_semantics() {
+        // ClickHouse Int8 is 8-bit SmallInt, while Postgres int8 is 64-bit BigInt.
+        assert_eq!(
+            parse_canonical_type(EngineKind::ClickHouse, "Int8"),
+            CanonicalType::SmallInt
+        );
+        assert_eq!(
+            parse_canonical_type(EngineKind::Postgres, "int8"),
+            CanonicalType::BigInt
+        );
+        assert_eq!(
+            parse_canonical_type(EngineKind::ClickHouse, "Nullable(Decimal(10, 2))"),
+            CanonicalType::Decimal {
+                precision: Some(10),
+                scale: Some(2),
+            }
+        );
+        assert_eq!(
+            parse_canonical_type(EngineKind::ClickHouse, "LowCardinality(String)"),
+            CanonicalType::Text
+        );
+        assert_eq!(
+            parse_canonical_type(EngineKind::ClickHouse, "Array(String)"),
+            CanonicalType::Array {
+                element: Box::new(CanonicalType::Text),
+            }
+        );
+        assert_eq!(
+            parse_canonical_type(EngineKind::Postgres, "_int4"),
+            CanonicalType::Array {
+                element: Box::new(CanonicalType::Int),
+            }
+        );
+        assert_eq!(
+            parse_canonical_type(EngineKind::MsSql, "nvarchar(max)"),
+            CanonicalType::VarChar(None)
+        );
+        assert_eq!(
+            parse_canonical_type(EngineKind::Postgres, "timestamp without time zone"),
+            CanonicalType::Timestamp { with_tz: false }
+        );
+        assert_eq!(
+            parse_canonical_type(EngineKind::Postgres, "timestamp(6) with time zone"),
+            CanonicalType::Timestamp { with_tz: true }
+        );
+
+        // Specific target outputs & warnings across SQL families.
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::MsSql, "uuid").target_type,
+            "UNIQUEIDENTIFIER"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::MsSql, "timestamptz").target_type,
+            "DATETIMEOFFSET"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::ClickHouse, "int8").target_type,
+            "Int64"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::ClickHouse, "decimal(10,2)")
+                .target_type,
+            "Decimal(10, 2)"
+        );
+
+        let dec_sq = map_column_type(EngineKind::Postgres, EngineKind::Sqlite, "decimal(10,2)");
+        assert_eq!(dec_sq.target_type, "REAL");
+        assert_eq!(
+            dec_sq.warning.as_deref(),
+            Some("Exact decimal `decimal(10,2)` mapped to SQLite `REAL` (floating-point)")
+        );
+
+        let tz_my = map_column_type(EngineKind::Postgres, EngineKind::MySql, "timestamptz");
+        assert_eq!(tz_my.target_type, "DATETIME");
+        assert_eq!(
+            tz_my.warning.as_deref(),
+            Some("`timestamptz` mapped to `DATETIME` (timezone offset not stored)")
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::MariaDb, "timestamptz"),
+            tz_my
+        );
+    }
+
+    #[test]
+    fn build_transfer_plan_supports_mssql_and_clickhouse_and_rejects_non_sql() {
+        let schema = ObjectSchema {
+            schema: Some("public".into()),
+            name: "events".into(),
+            kind: "table".into(),
+            columns: vec![
+                col("id", "int8", false, true),
+                col("active", "bool", false, false),
+                col("amount", "decimal(10,2)", true, false),
+            ],
+            indexes: vec![],
+            foreign_keys: vec![],
+        };
+
+        let mssql = build_transfer_plan(
+            &schema,
+            EngineKind::Postgres,
+            EngineKind::MsSql,
+            "dbo.events_copy",
+            false,
+        )
+        .unwrap();
+        assert!(mssql.create_ddl.contains("CREATE TABLE [dbo].[events_copy]"));
+        assert!(mssql.create_ddl.contains("[id] BIGINT NOT NULL"));
+        assert!(mssql.create_ddl.contains("[active] BIT NOT NULL"));
+        assert!(mssql.create_ddl.contains("[amount] DECIMAL(10, 2)"));
+
+        let ch = build_transfer_plan(
+            &schema,
+            EngineKind::Postgres,
+            EngineKind::ClickHouse,
+            "events_copy",
+            true,
+        )
+        .unwrap();
+        assert!(ch.create_ddl.contains("CREATE TABLE IF NOT EXISTS `events_copy`"));
+        assert!(ch.create_ddl.contains("`id` Int64 NOT NULL"));
+        assert!(ch.create_ddl.contains("`active` Bool NOT NULL"));
+        assert!(ch.create_ddl.contains("`amount` Decimal(10, 2)"));
+
+        assert!(
+            build_transfer_plan(
+                &schema,
+                EngineKind::Postgres,
+                EngineKind::Redis,
+                "events_copy",
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            build_transfer_plan(
+                &schema,
+                EngineKind::Postgres,
+                EngineKind::MongoDb,
+                "events_copy",
+                false
+            )
+            .is_err()
+        );
     }
 }
