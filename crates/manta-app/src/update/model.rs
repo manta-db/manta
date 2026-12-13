@@ -84,7 +84,10 @@ impl UpdateModel {
     pub fn checked(&mut self, r: Result<Option<Manifest>, String>, manual: bool) {
         match r {
             Err(message) => {
-                self.last_error = Some(message.clone());
+                // Background failures are silent: only Check now records the error.
+                if manual {
+                    self.last_error = Some(message.clone());
+                }
                 if self.phase == Phase::Checking {
                     self.phase = Phase::Idle;
                 }
@@ -190,7 +193,15 @@ mod tests {
         let mut m = UpdateModel::default();
         m.checked(Err("offline".into()), false);
         assert_eq!(m.phase, Phase::Idle);
-        assert_eq!(m.last_error.as_deref(), Some("offline"));
+        assert_eq!(m.last_error, None);
+    }
+
+    #[test]
+    fn background_error_keeps_manual_message() {
+        let mut m = UpdateModel::default();
+        m.checked(Err("manual".into()), true);
+        m.checked(Err("background".into()), false);
+        assert_eq!(m.last_error.as_deref(), Some("manual"));
     }
 
     #[test]

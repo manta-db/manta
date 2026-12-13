@@ -9043,6 +9043,7 @@ impl Shell {
         #[cfg(debug_assertions)]
         if fake_updates() {
             self.update.checked(Ok(Some(fake_update_manifest())), false);
+            self.sync_update_status_to_settings(cx);
             return;
         }
         // A skipped session also skips `cleanup_after_update`, so `*.old` stays for recovery.
@@ -9133,6 +9134,7 @@ impl Shell {
         #[cfg(debug_assertions)]
         if fake_updates() {
             self.update.checked(Ok(Some(fake_update_manifest())), manual);
+            self.sync_update_status_to_settings(cx);
             cx.notify();
             return;
         }

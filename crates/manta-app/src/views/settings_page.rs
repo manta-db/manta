@@ -3952,7 +3952,8 @@ impl SettingsPage {
                 cx.notify();
             })),
             p,
-        );
+        )
+        .when(disabled, |d| d.opacity(0.55));
         let check = outline_button("settings-update-check", "Check now", None)
             .disabled(disabled || self.update_status.checking)
             .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::CheckForUpdates)));
