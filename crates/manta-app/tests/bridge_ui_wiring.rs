@@ -491,6 +491,49 @@ fn single_paint_partition_and_offscreen_toast_rules() {
 }
 
 #[test]
+fn classify_approval_risk_detects_writable_cte_delete_inside_select_and_insert() {
+    use manta_app::state::classify_approval_risk;
+    use manta_core::connection::EnvTag;
+
+    let key = db("a");
+    let mk = |sql: &str| {
+        let mut r = record("ap", &key, "s1", ApprovalState::Pending).request;
+        r.statement = sql.into();
+        r.statement_kind = StatementKind::Write;
+        r
+    };
+
+    let del_select = classify_approval_risk(
+        &mk("WITH deleted AS (DELETE FROM users WHERE active = false RETURNING *) SELECT * FROM deleted"),
+        EnvTag::Local,
+    );
+    assert!(del_select.high_risk && del_select.destructive);
+    assert_eq!(del_select.verb, "DELETE");
+
+    let del_insert = classify_approval_risk(
+        &mk("WITH moved AS (DELETE FROM orders WHERE old = true RETURNING *) INSERT INTO archive SELECT * FROM moved"),
+        EnvTag::Local,
+    );
+    assert!(del_insert.high_risk && del_insert.destructive);
+    assert_eq!(del_insert.verb, "DELETE");
+
+    let upd_select = classify_approval_risk(
+        &mk("WITH updated AS (UPDATE users SET seen = true RETURNING id) SELECT * FROM updated"),
+        EnvTag::Local,
+    );
+    assert!(!upd_select.high_risk && !upd_select.destructive);
+    assert_eq!(upd_select.verb, "UPDATE");
+}
+
+#[test]
+fn docked_sheet_max_height_respects_short_panes_and_caps_tall_panes() {
+    use manta_app::state::docked_sheet_max_height;
+    assert_eq!(docked_sheet_max_height(800.0), 300.0);
+    assert_eq!(docked_sheet_max_height(400.0), 220.0);
+    assert_eq!(docked_sheet_max_height(200.0), 140.0);
+}
+
+#[test]
 fn notification_never_shows_sql() {
     let r = record("ap-1", &db("shop"), "s1", ApprovalState::Pending);
     let body = notification_body(&r, "demo");

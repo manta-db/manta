@@ -60,7 +60,7 @@ use manta_app::layout::{SplitAxis, SplitNode};
 use manta_app::state::{
     ApprovalSheetUiState, Direction, DropAnchor, DropTarget, LayoutId, PaneDrop, RightDockState,
     RightDockTab, SplitSide, TabId, TabKind, Wake, WorkspaceState, active_docked_card_ids,
-    notification_body, now_ms,
+    docked_sheet_max_height, notification_body, now_ms,
 };
 use manta_app::table_ops::{TableOpKind, TableOpState};
 use manta_app::table_prefs::default_table_prefs_path;
@@ -1216,7 +1216,9 @@ impl Shell {
             }
         }
 
-        let viewport_w = f32::from(window.viewport_size().width);
+        let viewport = window.viewport_size();
+        let viewport_w = f32::from(viewport.width);
+        let viewport_h = f32::from(viewport.height);
         let scale = ui_scale_factor(cx);
         let sidebar_w = if self.ui_prefs.explorer_collapsed {
             0.0
@@ -1229,6 +1231,7 @@ impl Shell {
             0.0
         };
         let stage_w = (viewport_w - sidebar_w - dock_w).max(0.0);
+        let stage_h = (viewport_h - 64.0 * scale).max(200.0);
 
         let ordered = self.state.ordered_cards();
         let active_ids = active_docked_card_ids(&ordered, &docked_sessions, &self.approval_ui);
@@ -1242,27 +1245,32 @@ impl Shell {
             else {
                 continue;
             };
-            let pane_w = if self.peek.as_ref().is_some_and(|p| p.session == *session_id)
+            let (pane_w, pane_h) = if self.peek.as_ref().is_some_and(|p| p.session == *session_id)
                 && !self.agent_pane_drawn(session_id)
             {
-                (stage_w - 68.0).max(0.0)
+                ((stage_w - 68.0).max(0.0), (stage_h - 86.0).max(200.0))
             } else if let Some(agent) = self.agents.get(session_id)
                 && let Some((_, wt)) = workspace_pane::shown_worktree(self)
             {
-                let share = wt
+                let root = wt
                     .layouts()
                     .active()
-                    .and_then(|id| wt.layouts().visible_root(id))
-                    .and_then(|root| Self::horizontal_share_of_tab(root, agent.tab))
+                    .and_then(|id| wt.layouts().visible_root(id));
+                let w_share = root
+                    .and_then(|r| Self::axis_share_of_tab(r, agent.tab, SplitAxis::Horizontal))
                     .unwrap_or(1.0);
-                stage_w * share
+                let h_share = root
+                    .and_then(|r| Self::axis_share_of_tab(r, agent.tab, SplitAxis::Vertical))
+                    .unwrap_or(1.0);
+                (stage_w * w_share, (stage_h * h_share - 34.0).max(160.0))
             } else {
-                stage_w
+                (stage_w, stage_h)
             };
             presentations.insert(
                 active.request.id.clone(),
                 CardPresentation::Docked {
                     wide: pane_w >= 720.0,
+                    max_h_px: docked_sheet_max_height(pane_h).round() as u16,
                     index,
                     total,
                 },
@@ -1283,7 +1291,7 @@ impl Shell {
         self.docked_approval_sessions = docked_sessions;
     }
 
-    fn horizontal_share_of_tab(node: &SplitNode, tab: TabId) -> Option<f32> {
+    fn axis_share_of_tab(node: &SplitNode, tab: TabId, target_axis: SplitAxis) -> Option<f32> {
         match node {
             SplitNode::Leaf(t) => (*t == tab).then_some(1.0),
             SplitNode::Split {
@@ -1293,8 +1301,8 @@ impl Shell {
             } => {
                 let fallback = 1.0 / children.len().max(1) as f32;
                 for (i, child) in children.iter().enumerate() {
-                    if let Some(sub) = Self::horizontal_share_of_tab(child, tab) {
-                        return Some(if *axis == SplitAxis::Horizontal {
+                    if let Some(sub) = Self::axis_share_of_tab(child, tab, target_axis) {
+                        return Some(if *axis == target_axis {
                             sub * sizes.get(i).copied().unwrap_or(fallback)
                         } else {
                             sub
@@ -9961,11 +9969,12 @@ impl Render for Shell {
         self.ensure_query_views(window, cx);
         self.ensure_result_views(window, cx);
         self.ensure_cards(window, cx);
-        self.sync_approval_sheets(window, cx);
         self.ensure_woken_tabs(window, cx);
         // Every input change notified first, so the cached sidebar, which renders after this,
-        // is dirty too and reads the synced status.
+        // is dirty too and reads the synced status. `sync_agent_status` also runs `drop_stale_peek`
+        // before `sync_approval_sheets` partitions docked vs RightDock cards.
         self.sync_agent_status(window, cx);
+        self.sync_approval_sheets(window, cx);
         let synced_inspectors = self.sync_inspector_flags(cx);
         if !synced_inspectors.is_empty() {
             window.on_next_frame(move |_, cx| {

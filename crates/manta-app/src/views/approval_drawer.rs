@@ -8,7 +8,7 @@
 //! approved statement (and re-checks an edited one against the policy).
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
+use gpui_kit::component::input::{Editor, EditorState, Escape, Input, InputState};
 use gpui_kit::component::{Icon, Theme};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -44,6 +44,7 @@ pub enum CardPresentation {
     Drawer,
     Docked {
         wide: bool,
+        max_h_px: u16,
         index: usize,
         total: usize,
     },
@@ -268,8 +269,8 @@ impl ApprovalCard {
         classify_approval_risk(&self.record.request, self.meta.env_tag)
     }
 
-    /// Drawer card header: shield + risk title, verb pill, optional PROD pill, agent/location,
-    /// and × dismiss button for terminal cards. (Pending countdown lives in the unified footer.)
+    /// Drawer card header: top row with shield + truncatable title + verb/PROD pills + terminal ×
+    /// dismiss button (never clips in a 280–320px RightDock), second line with agent & location.
     fn drawer_header(&self, risk: &ApprovalRisk, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let r = &self.record;
@@ -283,31 +284,40 @@ impl ApprovalCard {
         };
         div()
             .flex()
-            .items_center()
-            .gap_2()
+            .flex_col()
+            .gap_1()
             .px_3()
             .py_2()
             .border_b_1()
             .border_color(rgb(p.border))
             .child(
-                Icon::new(IconName::Shield)
-                    .size(px(14.))
-                    .flex_none()
-                    .text_color(rgb(accent)),
-            )
-            .child(
                 div()
-                    .flex_none()
-                    .type_role(TypeRole::SectionTitle)
-                    .when(risk.high_risk, |d| d.text_color(rgb(p.danger)))
-                    .child(risk.title()),
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .min_w_0()
+                    .child(
+                        Icon::new(IconName::Shield)
+                            .size(px(14.))
+                            .flex_none()
+                            .text_color(rgb(accent)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .type_role(TypeRole::SectionTitle)
+                            .when(risk.high_risk, |d| d.text_color(rgb(p.danger)))
+                            .child(risk.title()),
+                    )
+                    .child(verb_pill(risk, &p))
+                    .when(risk.is_prod, |d| d.child(prod_pill(&p)))
+                    .child(div().flex_1().min_w_0())
+                    .child(right),
             )
-            .child(verb_pill(risk, &p))
-            .when(risk.is_prod, |d| d.child(prod_pill(&p)))
             .child(
                 div()
                     .flex()
-                    .flex_1()
                     .min_w_0()
                     .items_center()
                     .gap_1()
@@ -323,11 +333,10 @@ impl ApprovalCard {
                             .child(format!("{} · {}", r.request.agent_name, self.meta.location)),
                     ),
             )
-            .child(right)
     }
 
-    /// Docked sheet compact 1-line header (no bottom divider): status dot, title, verb pill,
-    /// optional PROD pill, truncated reason, optional `‹ 1 / N ›` pager, and collapse toggle.
+    /// Docked sheet compact 1-line header (no bottom divider): status dot, truncatable title,
+    /// verb pill, optional PROD pill, truncated reason, optional `‹ 1 / N ›` pager, and collapse.
     fn docked_header(
         &self,
         risk: &ApprovalRisk,
@@ -340,11 +349,13 @@ impl ApprovalCard {
         let reason = self.record.request.reason.trim().to_string();
         div()
             .flex()
+            .flex_none()
             .items_center()
             .gap_2()
             .px_3()
             .pt_2()
             .pb_1()
+            .min_w_0()
             .child(
                 div()
                     .flex_none()
@@ -354,7 +365,8 @@ impl ApprovalCard {
             )
             .child(
                 div()
-                    .flex_none()
+                    .min_w_0()
+                    .truncate()
                     .type_role(TypeRole::Control)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(if risk.high_risk { p.danger } else { p.text }))
@@ -622,6 +634,7 @@ impl ApprovalCard {
         &self,
         risk: &ApprovalRisk,
         wide: bool,
+        max_h_px: u16,
         index: usize,
         total: usize,
         cx: &mut Context<Self>,
@@ -674,9 +687,10 @@ impl ApprovalCard {
                 "docked-sheet-body-{}",
                 r.request.id
             )))
+            .flex_1()
+            .min_h_0()
             .px_3()
             .py_1()
-            .max_h(px(220.))
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -687,6 +701,7 @@ impl ApprovalCard {
         let footer = if pending && self.mode == Mode::View {
             div()
                 .flex()
+                .flex_none()
                 .flex_wrap()
                 .items_center()
                 .gap_2()
@@ -699,6 +714,7 @@ impl ApprovalCard {
         } else if pending {
             div()
                 .flex()
+                .flex_none()
                 .flex_col()
                 .gap_1p5()
                 .px_3()
@@ -707,7 +723,7 @@ impl ApprovalCard {
                 .child(status_line)
                 .child(self.actions(risk, true, cx))
         } else {
-            div().px_3().pt_1().pb_2().child(status_line)
+            div().flex_none().px_3().pt_1().pb_2().child(status_line)
         };
         div()
             .id(SharedString::from(format!("docked-sheet-{}", r.request.id)))
@@ -715,13 +731,29 @@ impl ApprovalCard {
             .flex_col()
             .flex_none()
             .w_full()
-            .max_h(px(300.))
+            .max_h(px(f32::from(max_h_px)))
+            .overflow_hidden()
             .bg(rgb(p.panel))
             .border_t_2()
             .border_color(rgb(top_hairline))
             .child(self.docked_header(risk, index, total, cx))
             .child(body)
             .child(footer)
+    }
+
+    fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != Mode::View {
+            if self.mode == Mode::Edit {
+                let original = self.record.request.statement.clone();
+                self.editor
+                    .update(cx, |editor, cx| editor.set_value(original, window, cx));
+            }
+            self.mode = Mode::View;
+            self.message = None;
+            cx.notify();
+        } else {
+            cx.propagate();
+        }
     }
 }
 
@@ -778,23 +810,18 @@ impl Render for ApprovalCard {
         let risk = self.risk();
         let el = match self.presentation {
             CardPresentation::Drawer => self.render_drawer(&risk, cx),
-            CardPresentation::Docked { wide, index, total } => {
-                self.render_docked(&risk, wide, index, total, cx)
-            }
+            CardPresentation::Docked {
+                wide,
+                max_h_px,
+                index,
+                total,
+            } => self.render_docked(&risk, wide, max_h_px, index, total, cx),
         };
         el.on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
-            if this.mode != Mode::View {
-                if this.mode == Mode::Edit {
-                    let original = this.record.request.statement.clone();
-                    this.editor
-                        .update(cx, |editor, cx| editor.set_value(original, window, cx));
-                }
-                this.mode = Mode::View;
-                this.message = None;
-                cx.notify();
-            } else {
-                cx.propagate();
-            }
+            this.handle_escape(window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &Escape, window, cx| {
+            this.handle_escape(window, cx);
         }))
     }
 }

@@ -1365,11 +1365,15 @@ fn mongo_verb(s: &str) -> Option<&'static str> {
     }
 }
 
-/// Scans a `WITH ...` CTE statement at parenthesis depth 0 for its main DML verb.
+/// Scans a `WITH ...` CTE statement for its DML verb, checking both the outer query (`depth == 0`)
+/// and writable CTE bodies (`depth == 1`). Any `DELETE` anywhere in the CTE wins so destructive
+/// data-modifying CTEs (`WITH d AS (DELETE ... RETURNING *) SELECT ...`) stay high-risk.
 fn cte_main_verb(s: &str) -> Option<&'static str> {
     let bytes = s.as_bytes();
     let mut i = 0;
     let mut depth = 0usize;
+    let mut outer_dml: Option<&'static str> = None;
+    let mut nested_dml: Option<&'static str> = None;
     while i < bytes.len() {
         match bytes[i] {
             b'-' if bytes.get(i + 1) == Some(&b'-') => {
@@ -1408,28 +1412,37 @@ fn cte_main_verb(s: &str) -> Option<&'static str> {
                 i += 1;
             }
             b';' if depth == 0 => break,
-            b if depth == 0 && (b.is_ascii_alphabetic() || b == b'_') => {
+            b if depth <= 1 && (b.is_ascii_alphabetic() || b == b'_') => {
                 let start = i;
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
                 let word = &s[start..i];
-                if word.eq_ignore_ascii_case("DELETE") {
+                let dml = if word.eq_ignore_ascii_case("DELETE") {
                     return Some("DELETE");
                 } else if word.eq_ignore_ascii_case("UPDATE") {
-                    return Some("UPDATE");
+                    Some("UPDATE")
                 } else if word.eq_ignore_ascii_case("INSERT") {
-                    return Some("INSERT");
+                    Some("INSERT")
                 } else if word.eq_ignore_ascii_case("MERGE") {
-                    return Some("MERGE");
+                    Some("MERGE")
                 } else if word.eq_ignore_ascii_case("REPLACE") {
-                    return Some("REPLACE");
+                    Some("REPLACE")
+                } else {
+                    None
+                };
+                if let Some(verb) = dml {
+                    if depth == 0 && outer_dml.is_none() {
+                        outer_dml = Some(verb);
+                    } else if depth == 1 && nested_dml.is_none() {
+                        nested_dml = Some(verb);
+                    }
                 }
             }
             _ => i += 1,
         }
     }
-    None
+    outer_dml.or(nested_dml)
 }
 
 fn extract_approval_verb(request: &ApprovalRequest) -> String {
@@ -1794,6 +1807,13 @@ pub fn docked_sql_height(sql: &str, mono_font_size: f32) -> f32 {
         .sum();
     let line_h = mono_font_size * EDITOR_LINE_HEIGHT;
     (rows.max(1) as f32 * line_h + DOCKED_SQL_PAD_Y).clamp(DOCKED_SQL_MIN_H, DOCKED_SQL_MAX_H)
+}
+
+/// Maximum height of a docked approval sheet inside a pane of `pane_height_px`: takes at most
+/// 55% of the pane so the terminal above stays usable and footer buttons never clip, capped at
+/// 300px and floored at 140px.
+pub fn docked_sheet_max_height(pane_height_px: f32) -> f32 {
+    (pane_height_px * 0.55).clamp(140.0, 300.0)
 }
 
 /// Time left before a pending card expires, e.g. `Expires in 29:41`.

@@ -27,7 +27,7 @@ use manta_app::db_tree::{RowKind, TreeRow};
 use manta_app::explorer::{LoadError, Loadable, conn_status};
 use manta_app::state::{
     DropAnchor, DropTarget, LayoutId, LayoutTab, PaneDrop, RightDockTab, SplitAxis, SplitNode,
-    SplitSide, TabId, TabKind, TabState, Wake, WorktreeState, pane_drop_zone,
+    SplitSide, TabId, TabKind, TabState, Wake, WorktreeState, is_docked_session, pane_drop_zone,
     select_offscreen_toast,
 };
 use manta_app::ui::brand::{IconRef, agent_icon};
@@ -70,6 +70,11 @@ fn docked_approval_sheet(
     agent_session_id: &str,
     cx: &mut Context<Shell>,
 ) -> Option<AnyElement> {
+    // Only render docked cards for sessions synced as docked in this frame so GPUI's single-paint
+    // invariant holds even for asleep/stopped agent panes absent from `shell.agents`.
+    if !is_docked_session(agent_session_id, &shell.docked_approval_sessions) {
+        return None;
+    }
     let cards: Vec<&ApprovalRecord> = worktree.cards().collect();
     if let Some((active, _, total)) = shell
         .approval_ui
