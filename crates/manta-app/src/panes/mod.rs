@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::assets::IconName;
@@ -73,6 +73,12 @@ use manta_app::ui::prefs::{
     AiUsagePrefs, ConnectionViewPrefs, HistoryRetentionDays, PageSize, ThemePref, UiPrefs, UsagePopoverDensity,
     default_ui_prefs_path,
 };
+use manta_app::update::apply::{Prepared, prepare};
+use manta_app::update::fetch::find_offer;
+use manta_app::update::install::{InstallKind, asset_key};
+use manta_app::update::model::{Phase, UpdateModel, effective_channel};
+use manta_app::update::stage::staged_version;
+use manta_app::update::version::{VERSION, is_release_build};
 use manta_app::usage_state::UsageStore;
 use manta_app::workspace_store::{OpenError, Snapshot, WorkspaceStore};
 use manta_app::ui::shortcuts::{
@@ -136,6 +142,7 @@ use crate::views::profiles_dialog::{ProfilesDialog, ProfilesDialogEvent};
 use crate::views::transfer_dialog::{TransferDialog, TransferEvent};
 use crate::views::server_dashboard::{ServerDashboardEvent, ServerDashboardView};
 use crate::views::pro_gate::{self, ProGateModal};
+use crate::views::update_card;
 use manta_app::license::ProFeature;
 use crate::views::confirm_dialog::{
     self, CloseExportConfirm, CloseReason, DeleteConfirm, GroupDeleteConfirm, TableOpConfirm,
@@ -491,6 +498,10 @@ pub struct Shell {
     pub(crate) status_tick: bool,
     /// Seconds of the once-a-second tick, modulo 30, for the sidebar's agent age refresh.
     age_ticks: u8,
+    /// In-app update state, shown by the update card, the status-bar chip and Settings.
+    pub(crate) update: UpdateModel,
+    /// How this copy was installed; `Source` never checks for updates.
+    update_kind: InstallKind,
     /// Bridge event forwarding and the once-a-second card refresh.
     _tasks: Vec<Task<()>>,
     /// Search-field watches of the "+" menu and the palette, and the focus fallback.
@@ -743,6 +754,12 @@ impl Shell {
             status_timer: false,
             status_tick: false,
             age_ticks: 0,
+            update: UpdateModel::default(),
+            update_kind: if is_release_build() {
+                manta_app::update::install::detect()
+            } else {
+                InstallKind::Source
+            },
             _tasks: Vec::new(),
             _watches: watches,
         };
@@ -752,6 +769,7 @@ impl Shell {
         shell.start_bridge_wiring(ui_events, window, cx);
         shell.start_usage_polling(window, cx);
         shell.start_workspace_saving(cx);
+        shell.start_update_checks(cx);
         shell
     }
 
@@ -8986,6 +9004,235 @@ impl Shell {
         }));
     }
 
+    /// Checks for updates 5 s after launch, then every 6 h. Release installs only.
+    fn start_update_checks(&mut self, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if fake_updates() {
+            self.update.checked(Ok(Some(fake_update_manifest())), false);
+            return;
+        }
+        if !is_release_build() || self.update_kind == InstallKind::Source {
+            self.update.disabled = true;
+            return;
+        }
+        self._tasks.push(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            // First run on an rc build saves Beta; afterwards the saved channel wins.
+            let ok = this
+                .update(cx, |shell, cx| {
+                    let (channel, save) =
+                        effective_channel(current_ui_prefs(cx).updates.channel, VERSION);
+                    if save {
+                        shell.ui_prefs.updates.channel = Some(channel);
+                        save_ui_prefs(cx, move |p| p.updates.channel = Some(channel));
+                    }
+                })
+                .is_ok();
+            if !ok {
+                return;
+            }
+            loop {
+                let ok = this
+                    .update(cx, |shell, cx| {
+                        if current_ui_prefs(cx).updates.auto_check {
+                            shell.check_for_updates(false, cx);
+                        }
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_secs(6 * 60 * 60))
+                    .await;
+            }
+        }));
+    }
+
+    /// Looks for a newer release off the UI thread. `manual` (Check now) surfaces errors.
+    pub fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if fake_updates() {
+            self.update.checked(Ok(Some(fake_update_manifest())), manual);
+            cx.notify();
+            return;
+        }
+        if self.update.disabled || self.update.phase == Phase::Checking {
+            return;
+        }
+        // Before any check has landed, a verified stage on disk is offered as Ready.
+        let reuse_stage = self.update.phase == Phase::Idle;
+        if matches!(
+            self.update.phase,
+            Phase::Idle | Phase::UpToDate | Phase::Error { m: None, .. }
+        ) {
+            self.update.phase = Phase::Checking;
+            cx.notify();
+        }
+        let kind = self.update_kind.clone();
+        let channel = effective_channel(current_ui_prefs(cx).updates.channel, VERSION).0;
+        let job = cx.background_executor().spawn(async move {
+            let offer = find_offer(channel, VERSION);
+            let staged = match &offer {
+                Ok(Some(m))
+                    if reuse_stage
+                        && update_stage_root(&kind)
+                            .and_then(|root| staged_version(root, &kind))
+                            .as_deref()
+                            == Some(m.version.as_str()) =>
+                {
+                    // The stage matches, so this skips the download.
+                    prepare(&kind, m, &AtomicU64::new(0)).ok()
+                }
+                _ => None,
+            };
+            (offer, staged)
+        });
+        cx.spawn(async move |this, cx| {
+            let (offer, staged) = job.await;
+            this.update(cx, |shell, cx| {
+                shell.update.checked(offer, manual);
+                if let (Some(prepared), Phase::Available(m)) = (staged, &shell.update.phase) {
+                    shell.update.phase = Phase::Ready {
+                        m: m.clone(),
+                        prepared,
+                    };
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Downloads (and stages) the offered update, with progress copied in every 250 ms.
+    fn start_update_download(&mut self, cx: &mut Context<Self>) {
+        let m = match &self.update.phase {
+            Phase::Available(m) | Phase::Error { m: Some(m), .. } => m.clone(),
+            _ => return,
+        };
+        #[cfg(debug_assertions)]
+        let fake = fake_updates();
+        #[cfg(not(debug_assertions))]
+        let fake = false;
+        let total = if fake {
+            100
+        } else {
+            asset_key(std::env::consts::OS, std::env::consts::ARCH, &self.update_kind)
+                .and_then(|key| m.assets.get(key))
+                .map_or(0, |a| a.size)
+        };
+        self.update.phase = Phase::Downloading {
+            m: m.clone(),
+            received: 0,
+            total,
+        };
+        cx.notify();
+        let progress = Arc::new(AtomicU64::new(0));
+        let job = {
+            let (kind, m, progress) = (self.update_kind.clone(), m.clone(), progress.clone());
+            cx.background_executor().spawn(async move {
+                if fake {
+                    for _ in 0..10 {
+                        std::thread::sleep(Duration::from_millis(400));
+                        progress.fetch_add(10, Ordering::Relaxed);
+                    }
+                    return Err("fake update".to_string());
+                }
+                prepare(&kind, &m, &progress)
+            })
+        };
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let going = this
+                    .update(cx, |shell, cx| match &mut shell.update.phase {
+                        Phase::Downloading { received, .. } => {
+                            *received = progress.load(Ordering::Relaxed);
+                            cx.notify();
+                            true
+                        }
+                        _ => false,
+                    })
+                    .unwrap_or(false);
+                if !going {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            this.update(cx, |shell, cx| {
+                shell.update.phase = match result {
+                    Ok(Prepared::Manual { file, command }) => Phase::Manual {
+                        m,
+                        file,
+                        command,
+                        copied: false,
+                    },
+                    Ok(prepared) => Phase::Ready { m, prepared },
+                    Err(message) => {
+                        // The error chip does not exist, so a minimised card comes back.
+                        shell.update.hidden = false;
+                        Phase::Error {
+                            message,
+                            m: Some(m),
+                        }
+                    }
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// × (or – while downloading): the status-bar chip takes over.
+    pub(crate) fn hide_update_card(&mut self, cx: &mut Context<Self>) {
+        self.update.hidden = true;
+        cx.notify();
+    }
+
+    pub(crate) fn show_update_card(&mut self, cx: &mut Context<Self>) {
+        self.update.hidden = false;
+        cx.notify();
+    }
+
+    fn copy_update_command(&mut self, cx: &mut Context<Self>) {
+        if let Phase::Manual {
+            command: Some(command),
+            copied,
+            ..
+        } = &mut self.update.phase
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
+            *copied = true;
+            cx.notify();
+        }
+    }
+
+    /// The update card's one primary button, per phase.
+    pub(crate) fn update_card_primary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.update.phase {
+            Phase::Available(_) | Phase::Error { m: Some(_), .. } => {
+                self.start_update_download(cx)
+            }
+            Phase::Error { m: None, .. } => self.check_for_updates(true, cx),
+            Phase::Ready { .. } | Phase::Blocked { .. } => self.restart_to_update(window, cx),
+            Phase::Manual { command: Some(_), .. } => self.copy_update_command(cx),
+            Phase::Manual { file, .. } => cx.reveal_path(file),
+            Phase::Idle | Phase::Checking | Phase::UpToDate | Phase::Downloading { .. } => {}
+        }
+    }
+
+    pub fn restart_to_update(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        // Task 9
+        log::info!("update: restart to update requested");
+    }
+
     pub(crate) fn refresh_ai_usage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.usage_store.refreshing {
             return;
@@ -9720,6 +9967,33 @@ impl Shell {
     }
 }
 
+/// Where a staged update for `kind` sits beside, for the kinds that swap.
+fn update_stage_root(kind: &InstallKind) -> Option<&std::path::Path> {
+    match kind {
+        InstallKind::WindowsPortable { dir } | InstallKind::LinuxTarball { dir } => Some(dir),
+        InstallKind::MacBundle { bundle } => Some(bundle),
+        InstallKind::AppImage { file } => Some(file),
+        _ => None,
+    }
+}
+
+/// `MANTA_UPDATE_FAKE=1` (debug builds only): offer v9.9.9 without the network.
+#[cfg(debug_assertions)]
+fn fake_updates() -> bool {
+    std::env::var("MANTA_UPDATE_FAKE").as_deref() == Ok("1")
+}
+
+#[cfg(debug_assertions)]
+fn fake_update_manifest() -> manta_app::update::manifest::Manifest {
+    manta_app::update::manifest::Manifest {
+        version: "9.9.9".into(),
+        prerelease: false,
+        released: String::new(),
+        key: "k1".into(),
+        assets: Default::default(),
+    }
+}
+
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(timer) = &self.frame_timer {
@@ -10040,6 +10314,7 @@ impl Render for Shell {
                     )
                     .child(resizable_panel().child(main_column))
             }))
+            .children(update_card::render(&self.update, cx))
             .when(self.palette.open, |d| {
                 d.child(command_palette::render(&self.palette, cx))
             })

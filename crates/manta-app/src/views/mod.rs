@@ -50,5 +50,6 @@ pub mod status_bar;
 pub mod structure_editor;
 pub mod tabular_grid;
 pub mod transfer_dialog;
+pub mod update_card;
 pub mod usage_bar;
 pub mod window_frame;
