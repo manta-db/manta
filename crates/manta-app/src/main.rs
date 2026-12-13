@@ -305,6 +305,10 @@ fn register_linux_desktop_entry(data_dir: &Path, current_exe: &Path) {
 }
 
 fn main() {
+    if std::env::args().skip(1).any(|a| a == "--version") {
+        println!("manta-app {}", manta_app::update::version::VERSION);
+        return;
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

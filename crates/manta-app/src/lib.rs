@@ -52,6 +52,7 @@ pub mod table_ops;
 pub mod table_prefs;
 pub mod transfer;
 pub mod ui;
+pub mod update;
 pub mod usage_state;
 pub mod vim;
 pub mod workspace_folders;

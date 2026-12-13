@@ -1815,7 +1815,7 @@ impl Shell {
     pub(crate) fn copy_version_info(&mut self, cx: &mut Context<Self>) {
         let info = format!(
             "Manta v{} ({} {})",
-            env!("CARGO_PKG_VERSION"),
+            manta_app::update::version::display_version(),
             std::env::consts::OS,
             std::env::consts::ARCH
         );

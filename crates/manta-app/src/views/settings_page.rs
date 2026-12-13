@@ -3904,7 +3904,7 @@ impl SettingsPage {
     /// Updates page. Update checks are not built yet: the controls show, dimmed and inert.
     fn render_updates_page(&self, p: &Palette) -> Div {
         let version = Self::card(p).child(Self::card_row(
-            format!("Version {}", env!("CARGO_PKG_VERSION")),
+            format!("Version {}", manta_app::update::version::display_version()),
             Some(format!("{} {}", std::env::consts::OS, std::env::consts::ARCH).into()),
             outline_button("settings-whats-new", "What's new", None).disabled(true),
             false,
