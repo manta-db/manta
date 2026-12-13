@@ -8,6 +8,7 @@ use manta_drivers::sql_util::{build_insert_sql_in, quote_ident, quote_qualified}
 use crate::export::csv::CsvWriter;
 use crate::export::json::JsonWriter;
 use crate::export::options::{CsvOptions, JsonOptions, SqlOptions};
+use crate::export::extra::XmlWriter;
 use crate::export::sql::SqlWriter;
 use crate::export::value_text::{hex, is_exact_number_type, sql_literal};
 use crate::grid::split_object_ref;
@@ -19,6 +20,7 @@ pub enum CopyFormat {
     Csv,
     Json,
     Markdown,
+    Xml,
     InList,
     SqlInsert,
     SqlUpdate,
@@ -123,6 +125,18 @@ pub fn format_rows_with_col(
                 .to_string()
         }
         CopyFormat::Markdown => format_markdown(columns, rows),
+        CopyFormat::Xml => {
+            let owned = owned_rows(rows);
+            let mut w = XmlWriter::new();
+            let mut out = Vec::new();
+            let _ = w.begin(&mut out, columns);
+            let _ = w.rows(&mut out, &owned);
+            let _ = w.finish(&mut out);
+            String::from_utf8(out)
+                .unwrap_or_default()
+                .trim_end_matches('\n')
+                .to_string()
+        }
         CopyFormat::InList => {
             let col_idx = focused_col.unwrap_or(0);
             let vals: Vec<&Value> = rows.iter().filter_map(|row| row.get(col_idx)).collect();
@@ -157,6 +171,169 @@ pub fn format_rows_with_col(
     }
 }
 
+/// Keeps the `col_idx` columns (in that order) of `columns` and of every row; out-of-range
+/// indices are skipped.
+pub fn project_columns(
+    columns: &[ColumnInfo],
+    rows: &[&[Value]],
+    col_idx: &[usize],
+) -> (Vec<ColumnInfo>, Vec<Vec<Value>>) {
+    let cols = col_idx
+        .iter()
+        .filter_map(|&i| columns.get(i).cloned())
+        .collect();
+    let rows = rows
+        .iter()
+        .map(|r| {
+            col_idx
+                .iter()
+                .filter_map(|&i| r.get(i).cloned())
+                .collect()
+        })
+        .collect();
+    (cols, rows)
+}
+
+/// The column an IN list takes from a range: the focus column when the range covers it,
+/// otherwise the range's first column.
+pub fn range_in_col(range_cols: &[usize], focused_col: Option<usize>) -> Option<usize> {
+    focused_col
+        .filter(|c| range_cols.contains(c))
+        .or_else(|| range_cols.first().copied())
+}
+
+/// Formats a rectangular range selection: `range_cols` (data column indices in display order)
+/// over `rows`. SQL INSERT/UPDATE keep full rows, IN list uses [`range_in_col`], every
+/// other format is projected onto the range columns.
+pub fn format_selection(
+    format: CopyFormat,
+    engine: EngineKind,
+    object: &str,
+    columns: &[ColumnInfo],
+    rows: &[&[Value]],
+    range_cols: &[usize],
+    focused_col: Option<usize>,
+) -> String {
+    match format {
+        CopyFormat::SqlInsert | CopyFormat::SqlUpdate => {
+            format_rows_with_col(format, engine, object, columns, rows, focused_col)
+        }
+        CopyFormat::InList => {
+            let col = range_in_col(range_cols, focused_col).or(focused_col);
+            format_rows_with_col(format, engine, object, columns, rows, col)
+        }
+        _ => {
+            let (pcols, prows) = project_columns(columns, rows, range_cols);
+            let refs: Vec<&[Value]> = prows.iter().map(Vec::as_slice).collect();
+            format_rows_with_col(format, engine, object, &pcols, &refs, None)
+        }
+    }
+}
+
+/// How a query result is shown: the grid, or the whole result as read-only text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResultTextMode {
+    #[default]
+    Grid,
+    Json,
+    Csv,
+    Xml,
+}
+
+/// Whole result as text over `visible_order` columns. Json: pretty array of objects (also for
+/// 1 row), JSON-typed values nested and indented. Csv: header always. Xml: [`XmlWriter`].
+/// Grid → empty string.
+pub fn render_result_text(
+    mode: ResultTextMode,
+    columns: &[ColumnInfo],
+    rows: &[Vec<Value>],
+    visible_order: &[usize],
+) -> String {
+    let refs: Vec<&[Value]> = rows.iter().map(Vec::as_slice).collect();
+    let (cols, rows) = project_columns(columns, &refs, visible_order);
+    let mut out = Vec::new();
+    match mode {
+        ResultTextMode::Grid => return String::new(),
+        ResultTextMode::Csv => {
+            let mut w = CsvWriter::new(CsvOptions {
+                header: true,
+                ..Default::default()
+            });
+            let _ = w.begin(&mut out, &cols);
+            let _ = w.rows(&mut out, &rows);
+            let _ = w.finish(&mut out);
+        }
+        ResultTextMode::Json => {
+            // Compact output keeps column key order and exact digits; re-indent it whole so
+            // nested JSON values read as a tree.
+            let mut w = JsonWriter::new(JsonOptions {
+                lines: false,
+                pretty: false,
+            });
+            let _ = w.begin(&mut out, &cols);
+            let _ = w.rows(&mut out, &rows);
+            let _ = w.finish(&mut out);
+            return pretty_json(&String::from_utf8(out).unwrap_or_default());
+        }
+        ResultTextMode::Xml => {
+            let mut w = XmlWriter::new();
+            let _ = w.begin(&mut out, &cols);
+            let _ = w.rows(&mut out, &rows);
+            let _ = w.finish(&mut out);
+        }
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Indents compact JSON (two spaces per level); empty `{}` / `[]` stay on one line.
+fn pretty_json(compact: &str) -> String {
+    fn newline(out: &mut String, depth: usize) {
+        out.push('\n');
+        out.push_str(&"  ".repeat(depth));
+    }
+    let mut out = String::with_capacity(compact.len() * 2);
+    let mut depth = 0usize;
+    let mut chars = compact.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                out.push('"');
+                while let Some(c) = chars.next() {
+                    out.push(c);
+                    match c {
+                        '\\' => out.extend(chars.next()),
+                        '"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            '{' | '[' => {
+                out.push(c);
+                let close = if c == '{' { '}' } else { ']' };
+                if chars.peek() == Some(&close) {
+                    out.extend(chars.next());
+                } else {
+                    depth += 1;
+                    newline(&mut out, depth);
+                }
+            }
+            '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                newline(&mut out, depth);
+                out.push(c);
+            }
+            ',' => {
+                out.push(',');
+                newline(&mut out, depth);
+            }
+            ':' => out.push_str(": "),
+            c if c.is_whitespace() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn owned_rows(rows: &[&[Value]]) -> Vec<Vec<Value>> {
     rows.iter().map(|r| r.to_vec()).collect()
 }
@@ -184,7 +361,11 @@ pub fn format_draft_row(
             .map(|(_, v)| v)
     };
     match format {
-        CopyFormat::Tsv | CopyFormat::Csv | CopyFormat::Markdown | CopyFormat::InList => {
+        CopyFormat::Tsv
+        | CopyFormat::Csv
+        | CopyFormat::Markdown
+        | CopyFormat::Xml
+        | CopyFormat::InList => {
             let row: Vec<Value> = columns
                 .iter()
                 .map(|c| find_val(&c.name).cloned().unwrap_or(Value::Null))
@@ -390,6 +571,87 @@ mod tests {
             on_update_expr: None,
             enum_values: Vec::new(),
         }
+    }
+
+    #[test]
+    fn project_columns_keeps_order() {
+        let cols = vec![col("a", "int"), col("b", "int"), col("c", "int")];
+        let r1 = vec![Value::Int(1), Value::Int(2), Value::Int(3)];
+        let (pc, pr) = project_columns(&cols, &[&r1], &[2, 0]);
+        assert_eq!(
+            pc.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["c", "a"]
+        );
+        assert_eq!(pr, vec![vec![Value::Int(3), Value::Int(1)]]);
+    }
+
+    #[test]
+    fn format_selection_projects_except_sql_and_in() {
+        let cols = vec![col("a", "int"), col("b", "int"), col("c", "int")];
+        let r1 = vec![Value::Int(1), Value::Int(2), Value::Int(3)];
+        let r2 = vec![Value::Int(4), Value::Int(5), Value::Int(6)];
+        let rows: Vec<&[Value]> = vec![&r1, &r2];
+        let e = EngineKind::Sqlite;
+        let tsv = format_selection(CopyFormat::Tsv, e, "t", &cols, &rows, &[2, 0], None);
+        assert_eq!(tsv, "c\ta\n3\t1\n6\t4");
+        let ins = format_selection(CopyFormat::SqlInsert, e, "t", &cols, &rows, &[2], None);
+        assert!(ins.contains("\"a\"") && ins.contains("\"c\""), "{ins}");
+        let inl = format_selection(CopyFormat::InList, e, "t", &cols, &rows, &[1, 2], None);
+        assert_eq!(inl, "(2, 5)");
+        // Focus inside the range wins; focus outside falls back to the first range column.
+        let foc = format_selection(CopyFormat::InList, e, "t", &cols, &rows, &[0, 1, 2], Some(2));
+        assert_eq!(foc, "(3, 6)");
+        let out = format_selection(CopyFormat::InList, e, "t", &cols, &rows, &[1, 2], Some(0));
+        assert_eq!(out, "(2, 5)");
+    }
+
+    #[test]
+    fn text_view_json_nests_and_respects_order() {
+        let cols = vec![col("id", "int"), col("meta", "json")];
+        let rows = vec![vec![Value::Int(1), Value::Json(serde_json::json!({"a": [1]}))]];
+        let out = render_result_text(ResultTextMode::Json, &cols, &rows, &[1, 0]);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v, serde_json::json!([{"meta": {"a": [1]}, "id": 1}]));
+        assert!(out.find("\"meta\"").unwrap() < out.find("\"id\"").unwrap());
+        assert!(out.contains('\n')); // pretty
+    }
+
+    #[test]
+    fn text_view_json_pretty_prints_nested_values() {
+        let cols = vec![col("meta", "json"), col("s", "text")];
+        let rows = vec![vec![
+            Value::Json(serde_json::json!({"a": {"b": [1, 2]}, "e": {}})),
+            Value::Text("x{,\"]".into()),
+        ]];
+        let out = render_result_text(ResultTextMode::Json, &cols, &rows, &[0, 1]);
+        let expected = "[\n  {\n    \"meta\": {\n      \"a\": {\n        \"b\": [\n          1,\n          2\n        ]\n      },\n      \"e\": {}\n    },\n    \"s\": \"x{,\\\"]\"\n  }\n]";
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn text_view_empty_result() {
+        let cols = vec![col("id", "int")];
+        assert_eq!(render_result_text(ResultTextMode::Json, &cols, &[], &[0]).trim(), "[]");
+        assert_eq!(render_result_text(ResultTextMode::Csv, &cols, &[], &[0]).trim(), "id");
+        let xml = render_result_text(ResultTextMode::Xml, &cols, &[], &[0]);
+        assert!(xml.contains("<rows") && !xml.contains("<row>"), "{xml}");
+        assert_eq!(render_result_text(ResultTextMode::Grid, &cols, &[], &[0]), "");
+    }
+
+    #[test]
+    fn text_view_csv_hides_hidden_columns() {
+        let cols = vec![col("a", "int"), col("b", "int")];
+        let rows = vec![vec![Value::Int(1), Value::Int(2)]];
+        assert_eq!(render_result_text(ResultTextMode::Csv, &cols, &rows, &[1]).trim(), "b\n2");
+    }
+
+    #[test]
+    fn xml_copy_uses_export_shape() {
+        let cols = vec![col("name", "text"), col("note", "text")];
+        let r = vec![Value::Text("An".into()), Value::Null];
+        let out = format_rows(CopyFormat::Xml, EngineKind::Sqlite, "t", &cols, &[r]);
+        assert!(out.contains("<rows>") && out.contains("<name>An</name>"), "{out}");
+        assert!(out.contains("<note nil=\"true\"/>"), "{out}");
     }
 
     #[test]

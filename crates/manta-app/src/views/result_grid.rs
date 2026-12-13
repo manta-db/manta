@@ -15,7 +15,9 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use manta_app::ui::menu::{DropdownMenuExt as _, Menu, MenuItem};
 use manta_app::ui::components::popover_frame;
-use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::input::{
+    Editor, EditorState, Escape, Input, InputEvent, InputState,
+};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -27,10 +29,13 @@ use manta_app::grid::{
     find_cells_visible, reorder_column_layout, resolve_columns, row_number_column_width_with_metrics,
     scroll_x_to_reveal_resolved, unhide_and_reveal_column,
 };
-use manta_app::grid_copy::{CopyFormat, format_cell, format_in_list, format_rows_with_col};
+use manta_app::grid_copy::{
+    CopyFormat, ResultTextMode, format_cell, format_in_list, format_rows_with_col,
+    format_selection, range_in_col, render_result_text,
+};
 use manta_app::rich_value::{RichKind, classify_column};
 use manta_app::grid_filter::HighlightColor;
-use manta_app::row_ops::{CellEdits, RowSelection};
+use manta_app::row_ops::{CellEdits, GridSelection};
 use manta_app::table_prefs::ColumnLayoutPrefs;
 use manta_app::ui::chrome::{
     TypeStyleExt as _, empty_state, partition_toolbar_actions, pane_footer_frame,
@@ -39,8 +44,9 @@ use manta_app::ui::components::{
     InputSize, MantaInputExt as _, focus_on_press, ghost_button, icon_button,
 };
 use manta_app::ui::shortcuts::{
-    CloseOverlay, CopyGridCell, FindInGrid, PeekReference, QUERY_RESULT_GRID, SelectCellDown, SelectCellLeft,
-    SelectCellRight, SelectCellUp, ToggleInspector,
+    CloseOverlay, CopyGridCell, ExtendSelectionDown, ExtendSelectionLeft, ExtendSelectionRight,
+    ExtendSelectionUp, FindInGrid, PeekReference, QUERY_RESULT_GRID, SelectAllGridCells,
+    SelectCellDown, SelectCellLeft, SelectCellRight, SelectCellUp, ToggleInspector,
 };
 use manta_app::ui::theme_runtime::{
     current_ui_prefs, mono_font, mono_font_size, palette, ui_scale_factor,
@@ -157,7 +163,7 @@ pub(crate) struct ResultGridState {
     pub wheel: WheelGlide,
     pub h_scroll: ScrollHandle,
     pub grid_viewport_width: Rc<Cell<Pixels>>,
-    pub selection: RowSelection,
+    pub selection: GridSelection,
     pub selected_cell: Option<(usize, usize)>,
     pub context_cell: Option<(usize, usize)>,
     pub visible_tones: Rc<RefCell<HashMap<usize, data_grid::RowTone>>>,
@@ -169,6 +175,12 @@ pub(crate) struct ResultGridState {
     pub inspector_dirty: bool,
     /// Read-only Find bar (Ctrl+F); `None` while closed.
     pub find: Option<ResultFind>,
+    /// Grid or a JSON/CSV/XML text view of the whole result; per tab, not persisted.
+    pub text_mode: ResultTextMode,
+    /// Read-only editor for the text view, created on the first switch away from Grid.
+    pub text_view: Option<Entity<EditorState>>,
+    /// The text view no longer matches the result, mode or column layout.
+    pub text_stale: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -224,7 +236,7 @@ impl ResultGridState {
             wheel: WheelGlide::default(),
             h_scroll: ScrollHandle::new(),
             grid_viewport_width: Rc::new(Cell::new(px(0.))),
-            selection: RowSelection::default(),
+            selection: GridSelection::default(),
             selected_cell: None,
             context_cell: None,
             visible_tones: Rc::default(),
@@ -235,6 +247,9 @@ impl ResultGridState {
             inspector_open: false,
             inspector_dirty: initial_result.is_some(),
             find: None,
+            text_mode: ResultTextMode::Grid,
+            text_view: None,
+            text_stale: true,
             _subscriptions: vec![col_sub, insp_sub],
         };
         if let Some(result) = initial_result {
@@ -332,7 +347,7 @@ impl ResultGridState {
 
 pub(crate) fn compute_result_selection_stats(
     result: &QueryResult,
-    selection: &RowSelection,
+    selection: &GridSelection,
     selected_cell: Option<(usize, usize)>,
     fallback_col: Option<usize>,
 ) -> Option<SelectionStats> {
@@ -386,6 +401,7 @@ pub(crate) fn on_new_result<V: ResultGridHost>(
     let items = column_popover_items(&result.columns, &grid.col_prefs, &resolved);
     grid.columns_popover
         .update(cx, |pop, cx| pop.set_columns(items, cx));
+    grid.text_stale = true;
     refresh_find(host, cx);
 }
 
@@ -399,8 +415,118 @@ pub(crate) fn on_cleared_result<V: ResultGridHost>(host: &mut V, cx: &mut Contex
     grid.columns_popover_open = false;
     grid.inspector_dirty = true;
     grid.find = None;
+    grid.text_stale = true;
     grid.columns_popover
         .update(cx, |pop, cx| pop.set_columns(Vec::new(), cx));
+}
+
+/// Switches between the grid and a read-only JSON/CSV/XML text view of the whole result.
+pub(crate) fn set_text_mode<V: ResultGridHost>(
+    host: &mut V,
+    mode: ResultTextMode,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    let grid = host.grid_state_mut();
+    if grid.text_mode == mode {
+        return;
+    }
+    grid.text_mode = mode;
+    if mode != ResultTextMode::Grid {
+        let editor = grid
+            .text_view
+            .get_or_insert_with(|| {
+                cx.new(|cx| {
+                    let mut editor = EditorState::new(window, cx);
+                    // Keeps focus, selection, copy and search; rejects typing.
+                    editor.set_readonly(true, cx);
+                    editor
+                })
+            })
+            .clone();
+        let language = if mode == ResultTextMode::Json { "json" } else { "text" };
+        editor.update(cx, |e, cx| {
+            e.set_highlighter(language, cx);
+            e.focus(window, cx);
+        });
+        grid.text_stale = true;
+    } else {
+        grid.grid_focus.focus(window, cx);
+    }
+    cx.notify();
+}
+
+/// Regenerates the text view from the result and the grid's visible column order when stale.
+/// Call from `render` (it needs the `Window`).
+pub(crate) fn sync_text_view<V: ResultGridHost>(
+    host: &mut V,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    let grid = host.grid_state();
+    if grid.text_mode == ResultTextMode::Grid || !grid.text_stale {
+        return;
+    }
+    let Some(editor) = grid.text_view.clone() else {
+        return;
+    };
+    let text = match host.result_data() {
+        Some(result) => {
+            let order = grid.visible_reading_order(result, grid_metrics(cx));
+            render_result_text(grid.text_mode, &result.columns, &result.rows, &order)
+        }
+        None => String::new(),
+    };
+    host.grid_state_mut().text_stale = false;
+    editor.update(cx, |e, cx| e.set_value(text, window, cx));
+}
+
+/// The `Grid | JSON | CSV | XML` segmented switch.
+pub(crate) fn render_text_mode_switch<V: ResultGridHost>(
+    host: &V,
+    id: &'static str,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let current = host.grid_state().text_mode;
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_0p5()
+        .children(
+            [
+                (ResultTextMode::Grid, "Grid", "Show results as a grid"),
+                (ResultTextMode::Json, "JSON", "Show results as JSON"),
+                (ResultTextMode::Csv, "CSV", "Show results as CSV"),
+                (ResultTextMode::Xml, "XML", "Show results as XML"),
+            ]
+            .into_iter()
+            .map(|(mode, label, tip)| {
+                ghost_button(SharedString::from(format!("{id}-text-mode-{label}")), label, None)
+                    .flex_none()
+                    .selected(current == mode)
+                    .tooltip(tip)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        set_text_mode(this, mode, window, cx);
+                    }))
+            }),
+        )
+        .into_any_element()
+}
+
+/// The read-only text view body; [`sync_text_view`] fills it during `render`.
+pub(crate) fn render_text_view<V: ResultGridHost>(host: &V, cx: &mut Context<V>) -> AnyElement {
+    let p = palette(cx);
+    match &host.grid_state().text_view {
+        Some(editor) => div()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .bg(rgb(p.panel))
+            .child(Editor::new(editor).readonly(true).bordered(false).size_full())
+            .into_any_element(),
+        None => div().into_any_element(),
+    }
 }
 
 pub(crate) fn open_find<V: ResultGridHost>(host: &mut V, window: &mut Window, cx: &mut Context<V>) {
@@ -551,6 +677,7 @@ fn render_find_bar<V: ResultGridHost>(host: &V, cx: &mut Context<V>) -> Option<D
 }
 
 pub(crate) fn sync_columns_popover<V: ResultGridHost>(host: &mut V, cx: &mut Context<V>) {
+    host.grid_state_mut().text_stale = true;
     let m = grid_metrics(cx);
     let items: Vec<ColumnPopoverItem> = match host.result_data() {
         Some(result) => {
@@ -868,7 +995,7 @@ pub(crate) fn select_cell<V: ResultGridHost>(
     cx: &mut Context<V>,
 ) {
     let grid = host.grid_state_mut();
-    grid.selection.select_only(row);
+    grid.selection.select_cell(row, col);
     grid.selected_cell = Some((row, col));
     grid.grid_focus.focus(window, cx);
     grid.inspector_dirty = true;
@@ -876,6 +1003,83 @@ pub(crate) fn select_cell<V: ResultGridHost>(
         sync_inspector_if_needed(host, window, cx);
     }
     cx.notify();
+}
+
+fn extend_selection<V: ResultGridHost>(
+    host: &mut V,
+    row: usize,
+    col: usize,
+    whole_rows: bool,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    let grid = host.grid_state_mut();
+    if let (true, Some((r, c))) = (grid.selection.is_empty(), grid.selected_cell) {
+        grid.selection.select_cell(r, c);
+    }
+    if whole_rows && !grid.selection.is_whole_rows() {
+        let anchor_row = grid.selection.anchor().map_or(row, |(r, _)| r);
+        grid.selection.select_rows(anchor_row, col);
+    }
+    grid.selection.extend_to(row, col);
+    grid.selected_cell = Some((row, col));
+    grid.grid_focus.focus(window, cx);
+    grid.inspector_dirty = true;
+    if grid.inspector_open {
+        sync_inspector_if_needed(host, window, cx);
+    }
+    cx.notify();
+}
+
+/// A range drag starting on `(row, col)` anchors there, keeping the selection if it already does.
+fn range_drag_started<V: ResultGridHost>(
+    host: &mut V,
+    row: usize,
+    col: usize,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    if host.grid_state().selection.anchor() != Some((row, col)) {
+        select_cell(host, row, col, window, cx);
+    }
+}
+
+/// A range drag over `(row, col)` moves the focus there.
+fn range_drag_moved<V: ResultGridHost>(
+    host: &mut V,
+    row: usize,
+    col: usize,
+    whole_rows: bool,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    if host.grid_state().selection.focus() != Some((row, col)) {
+        extend_selection(host, row, col, whole_rows, window, cx);
+    }
+}
+
+/// A gutter (whole-row) drag over `row`, keeping the focus column.
+fn gutter_row_dragged<V: ResultGridHost>(
+    host: &mut V,
+    row: usize,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    let Some(result) = host.result_data() else {
+        return;
+    };
+    if row >= result.rows.len() {
+        return;
+    }
+    let col = match host.grid_state().selected_cell {
+        Some((_, c)) => c,
+        None => {
+            let m = grid_metrics(cx);
+            let visible_order = host.grid_state().visible_reading_order(result, m);
+            visible_order.first().copied().unwrap_or(0)
+        }
+    };
+    range_drag_moved(host, row, col, true, window, cx);
 }
 
 pub(crate) fn cell_clicked<V: ResultGridHost>(
@@ -887,33 +1091,8 @@ pub(crate) fn cell_clicked<V: ResultGridHost>(
     window: &mut Window,
     cx: &mut Context<V>,
 ) {
-    let ctrl_or_cmd = modifiers.secondary(cx) || modifiers.control;
     if modifiers.shift {
-        let grid = host.grid_state_mut();
-        grid.selection.select_range(row);
-        grid.selected_cell = Some((row, col));
-        grid.grid_focus.focus(window, cx);
-        grid.inspector_dirty = true;
-        if grid.inspector_open {
-            sync_inspector_if_needed(host, window, cx);
-        }
-        cx.notify();
-        return;
-    }
-    if ctrl_or_cmd {
-        let grid = host.grid_state_mut();
-        grid.selection.toggle(row);
-        grid.selected_cell = if grid.selection.contains(row) {
-            Some((row, col))
-        } else {
-            grid.selection.rows().last().map(|&last| (last, col))
-        };
-        grid.grid_focus.focus(window, cx);
-        grid.inspector_dirty = true;
-        if grid.inspector_open {
-            sync_inspector_if_needed(host, window, cx);
-        }
-        cx.notify();
+        extend_selection(host, row, col, false, window, cx);
         return;
     }
     select_cell(host, row, col, window, cx);
@@ -947,7 +1126,12 @@ pub(crate) fn gutter_row_clicked<V: ResultGridHost>(
         .selected_cell
         .map(|(_, c)| c)
         .unwrap_or(fallback_col);
-    cell_clicked(host, row, col, 1, modifiers, window, cx);
+    if modifiers.shift {
+        extend_selection(host, row, col, true, window, cx);
+        return;
+    }
+    select_cell(host, row, col, window, cx);
+    host.grid_state_mut().selection.select_rows(row, col);
 }
 
 pub(crate) fn right_click_cell<V: ResultGridHost>(
@@ -957,10 +1141,15 @@ pub(crate) fn right_click_cell<V: ResultGridHost>(
     window: &mut Window,
     cx: &mut Context<V>,
 ) {
+    let m = grid_metrics(cx);
+    let visible_order = match host.result_data() {
+        Some(result) => host.grid_state().visible_reading_order(result, m),
+        None => Vec::new(),
+    };
     let grid = host.grid_state_mut();
     grid.context_cell = Some((row, col));
-    if grid.selection.contains(row) && grid.selection.len() >= 2 {
-        grid.selected_cell = Some((row, col));
+    // Inside a range the range and its active cell stay; the menu targets `context_cell`.
+    if grid.selection.contains_cell(row, col, &visible_order) && !grid.selection.is_single_cell() {
         grid.grid_focus.focus(window, cx);
         grid.inspector_dirty = true;
         if grid.inspector_open {
@@ -1000,6 +1189,7 @@ pub(crate) fn move_selected_cell<V: ResultGridHost>(
     host: &mut V,
     rows: isize,
     cols: isize,
+    extend: bool,
     window: &mut Window,
     cx: &mut Context<V>,
 ) {
@@ -1021,9 +1211,14 @@ pub(crate) fn move_selected_cell<V: ResultGridHost>(
     if visible_order.is_empty() {
         return;
     }
-    let Some((cur_row, cur_col)) = grid.selected_cell else {
+    let Some(selected) = grid.selected_cell else {
         select_cell(host, 0, visible_order[0], window, cx);
         return;
+    };
+    // Extending moves the range's focus corner, which Ctrl/Cmd+A leaves off the active cell.
+    let (cur_row, cur_col) = match grid.selection.focus() {
+        Some(focus) if extend => focus,
+        _ => selected,
     };
     let next_row = cur_row
         .saturating_add_signed(rows)
@@ -1033,7 +1228,11 @@ pub(crate) fn move_selected_cell<V: ResultGridHost>(
         .saturating_add_signed(cols)
         .min(visible_order.len() - 1);
     let next_col = visible_order[next_pos];
-    select_cell(host, next_row, next_col, window, cx);
+    if extend {
+        extend_selection(host, next_row, next_col, false, window, cx);
+    } else {
+        select_cell(host, next_row, next_col, window, cx);
+    }
     let grid = host.grid_state_mut();
     grid.wheel.cancel();
     grid.list_scroll
@@ -1048,6 +1247,41 @@ pub(crate) fn move_selected_cell<V: ResultGridHost>(
     {
         grid.h_scroll.set_offset(point(px(-target), offset.y));
     }
+}
+
+pub(crate) fn select_all_cells<V: ResultGridHost>(
+    host: &mut V,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    let Some(result) = host.result_data() else {
+        return;
+    };
+    let count = result.rows.len();
+    if count == 0 || result.columns.is_empty() {
+        return;
+    }
+    let m = grid_metrics(cx);
+    let first_col = host
+        .grid_state()
+        .visible_reading_order(result, m)
+        .first()
+        .copied();
+    let grid = host.grid_state_mut();
+    let Some(focus_col) = grid.selected_cell.map(|(_, c)| c).or(first_col) else {
+        return;
+    };
+    grid.selection.select_all(count, focus_col);
+    // Like Excel, the active cell stays put; without one it is the top-left cell.
+    if grid.selected_cell.is_none() {
+        grid.selected_cell = Some((0, focus_col));
+    }
+    grid.grid_focus.focus(window, cx);
+    grid.inspector_dirty = true;
+    if grid.inspector_open {
+        sync_inspector_if_needed(host, window, cx);
+    }
+    cx.notify();
 }
 
 pub(crate) fn build_inspector_snapshot<V: ResultGridHost>(host: &V) -> Option<InspectorSnapshot> {
@@ -1213,45 +1447,89 @@ pub(crate) fn copy_result_cell<V: ResultGridHost>(
 pub(crate) fn copy_selected_payload(
     result: &QueryResult,
     engine: EngineKind,
-    selection: &RowSelection,
+    selection: &GridSelection,
     selected_cell: Option<(usize, usize)>,
+    visible_order: &[usize],
 ) -> Option<String> {
-    if selection.len() >= 2 {
-        let row_slices: Vec<&[Value]> = selection
-            .rows()
-            .into_iter()
-            .filter_map(|r| result.rows.get(r).map(Vec::as_slice))
-            .collect();
-        if row_slices.is_empty() {
-            return None;
-        }
-        let table = single_origin_table(&result.columns).unwrap_or("results");
-        let col_idx = selected_cell
-            .map(|(_, c)| c)
-            .filter(|&c| c < result.columns.len());
-        return Some(format_rows_with_col(
-            CopyFormat::Tsv,
+    if !selection.is_empty() && !selection.is_single_cell() {
+        return range_payload(
+            result,
             engine,
-            table,
-            &result.columns,
-            &row_slices,
-            col_idx,
-        ));
+            selection,
+            visible_order,
+            CopyFormat::Tsv,
+            selected_cell.map(|(_, c)| c),
+        );
     }
     let (r, c) = selected_cell?;
     let val = result.rows.get(r)?.get(c)?;
     Some(format_cell(val))
 }
 
+fn range_payload(
+    result: &QueryResult,
+    engine: EngineKind,
+    selection: &GridSelection,
+    visible_order: &[usize],
+    format: CopyFormat,
+    focused_col: Option<usize>,
+) -> Option<String> {
+    let row_slices: Vec<&[Value]> = selection
+        .rows()
+        .into_iter()
+        .filter_map(|r| result.rows.get(r).map(Vec::as_slice))
+        .collect();
+    if row_slices.is_empty() {
+        return None;
+    }
+    let table = single_origin_table(&result.columns).unwrap_or("results");
+    let focused = focused_col.filter(|&c| c < result.columns.len());
+    Some(format_selection(
+        format,
+        engine,
+        table,
+        &result.columns,
+        &row_slices,
+        &selection.columns(visible_order),
+        focused,
+    ))
+}
+
+/// Copies the rectangular selection in `format` (see [`format_selection`] for scoping).
+pub(crate) fn copy_result_range<V: ResultGridHost>(
+    host: &mut V,
+    format: CopyFormat,
+    cx: &mut Context<V>,
+) {
+    let Some(result) = host.result_data() else {
+        return;
+    };
+    let visible_order = host.grid_state().visible_reading_order(result, grid_metrics(cx));
+    let Some(text) = range_payload(
+        result,
+        host.engine(),
+        &host.grid_state().selection,
+        &visible_order,
+        format,
+        host.grid_state().selected_cell.map(|(_, c)| c),
+    ) else {
+        return;
+    };
+    cx.write_to_clipboard(ClipboardItem::new_string(text));
+    host.on_grid_status("Copied".into(), cx);
+}
+
 pub(crate) fn copy_selected_cell<V: ResultGridHost>(host: &mut V, cx: &mut Context<V>) {
     let Some(result) = host.result_data() else {
         return;
     };
+    let visible_order = host.grid_state().visible_reading_order(result, grid_metrics(cx));
     let Some(text) = copy_selected_payload(
         result,
         host.engine(),
         &host.grid_state().selection,
         host.grid_state().selected_cell,
+        &visible_order,
     ) else {
         return;
     };
@@ -1522,13 +1800,20 @@ fn build_cell_context_menu<V: ResultGridHost>(
 
     let target_rows: Vec<usize> = {
         let grid = view.read(cx).grid_state();
-        if grid.selection.contains(r) && grid.selection.len() >= 2 {
+        if grid.selection.is_whole_rows()
+            && grid.selection.contains(r)
+            && grid.selection.len() > 1
+        {
             grid.selection.rows()
         } else {
             vec![r]
         }
     };
-    let copy_rows_label = if target_rows.len() >= 2 {
+    let range_mode = !view.read(cx).grid_state().selection.is_single_cell()
+        && view.read(cx).grid_state().selection.contains(r);
+    let copy_rows_label = if range_mode {
+        "Copy selection as".to_string()
+    } else if target_rows.len() >= 2 {
         format!("Copy {} rows", target_rows.len())
     } else {
         "Copy row".to_string()
@@ -1548,6 +1833,7 @@ fn build_cell_context_menu<V: ResultGridHost>(
             ("CSV", CopyFormat::Csv),
             ("JSON", CopyFormat::Json),
             ("Markdown", CopyFormat::Markdown),
+            ("XML", CopyFormat::Xml),
             ("SQL INSERT", CopyFormat::SqlInsert),
             ("SQL UPDATE", CopyFormat::SqlUpdate),
         ]
@@ -1556,8 +1842,14 @@ fn build_cell_context_menu<V: ResultGridHost>(
             let w = w_row.clone();
             let rows_vec = target_rows.clone();
             sub.item(MenuItem::new(label).on_click(move |_, _, cx| {
-                w.update(cx, |this, cx| copy_result_rows(this, &rows_vec, fmt, Some(c), cx))
-                    .ok();
+                w.update(cx, |this, cx| {
+                    if range_mode {
+                        copy_result_range(this, fmt, cx)
+                    } else {
+                        copy_result_rows(this, &rows_vec, fmt, Some(c), cx)
+                    }
+                })
+                .ok();
             }))
         })
     })
@@ -1623,10 +1915,24 @@ fn render_rows_for_zone<V: ResultGridHost>(
     if !pinned_zone {
         visible_tones.borrow_mut().clear();
     }
+    // Columns tinted as in-range; none for a single cell (it only gets the border) or whole
+    // rows (their row tone already marks them).
+    let range_cols = if grid.selection.is_single_cell() || grid.selection.is_whole_rows() {
+        Vec::new()
+    } else {
+        let visible_order: Vec<usize> = resolved
+            .pinned_indices
+            .iter()
+            .chain(&resolved.scroll_indices)
+            .copied()
+            .collect();
+        grid.selection.columns(&visible_order)
+    };
+    let view_id = cx.entity_id();
     range
         .filter_map(|r| {
             let row = result.rows.get(r)?;
-            let selected_row = grid.selection.contains(r);
+            let selected_row = grid.selection.is_whole_rows() && grid.selection.contains(r);
             let tone = if selected_row {
                 data_grid::RowTone::Selected
             } else {
@@ -1665,9 +1971,24 @@ fn render_rows_for_zone<V: ResultGridHost>(
                             .is_some_and(|f| f.match_set.contains(&(r, c)))
                             .then(|| highlight_tint(&p, HighlightColor::Amber)),
                         cell_px: m.cell_px,
+                        in_range: grid.selection.contains(r) && range_cols.contains(&c),
                     },
                 )
                 .when_some(right_pad, |d, pr| d.pr(pr))
+                .on_drag(
+                    data_grid::DraggedCellRange {
+                        view: view_id,
+                        whole_rows: false,
+                    },
+                    {
+                        let view = cx.entity().downgrade();
+                        move |dragged, _, window, cx| {
+                            view.update(cx, |this, cx| range_drag_started(this, r, c, window, cx))
+                                .ok();
+                            cx.new(|_| dragged.clone())
+                        }
+                    },
+                )
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     cell_clicked(
                         this,
@@ -1849,6 +2170,7 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
     let total_rows = result.rows.len();
     let row_tones = grid.visible_tones.clone();
     let gutter_view = cx.entity().downgrade();
+    let gutter_drag_view = cx.entity().downgrade();
     let gutter = data_grid::RowNumberGutter {
         start_number: 1,
         row_count: total_rows,
@@ -1864,6 +2186,13 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
             gutter_view
                 .update(cx, |this, cx| {
                     gutter_row_clicked(this, display_index, modifiers, window, cx);
+                })
+                .ok();
+        })),
+        on_drag: Some(Box::new(move |display_index, window, cx| {
+            gutter_drag_view
+                .update(cx, |this, cx| {
+                    gutter_row_dragged(this, display_index, window, cx);
                 })
                 .ok();
         })),
@@ -1916,6 +2245,13 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
 
     let grid_probe =
         data_grid::width_probe(grid.grid_viewport_width.clone(), cx.entity().downgrade());
+    let zone_cols = |indices: &[usize]| -> Vec<(usize, f32)> {
+        indices
+            .iter()
+            .map(|&c| (c, resolved.effective_widths[c]))
+            .collect()
+    };
+    let cell_drag_view = cx.entity().downgrade();
     let frame = data_grid::frame_resolved(
         cx,
         scroll_header,
@@ -1929,6 +2265,18 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
             wheel: &grid.wheel,
             gutter,
             body_menu: Some(body_menu),
+            range_drag: Some(data_grid::RangeDrag {
+                view: cx.entity_id(),
+                pinned_cols: zone_cols(&resolved.pinned_indices),
+                scroll_cols: zone_cols(&resolved.scroll_indices),
+                on_cell: Box::new(move |row, col, window, cx| {
+                    cell_drag_view
+                        .update(cx, |this, cx| {
+                            range_drag_moved(this, row, col, false, window, cx)
+                        })
+                        .ok();
+                }),
+            }),
         },
     )
     .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, _| {
@@ -1949,16 +2297,31 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
     .on_action(cx.listener(|this, _: &CopyGridCell, _, cx| copy_selected_cell(this, cx)))
     .on_action(cx.listener(|this, _: &FindInGrid, window, cx| open_find(this, window, cx)))
     .on_action(cx.listener(|this, _: &SelectCellUp, window, cx| {
-        move_selected_cell(this, -1, 0, window, cx);
+        move_selected_cell(this, -1, 0, false, window, cx);
     }))
     .on_action(cx.listener(|this, _: &SelectCellDown, window, cx| {
-        move_selected_cell(this, 1, 0, window, cx);
+        move_selected_cell(this, 1, 0, false, window, cx);
     }))
     .on_action(cx.listener(|this, _: &SelectCellLeft, window, cx| {
-        move_selected_cell(this, 0, -1, window, cx);
+        move_selected_cell(this, 0, -1, false, window, cx);
     }))
     .on_action(cx.listener(|this, _: &SelectCellRight, window, cx| {
-        move_selected_cell(this, 0, 1, window, cx);
+        move_selected_cell(this, 0, 1, false, window, cx);
+    }))
+    .on_action(cx.listener(|this, _: &ExtendSelectionUp, window, cx| {
+        move_selected_cell(this, -1, 0, true, window, cx);
+    }))
+    .on_action(cx.listener(|this, _: &ExtendSelectionDown, window, cx| {
+        move_selected_cell(this, 1, 0, true, window, cx);
+    }))
+    .on_action(cx.listener(|this, _: &ExtendSelectionLeft, window, cx| {
+        move_selected_cell(this, 0, -1, true, window, cx);
+    }))
+    .on_action(cx.listener(|this, _: &ExtendSelectionRight, window, cx| {
+        move_selected_cell(this, 0, 1, true, window, cx);
+    }))
+    .on_action(cx.listener(|this, _: &SelectAllGridCells, window, cx| {
+        select_all_cells(this, window, cx);
     }))
     .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
         if !this.on_grid_escape(window, cx) {
@@ -2311,6 +2674,7 @@ impl ResultGrid {
                                         selected_cell: false,
                                         highlight_bg: None,
                                         cell_px: m.cell_px,
+                                        in_range: false,
                                     },
                                 )
                                 .child(data_grid::rich_cell_value(&p, kind, value, false))
@@ -2345,13 +2709,15 @@ impl ResultGrid {
                 wheel: &compact.wheel,
                 gutter: data_grid::RowNumberGutter::simple(compact.result.rows.len()),
                 body_menu: None,
+                range_drag: None,
             },
         )
         .into_any_element()
     }
 
-    /// The Result pane's header controls: Export, Copy, Columns, Inspector and `⋯` (Compact Rows,
-    /// plus whatever Export and Copy the pane is too narrow for). `None` for a compact preview.
+    /// The Result pane's header controls: Export, `Grid | JSON | CSV | XML`, Copy, Columns,
+    /// Inspector and `⋯` (Compact Rows, plus whatever the pane is too narrow for). `None` for a
+    /// compact preview.
     pub fn header_controls(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let ResultGridInner::Tab(tab) = &self.inner else {
             return None;
@@ -2368,6 +2734,7 @@ impl ResultGrid {
             (28.0, false), // 2: Inspector
             (28.0, true),  // 3: Columns (pinned: a popover needs its button)
             (28.0, true),  // 4: More menu (pinned)
+            (180.0, false), // 5: Grid | JSON | CSV | XML (widest: folds first)
         ];
         let (inline_indices, overflow_indices) =
             partition_toolbar_actions(available_right, &right_spec, 8.0, 0.0);
@@ -2375,16 +2742,27 @@ impl ResultGrid {
         let can_export = self.can_export();
         let has_rows = !tab.result.rows.is_empty() && !tab.result.columns.is_empty();
         let (row_idx, col_idx) = tab.grid.selected_cell.unwrap_or((0, 0));
+        let range_mode = !tab.grid.selection.is_empty() && !tab.grid.selection.is_single_cell();
         let selected_rows = tab.grid.selection.rows();
         let copy_rows = if selected_rows.len() >= 2 {
             selected_rows
         } else {
             vec![row_idx]
         };
-        let in_col = tab
-            .result
-            .columns
-            .get(col_idx)
+        // A range's IN copy lists the range rows of `range_in_col`; a single cell its column.
+        let in_col_idx = if range_mode {
+            let order = tab
+                .grid
+                .visible_reading_order(&tab.result, grid_metrics(cx));
+            range_in_col(
+                &tab.grid.selection.columns(&order),
+                tab.grid.selected_cell.map(|(_, c)| c),
+            )
+        } else {
+            Some(col_idx)
+        };
+        let in_col = in_col_idx
+            .and_then(|c| tab.result.columns.get(c))
             .map(|c| c.name.clone());
 
         let weak_copy = cx.entity().downgrade();
@@ -2402,6 +2780,7 @@ impl ResultGrid {
                     row_idx,
                     col_idx,
                     &copy_rows_inline,
+                    range_mode,
                     in_col_inline.as_deref(),
                     window,
                     cx,
@@ -2411,7 +2790,10 @@ impl ResultGrid {
         let overflow_export = overflow_indices.contains(&0);
         let overflow_copy = overflow_indices.contains(&1);
         let overflow_inspector = overflow_indices.contains(&2);
-        let has_overflow = overflow_export || overflow_copy || overflow_inspector;
+        let overflow_text_mode = overflow_indices.contains(&5);
+        let has_overflow =
+            overflow_export || overflow_copy || overflow_inspector || overflow_text_mode;
+        let text_mode = tab.grid.text_mode;
         let inspector_open = tab.grid.inspector_open;
         let weak_more = cx.entity().downgrade();
         let copy_rows_more = copy_rows;
@@ -2441,6 +2823,7 @@ impl ResultGrid {
                                 row_idx,
                                 col_idx,
                                 &rows_sub,
+                                range_mode,
                                 col_sub.as_deref(),
                                 window,
                                 cx,
@@ -2465,6 +2848,30 @@ impl ResultGrid {
                                     .ok();
                             }),
                     );
+                }
+                if overflow_text_mode {
+                    let w_sub = weak_more.clone();
+                    menu = menu.submenu("View as", window, cx, move |mut sub, _, _| {
+                        for (mode, label) in [
+                            (ResultTextMode::Grid, "Grid"),
+                            (ResultTextMode::Json, "JSON"),
+                            (ResultTextMode::Csv, "CSV"),
+                            (ResultTextMode::Xml, "XML"),
+                        ] {
+                            let w = w_sub.clone();
+                            sub = sub.item(
+                                MenuItem::new(label)
+                                    .checked(text_mode == mode)
+                                    .on_click(move |_, window, cx| {
+                                        w.update(cx, |this, cx| {
+                                            set_text_mode(this, mode, window, cx)
+                                        })
+                                        .ok();
+                                    }),
+                            );
+                        }
+                        sub
+                    });
                 }
                 if has_overflow {
                     menu = menu.separator();
@@ -2493,7 +2900,9 @@ impl ResultGrid {
         }));
 
         let p = palette(cx);
-        let has_inline_foldable = (0..=1).any(is_inline);
+        let has_inline_foldable = [0, 1, 5].into_iter().any(is_inline);
+        let text_mode_switch =
+            is_inline(5).then(|| render_text_mode_switch(self, "result", cx));
 
         // Not shrinkable: the header's controls box is right-aligned, so any overflow spills off
         // its left and `⋯` (last) stays visible.
@@ -2517,6 +2926,7 @@ impl ResultGrid {
                         })),
                 )
             })
+            .children(text_mode_switch)
             .when(is_inline(1), |d| d.child(copy_menu))
             .when(has_inline_foldable, |d| {
                 d.child(div().w(px(1.)).h(px(16.)).bg(rgb(p.border)))
@@ -2625,6 +3035,7 @@ fn build_copy_dropdown(
     row_idx: usize,
     col_idx: usize,
     copy_rows: &[usize],
+    range_mode: bool,
     col_name: Option<&str>,
     _window: &mut Window,
     _cx: &mut Context<Menu>,
@@ -2637,7 +3048,9 @@ fn build_copy_dropdown(
                 .ok();
         }))
         .separator();
-    let row_prefix = if copy_rows.len() >= 2 {
+    let row_prefix = if range_mode {
+        "Copy selection as".to_string()
+    } else if copy_rows.len() >= 2 {
         format!("Copy {} rows as", copy_rows.len())
     } else {
         "Copy row as".to_string()
@@ -2647,6 +3060,7 @@ fn build_copy_dropdown(
         ("CSV", CopyFormat::Csv),
         ("JSON", CopyFormat::Json),
         ("Markdown", CopyFormat::Markdown),
+        ("XML", CopyFormat::Xml),
         ("SQL INSERT", CopyFormat::SqlInsert),
         ("SQL UPDATE", CopyFormat::SqlUpdate),
     ] {
@@ -2655,7 +3069,11 @@ fn build_copy_dropdown(
         let label = format!("{row_prefix} {suffix}");
         menu = menu.item(MenuItem::new(label).on_click(move |_, _, cx| {
             w.update(cx, |this, cx| {
-                copy_result_rows(this, &rows, fmt, Some(col_idx), cx);
+                if range_mode {
+                    copy_result_range(this, fmt, cx);
+                } else {
+                    copy_result_rows(this, &rows, fmt, Some(col_idx), cx);
+                }
             })
             .ok();
         }));
@@ -2666,9 +3084,15 @@ fn build_copy_dropdown(
     };
     let w_in = weak.clone();
     menu.separator().item(MenuItem::new(in_label).on_click(move |_, _, cx| {
-        w_in.update(cx, |this, cx| copy_result_column_in_list(this, col_idx, cx))
+            w_in.update(cx, |this, cx| {
+                if range_mode {
+                    copy_result_range(this, CopyFormat::InList, cx);
+                } else {
+                    copy_result_column_in_list(this, col_idx, cx);
+                }
+            })
             .ok();
-    }))
+        }))
 }
 
 impl ResultGridHost for ResultGrid {
@@ -2758,13 +3182,20 @@ impl Render for ResultGrid {
         {
             sync_inspector_if_needed(self, window, cx);
         }
+        if let ResultGridInner::Tab(_) = &self.inner {
+            sync_text_view(self, window, cx);
+        }
         match &self.inner {
             ResultGridInner::Compact(compact) => self.render_compact(compact, cx),
             ResultGridInner::Tab(tab) => {
                 let p = palette(cx);
                 let width_probe =
                     data_grid::width_probe(tab.toolbar_width.clone(), cx.entity().downgrade());
-                let body = render_grid_frame(self, "result", window, cx);
+                let body = if tab.grid.text_mode == ResultTextMode::Grid {
+                    render_grid_frame(self, "result", window, cx)
+                } else {
+                    render_text_view(self, cx)
+                };
                 let toast = tab.export.render_toast(cx);
                 let strip = tab.export.render_strip(cx);
                 let footer = self.render_status_footer(tab, window, cx);
@@ -2833,7 +3264,7 @@ mod tests {
     #[test]
     fn result_grid_multi_row_selection_computes_quick_stats() {
         use manta_app::grid::{NumericStats, SelectionStats, SelectionStatsKind};
-        use manta_app::row_ops::RowSelection;
+        use manta_app::row_ops::GridSelection;
 
         let result = QueryResult {
             columns: vec![
@@ -2870,9 +3301,9 @@ mod tests {
             ..Default::default()
         };
 
-        let mut selection = RowSelection::default();
-        selection.select_only(0);
-        selection.select_range(2);
+        let mut selection = GridSelection::default();
+        selection.select_cell(0, 1);
+        selection.extend_to(2, 1);
         let stats = super::compute_result_selection_stats(&result, &selection, Some((2, 1)), Some(0));
         assert_eq!(
             stats,
@@ -2899,7 +3330,7 @@ mod tests {
         );
 
         // Clearing back to 1 row returns None.
-        selection.select_only(0);
+        selection.select_cell(0, 1);
         assert_eq!(
             super::compute_result_selection_stats(&result, &selection, Some((0, 1)), Some(0)),
             None
@@ -2908,7 +3339,7 @@ mod tests {
 
     #[test]
     fn result_grid_copy_selected_payload_parity() {
-        use manta_app::row_ops::RowSelection;
+        use manta_app::row_ops::GridSelection;
         use manta_core::connection::EngineKind;
 
         let result = QueryResult {
@@ -2946,18 +3377,29 @@ mod tests {
             ..Default::default()
         };
 
-        let mut selection = RowSelection::default();
-        selection.select_only(1);
+        let mut selection = GridSelection::default();
+        selection.select_cell(1, 1);
         assert_eq!(
-            super::copy_selected_payload(&result, EngineKind::Sqlite, &selection, Some((1, 1))),
+            super::copy_selected_payload(
+                &result,
+                EngineKind::Sqlite,
+                &selection,
+                Some((1, 1)),
+                &[0, 1]
+            ),
             Some("bob".to_string())
         );
 
-        selection.toggle(2);
-        let multi =
-            super::copy_selected_payload(&result, EngineKind::Sqlite, &selection, Some((2, 1)))
-                .unwrap();
-        assert!(multi.contains("2\tbob"));
-        assert!(multi.contains("3\tcarol"));
+        selection.extend_to(2, 1);
+        // Range is scoped to column 1 only (header row for >= 2 rows).
+        let multi = super::copy_selected_payload(
+            &result,
+            EngineKind::Sqlite,
+            &selection,
+            Some((2, 1)),
+            &[0, 1],
+        )
+        .unwrap();
+        assert_eq!(multi, "name\nbob\ncarol");
     }
 }

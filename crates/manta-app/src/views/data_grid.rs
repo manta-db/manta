@@ -102,6 +102,74 @@ impl Render for DraggedColumn {
     }
 }
 
+/// Cell-range drag payload of the grid view `view`; `whole_rows` when started on the gutter.
+#[derive(Clone)]
+pub struct DraggedCellRange {
+    pub view: EntityId,
+    pub whole_rows: bool,
+}
+
+impl Render for DraggedCellRange {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_0()
+    }
+}
+
+/// Pixels to scroll this frame when dragging near an edge: negative above/left of
+/// `start + edge`, positive below/right of `end - edge`, 0 inside; magnitude grows with
+/// distance, capped at `max_step`.
+pub fn drag_autoscroll_delta(pos: f32, start: f32, end: f32, edge: f32, max_step: f32) -> f32 {
+    let delta = if pos < start + edge {
+        pos - (start + edge)
+    } else if pos > end - edge {
+        pos - (end - edge)
+    } else {
+        0.0
+    };
+    delta.clamp(-max_step, max_step)
+}
+
+/// Grid body geometry for mapping a range-drag pointer to a cell (see [`cell_at_point`]).
+pub struct BodyHitLayout<'a> {
+    /// `(data column, width)` of the pinned zone, then of the scroll zone, in display order.
+    pub pinned_cols: &'a [(usize, f32)],
+    pub scroll_cols: &'a [(usize, f32)],
+    pub row_height: f32,
+    pub row_count: usize,
+    /// Visible body size: pinned zone plus scroll viewport wide, rows area (no header) tall.
+    pub width: f32,
+    pub height: f32,
+    /// Horizontal offset of the scroll zone and vertical offset of the rows (`<= 0`).
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+}
+
+/// `(display row, data column)` under the pointer at `(x, y)`, measured from the pinned zone's
+/// left edge and the first row's top, clamped into the visible body so a pointer past an edge
+/// selects the outermost visible row or column. `None` without rows or columns.
+pub fn cell_at_point(layout: &BodyHitLayout<'_>, x: f32, y: f32) -> Option<(usize, usize)> {
+    let l = layout;
+    if l.row_count == 0 || l.row_height <= 0. {
+        return None;
+    }
+    let y = y.clamp(0., (l.height - 1.).max(0.));
+    let row = (((y - l.scroll_y) / l.row_height).floor().max(0.) as usize).min(l.row_count - 1);
+    let x = x.clamp(0., (l.width - 1.).max(0.));
+    let pinned_w: f32 = l.pinned_cols.iter().map(|&(_, w)| w).sum();
+    let (cols, mut col_x) = if x < pinned_w || l.scroll_cols.is_empty() {
+        (l.pinned_cols, x)
+    } else {
+        (l.scroll_cols, x - pinned_w - l.scroll_x)
+    };
+    for &(col, w) in cols {
+        if col_x < w {
+            return Some((row, col));
+        }
+        col_x -= w;
+    }
+    cols.last().map(|&(col, _)| (row, col))
+}
+
 #[derive(Default)]
 struct ColumnDropIndicator {
     source_view: Option<u64>,
@@ -688,6 +756,8 @@ pub fn fk_arrow(p: &Palette, id: usize, tooltip: String) -> Stateful<Div> {
         .opacity(0.45)
         .group_hover("grid-row", |s| s.opacity(1.0))
         .hover(move |s| s.text_color(rgb(accent)).bg(with_alpha(accent, 0.14)))
+        // Keeps the press from the cell, so dragging from the button starts no range drag.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .tooltip(move |window, cx| tooltip_sized(Tooltip::new(tooltip.clone())).build(window, cx))
         .child("→")
 }
@@ -699,6 +769,8 @@ pub struct BodyCellOptions {
     pub selected_cell: bool,
     pub highlight_bg: Option<(u32, f32)>,
     pub cell_px: f32,
+    /// Inside a multi-cell selection range: accent tint under the selected-cell border.
+    pub in_range: bool,
 }
 
 impl Default for BodyCellOptions {
@@ -708,6 +780,7 @@ impl Default for BodyCellOptions {
             selected_cell: false,
             highlight_bg: None,
             cell_px: GridDensity::Standard.cell_px(),
+            in_range: false,
         }
     }
 }
@@ -750,6 +823,16 @@ pub fn body_cell_with_metrics(
                     .bg(with_alpha(p.staged, p.staged_bg_alpha))
                     .border_1()
                     .border_color(with_alpha(p.staged, p.staged_border_alpha)),
+            )
+        })
+        .when(opts.in_range, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(with_alpha(p.accent, 0.12)),
             )
         })
         .when(opts.selected_cell, |d| {
@@ -926,6 +1009,8 @@ pub fn cell_trigger_button(
         .opacity(if selected_cell { 0.85 } else { 0.0 })
         .group_hover("grid-cell", |s| s.opacity(1.0))
         .hover(move |s| s.text_color(rgb(accent)).border_color(rgb(accent)))
+        // Keeps the press from the cell, so dragging from the button starts no range drag.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .tooltip(move |window, cx| tooltip_sized(Tooltip::new(tooltip)).build(window, cx))
         .child(Icon::new(icon).size(px(10.5)))
 }
@@ -995,6 +1080,7 @@ pub fn read_only_rows_with_metrics(
                             selected_cell: false,
                             highlight_bg: None,
                             cell_px: m.cell_px,
+                            in_range: false,
                         },
                     )
                     .child(cell_value(p, value, false))
@@ -1010,6 +1096,8 @@ pub fn read_only_rows_with_metrics(
 
 type GutterRowToneFn = Box<dyn Fn(usize) -> RowTone>;
 type GutterRowClickFn = Box<dyn Fn(usize, Modifiers, &mut Window, &mut App)>;
+type GutterRowDragFn = Box<dyn Fn(usize, &mut Window, &mut App)>;
+type CellDragFn = Box<dyn Fn(usize, usize, &mut Window, &mut App)>;
 
 /// Configuration for the fixed left row-number (`#`) gutter column.
 pub struct RowNumberGutter {
@@ -1024,6 +1112,9 @@ pub struct RowNumberGutter {
     pub row_tone: Option<GutterRowToneFn>,
     /// Optional click handler `(display_index, modifiers, window, cx)`.
     pub on_click: Option<GutterRowClickFn>,
+    /// Optional whole-row range drag handler `(display_index under the pointer, window, cx)`;
+    /// needs [`GridFrameState::range_drag`].
+    pub on_drag: Option<GutterRowDragFn>,
 }
 
 impl RowNumberGutter {
@@ -1035,6 +1126,7 @@ impl RowNumberGutter {
             draft_count: 0,
             row_tone: None,
             on_click: None,
+            on_drag: None,
         }
     }
 }
@@ -1066,6 +1158,8 @@ struct GlideState {
     epoch: Option<Instant>,
     /// When the previous wheel event arrived, to re-base `epoch` between gestures.
     last_event: Option<Instant>,
+    /// A range-drag autoscroll frame is scheduled (see `range_drag_tick`).
+    range_drag_tick: bool,
 }
 
 fn sync_vertical_offset(target: &UniformListScrollHandle, y: Pixels) {
@@ -1224,6 +1318,19 @@ pub struct GridFrameState<'a> {
     pub wheel: &'a WheelGlide,
     pub gutter: RowNumberGutter,
     pub body_menu: Option<BodyMenu>,
+    /// Range drags (cells and gutter) of the grid view; `None` for read-only grids.
+    pub range_drag: Option<RangeDrag>,
+}
+
+/// Range-drag wiring of a grid view: the frame maps the pointer to a cell and autoscrolls.
+pub struct RangeDrag {
+    /// The grid view whose [`DraggedCellRange`] drags the frame follows.
+    pub view: EntityId,
+    /// `(data column, width)` of the pinned zone, then of the scroll zone, in display order.
+    pub pinned_cols: Vec<(usize, f32)>,
+    pub scroll_cols: Vec<(usize, f32)>,
+    /// Extends a cell drag to `(display row, data column)` under the (clamped) pointer.
+    pub on_cell: CellDragFn,
 }
 
 /// Returns `true` when the pinned-left column divider should cast a right-edge scroll shadow.
@@ -1285,6 +1392,7 @@ pub fn frame_resolved(
         wheel,
         gutter,
         body_menu,
+        range_drag,
     } = state;
     let row_height = metrics.row_height;
     let header_height = metrics.header_height;
@@ -1389,6 +1497,7 @@ pub fn frame_resolved(
         draft_count,
         row_tone,
         on_click,
+        on_drag,
     } = gutter;
     let has_click = on_click.is_some();
 
@@ -1515,7 +1624,35 @@ pub fn frame_resolved(
                 }
             })
         })
+        .when_some(
+            range_drag.as_ref().filter(|_| on_drag.is_some()),
+            |d, drag| {
+                d.on_drag(
+                    DraggedCellRange {
+                        view: drag.view,
+                        whole_rows: true,
+                    },
+                    |dragged, _, _, cx| cx.new(|_| dragged.clone()),
+                )
+            },
+        )
         .child(gutter_canvas);
+
+    let range_drag = range_drag.map(|drag| {
+        Rc::new(RangeDragCtx {
+            drag,
+            on_row: on_drag,
+            list_scroll: list_scroll.clone(),
+            pinned_list_scroll: pinned_scroll.cloned(),
+            h_scroll: h_scroll.clone(),
+            glide: wheel.0.clone(),
+            header_height,
+            gutter_w: f32::from(gutter_w),
+            pinned_w: f32::from(pinned_w),
+            row_height,
+            row_count,
+        })
+    });
 
     let gutter_column = div()
         .absolute()
@@ -1557,6 +1694,9 @@ pub fn frame_resolved(
                 .flex_1()
                 .min_h_0()
                 .w_full()
+                .when_some(range_drag, |d, ctx| {
+                    d.on_drag_move::<DraggedCellRange>(range_drag_listener(ctx))
+                })
                 .child(wheel_driver(wheel, list_scroll, pinned_scroll, row_height))
                 .child(
                     div().size_full().pl(gutter_w + pinned_w).child(
@@ -1627,6 +1767,151 @@ pub fn frame_resolved(
                     ),
                 ),
         )
+}
+
+/// Per-frame state of a grid's range drags: the view's wiring plus the frame geometry.
+struct RangeDragCtx {
+    drag: RangeDrag,
+    on_row: Option<GutterRowDragFn>,
+    list_scroll: UniformListScrollHandle,
+    pinned_list_scroll: Option<UniformListScrollHandle>,
+    h_scroll: ScrollHandle,
+    glide: Rc<RefCell<GlideState>>,
+    header_height: f32,
+    gutter_w: f32,
+    pinned_w: f32,
+    row_height: f32,
+    row_count: usize,
+}
+
+impl RangeDragCtx {
+    /// Autoscroll step `(dx, dy)` for a pointer at `pos` over the frame `b`: non-zero near or
+    /// past the rows' edges (and, for cell drags, the scroll zone's edges).
+    fn edge_deltas(&self, whole_rows: bool, b: Bounds<Pixels>, pos: Point<Pixels>) -> (f32, f32) {
+        let dy = drag_autoscroll_delta(
+            f32::from(pos.y),
+            f32::from(b.top()) + self.header_height,
+            f32::from(b.bottom()),
+            self.row_height,
+            self.row_height,
+        );
+        if whole_rows {
+            return (0., dy);
+        }
+        let dx = drag_autoscroll_delta(
+            f32::from(pos.x),
+            f32::from(b.left()) + self.gutter_w + self.pinned_w,
+            f32::from(b.right() - Scrollbar::width()),
+            self.row_height,
+            self.row_height,
+        );
+        (dx, dy)
+    }
+
+    /// Scrolls one step toward the pointer; `true` when anything moved.
+    fn autoscroll(&self, whole_rows: bool, b: Bounds<Pixels>, pos: Point<Pixels>) -> bool {
+        let (dx, dy) = self.edge_deltas(whole_rows, b, pos);
+        let mut moved = false;
+        if dy != 0. {
+            let base = self.list_scroll.0.borrow().base_handle.clone();
+            let cur = base.offset();
+            let max_y = f32::from(base.max_offset().y).max(0.);
+            let y = (f32::from(cur.y) - dy).clamp(-max_y, 0.);
+            if y != f32::from(cur.y) {
+                base.set_offset(point(cur.x, px(y)));
+                if let Some(pinned) = &self.pinned_list_scroll {
+                    sync_vertical_offset(pinned, px(y));
+                }
+                moved = true;
+            }
+        }
+        if dx != 0. {
+            let cur = self.h_scroll.offset();
+            let max_x = f32::from(self.h_scroll.max_offset().x).max(0.);
+            let x = (f32::from(cur.x) - dx).clamp(-max_x, 0.);
+            if x != f32::from(cur.x) {
+                self.h_scroll.set_offset(point(px(x), cur.y));
+                moved = true;
+            }
+        }
+        moved
+    }
+
+    /// Moves the drag's focus to the row (gutter drag) or cell under the pointer, clamped into
+    /// the body.
+    fn extend(
+        &self,
+        whole_rows: bool,
+        b: Bounds<Pixels>,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let scroll_y = self.list_scroll.0.borrow().base_handle.offset().y;
+        let layout = BodyHitLayout {
+            pinned_cols: &self.drag.pinned_cols,
+            scroll_cols: &self.drag.scroll_cols,
+            row_height: self.row_height,
+            row_count: self.row_count,
+            width: f32::from(b.size.width) - self.gutter_w,
+            height: f32::from(b.size.height) - self.header_height,
+            scroll_x: f32::from(self.h_scroll.offset().x),
+            scroll_y: f32::from(scroll_y),
+        };
+        let x = f32::from(pos.x - b.left()) - self.gutter_w;
+        let y = f32::from(pos.y - b.top()) - self.header_height;
+        let Some((row, col)) = cell_at_point(&layout, x, y) else {
+            return;
+        };
+        if !whole_rows {
+            (self.drag.on_cell)(row, col, window, cx);
+        } else if let Some(on_row) = &self.on_row {
+            on_row(row, window, cx);
+        }
+    }
+}
+
+/// Drag-move listener on the grid frame: the drag's focus follows the pointer (clamped into the
+/// body), and a pointer near or past an edge starts a per-frame autoscroll (`range_drag_tick`).
+fn range_drag_listener(
+    ctx: Rc<RangeDragCtx>,
+) -> impl Fn(&DragMoveEvent<DraggedCellRange>, &mut Window, &mut App) + 'static {
+    move |e, window, cx| {
+        let drag = e.drag(cx);
+        if drag.view != ctx.drag.view {
+            return;
+        }
+        let whole_rows = drag.whole_rows;
+        let (b, pos) = (e.bounds, e.event.position);
+        ctx.extend(whole_rows, b, pos, window, cx);
+        let (dx, dy) = ctx.edge_deltas(whole_rows, b, pos);
+        if (dx != 0. || dy != 0.)
+            && !std::mem::replace(&mut ctx.glide.borrow_mut().range_drag_tick, true)
+        {
+            let ctx = ctx.clone();
+            window.on_next_frame(move |window, cx| range_drag_tick(ctx, whole_rows, b, window, cx));
+        }
+    }
+}
+
+/// One autoscroll frame of a range drag: scrolls toward the pointer, extends the focus to the
+/// newly revealed row/column, and schedules the next frame until the drag ends, the pointer
+/// leaves the edge zone, or the grid cannot scroll further.
+fn range_drag_tick(
+    ctx: Rc<RangeDragCtx>,
+    whole_rows: bool,
+    b: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let pos = window.mouse_position();
+    if !cx.has_active_drag() || !ctx.autoscroll(whole_rows, b, pos) {
+        ctx.glide.borrow_mut().range_drag_tick = false;
+        return;
+    }
+    ctx.extend(whole_rows, b, pos, window, cx);
+    cx.notify(ctx.drag.view);
+    window.on_next_frame(move |window, cx| range_drag_tick(ctx, whole_rows, b, window, cx));
 }
 
 /// Footer/pane width threshold below which the `Quick Stats` pill uses compact formatting.
@@ -1744,6 +2029,7 @@ pub fn frame_with_metrics(
             wheel,
             gutter,
             body_menu,
+            range_drag: None,
         },
     )
 }
@@ -2184,10 +2470,104 @@ mod tests {
     use manta_core::driver::{ColumnInfo, QueryResult, Value};
 
     use super::{
-        ColumnPopoverItem, auto_fit_column_width_with_metrics, column_popover_items,
-        drag_resized_width, drop_inserts_after, filter_popover_columns, popover_row_move_bounds,
-        should_show_pinned_shadow,
+        BodyHitLayout, ColumnPopoverItem, auto_fit_column_width_with_metrics, cell_at_point,
+        column_popover_items, drag_autoscroll_delta, drag_resized_width, drop_inserts_after,
+        filter_popover_columns, popover_row_move_bounds, should_show_pinned_shadow,
     };
+
+    /// Pinned cols 4 (50px), 0 (30px); scroll cols 1, 2, 3 (100px each); 20px rows; 100 rows;
+    /// 200x200 visible body.
+    fn hit_layout<'a>(
+        pinned: &'a [(usize, f32)],
+        scroll: &'a [(usize, f32)],
+        scroll_x: f32,
+        scroll_y: f32,
+    ) -> BodyHitLayout<'a> {
+        BodyHitLayout {
+            pinned_cols: pinned,
+            scroll_cols: scroll,
+            row_height: 20.,
+            row_count: 100,
+            width: 200.,
+            height: 200.,
+            scroll_x,
+            scroll_y,
+        }
+    }
+
+    const PINNED: [(usize, f32); 2] = [(4, 50.), (0, 30.)];
+    const SCROLL: [(usize, f32); 3] = [(1, 100.), (2, 100.), (3, 100.)];
+
+    #[test]
+    fn cell_at_point_inside_pinned_zone() {
+        let l = hit_layout(&PINNED, &SCROLL, -150., -40.);
+        assert_eq!(cell_at_point(&l, 10., 5.), Some((2, 4)));
+        // Pinned columns ignore the horizontal scroll.
+        assert_eq!(cell_at_point(&l, 60., 25.), Some((3, 0)));
+    }
+
+    #[test]
+    fn cell_at_point_inside_scroll_zone_with_offset() {
+        let l = hit_layout(&PINNED, &SCROLL, 0., 0.);
+        assert_eq!(cell_at_point(&l, 81., 0.), Some((0, 1)));
+        assert_eq!(cell_at_point(&l, 181., 39.), Some((1, 2)));
+        // Scrolled 150px: x 81 lands 151px into the scroll content -> col 2.
+        let l = hit_layout(&PINNED, &SCROLL, -150., 0.);
+        assert_eq!(cell_at_point(&l, 81., 0.), Some((0, 2)));
+        assert_eq!(cell_at_point(&l, 190., 0.), Some((0, 3)));
+    }
+
+    #[test]
+    fn cell_at_point_clamps_vertically() {
+        let l = hit_layout(&PINNED, &SCROLL, 0., -400.);
+        // Above the rows: first visible row (20); below: last visible row (29).
+        assert_eq!(cell_at_point(&l, 10., -50.), Some((20, 4)));
+        assert_eq!(cell_at_point(&l, 10., 500.), Some((29, 4)));
+        // Short content: below the last row clamps to the last row.
+        let short = BodyHitLayout {
+            row_count: 3,
+            ..hit_layout(&PINNED, &SCROLL, 0., 0.)
+        };
+        assert_eq!(cell_at_point(&short, 10., 150.), Some((2, 4)));
+    }
+
+    #[test]
+    fn cell_at_point_clamps_horizontally() {
+        let l = hit_layout(&PINNED, &SCROLL, -150., 0.);
+        // Left of the body: first pinned column.
+        assert_eq!(cell_at_point(&l, -30., 0.), Some((0, 4)));
+        // Right of the body: last visible scroll column.
+        assert_eq!(cell_at_point(&l, 900., 0.), Some((0, 3)));
+        // No pinned zone: left of the body is the first visible scroll column.
+        let l = hit_layout(&[], &SCROLL, -150., 0.);
+        assert_eq!(cell_at_point(&l, -30., 0.), Some((0, 2)));
+        // Content narrower than the viewport: past the last column is the last column.
+        let narrow = [(1, 40.)];
+        let l = hit_layout(&PINNED, &narrow, 0., 0.);
+        assert_eq!(cell_at_point(&l, 190., 0.), Some((0, 1)));
+    }
+
+    #[test]
+    fn cell_at_point_empty_grid() {
+        let l = hit_layout(&[], &[], 0., 0.);
+        assert_eq!(cell_at_point(&l, 10., 10.), None);
+        let no_rows = BodyHitLayout {
+            row_count: 0,
+            ..hit_layout(&PINNED, &SCROLL, 0., 0.)
+        };
+        assert_eq!(cell_at_point(&no_rows, 10., 10.), None);
+    }
+
+    #[test]
+    fn drag_autoscroll_delta_edges() {
+        assert_eq!(drag_autoscroll_delta(50.0, 0.0, 100.0, 16.0, 24.0), 0.0);
+        assert!(drag_autoscroll_delta(-10.0, 0.0, 100.0, 16.0, 24.0) < 0.0);
+        assert!(drag_autoscroll_delta(110.0, 0.0, 100.0, 16.0, 24.0) > 0.0);
+        assert_eq!(
+            drag_autoscroll_delta(10_000.0, 0.0, 100.0, 16.0, 24.0),
+            24.0
+        );
+    }
 
     fn col(name: &str, data_type: &str, pk: bool) -> ColumnInfo {
         ColumnInfo {

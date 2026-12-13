@@ -1,7 +1,5 @@
-//! GUI-free staged row operations (inserts, deletes, cell edits), multi-row selection,
-//! duplicate-row PK stripping, draft cell parsing and SQL preview.
-
-use std::collections::BTreeSet;
+//! GUI-free staged row operations (inserts, deletes, cell edits), rectangular cell-range
+//! selection, duplicate-row PK stripping, draft cell parsing and SQL preview.
 
 use manta_core::connection::EngineKind;
 use manta_core::driver::{
@@ -347,62 +345,111 @@ fn preview_param(engine: EngineKind, v: &Value) -> String {
     }
 }
 
-/// Multi-row selection (loaded page rows, 0-based) with anchor for Shift+Click.
+/// Rectangular cell selection over loaded page rows (0-based): an anchor and a focus corner.
+/// With `whole_rows` the range spans every visible column (gutter selection).
 #[derive(Debug, Clone, Default)]
-pub struct RowSelection {
-    anchor: Option<usize>,
-    rows: BTreeSet<usize>,
+pub struct GridSelection {
+    anchor: Option<(usize, usize)>,
+    focus: Option<(usize, usize)>,
+    whole_rows: bool,
 }
 
-impl RowSelection {
-    pub fn select_only(&mut self, row: usize) {
-        self.rows.clear();
-        self.rows.insert(row);
-        self.anchor = Some(row);
+impl GridSelection {
+    pub fn select_cell(&mut self, row: usize, col: usize) {
+        self.anchor = Some((row, col));
+        self.focus = Some((row, col));
+        self.whole_rows = false;
     }
 
-    pub fn toggle(&mut self, row: usize) {
-        if self.rows.remove(&row) {
-            if self.anchor == Some(row) {
-                self.anchor = self.rows.iter().next_back().copied();
-            }
-        } else {
-            self.rows.insert(row);
-            self.anchor = Some(row);
-        }
-    }
-
-    pub fn select_range(&mut self, row: usize) {
-        let start = self.anchor.unwrap_or(row);
-        self.rows.clear();
-        for r in start.min(row)..=start.max(row) {
-            self.rows.insert(r);
-        }
+    /// Keeps the anchor (or sets it) and moves the focus; `whole_rows` is unchanged.
+    pub fn extend_to(&mut self, row: usize, col: usize) {
         if self.anchor.is_none() {
-            self.anchor = Some(row);
+            self.anchor = Some((row, col));
         }
+        self.focus = Some((row, col));
+    }
+
+    /// Gutter click: one whole row, `col` stays the focus column.
+    pub fn select_rows(&mut self, row: usize, col: usize) {
+        self.select_cell(row, col);
+        self.whole_rows = true;
+    }
+
+    pub fn select_all(&mut self, row_count: usize, focus_col: usize) {
+        if row_count == 0 {
+            return;
+        }
+        self.anchor = Some((0, focus_col));
+        self.focus = Some((row_count - 1, focus_col));
+        self.whole_rows = true;
     }
 
     pub fn clear(&mut self) {
-        self.rows.clear();
-        self.anchor = None;
+        *self = Self::default();
     }
 
-    pub fn contains(&self, row: usize) -> bool {
-        self.rows.contains(&row)
+    pub fn is_empty(&self) -> bool {
+        self.anchor.is_none() || self.focus.is_none()
+    }
+
+    pub fn is_whole_rows(&self) -> bool {
+        !self.is_empty() && self.whole_rows
+    }
+
+    pub fn is_single_cell(&self) -> bool {
+        !self.is_empty() && self.anchor == self.focus && !self.whole_rows
+    }
+
+    pub fn anchor(&self) -> Option<(usize, usize)> {
+        self.anchor
+    }
+
+    pub fn focus(&self) -> Option<(usize, usize)> {
+        self.focus
+    }
+
+    fn row_bounds(&self) -> Option<(usize, usize)> {
+        let (a, f) = (self.anchor?, self.focus?);
+        Some((a.0.min(f.0), a.0.max(f.0)))
     }
 
     /// Selected 0-based row indices in ascending order.
     pub fn rows(&self) -> Vec<usize> {
-        self.rows.iter().copied().collect()
+        match self.row_bounds() {
+            Some((lo, hi)) => (lo..=hi).collect(),
+            None => Vec::new(),
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.rows.len()
+        self.row_bounds().map_or(0, |(lo, hi)| hi - lo + 1)
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
+    pub fn contains(&self, row: usize) -> bool {
+        self.row_bounds()
+            .is_some_and(|(lo, hi)| (lo..=hi).contains(&row))
+    }
+
+    /// Data column indices covered by the range, in display order. A hidden end falls back
+    /// to the other end; both hidden yields nothing.
+    pub fn columns(&self, visible_order: &[usize]) -> Vec<usize> {
+        let (Some(a), Some(f)) = (self.anchor, self.focus) else {
+            return Vec::new();
+        };
+        if self.whole_rows {
+            return visible_order.to_vec();
+        }
+        let pos = |c: usize| visible_order.iter().position(|&v| v == c);
+        let (pa, pf) = match (pos(a.1), pos(f.1)) {
+            (Some(x), Some(y)) => (x, y),
+            (Some(x), None) | (None, Some(x)) => (x, x),
+            (None, None) => return Vec::new(),
+        };
+        visible_order[pa.min(pf)..=pa.max(pf)].to_vec()
+    }
+
+    pub fn contains_cell(&self, row: usize, col: usize, visible_order: &[usize]) -> bool {
+        self.contains(row) && self.columns(visible_order).contains(&col)
     }
 }
 
@@ -807,26 +854,85 @@ mod tests {
     }
 
     #[test]
-    fn row_selection_click_ctrl_shift() {
-        let mut sel = RowSelection::default();
-        assert!(sel.is_empty());
+    fn extend_to_makes_rectangle() {
+        let mut s = GridSelection::default();
+        s.select_cell(1, 2);
+        s.extend_to(3, 0);
+        assert_eq!(s.rows(), vec![1, 2, 3]);
+        assert_eq!(s.columns(&[0, 1, 2, 3]), vec![0, 1, 2]);
+        assert!(!s.is_whole_rows());
+        assert_eq!(s.anchor(), Some((1, 2)));
+        assert_eq!(s.focus(), Some((3, 0)));
+    }
 
-        sel.select_only(2);
-        assert_eq!(sel.rows(), vec![2]);
-        assert!(sel.contains(2));
+    #[test]
+    fn columns_follow_display_order() {
+        let mut s = GridSelection::default();
+        s.select_cell(0, 3);
+        s.extend_to(0, 1);
+        // display order 3, 0, 1, 2 -> between positions of 3 (0) and 1 (2)
+        assert_eq!(s.columns(&[3, 0, 1, 2]), vec![3, 0, 1]);
+    }
 
-        sel.toggle(5);
-        assert_eq!(sel.rows(), vec![2, 5]);
-        sel.toggle(2);
-        assert_eq!(sel.rows(), vec![5]);
+    #[test]
+    fn columns_with_hidden_anchor_col() {
+        let mut s = GridSelection::default();
+        s.select_cell(0, 1);
+        s.extend_to(0, 3);
+        // col 1 hidden: range resolves to the visible end(s) only, never col 1
+        let cols = s.columns(&[0, 2, 3]);
+        assert_eq!(cols, vec![3]);
+    }
 
-        // Shift+Click selects range from anchor (5) to 3 inclusive.
-        sel.select_range(3);
-        assert_eq!(sel.rows(), vec![3, 4, 5]);
-        assert_eq!(sel.len(), 3);
+    #[test]
+    fn whole_rows_cover_every_visible_column() {
+        let mut s = GridSelection::default();
+        s.select_rows(2, 0);
+        s.extend_to(4, 0);
+        assert!(s.is_whole_rows());
+        assert_eq!(s.rows(), vec![2, 3, 4]);
+        assert_eq!(s.columns(&[2, 0, 1]), vec![2, 0, 1]);
+    }
 
-        sel.clear();
-        assert!(sel.is_empty());
+    #[test]
+    fn select_all_and_single_cell() {
+        let mut s = GridSelection::default();
+        s.select_all(5, 1);
+        assert_eq!(s.rows(), vec![0, 1, 2, 3, 4]);
+        assert!(s.is_whole_rows());
+        s.select_cell(2, 2);
+        assert!(s.is_single_cell());
+        assert_eq!(s.len(), 1);
+        let mut e = GridSelection::default();
+        e.select_all(0, 0);
+        assert!(e.is_empty());
+    }
+
+    #[test]
+    fn contains_cell_respects_range_and_display_order() {
+        let mut s = GridSelection::default();
+        s.select_cell(1, 3);
+        s.extend_to(2, 1);
+        let order = [3, 0, 1, 2];
+        assert!(s.contains_cell(1, 3, &order));
+        assert!(s.contains_cell(2, 0, &order));
+        assert!(s.contains_cell(1, 1, &order));
+        assert!(!s.contains_cell(1, 2, &order)); // outside columns
+        assert!(!s.contains_cell(0, 3, &order)); // outside rows
+        assert!(!s.contains_cell(3, 3, &order));
+        let mut one_row = GridSelection::default();
+        one_row.select_cell(0, 0);
+        one_row.extend_to(0, 2);
+        assert!(!one_row.is_single_cell());
+        assert!(one_row.contains_cell(0, 1, &[0, 1, 2]));
+    }
+
+    #[test]
+    fn delete_targets_only_whole_rows() {
+        let mut s = GridSelection::default();
+        s.select_cell(0, 0);
+        s.extend_to(3, 0);
+        assert!(!s.is_whole_rows()); // Delete paths gate on this
     }
 
     #[test]

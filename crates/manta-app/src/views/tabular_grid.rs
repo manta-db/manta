@@ -38,12 +38,13 @@ use manta_app::grid::{
 };
 use manta_app::grid_copy::{
     CopyFormat, format_cell, format_draft_row, format_in_list, format_rows_with_col,
+    format_selection, range_in_col,
 };
 use manta_app::grid_filter::{CompiledHighlights, HighlightColor};
 use manta_app::rewind::store::RewindStore;
 use manta_app::rewind::{capture_commit_snapshot, schema_supports_rewind};
 use manta_app::rich_value::{RichKind, classify_column};
-use manta_app::row_ops::{CellEdits, RowSelection, StagedChanges, parse_new_cell_input};
+use manta_app::row_ops::{CellEdits, GridSelection, StagedChanges, parse_new_cell_input};
 use manta_app::state::now_ms;
 use manta_app::table_prefs::{ColumnLayoutPrefs, TablePrefsHandle, table_prefs_key};
 use manta_app::ui::chrome::{
@@ -57,8 +58,10 @@ use manta_app::ui::components::{
 use manta_app::ui::prefs::PageSize;
 use manta_app::ui::shortcuts::{
     COPY_SHORTCUT_LABEL, CloseOverlay, CommitStaged, CopyGridCell, DELETE_SHORTCUT_LABEL,
-    DeleteGridRows, FindInGrid, PEEK_SHORTCUT_LABEL, PeekReference, SelectCellDown,
-    SelectCellLeft, SelectCellRight, SelectCellUp, TABLE_GRID, ToggleInspector, UndoStaged,
+    DeleteGridRows, ExtendSelectionDown, ExtendSelectionLeft, ExtendSelectionRight,
+    ExtendSelectionUp, FindInGrid, PEEK_SHORTCUT_LABEL, PeekReference, SelectAllGridCells,
+    SelectCellDown, SelectCellLeft, SelectCellRight, SelectCellUp, TABLE_GRID, ToggleInspector,
+    UndoStaged,
 };
 use manta_app::ui::theme_runtime::{
     current_ui_prefs, mono_font, mono_font_size, palette, ui_scale_factor,
@@ -168,8 +171,9 @@ pub struct TableView {
     filter_open: bool,
     filter_bar: Entity<FilterBar>,
     compiled_highlights: CompiledHighlights,
-    /// Multi-row selection of 0-based loaded page rows.
-    selection: RowSelection,
+    /// Rectangular cell-range selection over 0-based loaded page rows (whole rows from the
+    /// gutter or Ctrl/Cmd+A); `selected_cell` is its active cell.
+    selection: GridSelection,
     /// Selected draft row id (mutually exclusive with loaded-row `selection`).
     selected_draft: Option<u64>,
     selected_cell: Option<(GridRow, usize)>,
@@ -434,7 +438,7 @@ impl TableView {
             filter_open: false,
             filter_bar,
             compiled_highlights,
-            selection: RowSelection::default(),
+            selection: GridSelection::default(),
             selected_draft: None,
             selected_cell: None,
             context_cell: None,
@@ -1187,6 +1191,13 @@ impl TableView {
         Some(self.resolve_page_columns(page, viewport_px, self.grid_metrics(cx)))
     }
 
+    /// Name of the column an IN copy of the current range uses (see [`range_in_col`]).
+    fn range_in_col_name(&self, cx: &App) -> Option<String> {
+        let range_cols = self.selection.columns(&self.visible_reading_order(cx));
+        let c = range_in_col(&range_cols, self.selected_cell.map(|(_, c)| c))?;
+        Some(self.page.as_ref()?.result.columns.get(c)?.name.clone())
+    }
+
     fn visible_reading_order(&self, cx: &App) -> Vec<usize> {
         let Some(resolved) = self.resolve_current_columns_fallback(cx) else {
             return Vec::new();
@@ -1873,7 +1884,7 @@ impl TableView {
         } else {
             self.close_popover(cx);
         }
-        self.selection.select_only(row);
+        self.selection.select_cell(row, col);
         self.selected_cell = Some((GridRow::Loaded(row), col));
         self.grid_focus.focus(window, cx);
         self.sync_inspector(window, cx);
@@ -1903,10 +1914,13 @@ impl TableView {
 
     /// Moves the selected cell `rows` down and `cols` right (negative: up/left), clamped to the
     /// grid, and scrolls it into view on both axes. Does nothing without a selected cell.
+    /// With `extend` the range's focus moves (anchor stays) and never enters a draft row; from a
+    /// selected draft it does nothing.
     fn move_selected_cell(
         &mut self,
         rows: isize,
         cols: isize,
+        extend: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1916,6 +1930,14 @@ impl TableView {
         }
         let (Some(page), Some((row, col))) = (&self.page, self.selected_cell) else {
             return;
+        };
+        if extend && matches!(row, GridRow::Draft(_)) {
+            return;
+        }
+        // Extending moves the range's focus corner, which Ctrl/Cmd+A leaves off the active cell.
+        let (row, col) = match self.selection.focus() {
+            Some((r, c)) if extend => (GridRow::Loaded(r), c),
+            _ => (row, col),
         };
         let drafts: Vec<u64> = self.staged.inserts.iter().map(|d| d.id).collect();
         let total = drafts.len() + page.result.rows.len();
@@ -1940,7 +1962,13 @@ impl TableView {
             },
             GridRow::Loaded(r) => drafts.len() + r,
         };
-        let display = display.saturating_add_signed(rows).min(total - 1);
+        let mut display = display.saturating_add_signed(rows).min(total - 1);
+        if extend {
+            display = display.max(drafts.len());
+            if display >= total {
+                return;
+            }
+        }
         let col_pos = visible_order.iter().position(|&c| c == col).unwrap_or(0);
         let next_pos = col_pos
             .saturating_add_signed(cols)
@@ -1948,6 +1976,9 @@ impl TableView {
         let col = visible_order[next_pos];
         match drafts.get(display) {
             Some(&id) => self.select_draft_cell(id, col, window, cx),
+            None if extend && matches!(row, GridRow::Loaded(_)) => {
+                self.extend_loaded_selection(display - drafts.len(), col, false, window, cx)
+            }
             None => self.select_loaded_cell(display - drafts.len(), col, window, cx),
         }
         self.reveal_cell_resolved(display, col, &resolved, window, cx);
@@ -2690,6 +2721,100 @@ impl TableView {
         }
     }
 
+    fn extend_loaded_selection(
+        &mut self,
+        row: usize,
+        col: usize,
+        whole_rows: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editing = None;
+        self.edit_error = None;
+        self.edit_hint = None;
+        self.inline_picker = None;
+        self.inline_picker_scroll = None;
+        self.selected_draft = None;
+        self.clear_peeks();
+        if let (true, Some((GridRow::Loaded(r), c))) =
+            (self.selection.is_empty(), self.selected_cell)
+        {
+            self.selection.select_cell(r, c);
+        }
+        if whole_rows && !self.selection.is_whole_rows() {
+            let anchor_row = self.selection.anchor().map_or(row, |(r, _)| r);
+            self.selection.select_rows(anchor_row, col);
+        }
+        self.selection.extend_to(row, col);
+        self.selected_cell = Some((GridRow::Loaded(row), col));
+        self.grid_focus.focus(window, cx);
+        self.sync_inspector(window, cx);
+        cx.notify();
+    }
+
+    /// A range drag starting on loaded `(row, col)` anchors there, keeping the selection if it
+    /// already does.
+    fn loaded_range_drag_started(
+        &mut self,
+        row: usize,
+        col: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selection.anchor() != Some((row, col)) {
+            self.select_loaded_cell(row, col, window, cx);
+        }
+    }
+
+    /// A range drag over loaded `(row, col)` moves the focus there.
+    fn loaded_range_drag_moved(
+        &mut self,
+        row: usize,
+        col: usize,
+        whole_rows: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selection.focus() != Some((row, col)) {
+            self.extend_loaded_selection(row, col, whole_rows, window, cx);
+        }
+    }
+
+    /// A cell drag over display row `display_index`; over the drafts it clamps to the first
+    /// loaded row, as drafts never join a range.
+    fn cell_range_dragged(
+        &mut self,
+        display_index: usize,
+        col: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let row = display_index.saturating_sub(self.staged.inserts.len());
+        if self
+            .page
+            .as_ref()
+            .is_some_and(|p| row < p.result.rows.len())
+        {
+            self.loaded_range_drag_moved(row, col, false, window, cx);
+        }
+    }
+
+    /// A gutter (whole-row) drag over `display_index`; drafts neither start nor join a range.
+    fn gutter_row_dragged(
+        &mut self,
+        display_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let draft_count = self.staged.inserts.len();
+        if display_index < draft_count || self.selected_draft.is_some() {
+            return;
+        }
+        let row = display_index - draft_count;
+        let col = self.selected_cell.map(|(_, c)| c).unwrap_or(0);
+        self.loaded_range_drag_moved(row, col, true, window, cx);
+    }
+
     fn loaded_cell_clicked(
         &mut self,
         row: usize,
@@ -2702,42 +2827,8 @@ impl TableView {
         if self.editing == Some((GridRow::Loaded(row), col)) {
             return;
         }
-        let ctrl_or_cmd = modifiers.secondary(cx) || modifiers.control;
         if modifiers.shift {
-            self.editing = None;
-            self.edit_error = None;
-            self.edit_hint = None;
-            self.inline_picker = None;
-            self.inline_picker_scroll = None;
-            self.selected_draft = None;
-            self.clear_peeks();
-            self.selection.select_range(row);
-            self.selected_cell = Some((GridRow::Loaded(row), col));
-            self.grid_focus.focus(window, cx);
-            self.sync_inspector(window, cx);
-            cx.notify();
-            return;
-        }
-        if ctrl_or_cmd {
-            self.editing = None;
-            self.edit_error = None;
-            self.edit_hint = None;
-            self.inline_picker = None;
-            self.inline_picker_scroll = None;
-            self.selected_draft = None;
-            self.clear_peeks();
-            self.selection.toggle(row);
-            self.selected_cell = if self.selection.contains(row) {
-                Some((GridRow::Loaded(row), col))
-            } else {
-                self.selection
-                    .rows()
-                    .last()
-                    .map(|&r| (GridRow::Loaded(r), col))
-            };
-            self.grid_focus.focus(window, cx);
-            self.sync_inspector(window, cx);
-            cx.notify();
+            self.extend_loaded_selection(row, col, false, window, cx);
             return;
         }
         self.select_loaded_cell(row, col, window, cx);
@@ -2761,7 +2852,12 @@ impl TableView {
         } else {
             let row = display_index - draft_count;
             let col = self.selected_cell.map(|(_, c)| c).unwrap_or(0);
-            self.loaded_cell_clicked(row, col, 1, modifiers, window, cx);
+            if modifiers.shift {
+                self.extend_loaded_selection(row, col, true, window, cx);
+            } else {
+                self.select_loaded_cell(row, col, window, cx);
+                self.selection.select_rows(row, col);
+            }
         }
     }
 
@@ -2936,20 +3032,91 @@ impl TableView {
         self.set_copied_status(cx);
     }
 
+    fn select_all_cells(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing.is_some() || self.inline_picker.is_some() || self.confirm_delete_commit {
+            cx.propagate();
+            return;
+        }
+        let Some(page) = &self.page else {
+            return;
+        };
+        let count = page.result.rows.len();
+        if count == 0 {
+            return;
+        }
+        let focus_col = match self.selected_cell {
+            Some((_, c)) => c,
+            None => {
+                let resolved = self.resolve_page_columns(
+                    page,
+                    self.effective_grid_viewport_px(window),
+                    self.grid_metrics(cx),
+                );
+                match resolved
+                    .pinned_indices
+                    .iter()
+                    .chain(resolved.scroll_indices.iter())
+                    .next()
+                {
+                    Some(&c) => c,
+                    None => return,
+                }
+            }
+        };
+        self.selected_draft = None;
+        self.clear_peeks();
+        self.selection.select_all(count, focus_col);
+        // Like Excel, the active cell stays put; without a loaded one it is the top-left cell.
+        if !matches!(self.selected_cell, Some((GridRow::Loaded(_), _))) {
+            self.selected_cell = Some((GridRow::Loaded(0), focus_col));
+        }
+        self.grid_focus.focus(window, cx);
+        self.sync_inspector(window, cx);
+        cx.notify();
+    }
+
     fn copy_selected_cell(&mut self, cx: &mut Context<Self>) {
         if self.editing.is_some() || self.inline_picker.is_some() || self.confirm_delete_commit {
             cx.propagate();
             return;
         }
-        if self.selection.len() >= 2 {
-            let rows = self.selection.rows();
-            let focused_col = self.selected_cell.map(|(_, c)| c);
-            self.copy_loaded_rows(&rows, CopyFormat::Tsv, focused_col, cx);
+        if !self.selection.is_empty() && !self.selection.is_single_cell() {
+            self.copy_loaded_range(CopyFormat::Tsv, cx);
             return;
         }
         if let Some((row, col)) = self.selected_cell {
             self.copy_cell(row, col, cx);
         }
+    }
+
+    /// Copies the rectangular selection (see [`format_selection`] for how each format is scoped).
+    fn copy_loaded_range(&mut self, format: CopyFormat, cx: &mut Context<Self>) {
+        let Some(page) = &self.page else {
+            return;
+        };
+        let cols = self.enriched_columns();
+        let rows = self.selection.rows();
+        let shown: Vec<Vec<Value>> = rows.iter().filter_map(|&r| self.row_values(r)).collect();
+        if shown.is_empty() {
+            return;
+        }
+        let refs: Vec<&[Value]> = shown.iter().map(Vec::as_slice).collect();
+        let range_cols = self.selection.columns(&self.visible_reading_order(cx));
+        let focused_col = self
+            .selected_cell
+            .map(|(_, c)| c)
+            .filter(|&c| c < page.result.columns.len());
+        let text = format_selection(
+            format,
+            self.engine,
+            &self.object,
+            &cols,
+            &refs,
+            &range_cols,
+            focused_col,
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.set_copied_status(cx);
     }
 
     fn copy_loaded_rows(
@@ -3019,6 +3186,9 @@ impl TableView {
             self.remove_draft(draft_id, cx);
             return;
         }
+        if !self.selection.is_whole_rows() {
+            return;
+        }
         let rows = self.selection.rows();
         if !rows.is_empty() {
             self.delete_or_toggle_loaded_rows(&rows, cx);
@@ -3035,12 +3205,13 @@ impl TableView {
         self.context_cell = Some((GridRow::Loaded(row), col));
         self.inline_picker = None;
         self.inline_picker_scroll = None;
-        if self.selection.contains(row) && self.selection.len() > 1 {
+        let visible_order = self.visible_reading_order(cx);
+        // Inside a range the range and its active cell stay; the menu targets `context_cell`.
+        if self.selection.contains_cell(row, col, &visible_order) && !self.selection.is_single_cell() {
             self.editing = None;
             self.edit_error = None;
             self.edit_hint = None;
             self.selected_draft = None;
-            self.selected_cell = Some((GridRow::Loaded(row), col));
             self.grid_focus.focus(window, cx);
             self.sync_inspector(window, cx);
             cx.notify();
@@ -3554,11 +3725,18 @@ impl TableView {
         };
         let has_copy_target =
             self.page.is_some() && (copy_draft.is_some() || !copy_rows.is_empty());
+        let range_mode = copy_draft.is_none()
+            && !self.selection.is_empty()
+            && !self.selection.is_single_cell();
         let focused_col = self.selected_cell.map(|(_, c)| c);
-        let in_col = focused_col
-            .or(Some(0))
-            .and_then(|c| self.page.as_ref()?.result.columns.get(c))
-            .map(|c| c.name.clone());
+        let in_col = if range_mode {
+            self.range_in_col_name(cx)
+        } else {
+            focused_col
+                .or(Some(0))
+                .and_then(|c| self.page.as_ref()?.result.columns.get(c))
+                .map(|c| c.name.clone())
+        };
         let can_import = self.can_import();
         let can_export = self.can_export();
         let can_rewind = self.can_rewind();
@@ -3733,7 +3911,8 @@ impl TableView {
                     let w_sub = weak_more.clone();
                     let rows_sub = copy_rows.clone();
                     let col_sub = in_col.clone();
-                    menu = menu.submenu("Copy Selected", window, cx, move |sub, _, _| {
+                    let copy_label = if range_mode { "Copy Selection" } else { "Copy Selected" };
+                    menu = menu.submenu(copy_label, window, cx, move |sub, _, _| {
                         full_copy_menu_entries(col_sub.as_deref())
                             .into_iter()
                             .fold(sub, |sub, (label, fmt)| {
@@ -3743,6 +3922,8 @@ impl TableView {
                                     w.update(cx, |this, cx| {
                                         if let Some(draft_id) = copy_draft {
                                             this.copy_draft_row(draft_id, fmt, focused_col, cx);
+                                        } else if range_mode {
+                                            this.copy_loaded_range(fmt, cx);
                                         } else if !rows.is_empty() {
                                             this.copy_loaded_rows(&rows, fmt, focused_col, cx);
                                         }
@@ -4143,6 +4324,7 @@ impl TableView {
         // reads them at paint.
         let row_tones = self.visible_tones.clone();
         let view = cx.entity().downgrade();
+        let drag_view = cx.entity().downgrade();
         let gutter = data_grid::RowNumberGutter {
             start_number: self.offset + 1,
             row_count: total_rows,
@@ -4159,6 +4341,13 @@ impl TableView {
                     this.gutter_row_clicked(display_index, modifiers, window, cx);
                 })
                 .ok();
+            })),
+            on_drag: Some(Box::new(move |display_index, window, cx| {
+                drag_view
+                    .update(cx, |this, cx| {
+                        this.gutter_row_dragged(display_index, window, cx);
+                    })
+                    .ok();
             })),
         };
         let resolved_scroll = resolved.clone();
@@ -4216,6 +4405,13 @@ impl TableView {
             self.grid_viewport_width.clone(),
             cx.entity().downgrade(),
         );
+        let zone_cols = |indices: &[usize]| -> Vec<(usize, f32)> {
+            indices
+                .iter()
+                .map(|&c| (c, resolved.effective_widths[c]))
+                .collect()
+        };
+        let cell_drag_view = cx.entity().downgrade();
         let frame = data_grid::frame_resolved(
             cx,
             scroll_header,
@@ -4229,6 +4425,18 @@ impl TableView {
                 wheel: &self.wheel,
                 gutter,
                 body_menu: Some(body_menu),
+                range_drag: Some(data_grid::RangeDrag {
+                    view: cx.entity_id(),
+                    pinned_cols: zone_cols(&resolved.pinned_indices),
+                    scroll_cols: zone_cols(&resolved.scroll_indices),
+                    on_cell: Box::new(move |display_index, col, window, cx| {
+                        cell_drag_view
+                            .update(cx, |this, cx| {
+                                this.cell_range_dragged(display_index, col, window, cx)
+                            })
+                            .ok();
+                    }),
+                }),
             },
         )
         // Clears the cell before a cell's right-click handler sets it, so a right-click
@@ -4253,16 +4461,31 @@ impl TableView {
         .on_action(cx.listener(|this, _: &FindInGrid, window, cx| this.open_find(window, cx)))
         .on_action(cx.listener(|this, _: &UndoStaged, window, cx| this.undo_staged(window, cx)))
         .on_action(cx.listener(|this, _: &SelectCellUp, window, cx| {
-            this.move_selected_cell(-1, 0, window, cx)
+            this.move_selected_cell(-1, 0, false, window, cx)
         }))
         .on_action(cx.listener(|this, _: &SelectCellDown, window, cx| {
-            this.move_selected_cell(1, 0, window, cx)
+            this.move_selected_cell(1, 0, false, window, cx)
         }))
         .on_action(cx.listener(|this, _: &SelectCellLeft, window, cx| {
-            this.move_selected_cell(0, -1, window, cx)
+            this.move_selected_cell(0, -1, false, window, cx)
         }))
         .on_action(cx.listener(|this, _: &SelectCellRight, window, cx| {
-            this.move_selected_cell(0, 1, window, cx)
+            this.move_selected_cell(0, 1, false, window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &ExtendSelectionUp, window, cx| {
+            this.move_selected_cell(-1, 0, true, window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &ExtendSelectionDown, window, cx| {
+            this.move_selected_cell(1, 0, true, window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &ExtendSelectionLeft, window, cx| {
+            this.move_selected_cell(0, -1, true, window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &ExtendSelectionRight, window, cx| {
+            this.move_selected_cell(0, 1, true, window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &SelectAllGridCells, window, cx| {
+            this.select_all_cells(window, cx)
         }))
         .on_action(
             cx.listener(|this, _: &DeleteGridRows, _, cx| this.delete_selected_rows_action(cx)),
@@ -4431,7 +4654,10 @@ impl TableView {
         let can_delete = this.edit_blocked().is_none() && !this.committing;
         let can_insert = this.insert_blocked().is_none() && !this.committing;
         let selected = this.selection.contains(r);
-        let target_rows: Vec<usize> = if selected && this.selection.len() > 1 {
+        let target_rows: Vec<usize> = if selected
+            && this.selection.is_whole_rows()
+            && this.selection.len() > 1
+        {
             this.selection.rows()
         } else {
             vec![r]
@@ -4483,6 +4709,8 @@ impl TableView {
         let col_name = column.name.clone();
         let menu_refs = ref_entries;
         let menu_rows = target_rows;
+        let range_mode = this.selection.contains(r) && !this.selection.is_single_cell();
+        let range_in_name = if range_mode { this.range_in_col_name(cx) } else { None };
         let weak_menu = view.downgrade();
         let has_fk = !menu_targets.is_empty() || !menu_refs.is_empty();
         for target in &menu_targets {
@@ -4586,7 +4814,9 @@ impl TableView {
                         .ok();
                 }),
         );
-        let copy_rows_label = if menu_rows.len() > 1 {
+        let copy_rows_label = if range_mode {
+            "Copy selection as".to_string()
+        } else if menu_rows.len() > 1 {
             format!("Copy {} rows", menu_rows.len())
         } else {
             "Copy row".to_string()
@@ -4595,7 +4825,11 @@ impl TableView {
         let w_copy_rows = weak_menu.clone();
         let col_for_in = col_name.clone();
         menu = menu.submenu(copy_rows_label, window, cx, move |sub, _, _| {
-            full_copy_menu_entries(Some(&col_for_in))
+            full_copy_menu_entries(if range_mode {
+                range_in_name.as_deref()
+            } else {
+                Some(&col_for_in)
+            })
                 .into_iter()
                 .fold(sub, |sub, (label, fmt)| {
                     let w = w_copy_rows.clone();
@@ -4603,12 +4837,11 @@ impl TableView {
                     sub.item(MenuItem::new(label).on_click(
                         move |_, _, cx| {
                             w.update(cx, |this, cx| {
-                                this.copy_loaded_rows(
-                                    &rows_vec,
-                                    fmt,
-                                    Some(c),
-                                    cx,
-                                )
+                                if range_mode {
+                                    this.copy_loaded_range(fmt, cx)
+                                } else {
+                                    this.copy_loaded_rows(&rows_vec, fmt, Some(c), cx)
+                                }
                             })
                             .ok();
                         },
@@ -4794,6 +5027,20 @@ impl TableView {
         };
         let mono = mono_font(cx);
         let weak_self = cx.entity().downgrade();
+        // Columns tinted as in-range; none for a single cell (it only gets the border) or whole
+        // rows (their row tone already marks them).
+        let range_cols = if self.selection.is_single_cell() || self.selection.is_whole_rows() {
+            Vec::new()
+        } else {
+            let visible_order: Vec<usize> = resolved
+                .pinned_indices
+                .iter()
+                .chain(&resolved.scroll_indices)
+                .copied()
+                .collect();
+            self.selection.columns(&visible_order)
+        };
+        let view_id = cx.entity_id();
         range
             .filter_map(|display_index| {
                 if display_index < draft_count {
@@ -4818,6 +5065,7 @@ impl TableView {
                                 selected_cell: is_selected_cell,
                                 highlight_bg: None,
                                 cell_px: m.cell_px,
+                                in_range: false,
                             },
                         )
                         .when(is_selected_cell && trigger_info.is_some(), |d| d.pr(px(22.)))
@@ -4914,7 +5162,7 @@ impl TableView {
                     .flatten();
                 let is_deleted = pk.as_ref().is_some_and(|pk| self.staged.is_deleted(pk));
                 let shown_row = self.shown_row(r)?;
-                let selected = self.selection.contains(r);
+                let selected = self.selection.is_whole_rows() && self.selection.contains(r);
                 let tone = if is_deleted {
                     data_grid::RowTone::Deleted
                 } else if selected {
@@ -5003,9 +5251,26 @@ impl TableView {
                             selected_cell: is_selected_cell,
                             highlight_bg,
                             cell_px: m.cell_px,
+                            in_range: self.selection.contains(r) && range_cols.contains(&c),
                         },
                     )
                     .when_some(right_pad, |d, pr| d.pr(pr))
+                    .when(self.editing != Some((grid_row, c)), |d| {
+                        let view = weak_self.clone();
+                        d.on_drag(
+                            data_grid::DraggedCellRange {
+                                view: view_id,
+                                whole_rows: false,
+                            },
+                            move |dragged, _, window, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.loaded_range_drag_started(r, c, window, cx)
+                                })
+                                .ok();
+                                cx.new(|_| dragged.clone())
+                            },
+                        )
+                    })
                     .on_click(cx.listener(
                         move |this, event: &ClickEvent, window, cx| {
                             this.loaded_cell_clicked(
@@ -5112,16 +5377,11 @@ impl TableView {
             .collect()
     }
 
-    fn render_floating_selection_bar(&self, page: &Page, cx: &mut Context<Self>) -> Div {
+    fn render_floating_selection_bar(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let rows = self.selection.rows();
         let n = rows.len();
-        let focused_col = self.selected_cell.map(|(_, c)| c);
-        let in_col = focused_col
-            .or(Some(0))
-            .and_then(|c| page.result.columns.get(c))
-            .map(|c| c.name.as_str())
-            .unwrap_or("col");
+        let in_col = self.range_in_col_name(cx).unwrap_or_else(|| "col".to_string());
         let can_delete = self.edit_blocked().is_none() && !self.committing;
         let all_deleted = can_delete
             && rows.iter().all(|&r| {
@@ -5129,10 +5389,6 @@ impl TableView {
                     .is_some_and(|pk| self.staged.is_deleted(&pk))
             });
 
-        let rows_md = rows.clone();
-        let rows_in = rows.clone();
-        let rows_upd = rows.clone();
-        let rows_more = rows.clone();
         let rows_del = rows.clone();
         let weak_more = cx.entity().downgrade();
 
@@ -5172,34 +5428,19 @@ impl TableView {
                     .child(
                         ghost_button("sel-copy-md", "Copy Markdown", None)
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.copy_loaded_rows(
-                                    &rows_md,
-                                    CopyFormat::Markdown,
-                                    focused_col,
-                                    cx,
-                                )
+                                this.copy_loaded_range(CopyFormat::Markdown, cx)
                             })),
                     )
                     .child(
                         ghost_button("sel-copy-in", format!("Copy IN({in_col})"), None)
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.copy_loaded_rows(
-                                    &rows_in,
-                                    CopyFormat::InList,
-                                    focused_col,
-                                    cx,
-                                )
+                                this.copy_loaded_range(CopyFormat::InList, cx)
                             })),
                     )
                     .child(
                         ghost_button("sel-copy-update", "Copy UPDATE", None)
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.copy_loaded_rows(
-                                    &rows_upd,
-                                    CopyFormat::SqlUpdate,
-                                    focused_col,
-                                    cx,
-                                )
+                                this.copy_loaded_range(CopyFormat::SqlUpdate, cx)
                             })),
                     )
                     .child(
@@ -5209,21 +5450,16 @@ impl TableView {
                                     ("Copy TSV", CopyFormat::Tsv),
                                     ("Copy CSV", CopyFormat::Csv),
                                     ("Copy JSON", CopyFormat::Json),
+                                    ("Copy XML", CopyFormat::Xml),
                                     ("Copy SQL INSERT", CopyFormat::SqlInsert),
                                 ]
                                 .into_iter()
                                 .fold(menu, |menu, (label, fmt)| {
                                     let w = weak_more.clone();
-                                    let rows_vec = rows_more.clone();
                                     menu.item(MenuItem::new(label).on_click(
                                         move |_, _, cx| {
                                             w.update(cx, |this, cx| {
-                                                this.copy_loaded_rows(
-                                                    &rows_vec,
-                                                    fmt,
-                                                    focused_col,
-                                                    cx,
-                                                )
+                                                this.copy_loaded_range(fmt, cx)
                                             })
                                             .ok();
                                         },
@@ -5722,8 +5958,8 @@ impl TableView {
                 .size_full()
                 .relative()
                 .child(self.render_grid(page, enriched_cols, window, cx))
-                .when(self.selection.len() >= 2, |d| {
-                    d.child(self.render_floating_selection_bar(page, cx))
+                .when(self.selection.is_whole_rows() && self.selection.len() >= 2, |d| {
+                    d.child(self.render_floating_selection_bar(cx))
                 })
                 .into_any_element(),
             None if self.loading => empty_state(&p, "Loading rows…").into_any_element(),
@@ -5930,7 +6166,7 @@ fn picker_trigger_icon(kind: RichKind) -> IconName {
     }
 }
 
-fn full_copy_menu_entries(in_col: Option<&str>) -> [(String, CopyFormat); 7] {
+fn full_copy_menu_entries(in_col: Option<&str>) -> [(String, CopyFormat); 8] {
     let in_label = match in_col {
         Some(col) => format!("IN ({col})"),
         None => "IN (… )".to_string(),
@@ -5940,6 +6176,7 @@ fn full_copy_menu_entries(in_col: Option<&str>) -> [(String, CopyFormat); 7] {
         ("CSV".to_string(), CopyFormat::Csv),
         ("JSON".to_string(), CopyFormat::Json),
         ("Markdown".to_string(), CopyFormat::Markdown),
+        ("XML".to_string(), CopyFormat::Xml),
         (in_label, CopyFormat::InList),
         ("SQL INSERT".to_string(), CopyFormat::SqlInsert),
         ("SQL UPDATE".to_string(), CopyFormat::SqlUpdate),
@@ -6111,7 +6348,7 @@ fn compute_table_selection_stats(
     result: &QueryResult,
     staged: &StagedChanges,
     row_pk: impl Fn(usize) -> Option<Vec<(String, Value)>>,
-    selection: &RowSelection,
+    selection: &GridSelection,
     selected_col: Option<usize>,
     fallback_col: Option<usize>,
 ) -> Option<SelectionStats> {
@@ -6349,7 +6586,7 @@ mod tests {
     #[test]
     fn table_selection_stats_incorporates_staged_edits() {
         use manta_app::grid::{NumericStats, SelectionStats, SelectionStatsKind};
-        use manta_app::row_ops::RowSelection;
+        use manta_app::row_ops::GridSelection;
         use manta_core::driver::QueryResult;
 
         let result = QueryResult {
@@ -6365,9 +6602,9 @@ mod tests {
         let pk2 = vec![("id".to_string(), Value::Int(2))];
         staged.edits.stage(pk2, "amount", Value::Int(50));
 
-        let mut selection = RowSelection::default();
-        selection.select_only(0);
-        selection.select_range(2);
+        let mut selection = GridSelection::default();
+        selection.select_cell(0, 1);
+        selection.extend_to(2, 1);
 
         let stats = super::compute_table_selection_stats(
             &result,

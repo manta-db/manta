@@ -41,6 +41,7 @@ use manta_app::explain::{Plan, parse_plan, run_explain, strip_explain, supports_
 use manta_app::export::dialog::ExportOrigin;
 use manta_app::fk_nav::{FkTarget, PeekSet, PeekState, fk_target, origin_key};
 use manta_app::form::engine_label;
+use manta_app::grid_copy::ResultTextMode;
 use manta_app::history::{NewRun, Outcome, Source, TabStart, explain_source};
 use manta_app::query::{
     QueryBottomState, QueryRun, RunTarget, SQL_FILE_MAX_BYTES, ScriptResultEntry, ScriptRun,
@@ -96,6 +97,7 @@ use crate::views::plan_panel::{PlanCopied, PlanPanel, PlanTab};
 use crate::views::result_grid::{
     ResultGridHost, ResultGridState, on_cleared_result, on_new_result,
     render_columns_popover_button, render_grid_frame, render_result_status_footer,
+    render_text_mode_switch, render_text_view, sync_text_view,
     single_origin_table, sync_inspector_if_needed as sync_result_inspector_if_needed,
     toggle_inspector_from_ui,
 };
@@ -2145,6 +2147,26 @@ impl QueryView {
         )
     }
 
+    /// `Grid | JSON | CSV | XML` applies to a non-EXPLAIN result shown on the Results tab
+    /// (not a script's Summary).
+    fn shows_text_mode_switch(&self) -> bool {
+        let on_summary =
+            self.script_outcomes.len() >= 2 && self.active_result_tab == ScriptResultTab::Summary;
+        !on_summary
+            && self.bottom.active_tab == QueryBottomTab::Results
+            && self.bottom.result.as_ref().is_some_and(|r| !r.columns.is_empty())
+            && !self.result_is_explain
+    }
+
+    /// The result set as the grid, or as the text view the switch picked.
+    fn render_result_body(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.grid.text_mode != ResultTextMode::Grid && !self.result_is_explain {
+            render_text_view(self, cx)
+        } else {
+            render_grid_frame(self, "query", window, cx)
+        }
+    }
+
     fn shows_results_footer(&self) -> bool {
         let on_summary =
             self.script_outcomes.len() >= 2 && self.active_result_tab == ScriptResultTab::Summary;
@@ -2272,6 +2294,10 @@ impl QueryView {
                     this.select_bottom_tab(QueryBottomTab::History, false, window, cx);
                 })),
             )
+            .when(self.shows_text_mode_switch(), |d| {
+                d.child(div().w(px(1.)).h(px(16.)).mx_1().bg(rgb(p.border)))
+                    .child(render_text_mode_switch(self, "query", cx))
+            })
             .child(
                 div()
                     .flex_1()
@@ -2498,7 +2524,7 @@ impl QueryView {
                             Some(result) if result.columns.is_empty() => {
                                 empty_state(&p, "No columns").into_any_element()
                             }
-                            Some(_) => render_grid_frame(self, "query", window, cx),
+                            Some(_) => self.render_result_body(window, cx),
                             None => self.render_script_summary(&p, cx),
                         },
                     };
@@ -2517,7 +2543,7 @@ impl QueryView {
                         Some(result) if result.columns.is_empty() => {
                             empty_state(&p, "No columns").into_any_element()
                         }
-                        Some(_) => render_grid_frame(self, "query", window, cx),
+                        Some(_) => self.render_result_body(window, cx),
                         None => div().into_any_element(),
                     }
                 }
@@ -2746,6 +2772,9 @@ impl Render for QueryView {
         }
         if self.grid.inspector_open && self.grid.inspector_dirty {
             self.sync_inspector_if_needed(window, cx);
+        }
+        if !self.result_is_explain {
+            sync_text_view(self, window, cx);
         }
         let p = palette(cx);
         let bounds = self.body_bounds.clone();
