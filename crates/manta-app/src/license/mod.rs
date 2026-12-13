@@ -1,6 +1,7 @@
 //! Pro license keys, signed device activation leases, and local state persistence.
 
 pub mod device;
+pub mod http;
 
 use std::fmt;
 use std::io;
