@@ -306,10 +306,10 @@ pub fn permission_launch_effect(
         },
         BuiltInAgent::Devin => match mode {
             AgentPermissionMode::Ask => {
-                PermissionLaunchEffect::from_args(&["--permission-mode", "ask"])
+                PermissionLaunchEffect::from_args(&["--permission-mode", "normal"])
             }
             AgentPermissionMode::ApproveForMe => {
-                PermissionLaunchEffect::from_args(&["--permission-mode", "auto"])
+                PermissionLaunchEffect::from_args(&["--permission-mode", "accept-edits"])
             }
             AgentPermissionMode::FullAccess => {
                 PermissionLaunchEffect::from_args(&["--permission-mode", "dangerous"])
@@ -344,8 +344,8 @@ pub fn user_overrides_permission(agent: BuiltInAgent, extra_args: &[String]) -> 
             "--full-auto",
         ],
         BuiltInAgent::GeminiCli => &["--approval-mode", "--yolo", "-y"],
-        BuiltInAgent::CursorAgent => &["--force", "--yolo", "--sandbox"],
-        BuiltInAgent::Aider => &["--yes-always", "--yes", "--no-yes-always"],
+        BuiltInAgent::CursorAgent => &["--force", "-f", "--yolo", "--sandbox"],
+        BuiltInAgent::Aider => &["--yes-always", "--yes", "-y", "--no-yes-always"],
         BuiltInAgent::Devin => &["--permission-mode"],
         BuiltInAgent::OpenCode | BuiltInAgent::Goose | BuiltInAgent::Pi => &[],
     };
@@ -1500,11 +1500,11 @@ mod tests {
 
         assert_eq!(
             permission_launch_effect(BuiltInAgent::Devin, AgentPermissionMode::Ask).args,
-            vec!["--permission-mode", "ask"]
+            vec!["--permission-mode", "normal"]
         );
         assert_eq!(
             permission_launch_effect(BuiltInAgent::Devin, AgentPermissionMode::ApproveForMe).args,
-            vec!["--permission-mode", "auto"]
+            vec!["--permission-mode", "accept-edits"]
         );
         assert_eq!(
             permission_launch_effect(BuiltInAgent::Devin, AgentPermissionMode::FullAccess).args,
@@ -1568,8 +1568,10 @@ mod tests {
             (BuiltInAgent::GeminiCli, "--approval-mode=default", "yolo"),
             (BuiltInAgent::GeminiCli, "-y", "--approval-mode"),
             (BuiltInAgent::CursorAgent, "--yolo", "--force"),
+            (BuiltInAgent::CursorAgent, "-f", "--force"),
             (BuiltInAgent::Aider, "--no-yes-always", "--yes-always"),
-            (BuiltInAgent::Devin, "--permission-mode=ask", "dangerous"),
+            (BuiltInAgent::Aider, "-y", "--yes-always"),
+            (BuiltInAgent::Devin, "--permission-mode=normal", "dangerous"),
         ];
         for (agent, extra, forbidden) in cases {
             let (spec, _) = launch_with_perm(

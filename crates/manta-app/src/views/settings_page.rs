@@ -32,9 +32,10 @@ use manta_app::update::version::VERSION;
 use manta_app::account_login::LoginView;
 use manta_app::mcp::{McpClientPreset, client_snippet};
 use manta_app::settings_state::{
-    RevertAction, SettingsRoute, SettingsSection, ThemeEditorDraftState, UpdateStatusLine,
-    agent_to_commit, default_agent_options, escape_settings_route, format_hex_rgb,
-    navigate_settings_route, parse_hex_rgb, step_mono_font_size, step_ui_scale,
+    AgentsPopover, RevertAction, SettingsRoute, SettingsSection, ThemeEditorDraftState,
+    UpdateStatusLine, agent_to_commit, default_agent_options, escape_settings_route,
+    format_hex_rgb, navigate_settings_route, next_agents_popover, parse_hex_rgb,
+    step_mono_font_size, step_ui_scale,
 };
 use manta_app::ui::brand::{agent_accent_color, agent_icon};
 use manta_app::ui::chrome::{BACKDROP_RGBA, TypeStyleExt as _, ui_rem};
@@ -82,13 +83,6 @@ use crate::views::usage_bar::{
     agent_icon_tile, meter_color, progress_track, render_stacked_progress_rows,
 };
 use crate::views::window_frame;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AgentsPopover {
-    DefaultAgent,
-    GlobalPermissions,
-    AgentPermissions(BuiltInAgent),
-}
 
 /// Called with the segment a `segmented` picker was clicked on.
 type OnPick<T> = Rc<dyn Fn(&T, &mut Window, &mut App)>;
@@ -1526,8 +1520,15 @@ impl SettingsPage {
             .open(open)
             .on_open_change(move |is_open, _, cx| {
                 weak.update(cx, |this, cx| {
-                    this.agents_popover = (*is_open).then_some(AgentsPopover::DefaultAgent);
-                    cx.notify();
+                    let next = next_agents_popover(
+                        this.agents_popover,
+                        AgentsPopover::DefaultAgent,
+                        *is_open,
+                    );
+                    if this.agents_popover != next {
+                        this.agents_popover = next;
+                        cx.notify();
+                    }
                 })
                 .ok();
             })
@@ -1655,8 +1656,11 @@ impl SettingsPage {
             .open(open)
             .on_open_change(move |is_open, _, cx| {
                 weak.update(cx, |this, cx| {
-                    this.agents_popover = (*is_open).then_some(key);
-                    cx.notify();
+                    let next = next_agents_popover(this.agents_popover, key, *is_open);
+                    if this.agents_popover != next {
+                        this.agents_popover = next;
+                        cx.notify();
+                    }
                 })
                 .ok();
             })

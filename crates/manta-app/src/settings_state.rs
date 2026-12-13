@@ -11,6 +11,30 @@ use crate::ui::theme_catalog::{CoreColorField, ThemeDefinition, ThemeKind, apply
 use crate::ui::theme_store::slugify_theme_id;
 use crate::ui::tokens::{MAX_MONO_FONT_SIZE, MIN_MONO_FONT_SIZE, UiScale, clamp_mono_font_size};
 
+/// Which dropdown popover on Settings → Agents is currently open (at most one).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentsPopover {
+    DefaultAgent,
+    GlobalPermissions,
+    AgentPermissions(BuiltInAgent),
+}
+
+/// Updates the active Settings → Agents popover state; a close event for a non-active popover
+/// leaves any newly opened sibling popover intact.
+pub fn next_agents_popover(
+    current: Option<AgentsPopover>,
+    key: AgentsPopover,
+    is_open: bool,
+) -> Option<AgentsPopover> {
+    if is_open {
+        Some(key)
+    } else if current == Some(key) {
+        None
+    } else {
+        current
+    }
+}
+
 /// One entry in the Settings → Agents → Default agent dropdown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefaultAgentOption {
@@ -629,5 +653,18 @@ mod tests {
             .find(|o| o.id == Some(manta_core::agent::AgentId::BuiltIn(BuiltInAgent::Codex)))
             .unwrap();
         assert_eq!(codex.note, Some("not found"));
+    }
+
+    #[test]
+    fn closing_previous_agents_popover_does_not_clobber_newly_opened_one() {
+        let mut open = Some(AgentsPopover::DefaultAgent);
+        open = next_agents_popover(open, AgentsPopover::GlobalPermissions, true);
+        assert_eq!(open, Some(AgentsPopover::GlobalPermissions));
+        // Stale close event from DefaultAgent must leave GlobalPermissions open.
+        open = next_agents_popover(open, AgentsPopover::DefaultAgent, false);
+        assert_eq!(open, Some(AgentsPopover::GlobalPermissions));
+        // Close event for the active popover closes it.
+        open = next_agents_popover(open, AgentsPopover::GlobalPermissions, false);
+        assert_eq!(open, None);
     }
 }
