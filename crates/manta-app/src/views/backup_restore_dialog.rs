@@ -1387,6 +1387,8 @@ impl Render for BackupRestoreDialog {
                             )
                     );
                     let show_stop = probe_fmt != Some(RestoreFormat::SqliteFile);
+                    let show_single = self.conn.engine == EngineKind::Postgres
+                        && probe_fmt.is_some_and(|f| f != RestoreFormat::SqliteFile);
 
                     div()
                         .flex()
@@ -1506,6 +1508,21 @@ impl Render for BackupRestoreDialog {
                                                 .label("Stop on first error")
                                                 .on_click(cx.listener(|this, v: &bool, _, cx| {
                                                     this.restore_opts.stop_on_error = *v;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
+                                    .when(show_single, |d| {
+                                        d.child(
+                                            MantaSwitch::new("rs-single")
+                                                .checked(self.restore_opts.single_transaction)
+                                                .disabled(read_only)
+                                                .label(
+                                                    "Single transaction (all-or-nothing; holds \
+                                                     locks until done)",
+                                                )
+                                                .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                                    this.restore_opts.single_transaction = *v;
                                                     cx.notify();
                                                 })),
                                         )

@@ -1,0 +1,109 @@
+# Backup & Restore
+
+Backs up and restores a whole database, or selected tables, for PostgreSQL, MySQL, MariaDB and SQLite. PG and MySQL/MariaDB shell out to external CLIs (`pg_dump`, `pg_restore`, `psql`, `mysqldump`/`mariadb-dump`, `mysql`/`mariadb`). Those runs reuse the connection's saved SSH tunnel, TLS settings and keyring secrets, and pass credentials through env vars or private temp files, never argv. SQLite uses a native pure-Rust path (`rusqlite` + `flate2`) and needs no CLI. The engine is GPUI-free (`manta_app::backup`). The UI is `BackupRestoreDialog` (bin crate).
+
+## Key files
+- `crates/manta-app/src/backup/mod.rs` — formats, options, progress/log tail, `BackupError`, filename helpers, restore file probing, `redact_secrets`.
+- `crates/manta-app/src/backup/run.rs` — async orchestrators `run_backup` / `run_restore`, tunnel opening, child-process runners.
+- `crates/manta-app/src/backup/tools.rs` — CLI discovery (`detect_tool`), `CommandSpec` builders for dump/restore/interactive CLI.
+- `crates/manta-app/src/backup/temp_secrets.rs` — `TempSecretDir`, an RAII private dir for `my.cnf` and client key PEMs.
+- `crates/manta-app/src/backup/sqlite.rs` — native SQLite backup (`VACUUM INTO`, SQL dump) and staging-safe restore.
+- `crates/manta-app/src/views/backup_restore_dialog.rs` — `BackupRestoreDialog` (Backup and Restore tabs).
+- `crates/manta-app/src/panes/mod.rs` — opens the dialog and handles `BackupRestoreEvent`. It also uses `tools::build_interactive_cli_command` + `TempSecretDir` to launch an interactive DB CLI in the terminal.
+
+## Core types & functions
+- `BackupFormat` — `SqlPlain` (.sql), `SqlGzip` (.sql.gz), `PgCustom` (.dump, PG only), `SqliteFile` (.db, SQLite only). Has `formats_for(engine)`, `default_for(engine)` (SQLite→`SqliteFile`, else `SqlGzip`), `label`, `extension`.
+- `RestoreFormat` — `SqlPlain`, `SqlGzip`, `PgArchive`, `SqliteFile`. Detected by `probe_restore_file(path, engine)` from magic bytes and extension. Rejects empty files and engine mismatches.
+- `BackupOptions` — `format`, `include_schema`, `include_data`, `add_drop`, `single_transaction`, `include_routines`, `tables` (empty = all), `custom_tool_path`.
+- `RestoreOptions` — `clean_before_restore`, `stop_on_error` (default true), `custom_tool_path`.
+- `BackupProgress` — `bytes_processed: Arc<AtomicU64>` plus a bounded log deque (`MAX_LOG_LINES` = 100). Methods: `push_log(line, redact)`, `snapshot_logs`, `tail_text`.
+- `redact_secrets(text, secrets)` — replaces secrets of length ≥ 6 with `<redacted>`.
+- `BackupSummary`, `RestoreSummary` (`pre_restore_backup: Option<PathBuf>`, SQLite only).
+- `BackupError` — `ReadOnlyConnection`, `ToolNotFound`, `InvalidOptions`, `UnsupportedFormat`, `SqlCipherUnsupported`, `InMemoryUnsupported`, `Cancelled`, `ProcessFailed { exit_code, stderr_tail }`, `Io`, `SshOrAuth`.
+- `default_backup_filename(db, format)` — `<sanitized>_<YYYYmmdd_HHMMSS>.<ext>`. `rewrite_extension(path, format)` swaps the extension when the format changes.
+- `run::BackupContext` — `worktree`, `store: ConnectionStore`, `manager`, `ssh: SshTunnelManager`, `data_dir`, `progress`, `cancel`.
+- `run::run_backup(ctx, output_path, opts)`, `run::run_restore(ctx, input_path, opts)`.
+- `tools::ToolKind` — `PgDump`, `PgRestore`, `Psql`, `MysqlDump`, `MysqlClient`, `Sqlite3`, `DuckDbCli`. Methods: `display_name`, `install_hint`.
+- `tools::detect_tool(engine, kind, custom_override) -> Option<ToolInfo>` — checks the custom path, else candidate bin dirs (PATH + OS install dirs, versioned dirs newest first). For MariaDB it prefers `mariadb-*` names.
+- `tools::CommandSpec { program, args, env_additions, env_removals }`. Its `Debug` impl hides env values. `to_std_command()` applies the env changes.
+- `tools::build_pg_dump_command`, `build_pg_restore_command`, `build_mysql_dump_command`, `build_mysql_restore_command`, `build_interactive_cli_command`, `interactive_cli_tool(engine)`.
+- `tools::escape_mysql_option_value`, `format_pg_table_pattern`.
+- `temp_secrets::TempSecretDir::{new(base_dir), write_secret_file(name, bytes), path}`.
+- `sqlite::backup_sqlite`, `sqlite::restore_sqlite`, `sqlite::split_sqlite_statements`.
+- `views::backup_restore_dialog::BackupRestoreDialog`, `BackupRestoreTab`, `BackupRestoreEvent` (`BackupFinished`, `RestoreFinished { worktree }`, `Closed`), `BackupDialogServices`.
+
+## How it works
+Backup (`run_backup`):
+1. Reject the run if neither schema nor data is selected (unless the format is `SqliteFile`).
+2. `load_config_and_secrets` reads the `ConnectionConfig` and `ResolvedSecrets` from the `ConnectionStore` inside `spawn_blocking`.
+3. SQLite: `backup_sqlite` in `spawn_blocking`.
+   - `SqliteFile`: opens the DB read-only and runs `VACUUM INTO` a sibling temp path, then renames it to the output. This is WAL-safe.
+   - SQL formats: a full dump that keeps `sqlite_sequence`, generated columns, triggers, views, BLOBs, NaN/Inf and NUL-containing strings.
+4. PG/MySQL:
+   - `open_backup_tunnel` uses SSH or a custom tunnel command if configured.
+   - In `spawn_blocking`, `detect_tool` runs, a `TempSecretDir` is created under `data_dir`, and the right `build_*_command` builds the `CommandSpec`.
+   - `execute_backup_process` writes the child's stdout (gzip-encoded if `SqlGzip`) to `.<name>.backup-<uuid>.tmp` beside the output. Stderr goes to `BackupProgress` with secrets redacted.
+   - A 50 ms poll loop kills the child on cancel. On success the temp file is fsynced and renamed to the output. On any failure the temp file is removed.
+   - Disk-write errors are checked before the exit status, so a full disk (ENOSPC) is reported instead of the child's SIGPIPE.
+
+Restore (`run_restore`):
+1. Reject `AccessMode::ReadOnly` connections. Run `probe_restore_file`.
+2. SQLite:
+   - Hold `manager.begin_maintenance(conn_id)` for the whole restore (this blocks the pooled connection).
+   - `restore_sqlite` first writes `<db>.pre-restore-<stamp>[-n].bak` (WAL checkpoint + `VACUUM INTO`).
+   - `.db` input: copied into a staging file, then atomically renamed over the DB.
+   - `.sql`/`.sql.gz` input: applied to a staging DB. The staging DB is seeded from the current DB unless `clean_before_restore`. Statements come from `split_sqlite_statements`, and `stop_on_error` is honored. The staging DB is then renamed over the target and WAL sidecars are removed.
+3. PG:
+   - `PgArchive` uses `pg_restore` (`--no-owner --no-privileges`, optional `--clean --if-exists`, `--exit-on-error` when `stop_on_error`).
+   - SQL uses `psql --no-psqlrc` (`-v ON_ERROR_STOP=1` when `stop_on_error`).
+4. MySQL/MariaDB: uses the `mysql`/`mariadb` client with `--database=`, plus `--force` when not `stop_on_error`.
+5. For SQL formats, `execute_restore_process` streams the file (gunzipped if needed) into the child's stdin.
+
+Credential plumbing (in `tools.rs`):
+- PG: `PGPASSWORD` env. Under a tunnel, `-h <real_host>` stays (for TLS hostname checks) and `PGHOSTADDR=127.0.0.1` is added. `PGSSLMODE` is `disable`, `require` or `verify-full` (+ `PGSSLROOTCERT`). An mTLS key PEM goes to a `pg-client.key` temp file referenced by `PGSSLKEY`.
+- MySQL: the password goes into a temp `my.cnf` passed as `--defaults-extra-file=`, which must be the first argument. SSL flags differ by `MysqlFlavor` (Oracle `--ssl-mode=…` vs MariaDB `--ssl`/`--skip-ssl-verify-server-cert`). An mTLS key goes to a `mysql-client.key` temp file.
+- Every spec removes the ambient `PG*`/`MYSQL_*` env vars listed in `AMBIENT_ENV_SCRUB`.
+
+Dialog (`BackupRestoreDialog`):
+- It checks for the required tool (`refresh_tool_detection`, `ToolStatus`) and offers a custom tool path picker.
+- Tables load on demand for the "Selected tables" scope. A 150 ms poll loop re-renders progress.
+- `start_backup` / `start_restore` run on the tokio `Handle`. On success the dialog emits an event. `RestoreFinished` makes the shell reload objects and refresh open table views for that worktree.
+- Prod restores require typing the database name. This is checked in both `can_start_restore` and `start_restore`.
+- Dropping the dialog sets `cancel` so no CLI process is left orphaned.
+
+## Persistence & config
+- No persisted settings. Output and input paths are chosen per run via GPUI `prompt_for_new_path` / `prompt_for_paths`.
+- Temp secrets: `<data_dir>/tmp-backup-<uuid>/` (mode 0700 on Unix; files 0600, `create_new`). Here `data_dir` is `Services::data_dir`, i.e. `dirs::data_dir()/manta`. On Drop, files are zero-overwritten (first 64 KiB), removed, then the dir is removed.
+- Temp outputs: `.<name>.backup-<uuid>.tmp`, `.<db>.restore-<uuid>.tmp` beside the destination.
+- SQLite safety snapshots: `<db>.pre-restore-<stamp>.bak` beside the DB file. These are never auto-deleted.
+
+## Invariants & gotchas
+- Never put secrets in `CommandSpec.args`. Use `env_additions` or `TempSecretDir`. Keep `CommandSpec`'s `Debug` impl redacting.
+- `TempSecretDir` must outlive the child process. It is created inside the same `spawn_blocking` closure as the process runner. Likewise the tunnel is moved into the closure (`_tunnel_keepalive`) so aborting the outer future cannot close it mid-dump.
+- On Windows, `TempSecretDir` has no 0700/0600 permission hardening (`#[cfg(not(unix))]` branch).
+- PG/MySQL restores are applied directly to the live database, with no pre-restore snapshot. With the "Single transaction" switch (`RestoreOptions::single_transaction`, default on, PG only, independent of "Stop on first error"), PG restores run with `--single-transaction` (`pg_restore`; `psql --single-transaction --file=-` reading stdin), so a failure rolls everything back. Costs: one long transaction holds locks on every restored object (many tables can hit `max_locks_per_transaction`), and dumps with statements that cannot run in a transaction (`CREATE DATABASE`, `CREATE INDEX CONCURRENTLY`) fail. With the switch off, and always for MySQL (DDL auto-commits), a failure can leave a partially restored DB. Only SQLite gets the snapshot and staging rename.
+- `redact_secrets` skips secrets shorter than 6 characters. `secret_redactions` sorts secrets longest-first.
+- SQLCipher-encrypted and `:memory:` SQLite connections are rejected (`SqlCipherUnsupported`, `InMemoryUnsupported`).
+- SQLite restore without `clean_before_restore` seeds staging from the existing DB, so data-only and partial dumps merge rather than replace.
+- `rewrite_extension` strips only the known extensions. Users can still type a mismatched name.
+- The read-only check for restore is enforced in `run_restore`, not only in the UI.
+
+## Tests
+- Unit tests in each `src/backup/*.rs`:
+  - `mod.rs`: filename, extension, probe, redaction.
+  - `tools.rs`: argv/env construction, SSL flags, env scrub, mTLS mismatch, interactive CLI.
+  - `temp_secrets.rs`: permissions and cleanup.
+  - `sqlite.rs`: round-trips, WAL, `.bak` snapshots, partial restore, failed restore leaving the DB intact.
+  - `run.rs`: read-only rejection, mock PG CLI covering gzip, env, broken pipe, stderr and cancel.
+- Run: `cargo test -p manta-app --lib backup::`.
+
+## Common changes
+- Add a backup option:
+  - Add a field to `BackupOptions` and set it in `default_for`.
+  - Map it to flags in `build_pg_dump_command` / `build_mysql_dump_command`, and in `write_sqlite_sql_dump` if relevant.
+  - Add a dialog control and extend the `tools.rs` tests.
+- Support a new engine:
+  - Extend `BackupFormat::formats_for`, the `ToolKind` match in `run_backup`/`run_restore`, and `detect_tool` names.
+  - Add a builder and a `probe_restore_file` rule.
+- Add a tool install location: edit `candidate_bin_dirs`.
+- New secret type: add it to `secret_redactions` and pass it via env or `TempSecretDir`, never argv.

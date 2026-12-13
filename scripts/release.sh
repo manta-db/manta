@@ -40,7 +40,7 @@ for f in crates/*/Cargo.toml; do
 done
 cargo update --workspace --offline || cargo update --workspace
 
-NEW="$TODAY" perl -i -pe 's/(RELEASE_DATE: &str = ")[0-9-]+(")/$1$ENV{NEW}$2/' crates/manta-app/src/license.rs
+NEW="$TODAY" perl -i -pe 's/(RELEASE_DATE: &str = ")[0-9-]+(")/$1$ENV{NEW}$2/' crates/manta-app/src/license/mod.rs
 
 # First Unreleased heading: stable dates it; rc keeps a fresh Unreleased above the rc heading.
 V="$V" BASE="$BASE" TODAY="$TODAY" perl -i -pe '

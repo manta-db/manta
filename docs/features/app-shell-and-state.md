@@ -1,0 +1,126 @@
+# App Shell and State
+
+`manta-app` is split in two: a GPUI-free library (`crates/manta-app/src/lib.rs`, every `pub mod`) holding testable models, and a binary (`main.rs` plus the private `panes`, `views`, `library`, `run_history` modules) that boots backend services and renders the window. The shell (`panes::Shell`) is the single root view: Explorer sidebar | center workspace (tab row + split panes, or Connection Hub) | Right Dock, with a status bar under the main column. Workspace state is a per-(connection, database) "worktree" model with a tab row of layouts, each a split tree of panes. It is persisted to `workspace.json`.
+
+## Key files
+
+- `crates/manta-app/src/main.rs`: process entry, `Services` construction, bridge start, single-instance hand-off, window options, Linux desktop entry, post-update relaunch handling.
+- `crates/manta-app/src/lib.rs`: library module list. New GPUI-free models go here.
+- `crates/manta-app/src/state.rs`: `WorkspaceState`, `WorktreeState`, `TabKind`, save/restore types, approval-card model, `RightDockState`, `StagedEdits`.
+- `crates/manta-app/src/layout.rs`: pure tab-row/split-tree model (`Layouts`, `LayoutTab`, `SplitNode`).
+- `crates/manta-app/src/workspace_store.rs`: `workspace.json` persistence with an instance lock.
+- `crates/manta-app/src/settings_state.rs`: GPUI-free Settings routing (`SettingsSection`, `SettingsRoute`), theme-editor draft state, update status caption.
+- `crates/manta-app/src/plus_menu.rs`: GPUI-free "+" menu entries and filtering.
+- `crates/manta-app/src/tab_wheel.rs`: mouse-wheel to tab-step conversion and overflow slot width.
+- `crates/manta-app/src/ui/shortcuts.rs`: all GPUI actions, default key bindings, key contexts, user overrides.
+- `crates/manta-app/src/ui/palette_search.rs`: command palette model (`PaletteItem`, `AppAction`, `search`).
+- `crates/manta-app/src/panes/mod.rs`: `Shell` (about 11k lines). It holds all view entities, action handlers, palette items, workspace saving, update and license wiring.
+- `crates/manta-app/src/panes/workspace_pane.rs`: center rendering: tab row, layout tree, pane cards, drop overlays, approval sheet/toast, connect banners.
+- `crates/manta-app/src/panes/{sidebar.rs,explorer_pane.rs,db_tree_view.rs,database_panel.rs}`: Explorer sidebar pieces.
+- `crates/manta-app/src/views/command_palette.rs`: palette view and `PaletteState`.
+- `crates/manta-app/src/views/plus_menu.rs`: "+" menu popover and `PlusMenuState`.
+- `crates/manta-app/src/views/shortcuts_dialog.rs`: Keyboard Shortcuts modal with search and click-to-rebind.
+- `crates/manta-app/src/views/settings_page.rs`: Settings modal (`SettingsPage`, `SettingsEvent`).
+- `crates/manta-app/src/views/status_bar.rs`: 28px status bar: location, access policy, agent/approval counts, usage meters, palette hint.
+- `crates/manta-app/src/views/right_dock.rs`: right panel hosting Inspector / Approvals / History, plus the `panel_toggles` in the tab row.
+- `crates/manta-app/src/views/window_frame.rs`: drag region, window controls, `chrome(window)`.
+- `crates/manta-app/src/views/shell_slot.rs`: `ShellSlot`, a cached sub-view so grid-scroll re-renders skip the sidebar.
+- `crates/manta-app/src/views/confirm_dialog.rs`: delete-connection, delete-group, close-while-exporting, restart-to-update, and table-op confirm modals.
+- `crates/manta-app/src/ui/window_chrome.rs`: `ChromeOs`, `chrome_layout`, `CornerRadii`, `WINDOW_RADIUS`.
+
+## Core types & functions
+
+- `Services` (main.rs): runtime handle, `ConnectionStore`, `ConnectionManager`, `SshTunnelManager`, `ApprovalManager`, `bridge: Result<Bridge, String>`, agent registry/cache, `data_dir`, `cli_bin_dir`, table prefs, ER layouts, `RewindStore`, `workspace: Result<Arc<WorkspaceStore>, OpenError>`.
+- `TabId(u64)`: unique per worktree only. Views are keyed by `(WorktreeKey, TabId)`.
+- `TabKind`: `Table`, `Query`, `Schema`, `NewTable`, `Agent`, `Result`, `ErDiagram`, `Routine`, `CompareSync`, `ServerDashboard`, `Cli`. `default_title()` gives the initial title.
+- `TabState { id, kind, title }`.
+- `WorktreeState`: `tabs`, private `layouts: Layouts`, `live_agents`, approval cards, `session_history`, `results`, `pending_placement`. Open methods: `open_tab`, `open_tab_beside`, `open_object`, `open_jump`, `open_new_table`, `open_er_diagram`, `open_routine`, `open_compare_sync`, `open_server_dashboard`, `open_saved_query`, `open_tab_for_agent`. Close methods: `close_tab`, `close_layout`. Layout methods: `split_tab`, `drop_tab`, `toggle_zoom`, `focus_neighbour`, `swap_neighbour`, `step_layout`, `settle_layout`/`unsettle_layout`.
+- `WorkspaceState`: `selected_connection`, `active_worktree`, `worktrees: HashMap<WorktreeKey, WorktreeState>`, `last_database_for_connection`. Also `select_connection`, `select_worktree`, `worktree_mut`, `apply_ui_event`, `apply_approval_event`, `capture`, `restore`, `retain_connections`.
+- `SavedWorkspace { version, last_database_for_connection, worktrees }`, `SavedWorktree`, `SavedTab`.
+- `SavedTabKind`: adjacently tagged (`kind`/`data`). Variants: `Plain(TabKind)`, `Agent(AgentSessionRecord)`, `Cli { label }`.
+- `Wake::{Agent(rec), Cli}`: how a restored tab restarts lazily.
+- `Layouts`: the tab row. `LayoutTab { id, root: SplitNode, focused, name, zoomed, before, settled }`. `SplitNode::{Leaf(TabId), Split { axis, sizes, children }}`. `MIN_PANE_RATIO = 0.1`.
+- `DropTarget::{Pane(TabId, PaneDrop), Layout(LayoutId), NewLayout(usize)}`, `pane_drop_zone(x, y, w, h)`.
+- `RightDockTab::{Inspector, Approvals, History}`. `key()`/`from_key()` give the `ui.json` keys. Legacy `"database"` and `"usage"` map to Inspector. `RightDockState { open, tab }`.
+- `WorkspaceStore::{open, load, snapshot, write, save}`, `OpenError::{Locked, Unavailable}`, `default_workspace_path()`.
+- `SettingsSection` (7: Appearance, Agents, Accounts, Mcp, Data, License, Updates), `SettingsRoute::{section, agent_detail, theme_editor}`, `step_back_on_escape`, `status_text`.
+- `PlusAction`, `PlusEntry`, `plus_menu_entries(agents, read_only)`, `filter_plus_entries`, `step_highlight`.
+- `TabWheel::{lines, pixels}`, `overflow_slot_width`.
+- `PaletteKind`, `AppAction` (with `shortcut()` label), `PaletteTarget`, `PaletteItem`, `search(items, query, filter)`, `MAX_RESULTS = 50`.
+- Shortcuts: `gpui_kit::actions!(manta, [...])`. Contexts: `WORKSPACE`, `TERMINAL`, `INPUT`, `COMMAND_PALETTE`, `PLUS_MENU`, `QUERY_VIEW`, `TABLE_GRID`, `QUERY_RESULT_GRID`, `CELL_INSPECTOR`, `ER_DIAGRAM`, and others. Functions: `key_bindings()`, `bind_keys`, `rebind_keys`, `effective_key_bindings`, `allowed_in_terminal`, `app_context`, `swallow_app_shortcuts`, `shortcut_reference_entries`, `find_shortcut_conflict`.
+
+## How it works
+
+Startup (`main`):
+1. `--version` prints `manta-app <VERSION>` and exits.
+2. `after_update_relaunch()` strips `update::apply::EXPECTED_ENV`. It sets `SKIP_THIS_SESSION` if the version differs. On Windows it leaves the install dir as cwd. It must run before any thread starts, because it calls `remove_var`.
+3. Build a tokio multi-thread runtime. Resolve `dirs::data_dir()`, `connections.json`, and the exe dir (`cli_bin_dir`, where the `manta` CLI must sit). On Linux, `register_linux_desktop_entry`.
+4. Create the connection store (keyring secrets), SSH manager, driver registry (`register_builtin_drivers`), `ConnectionManager`, and `ApprovalManager` (TTL 30 min).
+5. `start_bridge` binds `bridge.sock` under `$XDG_RUNTIME_DIR/manta` or `<data_dir>/manta/run` (dir mode 0700 on Unix). If the error contains "already running", `hand_launch_to_running_app` sends `BridgeMethod::Launch { args }` with a 3 s timeout. On success the process exits, so a single instance owns the window.
+6. Sweep stale agent session bundles. Load `UiPrefs`. Probe agent binaries in the background. Seed the bridge with workspace connections and the MCP token if MCP is enabled.
+7. Load or create the rewind key (keyring; ephemeral fallback). Open `rewind.db`. Open `WorkspaceStore` (`Err(Locked)` when another instance holds it).
+8. In `gpui_kit::application().with_assets(MantaAssets).run`: `gpui_kit::init`, `ui::menu::bind_keys`, `shortcuts::bind_keys`, `register_fonts`, `license::init`, `parse_launch_args`. Then `open_window(window_options())`. `init_theme` runs, then `rebind_keys` if overrides exist, then `Shell::new`.
+
+Shell lifecycle:
+- `Shell::new` restores the workspace (`WorkspaceState::restore`). It wires bridge events (`start_bridge_wiring`), starts saving (`start_workspace_saving`), starts update checks, and calls `schedule_license_validation`.
+- `Render for Shell` first runs `ensure_*_views` (table, new-table, ER, routine, compare, server dashboard, query, result, cards, woken tabs). These lazily create one entity per tab of the active worktree that lacks one. Views live in `HashMap<(WorktreeKey, TabId), ...>` fields, so switching worktrees never drops them. Agents live in `agents` keyed by session id, so PTYs survive.
+- The root div has `key_context(WORKSPACE)` and `on_action(cx.listener(...))` for every app action. Palette choices go through `run_palette_target` and `run_app_action(AppAction)`.
+- `workspace_pane::render` draws the active layout only. Inactive layouts' views stay alive.
+
+Tabs and layouts: each opened tab becomes a pane. `open_tab` pushes a new layout at the end of the tab row. Then `place_opened` moves the new pane beside the `pending_placement` anchor, if split chords set one, and clears it. `NewTab`/`SplitRight`/`SplitDown` call `split_with_plus_menu`, which opens the "+" menu to choose what goes into the new pane. Settled layouts leave the tab row and show in the settled-tabs menu (`AppAction::ShowSettledTabs`). Zoom shows one leaf (`visible_root`).
+
+Persistence loop: every 1 s `save_workspace` captures (`WorkspaceState::capture`) and serializes on the UI thread (`store.snapshot`), then writes on the background executor. It also saves synchronously on `on_app_quit` and on `on_release` (Linux/Windows close the last window before quit observers run). A staged update installs on quit too (`install_update_on_quit`).
+
+Restore: `Result` and `NewTable` tabs are dropped on capture. `Agent` tabs save their `AgentSessionRecord` (running only, or the asleep record). On restore they get a new uuid session id and a `Wake`. `Cli` tabs get `Wake::Cli`. Asleep tabs start when shown (`ensure_woken_tabs`). A Query tab whose `.sql` file is gone keeps the draft and drops the link. Inconsistent layouts are rebuilt as one layout per tab.
+
+Command palette: `open_palette(filter)` gathers `palette_items` once (actions first, open tabs/agents, connections, databases, loaded tables/views, routines, saved queries). `search` ranks results: prefix, then word-start, then subsequence, then shorter title. Ctrl+O sets the filter to `PaletteKind::Table`.
+
+Keyboard: chords that terminals use (Ctrl+K/N/O/B, Esc) are bound in `Workspace && !Terminal` and fall through to a focused terminal. Only chords where `allowed_in_terminal` is true are bound in plain `Workspace`. Ctrl+Shift+C/V are never bound. User overrides (`UiPrefs.shortcut_overrides`, id to gpui keystroke string) are applied by `rebind_keys`: baseline widget bindings (captured once in `BaselineKeyBindings`), then `default_bindings_filtered(overridden)`, then the overrides last (last bound wins).
+
+Settings: `open_settings_route(SettingsRoute)` opens `SettingsPage`. The page emits `SettingsEvent`s that `Shell::handle_settings_event` applies (theme, scale, grid density, agents, updates, license...). Esc uses `step_back_on_escape` before closing.
+
+## Persistence & config
+
+- `<config_dir>/manta/workspace.json`: `SavedWorkspace` v1, pretty JSON, atomic temp+rename, mode 0600 on Unix. Lock: `workspace.json.lock` via `File::try_lock`. Unusable or newer-version files are renamed to `workspace.json.bad`.
+- `<config_dir>/manta/ui.json`: `UiPrefs` (see `ui-and-themes.md`). Shell-relevant fields: `explorer_collapsed`, `right_panel_open`, `right_panel_tab`, `shortcut_overrides`, `updates`, `connection_view`.
+- `<config_dir>/manta/connections.json` (manta-drivers), `table_prefs.json`, `er_layouts.json`, `themes/`.
+- `<data_dir>/manta/`: `rewind.db`, agent scratch, MCP token, `run/bridge.sock` (fallback).
+- Env vars: `XDG_RUNTIME_DIR` (socket dir), `APPIMAGE` and `XDG_DATA_DIRS` (desktop entry), `MANTA_GRID_TIMING=1` (prints frame ms), `MANTA_UPDATE_FAKE=1` (debug builds offer v9.9.9).
+
+## Invariants & gotchas
+
+- Every tab is a pane of exactly one layout. `Layouts::is_consistent` is checked on restore. Keep `WorktreeState.tabs` and `layouts` in sync only through `WorktreeState` methods (`layouts` is private).
+- `TabId` is unique only per worktree. Always key view maps by `(WorktreeKey, TabId)`.
+- Only one instance saves. With `services.workspace` = `Err(Locked)`, nothing is written. A `load` failure that cannot move the file aside disables saving for the run so restorable tabs are not overwritten.
+- `WorkspaceStore::write` drops snapshots older than the last written (`seq`) and skips identical JSON. Don't bypass it with direct file writes.
+- `workspace.json` v1 must stay loadable. `tests/fixtures/workspace_v1.json` is frozen; never regenerate it. Adding a field to a saved type needs `#[serde(default)]`. A breaking change needs a `WORKSPACE_VERSION` bump plus migration. Otherwise old builds rename the file to `.bad`.
+- `SavedTabKind` uses adjacent tagging because `TabKind` has unit variants. Renaming a `TabKind` variant or field breaks saved files.
+- Default key bindings are listed twice: `key_bindings()` and `default_bindings_filtered()` (used after a rebind). `effective_key_bindings` maps override ids to actions. `swallow_app_shortcuts` must list every app action, or modals leak shortcuts. Shortcut labels are also hard-coded in `AppAction::shortcut`, `plus_menu_entries`, and `shortcut_reference_entries`.
+- `RenameTab` (F2) is bound with `outside_inputs`. On macOS, Option+letter chords are excluded from inputs (`app_context`).
+- `after_update_relaunch` mutates env and must stay first in `main`.
+- `Shell` root `on_mouse_down` calls `prevent_default` so clicks on empty space don't steal focus. `focus` is reclaimed when the focused element disappears.
+
+## Tests
+
+- Library model tests: `crates/manta-app/tests/` (`worktree_state.rs`, `layout_model.rs`, `workspace_v1.rs`, `command_palette.rs`, `shortcuts.rs`, `plus_menu.rs`, `tab_wheel.rs`, `window_chrome.rs`, `staged_edits.rs`, `sidebar_model.rs`), plus `#[cfg(test)]` modules in `workspace_store.rs`, `settings_state.rs`, `palette_search.rs`, `main.rs`, `panes/mod.rs` (`prune_tests`, `function_ref_tests`).
+- Run: `cargo test -p manta-app` or a single file, e.g. `cargo test -p manta-app --test worktree_state`.
+
+## Common changes
+
+New tab type:
+1. Add a `TabKind` variant and its `default_title` arm in `state.rs`. Add an `open_*` method on `WorktreeState` (see `open_server_dashboard`: reuse the existing tab or `open_tab` + `place_opened`).
+2. Decide persistence in `WorkspaceState::capture`/`restore`: `Plain` by default, or drop it like `Result`/`NewTable`.
+3. In `panes/mod.rs`, add a view map field keyed `(WorktreeKey, TabId)`, an `ensure_<x>_views` call in `Render for Shell`, `open_<x>` / `open_<x>_in_active`, and cleanup in `close_tab` / `close_connection_views`.
+4. Render the pane in `workspace_pane.rs` (`pane_card`, `tab_icon`, `tab_label`).
+5. Optionally add a `PlusAction` and `AppAction`. Add tests in `tests/worktree_state.rs`.
+
+New palette command: add an `AppAction` variant (plus `shortcut()` label if any), push a `PaletteItem` in `Shell::palette_items`, and handle it in `Shell::run_app_action`. Test in `tests/command_palette.rs`.
+
+New shortcut:
+1. Add the action to `actions!` in `ui/shortcuts.rs`.
+2. Bind it in `key_bindings()` and in `default_bindings_filtered()` (under an id) via `app_binding`, or `KeyBinding::new(.., Some(CONTEXT))` for view-scoped keys.
+3. Map its id in `effective_key_bindings`. Add a `ShortcutEntry` to `shortcut_reference_entries`. Add it to `swallow_app_shortcuts` if app-wide.
+4. Add `.on_action(cx.listener(...))` on the Shell root (or the owning view).
+5. If it must work while a terminal has focus, update `allowed_in_terminal`. Test in `tests/shortcuts.rs`.
+
+New "+" menu entry: add a `PlusAction` in `plus_menu.rs`, push it in `plus_menu_entries`, and handle it in `Shell::run_plus_action`. Test in `tests/plus_menu.rs`.

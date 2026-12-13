@@ -1125,6 +1125,7 @@ mod tests {
             &RestoreOptions {
                 clean_before_restore: true,
                 stop_on_error: true,
+                single_transaction: false,
                 custom_tool_path: None,
             },
             &BackupProgress::new(),
@@ -1210,6 +1211,7 @@ mod tests {
             &RestoreOptions {
                 clean_before_restore: false,
                 stop_on_error: true,
+                single_transaction: false,
                 custom_tool_path: None,
             },
             &BackupProgress::new(),
@@ -1318,6 +1320,7 @@ mod tests {
             &RestoreOptions {
                 clean_before_restore: true,
                 stop_on_error: true,
+                single_transaction: false,
                 custom_tool_path: None,
             },
             &BackupProgress::new(),
@@ -1335,6 +1338,7 @@ mod tests {
             &RestoreOptions {
                 clean_before_restore: true,
                 stop_on_error: true,
+                single_transaction: false,
                 custom_tool_path: None,
             },
             &BackupProgress::new(),
@@ -1349,6 +1353,7 @@ mod tests {
             &RestoreOptions {
                 clean_before_restore: true,
                 stop_on_error: true,
+                single_transaction: false,
                 custom_tool_path: None,
             },
             &BackupProgress::new(),

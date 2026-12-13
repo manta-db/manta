@@ -45,7 +45,7 @@ scripts/release.sh 0.2.0-rc.1   # or 0.2.0 for a stable release
 git push origin main v0.2.0-rc.1
 ```
 
-The script bumps the seven crate versions and `Cargo.lock`, sets `RELEASE_DATE` in `crates/manta-app/src/license.rs`, dates the top `Unreleased` heading in `CHANGELOG.md`, then commits `release: vX` and tags `vX`. It never pushes. Pushing the tag starts the release workflow.
+The script bumps the seven crate versions and `Cargo.lock`, sets `RELEASE_DATE` in `crates/manta-app/src/license/mod.rs`, dates the top `Unreleased` heading in `CHANGELOG.md`, then commits `release: vX` and tags `vX`. It never pushes. Pushing the tag starts the release workflow.
 
 - **Beta to Stable.** `X.Y.Z-rc.N` tags publish as GitHub pre-releases, which only users on the Beta update channel see. Cut `-rc.1`, `-rc.2`, ... until it is good, then run `scripts/release.sh X.Y.Z`. That publishes the stable release the Stable channel offers.
 - **CI guards.** The tag must equal the `manta-app` version, `RELEASE_DATE` must be within 7 days of the tag commit, and the update public keys must not be the placeholder.

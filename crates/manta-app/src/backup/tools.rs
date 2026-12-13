@@ -479,6 +479,9 @@ pub fn build_pg_restore_command(
             if opts.stop_on_error {
                 args.push("--exit-on-error".to_string());
             }
+            if opts.single_transaction {
+                args.push("--single-transaction".to_string());
+            }
             args.push("--".to_string());
             args.push(input_path.display().to_string());
         }
@@ -487,6 +490,11 @@ pub fn build_pg_restore_command(
             if opts.stop_on_error {
                 args.push("-v".to_string());
                 args.push("ON_ERROR_STOP=1".to_string());
+            }
+            if opts.single_transaction {
+                // psql applies --single-transaction only to -c/-f input, so read stdin as `-f -`.
+                args.push("--single-transaction".to_string());
+                args.push("--file=-".to_string());
             }
         }
         RestoreFormat::SqliteFile => {
@@ -862,6 +870,48 @@ mod tests {
             version_line: None,
             mysql_flavor: flavor,
         }
+    }
+
+    #[test]
+    fn pg_restore_single_transaction_follows_its_own_option() {
+        let base = tempfile::tempdir().unwrap();
+        let mut tmp = TempSecretDir::new(base.path()).unwrap();
+        let cfg = ConnectionConfig::new("pg", EngineKind::Postgres, EnvTag::Local);
+        let build = |tool: &str, format, single_transaction, tmp: &mut TempSecretDir| {
+            let opts = RestoreOptions {
+                stop_on_error: true,
+                single_transaction,
+                ..Default::default()
+            };
+            build_pg_restore_command(
+                &dummy_tool(tool, None),
+                &cfg,
+                &ResolvedSecrets::default(),
+                "app",
+                None,
+                format,
+                Path::new("/tmp/in.dump"),
+                &opts,
+                tmp,
+            )
+            .unwrap()
+            .args
+        };
+        let single = "--single-transaction".to_string();
+        let stdin_file = "--file=-".to_string();
+        assert!(RestoreOptions::default().single_transaction);
+
+        let archive = build("pg_restore", RestoreFormat::PgArchive, true, &mut tmp);
+        assert!(archive.contains(&single) && archive.contains(&"--exit-on-error".into()));
+        let sql = build("psql", RestoreFormat::SqlPlain, true, &mut tmp);
+        assert!(sql.contains(&single) && sql.contains(&stdin_file));
+
+        // Off: stop-on-error stays, single transaction goes.
+        let archive = build("pg_restore", RestoreFormat::PgArchive, false, &mut tmp);
+        assert!(!archive.contains(&single) && archive.contains(&"--exit-on-error".into()));
+        let sql = build("psql", RestoreFormat::SqlGzip, false, &mut tmp);
+        assert!(!sql.contains(&single) && !sql.contains(&stdin_file));
+        assert!(sql.contains(&"ON_ERROR_STOP=1".into()));
     }
 
     #[test]
