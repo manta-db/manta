@@ -10,6 +10,11 @@ on:
 permissions:
   contents: read
 
+# A newer push to main cancels the dev build still running; tag builds are never cancelled.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 env:
   # Updates are compiled in only for tag builds; main/dispatch builds are dev builds.
   MANTA_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '' }}
@@ -125,6 +130,9 @@ jobs:
           mkdir -p dist
           export ARCH=amd64
           export BIN_DIR="target/${TARGET}/release"
+          # nfpm does not expand env vars in contents.src: give it a fixed path.
+          mkdir -p build/linux-bin
+          cp "${BIN_DIR}/manta-app" "${BIN_DIR}/manta" build/linux-bin/
 
           # Debian / Ubuntu
           nfpm pkg -f packaging/linux/nfpm.yaml --packager deb \
