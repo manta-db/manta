@@ -72,28 +72,45 @@ fn relaunch_args_windows(pid: u32, target: &Path) -> Vec<OsString> {
     ))
 }
 
-fn relaunch_args_unix(pid: u32, target: &Path, macos_bundle: bool) -> Vec<OsString> {
+/// `open` does not hand our environment to the app it launches, so a
+/// bundle gets the expected version through `open --env`.
+fn relaunch_args_unix(
+    pid: u32,
+    target: &Path,
+    macos_bundle: bool,
+    expected: &str,
+) -> Vec<OsString> {
     let open = if macos_bundle {
-        r#"open "$1""#
+        r#"open "$@""#
     } else {
         r#"exec "$1""#
     };
-    vec![
+    let mut args: Vec<OsString> = vec![
         "-c".into(),
         format!("while kill -0 \"$0\" 2>/dev/null; do sleep 0.1; done; {open}").into(),
         pid.to_string().into(),
-        target.into(),
-    ]
+    ];
+    if macos_bundle {
+        args.push("--env".into());
+        args.push(format!("{EXPECTED_ENV}={expected}").into());
+    }
+    args.push(target.into());
+    args
 }
 
 /// The program and arguments that wait for `pid` to exit, then open `target`.
-pub fn relaunch_script(pid: u32, target: &Path, macos_bundle: bool) -> (PathBuf, Vec<OsString>) {
+pub fn relaunch_script(
+    pid: u32,
+    target: &Path,
+    macos_bundle: bool,
+    expected: &str,
+) -> (PathBuf, Vec<OsString>) {
     if cfg!(windows) {
         (powershell(), relaunch_args_windows(pid, target))
     } else {
         (
             PathBuf::from("sh"),
-            relaunch_args_unix(pid, target, macos_bundle),
+            relaunch_args_unix(pid, target, macos_bundle, expected),
         )
     }
 }
@@ -114,7 +131,7 @@ fn spawn_detached(program: PathBuf, args: Vec<OsString>, expected: &str) -> std:
 }
 
 pub fn spawn_relaunch(target: &Path, macos_bundle: bool, expected: &str) -> Result<(), String> {
-    let (program, args) = relaunch_script(std::process::id(), target, macos_bundle);
+    let (program, args) = relaunch_script(std::process::id(), target, macos_bundle, expected);
     spawn_detached(program, args, expected).map_err(|e| format!("cannot reopen Manta: {e}"))
 }
 
@@ -292,15 +309,27 @@ mod tests {
         assert!(wait < start);
         assert_eq!(&win[..3], ["-NoProfile", "-NonInteractive", "-Command"]);
 
-        let unix = relaunch_args_unix(4242, target, false);
+        let unix = relaunch_args_unix(4242, target, false, "0.2.0");
         assert_eq!(unix[0], "-c");
         assert!(unix[1].to_string_lossy().contains("kill -0 \"$0\""));
         assert!(unix[1].to_string_lossy().contains("exec \"$1\""));
         assert_eq!(unix[2], "4242");
         assert_eq!(unix[3], OsString::from(target));
 
-        let bundle = relaunch_args_unix(4242, Path::new("/Applications/Manta.app"), true);
-        assert!(bundle[1].to_string_lossy().contains("open \"$1\""));
+        assert_eq!(unix.len(), 4);
+
+        let app = Path::new("/Applications/Manta.app");
+        let bundle = relaunch_args_unix(4242, app, true, "0.2.0");
+        assert!(bundle[1].to_string_lossy().contains("open \"$@\""));
+        assert_eq!(bundle[2], "4242");
+        assert_eq!(
+            &bundle[3..],
+            [
+                OsString::from("--env"),
+                OsString::from("MANTA_UPDATE_EXPECTED=0.2.0"),
+                OsString::from(app),
+            ]
+        );
     }
 
     #[test]

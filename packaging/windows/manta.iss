@@ -53,7 +53,7 @@ Name: "{autodesktop}\Manta"; Filename: "{app}\manta-app.exe"; IconFilename: "{ap
 
 [Run]
 Filename: "{app}\manta-app.exe"; Description: "{cm:LaunchProgram,Manta}"; Flags: nowait postinstall skipifsilent
-Filename: "{app}\manta-app.exe"; Flags: nowait; Check: ShouldRelaunch
+Filename: "{app}\manta-app.exe"; Flags: nowait runasoriginaluser; Check: ShouldRelaunch
 
 [Code]
 function ShouldRelaunch: Boolean;
