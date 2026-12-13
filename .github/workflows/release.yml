@@ -37,7 +37,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          f=crates/manta-app/src/license.rs
+          f=crates/manta-app/src/license/mod.rs
           if grep -n PLACEHOLDER "$f"; then
             echo "::error::license.rs still has placeholders"
             exit 1
