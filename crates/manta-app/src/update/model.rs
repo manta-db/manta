@@ -77,6 +77,7 @@ impl UpdateModel {
                 | Phase::Ready { .. }
                 | Phase::Manual { .. }
                 | Phase::Blocked { .. }
+                | Phase::Error { m: Some(_), .. }
         )
     }
 
@@ -84,6 +85,9 @@ impl UpdateModel {
         match r {
             Err(message) => {
                 self.last_error = Some(message.clone());
+                if self.phase == Phase::Checking {
+                    self.phase = Phase::Idle;
+                }
                 if manual && !self.offer_showing() {
                     self.phase = Phase::Error { message, m: None };
                 }
@@ -95,8 +99,13 @@ impl UpdateModel {
                     // Never disturb a download or a staged install.
                     _ if self.offer_showing() && !matches!(self.phase, Phase::Available(_)) => {}
                     Some(m) => {
+                        // A hidden card stays hidden for the version it was hidden on.
+                        let same =
+                            matches!(&self.phase, Phase::Available(o) if o.version == m.version);
                         self.phase = Phase::Available(m);
-                        self.hidden = false;
+                        if !same {
+                            self.hidden = false;
+                        }
                     }
                     None => self.phase = Phase::UpToDate,
                 }
@@ -118,8 +127,7 @@ impl UpdateModel {
     }
 
     pub fn card_visible(&self) -> bool {
-        !self.hidden
-            && (self.offer_showing() || matches!(self.phase, Phase::Error { m: Some(_), .. }))
+        !self.hidden && self.offer_showing()
     }
 
     pub fn chip_label(&self) -> Option<String> {
@@ -217,6 +225,66 @@ mod tests {
         m.checked(Ok(None), false);
         assert_eq!(m.phase, Phase::UpToDate);
         assert!(!m.card_visible());
+    }
+
+    fn err_card() -> Phase {
+        Phase::Error {
+            message: "boom".into(),
+            m: Some(man("0.3.0")),
+        }
+    }
+
+    #[test]
+    fn error_card_survives_manual_error() {
+        let mut m = UpdateModel {
+            phase: err_card(),
+            ..Default::default()
+        };
+        m.checked(Err("offline".into()), true);
+        assert_eq!(m.phase, err_card());
+    }
+
+    #[test]
+    fn error_card_survives_ok_none() {
+        let mut m = UpdateModel {
+            phase: err_card(),
+            ..Default::default()
+        };
+        m.checked(Ok(None), false);
+        assert_eq!(m.phase, err_card());
+    }
+
+    #[test]
+    fn error_card_survives_ok_some() {
+        let mut m = UpdateModel {
+            phase: err_card(),
+            ..Default::default()
+        };
+        m.checked(Ok(Some(man("0.4.0"))), false);
+        assert_eq!(m.phase, err_card());
+    }
+
+    #[test]
+    fn background_error_leaves_checking() {
+        let mut m = UpdateModel {
+            phase: Phase::Checking,
+            ..Default::default()
+        };
+        m.checked(Err("offline".into()), false);
+        assert_eq!(m.phase, Phase::Idle);
+    }
+
+    #[test]
+    fn same_version_keeps_card_hidden() {
+        let mut m = UpdateModel {
+            phase: Phase::Available(man("0.3.0")),
+            hidden: true,
+            ..Default::default()
+        };
+        m.checked(Ok(Some(man("0.3.0"))), false);
+        assert!(m.hidden);
+        m.checked(Ok(Some(man("0.4.0"))), false);
+        assert!(!m.hidden);
     }
 
     #[test]

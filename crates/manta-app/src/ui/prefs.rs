@@ -766,11 +766,17 @@ impl UiPrefs {
         {
             prefs.ai_usage = usage;
         }
-        if let Some(updates) = value
-            .get("updates")
-            .and_then(|v| serde_json::from_value::<UpdatePrefs>(v.clone()).ok())
-        {
-            prefs.updates = updates;
+        // Per-field so one bad value keeps the rest.
+        if let Some(u) = value.get("updates").and_then(|v| v.as_object()) {
+            if let Some(b) = u.get("auto_check").and_then(|v| v.as_bool()) {
+                prefs.updates.auto_check = b;
+            }
+            if let Some(c) = u
+                .get("channel")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+            {
+                prefs.updates.channel = Some(c);
+            }
         }
         // Per-field so one bad value keeps the rest.
         if let Some(cv) = value.get("connection_view").and_then(|v| v.as_object()) {
@@ -1236,6 +1242,10 @@ mod tests {
         prefs.updates.channel = Some(crate::update::fetch::Channel::Beta);
         prefs.save(&p).unwrap();
         assert_eq!(UiPrefs::load(&p).updates, prefs.updates);
+
+        let bad = load_text(r#"{"updates":{"auto_check":false,"channel":"Nightly"}}"#);
+        assert!(!bad.updates.auto_check);
+        assert_eq!(bad.updates.channel, None);
     }
 
     #[test]
