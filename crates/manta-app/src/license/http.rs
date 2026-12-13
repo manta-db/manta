@@ -256,7 +256,12 @@ pub fn request_activate(
                 .unwrap_or_else(|| "This license has reached its device limit.".into()),
             active_devices: err.active_devices.unwrap_or(0),
             max_devices: err.max_devices.unwrap_or(0),
-            manage_url: non_empty(err.manage_url).unwrap_or_else(|| MANAGE_URL.to_string()),
+            manage_url: non_empty(err.manage_url)
+                .filter(|u| {
+                    u.starts_with("https://")
+                        || (cfg!(debug_assertions) && u.starts_with("http://"))
+                })
+                .unwrap_or_else(|| MANAGE_URL.to_string()),
         }),
         (403, Some("revoked")) => Err(ActivateError::Rejected(
             non_empty(err.message).unwrap_or_else(|| "This license key has been revoked.".into()),
@@ -770,6 +775,46 @@ mod tests {
                 manage_url: MANAGE_URL.into(),
             }
         );
+    }
+
+    #[test]
+    fn request_activate_rejects_unsafe_manage_url_schemes() {
+        let (_, pk) = generate_keypair().unwrap();
+        let dev_id = "d".repeat(64);
+        let file_body = serde_json::json!({
+            "error": "device_limit_reached",
+            "message": "Limit hit",
+            "active_devices": 3,
+            "max_devices": 3,
+            "manage_url": "file:///etc/passwd",
+        })
+        .to_string();
+        let js_body = serde_json::json!({
+            "error": "device_limit_reached",
+            "message": "Limit hit",
+            "active_devices": 3,
+            "max_devices": 3,
+            "manage_url": "javascript:alert(1)",
+        })
+        .to_string();
+        let server = MockServer::start(vec![
+            MockReply::json(403, file_body),
+            MockReply::json(403, js_body),
+        ]);
+
+        for _ in 0..2 {
+            let err = request_activate(&server.url, &pk, "MANTA1-k", &dev_id, "PC", "windows")
+                .unwrap_err();
+            assert_eq!(
+                err,
+                ActivateError::LimitReached {
+                    message: "Limit hit".into(),
+                    active_devices: 3,
+                    max_devices: 3,
+                    manage_url: MANAGE_URL.into(),
+                }
+            );
+        }
     }
 
     #[test]

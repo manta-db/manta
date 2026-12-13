@@ -330,12 +330,17 @@ pub fn init(cx: &mut App) {
     let key = license_path().and_then(|p| load_key(&p));
     let lease_token = activation_path().and_then(|p| load_key(&p));
     let notice = notice_path().and_then(|p| load_notice(&p));
+    let current_device_id = if lease_token.is_some() && PUBLIC_KEY.is_some() {
+        device::device_id()
+    } else {
+        ""
+    };
     let status = status_from_local(
         PUBLIC_KEY.as_ref(),
         key.as_deref(),
         lease_token.as_deref(),
         notice.as_deref(),
-        device::device_id(),
+        current_device_id,
         release_date(),
     );
     cx.set_global(LicenseState {
@@ -429,12 +434,12 @@ pub fn apply_activated(
 }
 
 pub fn apply_deactivated(cx: &mut App) -> Result<(), String> {
-    if let Some(path) = license_path() {
-        remove_key(&path).map_err(|e| format!("Could not remove the license key file: {e}"))?;
-    }
     if let Some(path) = activation_path() {
         remove_key(&path)
             .map_err(|e| format!("Could not remove the activation token file: {e}"))?;
+    }
+    if let Some(path) = license_path() {
+        remove_key(&path).map_err(|e| format!("Could not remove the license key file: {e}"))?;
     }
     if let Some(path) = notice_path() {
         remove_notice(&path)
@@ -450,10 +455,10 @@ pub fn apply_deactivated(cx: &mut App) -> Result<(), String> {
 }
 
 pub fn apply_revoked(reason: &str, cx: &mut App) {
-    if let Some(path) = license_path() {
+    if let Some(path) = activation_path() {
         let _ = remove_key(&path);
     }
-    if let Some(path) = activation_path() {
+    if let Some(path) = license_path() {
         let _ = remove_key(&path);
     }
     if let Some(path) = notice_path() {

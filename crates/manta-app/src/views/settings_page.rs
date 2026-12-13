@@ -4420,7 +4420,7 @@ impl SettingsPage {
                     false,
                     p,
                 )),
-                None,
+                self.license_error.clone(),
             ),
             license::LicenseStatus::Lapsed(l) => (
                 Self::card(p)
