@@ -1,20 +1,52 @@
 //! Engine-aware SQL identifier quoting and statement builders.
 
+use std::fmt::Write;
+
 use manta_core::connection::EngineKind;
 use manta_core::driver::{
     CellEdit, PG_CTID_COL, PageRequest, QueryResult, RowDelete, RowInsert, SQLITE_ROWID_COL,
     SortDirection, SortSpec, Value,
 };
+use manta_core::engine_spec::{
+    BindParamStyle, EmptyInsertSyntax, HiddenRowId, IdentQuoteStyle, PaginationStyle,
+};
 use manta_core::{MantaError, Result};
+
+fn param_style(engine: EngineKind) -> BindParamStyle {
+    engine
+        .spec()
+        .sql
+        .map_or(BindParamStyle::QuestionMark, |s| s.param_style)
+}
+
+fn push_bind_placeholder(out: &mut String, style: BindParamStyle, index: usize) {
+    match style {
+        BindParamStyle::DollarNumbered => {
+            let _ = write!(out, "${index}");
+        }
+        BindParamStyle::AtPNumbered => {
+            let _ = write!(out, "@P{index}");
+        }
+        BindParamStyle::QuestionMark => out.push('?'),
+    }
+}
+
+fn bind_placeholder(style: BindParamStyle, index: usize) -> String {
+    let mut out = String::new();
+    push_bind_placeholder(&mut out, style, index);
+    out
+}
 
 /// Quotes an identifier for `engine`, doubling embedded quote characters.
 pub fn quote_ident(engine: EngineKind, ident: &str) -> String {
-    match engine {
-        EngineKind::MySql | EngineKind::MariaDb | EngineKind::ClickHouse => {
-            format!("`{}`", ident.replace('`', "``"))
-        }
-        EngineKind::MsSql => format!("[{}]", ident.replace(']', "]]")),
-        _ => format!("\"{}\"", ident.replace('"', "\"\"")),
+    match engine
+        .spec()
+        .sql
+        .map_or(IdentQuoteStyle::DoubleQuote, |s| s.quote_style)
+    {
+        IdentQuoteStyle::Backtick => format!("`{}`", ident.replace('`', "``")),
+        IdentQuoteStyle::Bracket => format!("[{}]", ident.replace(']', "]]")),
+        IdentQuoteStyle::DoubleQuote => format!("\"{}\"", ident.replace('"', "\"\"")),
     }
 }
 
@@ -52,20 +84,27 @@ pub fn build_page_sql_in(
         "SELECT COUNT(*) {}",
         from_clause(engine, schema, &req.object, req.filter.as_deref())
     );
-    let page = if engine == EngineKind::MsSql {
-        if req.sort.is_empty() {
-            format!(
-                "{sql} ORDER BY (SELECT NULL) OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
-                req.offset, req.limit
-            )
-        } else {
-            format!(
-                "{sql} OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
-                req.offset, req.limit
-            )
+    let pagination = engine
+        .spec()
+        .sql
+        .map_or(PaginationStyle::LimitOffset, |s| s.pagination);
+    let page = match pagination {
+        PaginationStyle::OffsetFetch => {
+            if req.sort.is_empty() {
+                format!(
+                    "{sql} ORDER BY (SELECT NULL) OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
+                    req.offset, req.limit
+                )
+            } else {
+                format!(
+                    "{sql} OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
+                    req.offset, req.limit
+                )
+            }
         }
-    } else {
-        format!("{sql} LIMIT {} OFFSET {}", req.limit, req.offset)
+        PaginationStyle::LimitOffset => {
+            format!("{sql} LIMIT {} OFFSET {}", req.limit, req.offset)
+        }
     };
     (page, count)
 }
@@ -92,10 +131,14 @@ fn build_select_sql_with_projection(
     include_row_id: bool,
 ) -> String {
     let projection = if include_row_id {
-        match engine {
-            EngineKind::Sqlite => format!(r#"_rowid_ AS "{SQLITE_ROWID_COL}", *"#),
-            EngineKind::Postgres => format!(r#"ctid::text AS "{PG_CTID_COL}", *"#),
-            _ => "*".to_string(),
+        match engine
+            .spec()
+            .sql
+            .map_or(HiddenRowId::None, |s| s.hidden_row_id)
+        {
+            HiddenRowId::SqliteRowId => format!(r#"_rowid_ AS "{SQLITE_ROWID_COL}", *"#),
+            HiddenRowId::PostgresCtid => format!(r#"ctid::text AS "{PG_CTID_COL}", *"#),
+            HiddenRowId::None => "*".to_string(),
         }
     } else {
         "*".to_string()
@@ -164,25 +207,31 @@ fn build_where_clauses(
     predicate: &[(String, Value)],
     start_param: usize,
 ) -> Vec<String> {
+    let hidden_row_id = engine
+        .spec()
+        .sql
+        .map_or(HiddenRowId::None, |s| s.hidden_row_id);
+    let style = param_style(engine);
     let mut param = start_param;
     let mut out = Vec::with_capacity(predicate.len());
     for (col, val) in predicate {
-        if engine == EngineKind::Sqlite && col == SQLITE_ROWID_COL {
+        if hidden_row_id == HiddenRowId::SqliteRowId && col == SQLITE_ROWID_COL {
             if matches!(val, Value::Null) {
                 out.push("_rowid_ IS NULL".to_string());
             } else {
+                let p = param;
                 param += 1;
-                out.push("_rowid_ = ?".to_string());
+                out.push(format!("_rowid_ = {}", bind_placeholder(style, p)));
             }
             continue;
         }
-        if engine == EngineKind::Postgres && col == PG_CTID_COL {
+        if hidden_row_id == HiddenRowId::PostgresCtid && col == PG_CTID_COL {
             if matches!(val, Value::Null) {
                 out.push("ctid IS NULL".to_string());
             } else {
                 let p = param;
                 param += 1;
-                out.push(format!("ctid = ${p}::tid"));
+                out.push(format!("ctid = {}::tid", bind_placeholder(style, p)));
             }
             continue;
         }
@@ -191,11 +240,7 @@ fn build_where_clauses(
         } else {
             let p = param;
             param += 1;
-            let ph = match engine {
-                EngineKind::Postgres => format!("${p}"),
-                EngineKind::MsSql => format!("@P{p}"),
-                _ => "?".to_string(),
-            };
+            let ph = bind_placeholder(style, p);
             out.push(format!("{} = {ph}", quote_ident(engine, col)));
         }
     }
@@ -224,27 +269,24 @@ pub fn build_edit_sql_in(
             "cell edit without a primary key would update every row".into(),
         ));
     }
-    let placeholder = |n: usize| match engine {
-        EngineKind::Postgres => format!("${n}"),
-        EngineKind::MsSql => format!("@P{n}"),
-        _ => "?".to_string(),
-    };
+    let style = param_style(engine);
     let mut sets = Vec::with_capacity(1 + edit.extra_sets.len());
     sets.push(format!(
         "{} = {}",
         quote_ident(engine, &edit.column),
-        placeholder(1)
+        bind_placeholder(style, 1)
     ));
     for (idx, (col, _)) in edit.extra_sets.iter().enumerate() {
         sets.push(format!(
             "{} = {}",
             quote_ident(engine, col),
-            placeholder(idx + 2)
+            bind_placeholder(style, idx + 2)
         ));
     }
     let next_param = 2 + edit.extra_sets.len();
     let wheres = build_where_clauses(engine, &edit.primary_key, next_param);
-    let limit = if edit.limit_one && matches!(engine, EngineKind::MySql | EngineKind::MariaDb) {
+    let supports_limit_one = engine.spec().sql.is_some_and(|s| s.supports_dml_limit_one);
+    let limit = if edit.limit_one && supports_limit_one {
         " LIMIT 1"
     } else {
         ""
@@ -269,22 +311,23 @@ pub fn build_insert_sql_in(
 ) -> String {
     let target = quote_qualified(engine, schema, table);
     if insert.values.is_empty() {
-        return match engine {
-            EngineKind::MySql | EngineKind::MariaDb => format!("INSERT INTO {target} () VALUES ()"),
-            _ => format!("INSERT INTO {target} DEFAULT VALUES"),
+        let empty_syntax = engine
+            .spec()
+            .sql
+            .map_or(EmptyInsertSyntax::DefaultValues, |s| s.empty_insert_syntax);
+        return match empty_syntax {
+            EmptyInsertSyntax::EmptyParensValues => format!("INSERT INTO {target} () VALUES ()"),
+            EmptyInsertSyntax::DefaultValues => format!("INSERT INTO {target} DEFAULT VALUES"),
         };
     }
+    let style = param_style(engine);
     let cols: Vec<String> = insert
         .values
         .iter()
         .map(|(c, _)| quote_ident(engine, c))
         .collect();
     let placeholders: Vec<String> = (1..=insert.values.len())
-        .map(|n| match engine {
-            EngineKind::Postgres => format!("${n}"),
-            EngineKind::MsSql => format!("@P{n}"),
-            _ => "?".to_string(),
-        })
+        .map(|n| bind_placeholder(style, n))
         .collect();
     format!(
         "INSERT INTO {target} ({}) VALUES ({})",
@@ -309,7 +352,8 @@ pub fn build_delete_sql_in(
         ));
     }
     let wheres = build_where_clauses(engine, &delete.primary_key, 1);
-    let limit = if delete.limit_one && matches!(engine, EngineKind::MySql | EngineKind::MariaDb) {
+    let supports_limit_one = engine.spec().sql.is_some_and(|s| s.supports_dml_limit_one);
+    let limit = if delete.limit_one && supports_limit_one {
         " LIMIT 1"
     } else {
         ""
@@ -323,11 +367,7 @@ pub fn build_delete_sql_in(
 
 /// Conservative bind-parameter limit per statement for `engine`.
 pub fn max_bind_params(engine: EngineKind) -> usize {
-    match engine {
-        EngineKind::MsSql => 2_000,
-        EngineKind::Sqlite => 32_000,
-        _ => 60_000,
-    }
+    engine.spec().sql.map_or(60_000, |s| s.max_bind_params)
 }
 
 /// Clamps `desired` rows per multi-row `INSERT` so `rows * col_count <= max_bind_params(engine)`.
@@ -361,6 +401,7 @@ pub fn build_batch_insert_sql_in(
         ));
     }
     let target = quote_qualified(engine, schema, table);
+    let style = param_style(engine);
     let cols: Vec<String> = columns.iter().map(|c| quote_ident(engine, c)).collect();
     let mut sql = format!("INSERT INTO {target} ({}) VALUES ", cols.join(", "));
     let mut param_idx = 1usize;
@@ -373,13 +414,7 @@ pub fn build_batch_insert_sql_in(
             if c > 0 {
                 sql.push_str(", ");
             }
-            match engine {
-                EngineKind::Postgres => {
-                    sql.push('$');
-                    sql.push_str(&param_idx.to_string());
-                }
-                _ => sql.push('?'),
-            }
+            push_bind_placeholder(&mut sql, style, param_idx);
             param_idx += 1;
         }
         sql.push(')');
@@ -405,6 +440,66 @@ pub(crate) fn strip_hidden_row_id(page: &mut QueryResult, hidden_col: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quote_ident_and_max_bind_params_never_panic_for_any_engine() {
+        for &engine in EngineKind::ALL {
+            assert!(quote_ident(engine, "users").contains("users"));
+            assert!(max_bind_params(engine) > 0);
+        }
+    }
+
+    #[test]
+    fn mssql_and_non_sql_engines_use_expected_syntax() {
+        let cols = vec!["id".into(), "name".into()];
+        assert_eq!(
+            build_batch_insert_sql_in(EngineKind::MsSql, Some("dbo"), "users", &cols, 2).unwrap(),
+            "INSERT INTO [dbo].[users] ([id], [name]) VALUES (@P1, @P2), (@P3, @P4)"
+        );
+        assert_eq!(
+            build_insert_sql_in(
+                EngineKind::MsSql,
+                Some("dbo"),
+                "users",
+                &RowInsert {
+                    values: vec![("name".into(), Value::Text("a".into()))]
+                }
+            ),
+            "INSERT INTO [dbo].[users] ([name]) VALUES (@P1)"
+        );
+        assert_eq!(
+            build_insert_sql_in(
+                EngineKind::MsSql,
+                Some("dbo"),
+                "users",
+                &RowInsert { values: vec![] }
+            ),
+            "INSERT INTO [dbo].[users] DEFAULT VALUES"
+        );
+        let edit = CellEdit {
+            primary_key: vec![("id".into(), Value::Int(1))],
+            column: "name".into(),
+            new_value: Value::Text("b".into()),
+            extra_sets: vec![],
+            limit_one: true,
+        };
+        assert_eq!(
+            build_edit_sql_in(EngineKind::MsSql, Some("dbo"), "users", &edit).unwrap(),
+            "UPDATE [dbo].[users] SET [name] = @P1 WHERE [id] = @P2"
+        );
+        let del = RowDelete {
+            primary_key: vec![("id".into(), Value::Int(1))],
+            limit_one: true,
+        };
+        assert_eq!(
+            build_delete_sql_in(EngineKind::MsSql, Some("dbo"), "users", &del).unwrap(),
+            "DELETE FROM [dbo].[users] WHERE [id] = @P1"
+        );
+        assert_eq!(max_bind_params(EngineKind::MsSql), 2_000);
+        assert_eq!(max_bind_params(EngineKind::Sqlite), 32_000);
+        assert_eq!(max_bind_params(EngineKind::MongoDb), 60_000);
+        assert_eq!(max_bind_params(EngineKind::Redis), 60_000);
+    }
 
     #[test]
     fn batch_insert_sql_quotes_and_numbers_placeholders_per_engine() {

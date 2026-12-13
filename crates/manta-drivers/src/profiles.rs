@@ -317,11 +317,7 @@ pub fn resolve_effective_connection(
     //    otherwise inline `credential_source` or referenced `credential_profile_id`.
     if let Some(iam) = cfg.aws_iam.as_ref() {
         let host = cfg.host.as_deref().unwrap_or("");
-        let port = cfg.port.unwrap_or(match cfg.engine {
-            manta_core::connection::EngineKind::MySql
-            | manta_core::connection::EngineKind::MariaDb => 3306,
-            _ => 5432,
-        });
+        let port = cfg.port.or(cfg.engine.spec().default_port).unwrap_or(5432);
         let user = cfg.username.as_deref().unwrap_or("");
         let token = crate::cloud_auth::generate_rds_iam_auth_token(host, port, user, iam)?;
         secrets.password = Some(token);
