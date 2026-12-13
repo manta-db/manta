@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use manta_bridge::{BridgeHandle, SessionScope};
 use manta_core::agent::{
-    AgentId, AgentLaunchContext, AgentLaunchSpec, AgentRegistry, BuiltInAgent,
+    AgentId, AgentLaunchContext, AgentLaunchSpec, AgentPermissionMode, AgentRegistry, BuiltInAgent,
     BuiltInAgentOverride, CustomAgentProfile, SessionBundle, build_custom_profile_launch,
 };
 use manta_core::agent_account::{resolve_account_env, system_provider_dir};
@@ -121,6 +121,8 @@ pub struct AgentLaunchRequest {
     pub custom_profile: Option<CustomAgentProfile>,
     /// Per-builtin overrides when `id` is [`AgentId::BuiltIn`].
     pub builtin_override: Option<BuiltInAgentOverride>,
+    /// Effective CLI permission preset for built-in agents.
+    pub permission_mode: AgentPermissionMode,
     /// Enriched search environment from [`AgentBinaryCache`].
     pub search_env: Option<AgentSearchEnv>,
     pub account_env: Vec<(String, String)>,
@@ -152,6 +154,7 @@ impl AgentLaunchRequest {
             custom_command: None,
             custom_profile: None,
             builtin_override: None,
+            permission_mode: AgentPermissionMode::AgentDefault,
             search_env: None,
             account_env: Vec::new(),
             account_id: None,
@@ -211,6 +214,7 @@ impl AgentLaunchRequest {
             AgentId::BuiltIn(b) => {
                 let b = *b;
                 self.builtin_override = Some(prefs.builtin_override(b));
+                self.permission_mode = prefs.effective_permission_mode(b);
                 let kept = rec.account.as_deref().filter(|id| prefs.has_account(b, id));
                 let account = kept
                     .unwrap_or_else(|| prefs.active_account_id(b))
@@ -327,6 +331,7 @@ pub async fn launch_agent(
             .as_ref()
             .map(|o| o.extra_args.clone())
             .filter(|s| !s.trim().is_empty()),
+        permission_mode: request.permission_mode,
         search_env: request.search_env.clone(),
         account_env: request.account_env.clone(),
         account_id: request.account_id.clone(),

@@ -8,7 +8,10 @@ use manta_app::agent::{
 use manta_app::state::{TabKind, WorktreeState};
 use manta_app::ui::prefs::AiAgentPrefs;
 use manta_bridge::{BridgeConfig, BridgeHandle, BridgeServer};
-use manta_core::agent::{AgentId, AgentRegistry, BuiltInAgent, CustomAgentProfile};
+use manta_core::agent::{
+    AgentId, AgentPermissionMode, AgentRegistry, BuiltInAgent, BuiltInAgentOverride,
+    CustomAgentProfile,
+};
 use manta_core::agent_account::ManagedAccount;
 use manta_core::agent_resume::{AgentSessionRecord, ProviderSession, SessionStart};
 use manta_core::approval::{ApprovalEvent, ApprovalManager, ApprovalRequest, ApprovalState};
@@ -355,6 +358,7 @@ fn binary_cache_filters_disabled_and_orders_default_first() {
             enabled: false,
             binary_path: None,
             extra_args: String::new(),
+            permission_mode: None,
         },
     );
     prefs.custom_profiles.push(CustomAgentProfile {
@@ -596,4 +600,63 @@ fn resume_picks_account_session_and_note_from_record() {
         Some("Helper")
     );
     assert_eq!(note, fresh("Helper"));
+}
+
+#[tokio::test]
+async fn launch_and_resume_apply_effective_permission_mode() {
+    let h = harness().await;
+    let registry = AgentRegistry::new();
+    let conn = sqlite_connection();
+
+    let mut req = AgentLaunchRequest::new(
+        AgentId::BuiltIn(BuiltInAgent::ClaudeCode),
+        conn.clone(),
+        "main",
+        h.dir.path().join("data"),
+        h.dir.path().join("bin"),
+    );
+    req.permission_mode = AgentPermissionMode::FullAccess;
+    let launched = launch_agent(&h.bridge, &registry, &req).await.unwrap();
+    assert!(
+        launched
+            .spec
+            .args
+            .contains(&"--dangerously-skip-permissions".to_string())
+    );
+
+    let mut prefs = AiAgentPrefs {
+        permission_mode: AgentPermissionMode::FullAccess,
+        ..Default::default()
+    };
+    prefs.builtin_overrides.insert(
+        BuiltInAgent::ClaudeCode,
+        BuiltInAgentOverride {
+            permission_mode: Some(AgentPermissionMode::ApproveForMe),
+            ..Default::default()
+        },
+    );
+    let rec = AgentSessionRecord {
+        agent: AgentId::BuiltIn(BuiltInAgent::ClaudeCode),
+        custom_command: None,
+        account: None,
+        provider_session: None,
+        cwd: h.dir.path().to_path_buf(),
+    };
+    let mut resumed = AgentLaunchRequest::new(
+        AgentId::BuiltIn(BuiltInAgent::ClaudeCode),
+        conn,
+        "main",
+        h.dir.path().join("data"),
+        h.dir.path().join("bin"),
+    );
+    resumed.resume(&rec, &prefs, None, None);
+    assert_eq!(resumed.permission_mode, AgentPermissionMode::ApproveForMe);
+    let launched_resumed = launch_agent(&h.bridge, &registry, &resumed).await.unwrap();
+    assert!(
+        launched_resumed
+            .spec
+            .args
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "acceptEdits"])
+    );
 }

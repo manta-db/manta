@@ -2668,6 +2668,7 @@ impl Shell {
             _ if resume.is_some() => {}
             AgentId::BuiltIn(b) => {
                 request.builtin_override = Some(self.ui_prefs.ai_agents.builtin_override(*b));
+                request.permission_mode = self.ui_prefs.ai_agents.effective_permission_mode(*b);
                 let active_id = self.ui_prefs.ai_agents.active_account_id(*b).to_string();
                 request.account_env =
                     resolve_account_env(&self.services.data_dir, *b, &active_id);

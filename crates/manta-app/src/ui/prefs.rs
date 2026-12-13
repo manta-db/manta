@@ -5,7 +5,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use manta_core::agent::{AgentId, BuiltInAgent, BuiltInAgentOverride, CustomAgentProfile};
+use manta_core::agent::{
+    AgentId, AgentPermissionMode, BuiltInAgent, BuiltInAgentOverride, CustomAgentProfile,
+    deserialize_permission_mode_tolerant,
+};
 use manta_core::agent_account::{
     ManagedAccount, SYSTEM_ACCOUNT_ID, SYSTEM_ACCOUNT_LABEL, numbered_account_label,
     supports_multi_account,
@@ -259,6 +262,12 @@ impl Default for ConnectionViewPrefs {
 pub struct AiAgentPrefs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_agent: Option<AgentId>,
+    #[serde(
+        default,
+        skip_serializing_if = "AgentPermissionMode::is_agent_default",
+        deserialize_with = "deserialize_permission_mode_tolerant"
+    )]
+    pub permission_mode: AgentPermissionMode,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub builtin_overrides: BTreeMap<BuiltInAgent, BuiltInAgentOverride>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -270,6 +279,13 @@ pub struct AiAgentPrefs {
 }
 
 impl AiAgentPrefs {
+    pub fn effective_permission_mode(&self, agent: BuiltInAgent) -> AgentPermissionMode {
+        self.builtin_overrides
+            .get(&agent)
+            .and_then(|o| o.permission_mode)
+            .unwrap_or(self.permission_mode)
+    }
+
     pub fn is_builtin_enabled(&self, agent: BuiltInAgent) -> bool {
         self.builtin_overrides
             .get(&agent)

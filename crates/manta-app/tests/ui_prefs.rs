@@ -57,6 +57,7 @@ fn ai_agent_prefs_round_trip_and_default_on_legacy_json() {
             enabled: false,
             binary_path: Some("/usr/local/bin/codex".into()),
             extra_args: "--model o3".into(),
+            permission_mode: None,
         },
     );
     prefs.ai_agents.custom_profiles.push(CustomAgentProfile {
@@ -68,6 +69,81 @@ fn ai_agent_prefs_round_trip_and_default_on_legacy_json() {
     let p = d.path().join("ai.json");
     prefs.save(&p).unwrap();
     assert_eq!(UiPrefs::load(&p), prefs);
+}
+
+#[test]
+fn ai_agent_permission_mode_round_trips_and_tolerates_invalid_values() {
+    use manta_core::agent::{
+        AgentId, AgentPermissionMode, BuiltInAgent, BuiltInAgentOverride,
+    };
+    let d = tempfile::tempdir().unwrap();
+    let mut prefs = UiPrefs::default();
+    assert_eq!(
+        prefs.ai_agents.permission_mode,
+        AgentPermissionMode::AgentDefault
+    );
+    assert_eq!(
+        prefs
+            .ai_agents
+            .effective_permission_mode(BuiltInAgent::ClaudeCode),
+        AgentPermissionMode::AgentDefault
+    );
+
+    prefs.ai_agents.permission_mode = AgentPermissionMode::FullAccess;
+    prefs.ai_agents.builtin_overrides.insert(
+        BuiltInAgent::ClaudeCode,
+        BuiltInAgentOverride {
+            permission_mode: Some(AgentPermissionMode::Ask),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        prefs
+            .ai_agents
+            .effective_permission_mode(BuiltInAgent::ClaudeCode),
+        AgentPermissionMode::Ask
+    );
+    assert_eq!(
+        prefs
+            .ai_agents
+            .effective_permission_mode(BuiltInAgent::Antigravity),
+        AgentPermissionMode::FullAccess
+    );
+
+    let p = d.path().join("perm.json");
+    prefs.save(&p).unwrap();
+    assert_eq!(UiPrefs::load(&p).ai_agents, prefs.ai_agents);
+
+    let corrupt = write(
+        &d,
+        r#"{
+            "ai_agents": {
+                "default_agent": {"type": "built-in", "id": "claude-code"},
+                "permission_mode": "bogus-mode",
+                "builtin_overrides": {
+                    "claude-code": { "enabled": true, "permission_mode": "not-real" }
+                },
+                "custom_profiles": [{ "id": "p1", "name": "KeepMe", "command": "echo hi" }]
+            }
+        }"#,
+    );
+    let loaded = UiPrefs::load(&corrupt);
+    assert_eq!(
+        loaded.ai_agents.permission_mode,
+        AgentPermissionMode::AgentDefault
+    );
+    assert_eq!(
+        loaded.ai_agents.default_agent,
+        Some(AgentId::BuiltIn(BuiltInAgent::ClaudeCode))
+    );
+    assert_eq!(loaded.ai_agents.custom_profiles.len(), 1);
+    assert_eq!(
+        loaded
+            .ai_agents
+            .builtin_override(BuiltInAgent::ClaudeCode)
+            .permission_mode,
+        None
+    );
 }
 
 #[cfg(unix)]
