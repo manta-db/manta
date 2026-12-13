@@ -7,8 +7,9 @@
 //! The tab row (`tab_row`) sits above the center and the Right Dock in the shell's main column;
 //! it is also the window's drag area and holds the window controls.
 //!
-//! An agent pane with a pending approval shows a one-line strip with Review; the cards
-//! themselves live in `RightDock` (`Approvals` tab).
+//! An agent pane with an active approval docks the interactive approval sheet full-bleed
+//! below its terminal; off-tab and external-MCP approvals surface in a floating toast and in
+//! `RightDock` (`Approvals` tab).
 
 use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
@@ -25,8 +26,9 @@ use gpui_kit::*;
 use manta_app::db_tree::{RowKind, TreeRow};
 use manta_app::explorer::{LoadError, Loadable, conn_status};
 use manta_app::state::{
-    DropAnchor, DropTarget, LayoutId, LayoutTab, PaneDrop, SplitAxis, SplitNode,
-    SplitSide, TabId, TabKind, TabState, Wake, WorktreeState, approval_strip_text, pane_drop_zone,
+    DropAnchor, DropTarget, LayoutId, LayoutTab, PaneDrop, RightDockTab, SplitAxis, SplitNode,
+    SplitSide, TabId, TabKind, TabState, Wake, WorktreeState, pane_drop_zone,
+    select_offscreen_toast,
 };
 use manta_app::ui::brand::{IconRef, agent_icon};
 use manta_app::ui::chrome::{
@@ -46,11 +48,12 @@ use manta_app::ui::tokens::{
 use manta_app::ui::assets::{TAB_FOOT_LEFT_ASSET, TAB_FOOT_RIGHT_ASSET};
 use manta_app::ui::window_chrome::ChromeLayout;
 use manta_core::agent::AgentId;
-use manta_core::approval::ApprovalState;
+use manta_core::approval::{ApprovalRecord, ApprovalState};
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
 
 use super::{Shell, database_panel};
 use super::explorer_pane::status_mark;
+use crate::views::approval_drawer;
 use crate::views::connection_hub;
 use crate::views::import_status::{self, ImportToastActions};
 use crate::views::plus_menu::{menu_item, plus_menu};
@@ -58,58 +61,94 @@ use crate::views::right_dock;
 use crate::views::routine_view::routine_icon;
 use crate::views::window_frame;
 
-/// One line under an agent pane while it has a `Pending` approval (the oldest): what it wants and
-/// a Review button. Approve and Reject live only in the Approvals panel.
-fn approval_strip(
+/// Docked approval sheet (expanded `ApprovalCard`, collapsed 1-line bar, or slim finished
+/// feedback bar) anchored full-bleed under an agent terminal.
+fn docked_approval_sheet(
+    shell: &Shell,
+    key: &WorktreeKey,
     worktree: &WorktreeState,
     agent_session_id: &str,
     cx: &mut Context<Shell>,
-) -> Option<Div> {
-    let p = palette(cx);
-    let pending: Vec<_> = worktree
-        .cards()
-        .filter(|r| {
-            r.request.agent_session_id == agent_session_id && r.state == ApprovalState::Pending
-        })
-        .collect();
-    let record = pending.first()?;
-    let id = record.request.id.clone();
-    Some(
-        div()
-            .mx_2()
-            .mb_2()
-            .px_2p5()
-            .py_1p5()
-            .flex()
-            .items_center()
-            .gap_2()
-            .corner_md()
-            .border_1()
-            .border_color(with_alpha(p.warning, 0.35))
-            .bg(with_alpha(p.warning, 0.06))
-            .type_role(TypeRole::Secondary)
-            .child(Icon::new(IconName::Pause).text_color(rgb(p.warning)))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .child(approval_strip_text(&record.request)),
-            )
-            .when(pending.len() > 1, |d| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .text_color(rgb(p.muted))
-                        .child(format!("+{} more", pending.len() - 1)),
+) -> Option<AnyElement> {
+    let cards: Vec<&ApprovalRecord> = worktree.cards().collect();
+    if let Some((active, _, total)) = shell
+        .approval_ui
+        .active_for_session(agent_session_id, &cards)
+    {
+        if shell.approval_ui.is_collapsed(agent_session_id) {
+            let env_tag = shell.connection_env_tag(&active.request.worktree.connection_id);
+            let sid = agent_session_id.to_string();
+            return Some(
+                approval_drawer::collapsed_docked_bar(
+                    active,
+                    env_tag,
+                    total,
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.toggle_approval_sheet_collapse(sid.clone(), cx);
+                    }),
+                    cx,
                 )
-            })
-            .child(div().flex_1())
-            .child(
-                outline_button(format!("review-{id}"), "Review", None).on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| this.review_approval(id.clone(), cx),
-                )),
-            ),
-    )
+                .into_any_element(),
+            );
+        }
+        let (card, _) = shell.cards.get(&active.request.id)?;
+        return Some(card.clone().into_any_element());
+    }
+    if let Some(finished) = worktree
+        .finished_cards
+        .iter()
+        .rev()
+        .find(|c| c.record.request.agent_session_id == agent_session_id)
+    {
+        let on_dismiss = (finished.record.state == ApprovalState::Expired).then(|| {
+            let target = key.clone();
+            let id = finished.record.request.id.clone();
+            Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.state.worktree_mut(&target).dismiss_card(&id);
+                this.drop_stale_cards();
+                cx.notify();
+            })) as Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>
+        });
+        return Some(
+            approval_drawer::finished_docked_bar(&finished.record, on_dismiss, cx)
+                .into_any_element(),
+        );
+    }
+    None
+}
+
+/// Global floating workspace toast for off-tab or external-MCP pending approvals, stacked above
+/// `import_toast` when both are visible.
+fn render_approval_toast(
+    shell: &Shell,
+    import_toast_visible: bool,
+    cx: &mut Context<Shell>,
+) -> Option<Stateful<Div>> {
+    let ordered = shell.state.ordered_cards();
+    let right_open = shell.right_dock.open && shell.right_dock.tab == RightDockTab::Approvals;
+    let summary = select_offscreen_toast(
+        &ordered,
+        &shell.docked_approval_sessions,
+        right_open,
+        &shell.approval_ui,
+        |conn_id| shell.connection_env_tag(conn_id),
+    )?;
+    let env_tag = shell.connection_env_tag(&summary.primary.request.worktree.connection_id);
+    let bottom_offset_px = if import_toast_visible { 96. } else { 12. };
+    let primary_id = summary.primary.request.id.clone();
+    let all_ids = summary.all_ids.clone();
+    Some(approval_drawer::offscreen_toast(
+        &summary,
+        env_tag,
+        bottom_offset_px,
+        cx.listener(move |this, _: &ClickEvent, window, cx| {
+            this.review_toast_approval(primary_id.clone(), window, cx);
+        }),
+        cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.dismiss_approval_toast(all_ids.clone(), cx);
+        }),
+        cx,
+    ))
 }
 
 fn render_agent_error_banner(shell: &Shell, cx: &mut Context<Shell>) -> Option<Div> {
@@ -221,96 +260,112 @@ fn render_connect_banner(shell: &Shell, cx: &mut Context<Shell>) -> Option<Div> 
 pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
     let error_banner = render_agent_error_banner(shell, cx);
     let connect_banner = render_connect_banner(shell, cx);
-    if let Some((view, _)) = &shell.data_file_view {
-        return div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .children(error_banner)
-            .children(connect_banner)
-            .child(div().flex_1().min_h_0().child(view.clone()));
-    }
     let pane = div()
         .size_full()
         .flex()
         .flex_col()
         .children(error_banner)
         .children(connect_banner);
-    let Some(conn) = shell
-        .state
-        .selected_connection()
-        .and_then(|id| shell.connection(id))
-    else {
-        return pane.child(div().flex_1().min_h_0().child(connection_hub::render(shell, cx)));
-    };
-    let Some((key, worktree)) = shown_worktree(shell) else {
-        return pane.child(render_pending_connection(shell, conn, cx));
-    };
-    let layouts = worktree.layouts();
-    let body = if !layouts.tabs().is_empty() && layouts.shown_tabs().is_empty() {
-        let n = layouts.settled_count();
-        empty_view(IconName::SquareCode, "No open tabs".to_string(), cx)
-            .child(
-                ghost_button(
-                    "empty-settled",
-                    format!("{n} settled tab{}", if n == 1 { "" } else { "s" }),
+
+    let (stage_content, peek, import_toast, import_strip) =
+        if let Some((view, _)) = &shell.data_file_view {
+            (view.clone().into_any_element(), None, None, None)
+        } else if let Some(conn) = shell
+            .state
+            .selected_connection()
+            .and_then(|id| shell.connection(id))
+        {
+            if let Some((key, worktree)) = shown_worktree(shell) {
+                let layouts = worktree.layouts();
+                let body = if !layouts.tabs().is_empty() && layouts.shown_tabs().is_empty() {
+                    let n = layouts.settled_count();
+                    empty_view(IconName::SquareCode, "No open tabs".to_string(), cx)
+                        .child(
+                            ghost_button(
+                                "empty-settled",
+                                format!("{n} settled tab{}", if n == 1 { "" } else { "s" }),
+                                None,
+                            )
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.set_settled_menu_open(true, cx)
+                            })),
+                        )
+                        .into_any_element()
+                } else if worktree.tabs.is_empty() {
+                    empty_view(
+                        IconName::SquareCode,
+                        format!("No open tabs in {} / {}", conn.name, key.database),
+                        cx,
+                    )
+                    .child(
+                        primary_button("empty-new-query", "New query", Some(IconName::Plus))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_query(cx))),
+                    )
+                    .into_any_element()
+                } else {
+                    let layouts = worktree.layouts();
+                    let active = layouts.active();
+                    match active.zip(active.and_then(|id| layouts.visible_root(id))) {
+                        Some((id, root)) => layout_tree(shell, key, worktree, id, root, &[], cx),
+                        None => div().into_any_element(),
+                    }
+                };
+                let import_state = shell.import_state(key);
+                let cancel_key = key.clone();
+                let import_strip = import_state.and_then(|st| {
+                    import_status::render_strip(
+                        st,
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.cancel_import(&cancel_key, cx);
+                        }),
+                        cx,
+                    )
+                });
+                let save_key = key.clone();
+                let retry_key = key.clone();
+                let dismiss_key = key.clone();
+                let import_toast = import_state.and_then(|st| {
+                    import_status::render_toast(
+                        st,
+                        ImportToastActions {
+                            on_save_failed: Box::new(cx.listener(
+                                move |this, _: &ClickEvent, window, cx| {
+                                    this.save_failed_import_artifact(save_key.clone(), window, cx);
+                                },
+                            )),
+                            on_retry: Box::new(cx.listener(
+                                move |this, _: &ClickEvent, window, cx| {
+                                    this.retry_failed_import(retry_key.clone(), window, cx);
+                                },
+                            )),
+                            on_dismiss: Box::new(cx.listener(
+                                move |this, _: &ClickEvent, _, cx| {
+                                    this.dismiss_import_toast(&dismiss_key, cx);
+                                },
+                            )),
+                        },
+                        cx,
+                    )
+                });
+                (body, peek_overlay(shell, cx), import_toast, import_strip)
+            } else {
+                (
+                    render_pending_connection(shell, conn, cx).into_any_element(),
+                    None,
+                    None,
                     None,
                 )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.set_settled_menu_open(true, cx)
-                })),
+            }
+        } else {
+            (
+                connection_hub::render(shell, cx).into_any_element(),
+                None,
+                None,
+                None,
             )
-            .into_any_element()
-    } else if worktree.tabs.is_empty() {
-        empty_view(
-            IconName::SquareCode,
-            format!("No open tabs in {} / {}", conn.name, key.database),
-            cx,
-        )
-        .child(
-            primary_button("empty-new-query", "New query", Some(IconName::Plus))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_query(cx))),
-        )
-        .into_any_element()
-    } else {
-        let layouts = worktree.layouts();
-        let active = layouts.active();
-        match active.zip(active.and_then(|id| layouts.visible_root(id))) {
-            Some((id, root)) => layout_tree(shell, key, worktree, id, root, &[], cx),
-            None => div().into_any_element(),
-        }
-    };
-    let import_state = shell.import_state(key);
-    let cancel_key = key.clone();
-    let import_strip = import_state.and_then(|st| {
-        import_status::render_strip(
-            st,
-            cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.cancel_import(&cancel_key, cx);
-            }),
-            cx,
-        )
-    });
-    let save_key = key.clone();
-    let retry_key = key.clone();
-    let dismiss_key = key.clone();
-    let import_toast = import_state.and_then(|st| {
-        import_status::render_toast(
-            st,
-            ImportToastActions {
-                on_save_failed: Box::new(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.save_failed_import_artifact(save_key.clone(), window, cx);
-                })),
-                on_retry: Box::new(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.retry_failed_import(retry_key.clone(), window, cx);
-                })),
-                on_dismiss: Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.dismiss_import_toast(&dismiss_key, cx);
-                })),
-            },
-            cx,
-        )
-    });
+        };
+
+    let approval_toast = render_approval_toast(shell, import_toast.is_some(), cx);
 
     pane.child(
         div()
@@ -318,16 +373,17 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
             .flex_1()
             .min_h_0()
             .flex()
-            .child(div().flex_1().min_w_0().h_full().child(body))
-            .children(peek_overlay(shell, worktree, cx))
-            .children(import_toast),
+            .child(div().flex_1().min_w_0().h_full().child(stage_content))
+            .children(peek)
+            .children(import_toast)
+            .children(approval_toast),
     )
     .children(import_strip)
 }
 
 /// Spec Call 7: the peeked agent's terminal in a card over the stage. Not drawn while the
 /// agent's own pane is, so its terminal entity is painted once.
-fn peek_overlay(shell: &Shell, worktree: &WorktreeState, cx: &mut Context<Shell>) -> Option<Div> {
+fn peek_overlay(shell: &Shell, cx: &mut Context<Shell>) -> Option<Div> {
     let session = &shell.peek.as_ref()?.session;
     if shell.agent_pane_drawn(session) {
         return None;
@@ -342,14 +398,18 @@ fn peek_overlay(shell: &Shell, worktree: &WorktreeState, cx: &mut Context<Shell>
         AgentState::Idle => "idle",
         AgentState::Exited => "exited",
     };
-    let body = match approval_strip(worktree, session, cx) {
+    let sheet = shell
+        .state
+        .worktree(&agent.worktree)
+        .and_then(|wt| docked_approval_sheet(shell, &agent.worktree, wt, session, cx));
+    let body = match sheet {
         None => agent.render(cx).into_any_element(),
-        Some(strip) => div()
+        Some(sheet) => div()
             .size_full()
             .flex()
             .flex_col()
             .child(div().flex_1().min_h_0().child(agent.render(cx)))
-            .child(strip.flex_none().bg(rgb(p.terminal_bg)))
+            .child(div().flex_none().child(sheet))
             .into_any_element(),
     };
     let header = div()
@@ -2245,14 +2305,14 @@ fn pane_card(
                 }
                 .into_any_element(),
             };
-            match approval_strip(worktree, agent_session_id, cx) {
+            match docked_approval_sheet(shell, key, worktree, agent_session_id, cx) {
                 None => agent,
-                Some(strip) => div()
+                Some(sheet) => div()
                     .size_full()
                     .flex()
                     .flex_col()
                     .child(div().flex_1().min_h_0().child(agent))
-                    .child(strip.flex_none().bg(rgb(p.terminal_bg)))
+                    .child(div().flex_none().child(sheet))
                     .into_any_element(),
             }
         }
