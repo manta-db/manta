@@ -130,6 +130,8 @@ pub struct RestoreOptions {
     /// `--clean --if-exists` for `pg_restore`, or clean empty staging DB for SQLite `.sql` restore.
     pub clean_before_restore: bool,
     pub stop_on_error: bool,
+    /// PostgreSQL only: `--single-transaction`, so a failed restore leaves the database untouched.
+    pub single_transaction: bool,
     pub custom_tool_path: Option<PathBuf>,
 }
 
@@ -138,6 +140,7 @@ impl Default for RestoreOptions {
         Self {
             clean_before_restore: false,
             stop_on_error: true,
+            single_transaction: true,
             custom_tool_path: None,
         }
     }
