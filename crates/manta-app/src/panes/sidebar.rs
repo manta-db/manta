@@ -133,6 +133,8 @@ fn header(
                 .hover(|s| s.bg(rgb(field_hover_fill(p))))
                 .type_role(TypeRole::Control)
                 .text_color(rgb(p.muted))
+                // Windows hit-tests the header as a caption (drag area) unless this occludes it.
+                .occlude()
                 // A press here must not start a window move.
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -148,14 +150,17 @@ fn header(
                 ),
         )
         .child(
-            icon_button(
-                "sidebar-toggle",
-                IconName::PanelLeftClose,
-                "Hide Sidebar (Ctrl+B)",
-            )
-            .size(ButtonSize::Icon)
-            .mt(ui_rem(1.))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_explorer(cx))),
+            // Occluding wrapper: see the search field above.
+            div().flex_none().occlude().child(
+                icon_button(
+                    "sidebar-toggle",
+                    IconName::PanelLeftClose,
+                    "Hide Sidebar (Ctrl+B)",
+                )
+                .size(ButtonSize::Icon)
+                .mt(ui_rem(1.))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_explorer(cx))),
+            ),
         )
 }
 
