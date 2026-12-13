@@ -746,7 +746,9 @@ pub async fn run_multi_table_transfer(
         };
         let dst_obj = crate::grid::object_ref(
             req.dst_engine,
-            (req.dst_engine == EngineKind::Postgres)
+            req.dst_engine
+                .spec()
+                .uses_schema_namespace
                 .then_some(table.schema.as_deref())
                 .flatten(),
             &dst_name,

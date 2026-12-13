@@ -22,6 +22,7 @@ use manta_app::state::SplitSide;
 use super::workspace_pane::DraggedObject;
 use manta_app::table_ops::TableOpKind;
 use manta_core::connection::EngineKind;
+use manta_core::driver::DataModel;
 use manta_drivers::sql_util::quote_qualified;
 
 use super::Shell;
@@ -269,32 +270,38 @@ pub(super) fn kind_icon(kind: &str) -> IconName {
     }
 }
 
-/// A schema row's right-click menu (not on Redis / MongoDB); each action selects `key` first.
+/// A schema row's right-click menu (for SQL/tabular engines); each action selects `key` first.
 pub(super) fn schema_context_menu(
     shell: WeakEntity<Shell>,
     key: WorktreeKey,
+    engine: EngineKind,
     schema: String,
 ) -> impl Fn(Menu, &mut Window, &mut Context<Menu>) -> Menu + 'static {
-    move |menu, _, cx| {
+    move |mut menu, _, cx| {
+        let spec = engine.spec();
+        let features = spec.features;
         let (weak_er, wk_er, sc_er) = (shell.clone(), key.clone(), schema.clone());
         let (weak_compare, wk_compare, sc_compare) = (shell.clone(), key.clone(), schema.clone());
         let (weak_dup, wk_dup, sc_dup) = (shell.clone(), key.clone(), schema.clone());
-        menu.item(
-            MenuItem::new("View ER Diagram")
-                .icon(IconName::Network)
-                .on_click(move |_, window, cx| {
-                    in_db(&weak_er, &wk_er, cx, |this, cx| {
-                        this.focus.focus(window, cx);
-                        this.open_er_diagram(wk_er.clone(), Some(sc_er.clone()), window, cx);
-                    });
-                }),
-        )
-        .item(
-            MenuItem::new(if manta_app::license::is_pro(cx) {
-                "Compare & Sync…"
-            } else {
-                "Compare & Sync… · Pro"
-            })
+        if spec.data_model == DataModel::Tabular {
+            menu = menu.item(
+                MenuItem::new("View ER Diagram")
+                    .icon(IconName::Network)
+                    .on_click(move |_, window, cx| {
+                        in_db(&weak_er, &wk_er, cx, |this, cx| {
+                            this.focus.focus(window, cx);
+                            this.open_er_diagram(wk_er.clone(), Some(sc_er.clone()), window, cx);
+                        });
+                    }),
+            );
+        }
+        if features.supports_schema_sync || features.supports_row_sync {
+            menu = menu.item(
+                MenuItem::new(if manta_app::license::is_pro(cx) {
+                    "Compare & Sync…"
+                } else {
+                    "Compare & Sync… · Pro"
+                })
                 .icon(IconName::GitCompare)
                 .on_click(move |_, window, cx| {
                     in_db(&weak_compare, &wk_compare, cx, |this, cx| {
@@ -307,22 +314,26 @@ pub(super) fn schema_context_menu(
                         );
                     });
                 }),
-        )
-        .item(
-            MenuItem::new("Duplicate / Transfer Tables…")
-                .icon(IconName::Copy)
-                .on_click(move |_, window, cx| {
-                    in_db(&weak_dup, &wk_dup, cx, |this, cx| {
-                        this.focus.focus(window, cx);
-                        this.open_database_transfer_dialog(
-                            wk_dup.clone(),
-                            Some(sc_dup.clone()),
-                            window,
-                            cx,
-                        );
-                    });
-                }),
-        )
+            );
+        }
+        if features.supports_transfer {
+            menu = menu.item(
+                MenuItem::new("Duplicate / Transfer Tables…")
+                    .icon(IconName::Copy)
+                    .on_click(move |_, window, cx| {
+                        in_db(&weak_dup, &wk_dup, cx, |this, cx| {
+                            this.focus.focus(window, cx);
+                            this.open_database_transfer_dialog(
+                                wk_dup.clone(),
+                                Some(sc_dup.clone()),
+                                window,
+                                cx,
+                            );
+                        });
+                    }),
+            );
+        }
+        menu
     }
 }
 
@@ -585,8 +596,9 @@ pub(super) fn object_context_menu(
                             );
                         });
                     }),
-            )
-            .item(
+            );
+        if engine.spec().sql.is_some() {
+            menu = menu.item(
                 MenuItem::new("New Query")
                     .icon(IconName::SquareCode)
                     .on_click(move |_, _, cx| {
@@ -598,26 +610,27 @@ pub(super) fn object_context_menu(
                         });
                     }),
             );
+        }
         if *is_table {
+            let features = engine.spec().features;
             let (shell_exp, key_exp, obj_exp) = (shell.clone(), key.clone(), object.clone());
             let (shell_imp, key_imp, obj_imp) = (shell.clone(), key.clone(), object.clone());
-            menu = menu
-                .separator()
-                .item(
-                    MenuItem::new("Export Table…")
-                        .icon(IconName::Download)
-                        .on_click(move |_, window, cx| {
-                            in_db(&shell_exp, &key_exp, cx, |this, cx| {
-                                this.export_table(
-                                    key_exp.clone(),
-                                    obj_exp.clone(),
-                                    window,
-                                    cx,
-                                );
-                            });
-                        }),
-                )
-                .item(
+            menu = menu.separator().item(
+                MenuItem::new("Export Table…")
+                    .icon(IconName::Download)
+                    .on_click(move |_, window, cx| {
+                        in_db(&shell_exp, &key_exp, cx, |this, cx| {
+                            this.export_table(
+                                key_exp.clone(),
+                                obj_exp.clone(),
+                                window,
+                                cx,
+                            );
+                        });
+                    }),
+            );
+            if features.supports_sql_import {
+                menu = menu.item(
                     MenuItem::new("Import data…")
                         .icon(IconName::Upload)
                         .disabled(*read_only)
@@ -632,8 +645,10 @@ pub(super) fn object_context_menu(
                                 );
                             });
                         }),
-                )
-                .item({
+                );
+            }
+            if features.supports_transfer {
+                menu = menu.item({
                     let (shell_cp, key_cp, obj_cp) = (shell.clone(), key.clone(), object.clone());
                     MenuItem::new("Copy table to…")
                         .icon(IconName::ArrowLeftRight)
@@ -647,8 +662,9 @@ pub(super) fn object_context_menu(
                                 );
                             });
                         })
-                })
-                .separator();
+                });
+            }
+            menu = menu.separator();
             let fkey = manta_app::workspace_folders::worktree_folder_key(
                 &key.connection_id,
                 &key.database,

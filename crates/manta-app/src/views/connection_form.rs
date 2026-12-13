@@ -1463,12 +1463,7 @@ impl ConnectionFormView {
                         .child("Credential Profiles: none saved yet (manage in Hub → Tools → Profiles…)"),
                 )
             })
-            .when(
-                matches!(
-                    self.model.engine,
-                    EngineKind::Postgres | EngineKind::MySql | EngineKind::MariaDb
-                ),
-                |d| {
+            .when(self.model.engine.spec().features.supports_aws_iam, |d| {
                     d.child(
                         div()
                             .flex()

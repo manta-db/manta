@@ -270,15 +270,7 @@ pub fn classify_bundle_duplicates(
 
 /// Returns the default TCP port for a server engine in the Cloud Tunnels preset tab.
 pub fn default_port_for_cloud_preset_engine(engine: EngineKind) -> u16 {
-    match engine {
-        EngineKind::Postgres => 5432,
-        EngineKind::MySql | EngineKind::MariaDb => 3306,
-        EngineKind::MsSql => 1433,
-        EngineKind::ClickHouse => 8123,
-        EngineKind::MongoDb => 27017,
-        EngineKind::Redis => 6379,
-        EngineKind::Sqlite | EngineKind::DuckDb => 5432,
-    }
+    engine.spec().default_port.unwrap_or(5432)
 }
 
 /// Scans `folder` for plain `*.manta` files (non-recursive + 1 level) and upserts their

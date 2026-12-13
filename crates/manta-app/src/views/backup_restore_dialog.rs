@@ -36,6 +36,7 @@ use manta_app::ui::theme_runtime::{
 };
 use manta_app::ui::tokens::TypeRole;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
+use manta_core::engine_spec::ConnectionFormKind;
 use manta_core::driver::DriverProvider as _;
 use manta_drivers::manager::ConnectionManager;
 use manta_drivers::ssh::SshTunnelManager;
@@ -844,7 +845,7 @@ impl Render for BackupRestoreDialog {
         let is_mysql = matches!(self.conn.engine, EngineKind::MySql | EngineKind::MariaDb);
         let read_only = self.conn.access_mode == AccessMode::ReadOnly;
 
-        let target_subtitle = if is_sqlite {
+        let target_subtitle = if self.conn.engine.spec().form_kind == ConnectionFormKind::File {
             self.conn
                 .file_path
                 .as_ref()

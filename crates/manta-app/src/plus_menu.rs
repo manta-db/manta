@@ -4,6 +4,8 @@
 use std::borrow::Cow;
 
 use manta_core::agent::{AgentId, BuiltInAgent};
+use manta_core::connection::EngineKind;
+use manta_core::driver::DataModel;
 
 /// One candidate AI agent shown in the "+" menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,10 +54,24 @@ pub struct PlusEntry {
     pub separator_before: bool,
 }
 
-/// The menu's entries: workspace actions, a separator, then installed & enabled agents (keeping
-/// the menu clean rather than listing 10 uninstalled CLIs), plus `Custom command`. When zero
-/// agents are installed, shows disabled `Claude Code` & `Codex` hints plus `Configure AI Agents…`.
-pub fn plus_menu_entries(agents: &[PlusAgentItem], read_only: bool) -> Vec<PlusEntry> {
+/// The menu's entries: workspace actions (capability-gated when `engine` is `Some`), a
+/// separator, then installed & enabled agents (keeping the menu clean rather than listing 10
+/// uninstalled CLIs), plus `Custom command`. When zero agents are installed, shows disabled
+/// `Claude Code` & `Codex` hints plus `Configure AI Agents…`.
+pub fn plus_menu_entries(
+    agents: &[PlusAgentItem],
+    read_only: bool,
+    engine: Option<EngineKind>,
+) -> Vec<PlusEntry> {
+    let spec = engine.map(EngineKind::spec);
+    let can_ddl = spec.is_none_or(|s| s.features.supports_ddl_editor);
+    let can_db_cli = spec.is_none_or(|s| s.features.supports_interactive_cli);
+    let can_er = spec.is_none_or(|s| s.data_model == DataModel::Tabular);
+    let can_compare =
+        spec.is_none_or(|s| s.features.supports_schema_sync || s.features.supports_row_sync);
+    let can_dashboard =
+        spec.is_none_or(|s| s.features.supports_sessions || s.features.supports_maintenance);
+
     let action = |label: &'static str, shortcut, action| PlusEntry {
         label: Cow::Borrowed(label),
         shortcut,
@@ -67,28 +83,42 @@ pub fn plus_menu_entries(agents: &[PlusAgentItem], read_only: bool) -> Vec<PlusE
     let mut entries = vec![
         action("New Query", Some("Ctrl+N"), PlusAction::NewQuery),
         action("Open Table…", Some("Ctrl+O"), PlusAction::OpenTable),
-        PlusEntry {
+    ];
+    if can_ddl {
+        entries.push(PlusEntry {
             label: Cow::Borrowed("New Table"),
             shortcut: None,
             action: PlusAction::NewTable,
             enabled: !read_only,
             disabled_hint: read_only.then_some("read-only"),
             separator_before: false,
-        },
-        action("Approvals", Some("Ctrl+Shift+A"), PlusAction::Approvals),
-        action("DB CLI Terminal", None, PlusAction::OpenDbCli),
-        action("ER Diagram", Some("Ctrl+Shift+D"), PlusAction::OpenErDiagram),
-        action(
+        });
+    }
+    entries.push(action("Approvals", Some("Ctrl+Shift+A"), PlusAction::Approvals));
+    if can_db_cli {
+        entries.push(action("DB CLI Terminal", None, PlusAction::OpenDbCli));
+    }
+    if can_er {
+        entries.push(action(
+            "ER Diagram",
+            Some("Ctrl+Shift+D"),
+            PlusAction::OpenErDiagram,
+        ));
+    }
+    if can_compare {
+        entries.push(action(
             "Compare & Sync",
             Some("Ctrl+Shift+Y"),
             PlusAction::OpenCompareSync,
-        ),
-        action(
+        ));
+    }
+    if can_dashboard {
+        entries.push(action(
             "Server Dashboard",
             None,
             PlusAction::OpenServerDashboard,
-        ),
-    ];
+        ));
+    }
 
     let installed: Vec<&PlusAgentItem> = agents
         .iter()
@@ -181,4 +211,48 @@ pub fn step_highlight(entries: &[PlusEntry], current: usize, delta: isize) -> Op
     (1..=len)
         .map(|step| (current as isize + delta * step as isize).rem_euclid(len as isize) as usize)
         .find(|&i| entries[i].enabled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn actions(engine: Option<EngineKind>) -> Vec<PlusAction> {
+        plus_menu_entries(&[], false, engine)
+            .into_iter()
+            .map(|e| e.action)
+            .collect()
+    }
+
+    #[test]
+    fn capability_gating_omits_unsupported_workspace_actions_per_engine() {
+        let pg = actions(Some(EngineKind::Postgres));
+        assert!(pg.contains(&PlusAction::NewQuery));
+        assert!(pg.contains(&PlusAction::OpenTable));
+        assert!(pg.contains(&PlusAction::NewTable));
+        assert!(pg.contains(&PlusAction::OpenDbCli));
+        assert!(pg.contains(&PlusAction::OpenErDiagram));
+        assert!(pg.contains(&PlusAction::OpenCompareSync));
+        assert!(pg.contains(&PlusAction::OpenServerDashboard));
+
+        let redis = actions(Some(EngineKind::Redis));
+        assert!(redis.contains(&PlusAction::NewQuery));
+        assert!(redis.contains(&PlusAction::OpenTable));
+        assert!(redis.contains(&PlusAction::Approvals));
+        assert!(!redis.contains(&PlusAction::NewTable));
+        assert!(!redis.contains(&PlusAction::OpenDbCli));
+        assert!(!redis.contains(&PlusAction::OpenErDiagram));
+        assert!(!redis.contains(&PlusAction::OpenCompareSync));
+        assert!(!redis.contains(&PlusAction::OpenServerDashboard));
+
+        let mssql = actions(Some(EngineKind::MsSql));
+        assert!(mssql.contains(&PlusAction::OpenErDiagram));
+        assert!(!mssql.contains(&PlusAction::NewTable));
+        assert!(!mssql.contains(&PlusAction::OpenDbCli));
+        assert!(!mssql.contains(&PlusAction::OpenCompareSync));
+        assert!(!mssql.contains(&PlusAction::OpenServerDashboard));
+
+        let default_entries = actions(None);
+        assert_eq!(default_entries, pg);
+    }
 }

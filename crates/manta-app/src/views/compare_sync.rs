@@ -63,6 +63,7 @@ use manta_app::ui::tokens::{
     GridMetrics, PANE_FOOTER_HEIGHT, Palette, SUB_STRIP_HEIGHT, TypeRole, env_color,
 };
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
+use manta_core::engine_spec::ConnectionFormKind;
 use manta_core::driver::{
     DriverAdapter, DriverProvider as _, ObjectSchema, QueryResult, RoutineKind, ScriptRunResult,
     Value,
@@ -405,11 +406,17 @@ impl CompareSyncView {
             return;
         };
         spec.database = database;
-        if spec.engine == EngineKind::Postgres {
-            spec.schema = Some("public".to_string());
-        } else {
-            spec.schema = None;
-        }
+        spec.schema = spec
+            .engine
+            .spec()
+            .uses_schema_namespace
+            .then(|| {
+                spec.engine
+                    .spec()
+                    .default_schema
+                    .unwrap_or("public")
+                    .to_string()
+            });
         let slot = self.slot_mut(side);
         slot.pg_schemas.clear();
         slot.objects.clear();
@@ -540,8 +547,8 @@ impl CompareSyncView {
                 driver.list_databases().await?
             };
             let active_db = resolve_active_database(&spec, &databases);
-            let pg_schemas = if spec.engine == EngineKind::Postgres {
-                fetch_pg_schemas(&*driver, &active_db).await
+            let pg_schemas = if spec.engine.spec().uses_schema_namespace {
+                fetch_endpoint_schemas(&*driver, spec.engine, &active_db).await
             } else {
                 Vec::new()
             };
@@ -581,9 +588,12 @@ impl CompareSyncView {
                             if ep.database.is_empty() && !active_db.is_empty() {
                                 ep.database = active_db;
                             }
-                            if ep.engine == EngineKind::Postgres && !pg_schemas.is_empty() {
-                                ep.schema =
-                                    resolve_pg_schema_selection(&pg_schemas, ep.schema.as_deref());
+                            if ep.engine.spec().uses_schema_namespace && !pg_schemas.is_empty() {
+                                ep.schema = resolve_schema_selection(
+                                    &pg_schemas,
+                                    ep.schema.as_deref(),
+                                    ep.engine.spec().default_schema,
+                                );
                             }
                         }
                         if !pg_schemas.is_empty() {
@@ -1650,11 +1660,15 @@ impl CompareSyncView {
                 menu
             });
 
-        let is_pg = spec.is_some_and(|s| s.engine == EngineKind::Postgres);
-        let schema_ctrl = is_pg.then(|| {
+        let uses_schemas = spec.is_some_and(|s| s.engine.spec().uses_schema_namespace);
+        let schema_ctrl = uses_schemas.then(|| {
             let current_schema = spec
                 .and_then(|s| s.schema.clone())
-                .unwrap_or_else(|| "public".to_string());
+                .unwrap_or_else(|| {
+                    spec.and_then(|s| s.engine.spec().default_schema)
+                        .unwrap_or("public")
+                        .to_string()
+                });
             let schemas = if slot.pg_schemas.is_empty() {
                 vec![current_schema.clone()]
             } else {
@@ -1668,7 +1682,7 @@ impl CompareSyncView {
             )
             .max_w_full()
             .flex_shrink(1.)
-            .tooltip(format!("PostgreSQL schema: {current_schema}"))
+            .tooltip(format!("Schema: {current_schema}"))
             .disabled(disabled)
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
                 menu = menu.scrollable(true).max_h(px(280.)).min_w(px(150.));
@@ -5321,11 +5335,11 @@ mod helpers {
     }
 
     /// After a swap, reload metadata when the database list is missing or a
-    /// Postgres endpoint has no schema list yet.
+    /// schema-namespaced endpoint has no schema list yet.
     pub(super) fn needs_endpoint_meta_reload(slot: &EndpointSlot, spec: &EndpointSpec) -> bool {
         !spec.connection_id.is_empty()
             && (slot.databases.is_empty()
-                || (spec.engine == EngineKind::Postgres && slot.pg_schemas.is_empty()))
+                || (spec.engine.spec().uses_schema_namespace && slot.pg_schemas.is_empty()))
     }
 
     pub(super) fn should_fetch_rows_metadata(slot: &EndpointSlot) -> bool {
@@ -5343,21 +5357,33 @@ mod helpers {
         if spec.database != database || slot.meta_loading || slot.meta_error.is_some() {
             return false;
         }
-        let pg_ok = spec.engine != EngineKind::Postgres || !slot.pg_schemas.is_empty();
+        let pg_ok = !spec.engine.spec().uses_schema_namespace || !slot.pg_schemas.is_empty();
         let objs_ok = mode != CompareMode::Rows || slot.objects_ready;
         pg_ok && objs_ok
     }
 
     pub(super) fn endpoint_from_config(cfg: &ConnectionConfig) -> EndpointSpec {
+        let engine_spec = cfg.engine.spec();
         let database = cfg
             .default_database
             .clone()
             .filter(|d| !d.trim().is_empty())
-            .unwrap_or_else(|| match cfg.engine {
-                EngineKind::Sqlite | EngineKind::DuckDb => "main".to_string(),
-                _ => String::new(),
+            .unwrap_or_else(|| {
+                if engine_spec.form_kind == ConnectionFormKind::File {
+                    engine_spec
+                        .implicit_default_database
+                        .unwrap_or("main")
+                        .to_string()
+                } else {
+                    String::new()
+                }
             });
-        let schema = (cfg.engine == EngineKind::Postgres).then(|| "public".to_string());
+        let schema = engine_spec.uses_schema_namespace.then(|| {
+            engine_spec
+                .default_schema
+                .unwrap_or("public")
+                .to_string()
+        });
         EndpointSpec {
             connection_id: cfg.id.clone(),
             connection_name: cfg.name.clone(),
@@ -5387,8 +5413,8 @@ mod helpers {
         {
             return spec.database.clone();
         }
-        if spec.engine == EngineKind::Postgres
-            && let Some(pg) = databases.iter().find(|d| d.as_str() == "postgres")
+        if let Some(default_db) = spec.engine.implicit_default_database()
+            && let Some(pg) = databases.iter().find(|d| d.as_str() == default_db)
         {
             return pg.clone();
         }
@@ -5619,30 +5645,52 @@ mod helpers {
         out
     }
 
-    pub(super) fn fallback_pg_schemas(objects: &[ObjectSchema]) -> Vec<String> {
+    pub(super) fn fallback_schemas(objects: &[ObjectSchema], default_schema: &str) -> Vec<String> {
         let mut set = BTreeSet::new();
         for obj in objects {
             if let Some(s) = obj.schema.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 set.insert(s.to_string());
             }
         }
-        set.insert("public".to_string());
+        set.insert(default_schema.to_string());
         set.into_iter().collect()
     }
 
-    pub(super) fn resolve_pg_schema_selection(
+    pub(super) fn fallback_pg_schemas(objects: &[ObjectSchema]) -> Vec<String> {
+        fallback_schemas(objects, "public")
+    }
+
+    pub(super) fn resolve_schema_selection(
         schemas: &[String],
         current: Option<&str>,
+        default_schema: Option<&str>,
     ) -> Option<String> {
         if let Some(cur) = current
             && schemas.iter().any(|s| s == cur)
         {
             return Some(cur.to_string());
         }
-        if schemas.iter().any(|s| s == "public") {
-            return Some("public".to_string());
+        if let Some(default_sch) = default_schema
+            && schemas.iter().any(|s| s == default_sch)
+        {
+            return Some(default_sch.to_string());
         }
         schemas.first().cloned()
+    }
+
+    pub(super) async fn fetch_endpoint_schemas(
+        driver: &dyn DriverAdapter,
+        engine: EngineKind,
+        database: &str,
+    ) -> Vec<String> {
+        if engine == EngineKind::Postgres {
+            return fetch_pg_schemas(driver, database).await;
+        }
+        let default_schema = engine.spec().default_schema.unwrap_or("public");
+        match driver.get_schema(database, None).await {
+            Ok(summary) => fallback_schemas(&summary.objects, default_schema),
+            Err(_) => vec![default_schema.to_string()],
+        }
     }
 
     pub(super) async fn fetch_pg_schemas(
@@ -5911,7 +5959,10 @@ mod helpers {
         objs: &[ObjectSchema],
     ) -> Vec<DdlObjectInput> {
         let mut out = Vec::new();
-        let pg_schema = (ep.engine == EngineKind::Postgres)
+        let pg_schema = ep
+            .engine
+            .spec()
+            .uses_schema_namespace
             .then_some(ep.schema.as_deref())
             .flatten();
 
@@ -7200,6 +7251,29 @@ mod tests {
             "expected 18px mono width {:?} > 13px {:?}",
             w18[2],
             w13[2]
+        );
+    }
+
+    #[test]
+    fn mssql_endpoint_uses_dbo_schema_and_reloads_when_schemas_empty() {
+        let mut cfg = ConnectionConfig::new("ms", EngineKind::MsSql, EnvTag::Local);
+        cfg.id = "ms-1".into();
+        cfg.default_database = Some("app_db".into());
+        let ep = endpoint_from_config(&cfg);
+        assert_eq!(ep.schema.as_deref(), Some("dbo"));
+
+        let slot = EndpointSlot {
+            databases: vec!["app_db".into()],
+            ..Default::default()
+        };
+        assert!(needs_endpoint_meta_reload(&slot, &ep));
+        assert_eq!(
+            resolve_schema_selection(
+                &["audit".into(), "dbo".into()],
+                None,
+                EngineKind::MsSql.spec().default_schema,
+            ),
+            Some("dbo".into())
         );
     }
 }

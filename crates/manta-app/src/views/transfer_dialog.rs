@@ -99,11 +99,16 @@ impl TransferDialog {
     ) -> Self {
         let default_idx = connections
             .iter()
-            .position(|c| c.id == src_key.connection_id && c.access_mode != AccessMode::ReadOnly)
+            .position(|c| {
+                c.id == src_key.connection_id
+                    && c.access_mode != AccessMode::ReadOnly
+                    && c.engine.spec().features.supports_transfer
+            })
             .or_else(|| {
-                connections
-                    .iter()
-                    .position(|c| c.access_mode != AccessMode::ReadOnly)
+                connections.iter().position(|c| {
+                    c.access_mode != AccessMode::ReadOnly
+                        && c.engine.spec().features.supports_transfer
+                })
             })
             .unwrap_or(0);
 
@@ -116,7 +121,9 @@ impl TransferDialog {
                 if c.id == src_key.connection_id {
                     Some(src_key.database.clone())
                 } else {
-                    c.default_database.clone()
+                    c.default_database.clone().or_else(|| {
+                        c.engine.implicit_default_database().map(str::to_string)
+                    })
                 }
             })
             .unwrap_or_else(|| "main".into());
@@ -207,11 +214,16 @@ impl TransferDialog {
     ) -> Self {
         let default_idx = connections
             .iter()
-            .position(|c| c.id != src_key.connection_id && c.access_mode != AccessMode::ReadOnly)
+            .position(|c| {
+                c.id != src_key.connection_id
+                    && c.access_mode != AccessMode::ReadOnly
+                    && c.engine.spec().features.supports_transfer
+            })
             .or_else(|| {
-                connections
-                    .iter()
-                    .position(|c| c.access_mode != AccessMode::ReadOnly)
+                connections.iter().position(|c| {
+                    c.access_mode != AccessMode::ReadOnly
+                        && c.engine.spec().features.supports_transfer
+                })
             })
             .unwrap_or(0);
         let default_db = connections
@@ -220,7 +232,9 @@ impl TransferDialog {
                 if c.id == src_key.connection_id {
                     Some(src_key.database.clone())
                 } else {
-                    c.default_database.clone()
+                    c.default_database.clone().or_else(|| {
+                        c.engine.implicit_default_database().map(str::to_string)
+                    })
                 }
             })
             .unwrap_or_else(|| "main".into());
@@ -429,7 +443,10 @@ impl TransferDialog {
             let default_db = if conn.id == self.src_key.connection_id {
                 self.src_key.database.clone()
             } else {
-                conn.default_database.clone().unwrap_or_else(|| "main".into())
+                conn.default_database
+                    .clone()
+                    .or_else(|| conn.engine.implicit_default_database().map(str::to_string))
+                    .unwrap_or_else(|| "main".into())
             };
             self.target_db = default_db.clone();
             self.target_databases = vec![default_db];
@@ -776,12 +793,15 @@ impl TransferDialog {
             for (idx, c) in conns_for_menu.iter().enumerate() {
                 let w = weak.clone();
                 let ro = c.access_mode == AccessMode::ReadOnly;
-                let label = if ro {
+                let unsupported = !c.engine.spec().features.supports_transfer;
+                let label = if unsupported {
+                    format!("{} ({}) — unsupported", c.name, engine_label(c.engine))
+                } else if ro {
                     format!("{} ({}) — read-only", c.name, engine_label(c.engine))
                 } else {
                     format!("{} ({})", c.name, engine_label(c.engine))
                 };
-                m = m.item(MenuItem::new(label).disabled(ro).on_click(
+                m = m.item(MenuItem::new(label).disabled(ro || unsupported).on_click(
                     move |_, window, cx| {
                         w.update(cx, |this, cx| this.select_target_conn(idx, window, cx))
                             .ok();
@@ -1300,12 +1320,15 @@ impl Render for TransferDialog {
             for (idx, c) in conns_for_menu.iter().enumerate() {
                 let w = weak.clone();
                 let ro = c.access_mode == AccessMode::ReadOnly;
-                let label = if ro {
+                let unsupported = !c.engine.spec().features.supports_transfer;
+                let label = if unsupported {
+                    format!("{} ({}) — unsupported", c.name, engine_label(c.engine))
+                } else if ro {
                     format!("{} ({}) — read-only", c.name, engine_label(c.engine))
                 } else {
                     format!("{} ({})", c.name, engine_label(c.engine))
                 };
-                m = m.item(MenuItem::new(label).disabled(ro).on_click(
+                m = m.item(MenuItem::new(label).disabled(ro || unsupported).on_click(
                     move |_, window, cx| {
                         w.update(cx, |this, cx| this.select_target_conn(idx, window, cx))
                             .ok();

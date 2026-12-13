@@ -68,6 +68,7 @@ use manta_app::ui::theme_runtime::{
 };
 use manta_app::ui::tokens::{GridDensity, GridMetrics, Palette, TypeRole, highlight_tint};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
+use manta_core::engine_spec::HiddenRowId;
 use manta_core::driver::{
     ColumnInfo, DriverProvider as _, ObjectSchema, PageRequest, QueryResult, ReferencingKey,
     SortDirection, SortSpec, Value,
@@ -971,7 +972,14 @@ impl TableView {
                 row_identity_mode(self.engine, schema),
                 Some(RowIdentityMode::SqliteRowId | RowIdentityMode::PostgresCtid)
             ),
-            (_, EngineKind::Sqlite | EngineKind::Postgres) => true,
+            (_, engine)
+                if engine
+                    .spec()
+                    .sql
+                    .is_some_and(|s| s.hidden_row_id != HiddenRowId::None) =>
+            {
+                true
+            }
             _ => false,
         };
         let request = PageRequest {
@@ -1624,10 +1632,15 @@ impl TableView {
     fn enriched_column(&self, col: &ColumnInfo) -> ColumnInfo {
         let schema_col = match &self.schema {
             Loadable::Ready(schema) => schema.columns.iter().find(|s| {
-                if self.engine == EngineKind::Postgres {
-                    s.name == col.name
-                } else {
+                if self
+                    .engine
+                    .spec()
+                    .sql
+                    .is_none_or(|sql| sql.case_insensitive_unquoted_idents)
+                {
                     s.name.eq_ignore_ascii_case(&col.name)
+                } else {
+                    s.name == col.name
                 }
             }),
             _ => None,
@@ -2584,10 +2597,15 @@ impl TableView {
                     return;
                 };
                 let Some(col_idx) = page.result.columns.iter().position(|c| {
-                    if self.engine == EngineKind::Postgres {
-                        c.name == col_name
-                    } else {
+                    if self
+                        .engine
+                        .spec()
+                        .sql
+                        .is_none_or(|sql| sql.case_insensitive_unquoted_idents)
+                    {
                         c.name.eq_ignore_ascii_case(col_name)
+                    } else {
+                        c.name == col_name
                     }
                 }) else {
                     return;

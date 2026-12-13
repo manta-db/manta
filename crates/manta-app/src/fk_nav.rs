@@ -15,7 +15,8 @@ use crate::grid::{check_filter, split_object_ref};
 /// Where a jump or peek goes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FkTarget {
-    /// Driver object reference of the target table (`schema.name` on PostgreSQL, bare elsewhere).
+    /// Driver object reference of the target table (`schema.name` on schema-namespaced engines
+    /// such as PostgreSQL and SQL Server, bare elsewhere).
     pub object: String,
     /// Bare table name for UI copy.
     pub table: String,
@@ -60,10 +61,14 @@ fn build_target(
     let mut display_parts = Vec::with_capacity(target_cols.len());
     for (src, dst) in source_cols.iter().zip(target_cols.iter()) {
         let idx = columns.iter().position(|c| {
-            if engine == EngineKind::Postgres {
-                c.name == *src
-            } else {
+            if engine
+                .spec()
+                .sql
+                .is_none_or(|s| s.case_insensitive_unquoted_idents)
+            {
                 c.name.eq_ignore_ascii_case(src)
+            } else {
+                c.name == *src
             }
         })?;
         let val = row.get(idx)?;
@@ -346,6 +351,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(t.filter, r"`path` = 'a\\b'");
+    }
+
+    #[test]
+    fn mssql_fk_target_preserves_schema_and_uses_bracket_quotes() {
+        let key_dbo = fk(&["user_id"], "dbo.users", &["id"]);
+        let key_sales = fk(&["user_id"], "sales.users", &["id"]);
+        let cols = [col("ID"), col("User_Id")];
+        let row = [Value::Int(1), Value::Int(42)];
+
+        let t_dbo = fk_target(
+            EngineKind::MsSql,
+            AccessMode::ReadOnly,
+            "app_db",
+            &key_dbo,
+            &cols,
+            &row,
+        )
+        .unwrap();
+        assert_eq!(t_dbo.object, "dbo.users");
+        assert_eq!(t_dbo.table, "users");
+        assert_eq!(t_dbo.filter, "[id] = 42");
+        assert_eq!(t_dbo.display, "id = 42");
+
+        let t_sales = fk_target(
+            EngineKind::MsSql,
+            AccessMode::ReadOnly,
+            "app_db",
+            &key_sales,
+            &cols,
+            &row,
+        )
+        .unwrap();
+        assert_eq!(t_sales.object, "sales.users");
+        assert_eq!(t_sales.table, "users");
+        assert_eq!(t_sales.filter, "[id] = 42");
     }
 
     #[test]

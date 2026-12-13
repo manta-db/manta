@@ -142,8 +142,9 @@ pub fn collect_available_schemas(objects: &[ObjectSchema]) -> Vec<String> {
 }
 
 /// Resolves the active schema filter for an ER diagram: explicit requests pass through,
-/// PostgreSQL (or multi-schema objects) default to `"public"` when present else the first
-/// schema in `available_schemas`, and single-schema engines resolve to `None`.
+/// schema-namespaced engines (PostgreSQL `public`, MSSQL `dbo`, or multi-schema objects)
+/// default to the engine's `default_schema` when present else the first schema in
+/// `available_schemas`, and single-schema engines resolve to `None`.
 pub fn resolve_schema_filter(
     engine: EngineKind,
     schema_filter: Option<String>,
@@ -152,11 +153,16 @@ pub fn resolve_schema_filter(
     if let Some(sf) = schema_filter {
         return Some(sf);
     }
+    let spec = engine.spec();
     if available_schemas.len() > 1
-        || (engine == EngineKind::Postgres && !available_schemas.is_empty())
+        || (spec.uses_schema_namespace && !available_schemas.is_empty())
     {
-        if let Some(public) = available_schemas.iter().find(|s| s.as_str() == "public") {
-            return Some(public.clone());
+        if let Some(default) = spec.default_schema
+            && let Some(found) = available_schemas
+                .iter()
+                .find(|s| col_matches(engine, s, default))
+        {
+            return Some(found.clone());
         }
         return available_schemas.first().cloned();
     }
@@ -308,19 +314,26 @@ fn to_external_fk(fk: &ForeignKeyInfo) -> ExternalFk {
     }
 }
 
+fn case_insensitive_idents(engine: EngineKind) -> bool {
+    engine
+        .spec()
+        .sql
+        .is_none_or(|s| s.case_insensitive_unquoted_idents)
+}
+
 fn col_matches(engine: EngineKind, a: &str, b: &str) -> bool {
-    if engine == EngineKind::Postgres {
-        a == b
-    } else {
+    if case_insensitive_idents(engine) {
         a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
     }
 }
 
 fn col_key(engine: EngineKind, name: &str) -> String {
-    if engine == EngineKind::Postgres {
-        name.to_string()
-    } else {
+    if case_insensitive_idents(engine) {
         name.to_ascii_lowercase()
+    } else {
+        name.to_string()
     }
 }
 
@@ -334,7 +347,8 @@ fn resolve_target_table(
     if let Some(&idx) = table_index.get(referenced_table) {
         return Some(idx);
     }
-    if engine == EngineKind::Postgres
+    let ci = case_insensitive_idents(engine);
+    if engine.spec().uses_schema_namespace
         && !referenced_table.contains('.')
         && let Some(schema) = child_schema
     {
@@ -342,11 +356,13 @@ fn resolve_target_table(
         if let Some(&idx) = table_index.get(&qualified) {
             return Some(idx);
         }
+        if ci
+            && let Some(&idx) = ci_table_index.get(&qualified.to_ascii_lowercase())
+        {
+            return Some(idx);
+        }
     }
-    if matches!(
-        engine,
-        EngineKind::MySql | EngineKind::MariaDb | EngineKind::Sqlite
-    ) {
+    if ci {
         return ci_table_index
             .get(&referenced_table.to_ascii_lowercase())
             .copied();
@@ -1084,5 +1100,76 @@ mod tests {
             resolve_schema_filter(EngineKind::MariaDb, None, &["shop".to_string()]),
             None
         );
+
+        let mssql_schemas = vec!["audit".to_string(), "dbo".to_string()];
+        assert_eq!(
+            resolve_schema_filter(EngineKind::MsSql, None, &mssql_schemas),
+            Some("dbo".to_string())
+        );
+        assert_eq!(
+            resolve_schema_filter(EngineKind::MsSql, None, &["sales".to_string()]),
+            Some("sales".to_string())
+        );
+        assert_eq!(resolve_schema_filter(EngineKind::MsSql, None, &[]), None);
+    }
+
+    #[test]
+    fn mssql_graph_uses_dbo_schema_and_resolves_qualified_and_unqualified_fks() {
+        let users = table(
+            "users",
+            Some("dbo"),
+            vec![col("id", "int", false, true)],
+            vec![],
+            vec![],
+        );
+        let orders = table(
+            "orders",
+            Some("dbo"),
+            vec![
+                col("id", "int", false, true),
+                col("user_id", "int", false, false),
+            ],
+            vec![],
+            vec![fk(Some("FK_orders_users"), &["user_id"], "users", &["id"], None)],
+        );
+        let sales_orders = table(
+            "invoices",
+            Some("sales"),
+            vec![
+                col("id", "int", false, true),
+                col("user_id", "int", false, false),
+            ],
+            vec![],
+            vec![fk(
+                Some("FK_inv_users"),
+                &["user_id"],
+                "dbo.users",
+                &["id"],
+                None,
+            )],
+        );
+
+        let dbo_graph = build_er_graph(
+            EngineKind::MsSql,
+            "app_db",
+            &[users.clone(), orders, sales_orders.clone()],
+            Some("dbo"),
+        );
+        assert_eq!(dbo_graph.tables.len(), 2);
+        assert!(dbo_graph.table("dbo.users").is_some());
+        assert!(dbo_graph.table("dbo.orders").is_some());
+        assert_eq!(dbo_graph.relations.len(), 1);
+        assert_eq!(dbo_graph.relations[0].child_table, "dbo.orders");
+        assert_eq!(dbo_graph.relations[0].parent_table, "dbo.users");
+
+        let sales_graph = build_er_graph(
+            EngineKind::MsSql,
+            "app_db",
+            &[users, sales_orders],
+            Some("sales"),
+        );
+        let inv = sales_graph.table("sales.invoices").unwrap();
+        assert_eq!(inv.external_fks.len(), 1);
+        assert_eq!(inv.external_fks[0].referenced_table, "dbo.users");
     }
 }

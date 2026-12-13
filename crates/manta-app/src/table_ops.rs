@@ -271,4 +271,51 @@ mod tests {
             Some("DELETE FROM \"orders\";")
         );
     }
+
+    #[test]
+    fn mssql_schema_qualified_dbo_orders_rename_drop_truncate() {
+        let ms_rename = TableOpState::new(
+            TableOpKind::Rename,
+            EngineKind::MsSql,
+            EnvTag::Local,
+            key(),
+            "dbo.orders",
+            vec!["dbo.orders".into(), "sales.orders_v2".into()],
+        );
+        assert_eq!(ms_rename.bare_name(), "orders");
+        assert_eq!(ms_rename.renamed_object_ref("orders_v2"), "dbo.orders_v2");
+        assert!(ms_rename.can_confirm("orders_v2"));
+        assert_eq!(
+            ms_rename.preview_sql("orders_v2").as_deref(),
+            Some("ALTER TABLE [dbo].[orders] RENAME TO [orders_v2];")
+        );
+
+        let ms_drop = TableOpState::new(
+            TableOpKind::Drop,
+            EngineKind::MsSql,
+            EnvTag::Prod,
+            key(),
+            "dbo.orders",
+            vec![],
+        );
+        assert!(ms_drop.validation_error("dbo.orders").is_some());
+        assert!(ms_drop.can_confirm("orders"));
+        assert_eq!(
+            ms_drop.preview_sql("").as_deref(),
+            Some("DROP TABLE [dbo].[orders];")
+        );
+
+        let ms_truncate = TableOpState::new(
+            TableOpKind::Truncate,
+            EngineKind::MsSql,
+            EnvTag::Local,
+            key(),
+            "dbo.orders",
+            vec![],
+        );
+        assert_eq!(
+            ms_truncate.preview_sql("").as_deref(),
+            Some("TRUNCATE TABLE [dbo].[orders];")
+        );
+    }
 }

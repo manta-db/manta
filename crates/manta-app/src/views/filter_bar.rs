@@ -30,6 +30,7 @@ use manta_app::ui::shortcuts::CloseOverlay;
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_app::ui::tokens::{Palette, SUB_STRIP_HEIGHT, TypeRole, highlight_swatch_rgb};
 use manta_core::connection::{AccessMode, EngineKind};
+use manta_core::engine_spec::FilterSyntax;
 use manta_core::driver::{ColumnInfo, Value};
 use uuid::Uuid;
 
@@ -161,10 +162,11 @@ impl FilterBar {
         cx: &mut Context<Self>,
     ) -> Self {
         let loaded = prefs.get(&prefs_key);
-        let raw_placeholder = match engine {
-            EngineKind::Redis => "Key pattern e.g. user:* or session:*",
-            EngineKind::MongoDb => r#"JSON filter e.g. {"status": "active"}"#,
-            _ => "e.g. amount > 10 AND kind = 'x'",
+        let filter_syntax = engine.spec().filter_syntax;
+        let raw_placeholder = match filter_syntax {
+            FilterSyntax::RedisGlob => "Key pattern e.g. user:* or session:*",
+            FilterSyntax::MongoJson => r#"JSON filter e.g. {"status": "active"}"#,
+            FilterSyntax::SqlWhere => "e.g. amount > 10 AND kind = 'x'",
         };
         let raw_sql_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(raw_placeholder));
@@ -174,7 +176,7 @@ impl FilterBar {
         let mode = if let Some(ref sql) = initial_filter {
             raw_sql_input.update(cx, |s, cx| s.set_value(sql.clone(), window, cx));
             FilterMode::RawSql
-        } else if matches!(engine, EngineKind::Redis | EngineKind::MongoDb) {
+        } else if filter_syntax != FilterSyntax::SqlWhere {
             FilterMode::RawSql
         } else {
             FilterMode::Visual

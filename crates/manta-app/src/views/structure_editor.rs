@@ -217,12 +217,14 @@ impl StructureEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let initial_schema = if engine == EngineKind::Postgres {
+        let spec = engine.spec();
+        let initial_schema = if spec.uses_schema_namespace {
+            let fallback = spec.default_schema.unwrap_or("public");
             let trimmed = default_schema
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("public");
+                .unwrap_or(fallback);
             Some(trimmed.to_string())
         } else {
             default_schema
@@ -861,13 +863,15 @@ impl StructureEditor {
 
         let sql = compiled.sql;
         let is_create = self.state.is_create();
-        let schema_opt = if self.state.engine == EngineKind::Postgres {
+        let spec = self.state.engine.spec();
+        let schema_opt = if spec.uses_schema_namespace {
+            let fallback = spec.default_schema.unwrap_or("public");
             Some(
                 self.state
                     .schema_name()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("public"),
+                    .unwrap_or(fallback),
             )
         } else {
             self.state.schema_name()
@@ -1000,9 +1004,9 @@ impl StructureEditor {
             && create_header_in_strip_at(self.view_width_px())
     }
 
-    /// The Create Table pane's header controls: engine badge, Postgres schema picker and the
-    /// table name field (it shrinks first), whose validation message shows in the footer. Alter
-    /// mode is only embedded in a table's pane, whose own header applies, so it has none.
+    /// The Create Table pane's header controls: engine badge, schema picker (where applicable)
+    /// and the table name field (it shrinks first), whose validation message shows in the footer.
+    /// Alter mode is only embedded in a table's pane, whose own header applies, so it has none.
     pub fn header_controls(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if !self.chrome.shows_standalone_toolbar()
             || !self.state.is_create()
@@ -1017,7 +1021,9 @@ impl StructureEditor {
 
     fn render_create_header(&self, p: &Palette, issues: &[ValidationIssue], cx: &mut Context<Self>) -> Div {
         let engine = self.state.engine;
-        let current_schema = self.state.schema_name().unwrap_or("public").to_string();
+        let spec = engine.spec();
+        let default_schema = spec.default_schema.unwrap_or("public");
+        let current_schema = self.state.schema_name().unwrap_or(default_schema).to_string();
         let header_err = issues
             .iter()
             .find(|i| i.target == ValidationTarget::Header)
@@ -1039,7 +1045,7 @@ impl StructureEditor {
             .when(!in_strip, |d| {
                 d.child(div().flex_none().child(engine_badge(engine, px(18.), cx)))
             })
-            .when(engine == EngineKind::Postgres, |d| {
+            .when(spec.uses_schema_namespace, |d| {
                 let schemas = self.available_schemas.clone();
                 let trigger = MantaButton::new("new-table-schema-btn")
                     .label(current_schema.clone())
@@ -4022,7 +4028,12 @@ fn committed_object_schema(state: &SchemaEditorState) -> Option<ObjectSchema> {
                 renames
                     .iter()
                     .find(|(old, _)| {
-                        if state.engine == EngineKind::Postgres {
+                        if state
+                            .engine
+                            .spec()
+                            .sql
+                            .is_some_and(|s| !s.case_insensitive_unquoted_idents)
+                        {
                             *old == trimmed
                         } else {
                             old.eq_ignore_ascii_case(trimmed)

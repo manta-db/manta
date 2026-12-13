@@ -506,7 +506,7 @@ pub(crate) const MSSQL_SPEC: EngineSpec = EngineSpec {
         supports_maintenance: false,
         supports_backup_restore: false,
         supports_interactive_cli: false,
-        supports_sql_import: true,
+        supports_sql_import: false,
         supports_transfer: true,
         supports_tls: true,
         supports_ssh_tunnel: true,
@@ -620,7 +620,7 @@ pub(crate) const CLICKHOUSE_SPEC: EngineSpec = EngineSpec {
         supports_maintenance: false,
         supports_backup_restore: false,
         supports_interactive_cli: false,
-        supports_sql_import: true,
+        supports_sql_import: false,
         supports_transfer: true,
         supports_tls: true,
         supports_ssh_tunnel: true,
@@ -928,6 +928,7 @@ mod tests {
         assert_eq!(ms_sql.max_bind_params, 2_000);
         assert_eq!(ms_sql.ddl_sync_group, None);
         assert_eq!(ms_sql.type_family_group, Some(TypeFamilyGroup::MsSql));
+        assert!(!ms.features.supports_sql_import);
 
         // DuckDB
         let dk = EngineKind::DuckDb.spec();
@@ -951,6 +952,18 @@ mod tests {
         assert!(ch.features.supports_explain);
         assert!(ch.features.supports_transfer);
         assert!(!ch.features.supports_ddl_editor);
+        assert!(!ch.features.supports_sql_import);
+
+        // SQL import matches drivers implementing DriverAdapter::import_sql
+        for e in [
+            EngineKind::Sqlite,
+            EngineKind::Postgres,
+            EngineKind::MySql,
+            EngineKind::MariaDb,
+            EngineKind::DuckDb,
+        ] {
+            assert!(e.spec().features.supports_sql_import, "{e:?}");
+        }
 
         // MongoDB & Redis
         assert_eq!(

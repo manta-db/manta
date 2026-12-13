@@ -134,13 +134,15 @@ impl ImportDataModel {
             .filter(|o| !o.kind.to_ascii_lowercase().contains("view"))
             .collect();
 
-        let default_schema = if engine == EngineKind::Postgres {
+        let spec = engine.spec();
+        let default_schema = if spec.uses_schema_namespace {
+            let fallback = spec.default_schema.unwrap_or("public");
             only_tables
                 .iter()
                 .filter_map(|o| o.schema.as_deref())
-                .find(|&s| s == "public")
+                .find(|&s| s == fallback)
                 .or_else(|| only_tables.first().and_then(|o| o.schema.as_deref()))
-                .unwrap_or("public")
+                .unwrap_or(fallback)
                 .to_string()
                 .into()
         } else {
@@ -188,7 +190,8 @@ impl ImportDataModel {
     }
 
     pub fn available_schemas(&self) -> Vec<String> {
-        if self.engine != EngineKind::Postgres {
+        let spec = self.engine.spec();
+        if !spec.uses_schema_namespace {
             return Vec::new();
         }
         let mut schemas: Vec<String> = self
@@ -196,8 +199,10 @@ impl ImportDataModel {
             .iter()
             .filter_map(|t| t.schema.clone())
             .collect();
-        if !schemas.iter().any(|s| s == "public") {
-            schemas.push("public".into());
+        if let Some(default_schema) = spec.default_schema
+            && !schemas.iter().any(|s| s == default_schema)
+        {
+            schemas.push(default_schema.into());
         }
         schemas.sort();
         schemas.dedup();
@@ -365,10 +370,8 @@ impl ImportDataModel {
                 .unwrap_or_else(|| "table".into()),
             TargetMode::New => {
                 let name = self.new_table_name.trim();
-                match (self.engine, self.new_schema.as_deref()) {
-                    (EngineKind::Postgres, Some(s)) if !s.is_empty() => format!("{s}.{name}"),
-                    _ => name.to_string(),
-                }
+                let schema = self.new_schema.as_deref().filter(|s| !s.is_empty());
+                object_ref(self.engine, schema, name)
             }
         }
     }
@@ -697,5 +700,55 @@ mod tests {
         let snap = model.saved_mapping_snapshot();
         assert_eq!(snap.get("extra").and_then(|o| o.as_deref()), Some("status"));
         assert_eq!(snap.get("Customer-ID"), Some(&None));
+    }
+
+    #[test]
+    fn mssql_import_model_defaults_to_dbo_schema() {
+        let table = ObjectSchema {
+            name: "orders".into(),
+            schema: Some("sales".into()),
+            kind: "table".into(),
+            columns: vec![ColumnInfo {
+                name: "id".into(),
+                data_type: "int".into(),
+                nullable: false,
+                is_primary_key: true,
+                default_value: None,
+                is_auto_generated: false,
+                origin: None,
+                is_generated: false,
+                on_update_expr: None,
+                enum_values: Vec::new(),
+            }],
+            indexes: vec![],
+            foreign_keys: vec![],
+        };
+        let probe = FileProbe {
+            path: std::path::PathBuf::from("new_orders.csv"),
+            file_name: "new_orders.csv".into(),
+            file_size: 32,
+            kind: ImportFileKind::Data(DataFormat::Csv),
+            detected_delimiter: Delimiter::Comma,
+        };
+        let sample = SampledData {
+            columns: vec!["id".into()],
+            rows: vec![vec![RawCell::Text("1".into())]],
+            malformed_in_sample: vec![],
+        };
+
+        let model = ImportDataModel::new(
+            EngineKind::MsSql,
+            EnvTag::Local,
+            "app_db".into(),
+            probe,
+            CsvImportOptions::default(),
+            sample,
+            vec![table],
+            None,
+        );
+        assert_eq!(model.existing_table.as_deref(), Some("sales.orders"));
+        assert_eq!(model.new_schema.as_deref(), Some("sales"));
+        assert_eq!(model.available_schemas(), vec!["dbo", "sales"]);
+        assert_eq!(model.target_display_name(), "sales.new_orders");
     }
 }

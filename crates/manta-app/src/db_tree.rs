@@ -1216,6 +1216,44 @@ mod tests {
     }
 
     #[test]
+    fn mssql_with_dbo_and_sales_nests_qualified_objects_under_schema_rows() {
+        let c = conn("c1", EngineKind::MsSql);
+        let key = WorktreeKey::new("c1", "app_db");
+        let mut m = maps();
+        m.0.insert("c1".into(), Loadable::Ready(vec!["app_db".into()]));
+        m.1.insert(
+            key,
+            Loadable::Ready(vec![
+                SchemaGroup {
+                    schema: Some("dbo".into()),
+                    kinds: vec![kind("table", &["orders"])],
+                },
+                SchemaGroup {
+                    schema: Some("sales".into()),
+                    kinds: vec![kind("view", &["v_orders"])],
+                },
+            ]),
+        );
+        let rows = build_rows(
+            &input(vec![ungrouped(&c)], &m),
+            &set(&[uid("c1"), uid("c1|app_db")]),
+            "",
+        )
+        .rows;
+        assert_eq!(
+            ids(&rows)[2..],
+            [
+                uid("c1|app_db|s:dbo"),
+                uid("c1|app_db|s:dbo|k:dbo:table"),
+                uid("c1|app_db|s:dbo|o:dbo.orders"),
+                uid("c1|app_db|s:sales"),
+                uid("c1|app_db|s:sales|k:sales:view"),
+                uid("c1|app_db|s:sales|o:sales.v_orders"),
+            ]
+        );
+    }
+
+    #[test]
     fn toggling_a_default_open_node_closes_it() {
         assert!(is_open("a|b|c|k::table", &HashSet::new()));
         assert!(!is_open(
