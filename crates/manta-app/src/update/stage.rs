@@ -268,6 +268,11 @@ pub fn swap(root: &Path) -> std::io::Result<()> {
 
 pub fn cleanup_after_update(root: &Path) {
     remove(&beside(root, "old"));
+    cleanup_downloads();
+}
+
+/// Deletes downloaded update files.
+pub fn cleanup_downloads() {
     remove(&updates_dir());
 }
 

@@ -44,19 +44,16 @@ pub fn card_copy(model: &UpdateModel) -> Option<CardCopy> {
             Some("Restart to Update"),
         ),
         Phase::Manual {
-            m,
-            file,
-            command,
-            copied,
+            m, command, copied, ..
         } => match (command, copied) {
+            // Only the macOS disk image comes without a command.
             (None, _) => (
                 "Manual Install Required",
                 vec![
-                    "Manta downloaded the system package. Quit Manta, then install it with your package manager."
+                    "Manta can't replace itself in this folder. Open the downloaded disk image and drag Manta to Applications."
                         .into(),
-                    file.display().to_string(),
                 ],
-                Some("Open folder"),
+                Some("Open Disk Image"),
             ),
             (Some(_), false) => (
                 "Manual Install Required",
@@ -300,12 +297,18 @@ mod tests {
         assert_eq!(
             copy(Phase::Manual {
                 m: man("0.2.0"),
-                file: PathBuf::from("/home/u/Downloads/manta.deb"),
+                file: PathBuf::from("/Users/u/Library/Caches/manta/updates/Manta.dmg"),
                 command: None,
                 copied: false,
-            })
-            .primary,
-            Some("Open folder")
+            }),
+            CardCopy {
+                title: "Manual Install Required",
+                lines: vec![
+                    "Manta can't replace itself in this folder. Open the downloaded disk image and drag Manta to Applications."
+                        .into()
+                ],
+                primary: Some("Open Disk Image"),
+            }
         );
         assert_eq!(
             copy(Phase::Error {

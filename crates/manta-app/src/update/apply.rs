@@ -36,7 +36,6 @@ pub enum Prepared {
     Installer {
         setup: PathBuf,
         dir: PathBuf,
-        per_user: bool,
     },
     Manual {
         file: PathBuf,
@@ -144,26 +143,21 @@ pub fn spawn_relaunch(target: &Path, macos_bundle: bool, expected: &str) -> Resu
     spawn_detached(program, args, expected).map_err(|e| format!("cannot reopen Manta: {e}"))
 }
 
-fn installer_args(dir: &Path, per_user: bool) -> Vec<String> {
+/// No `/CURRENTUSER` or `/ALLUSERS`: Inno reuses the previous install's mode.
+fn installer_args(dir: &Path) -> Vec<String> {
     vec![
         "/VERYSILENT".into(),
         "/SUPPRESSMSGBOXES".into(),
         "/NORESTART".into(),
         "/RELAUNCH=1".into(),
         format!("/DIR=\"{}\"", dir.display()),
-        if per_user {
-            "/CURRENTUSER"
-        } else {
-            "/ALLUSERS"
-        }
-        .into(),
     ]
 }
 
 /// Waits for `pid` to exit, then runs the setup silently over `dir`; the
 /// setup relaunches the app (`/RELAUNCH=1`).
-fn installer_script(pid: u32, setup: &Path, dir: &Path, per_user: bool) -> String {
-    let list: Vec<String> = installer_args(dir, per_user)
+fn installer_script(pid: u32, setup: &Path, dir: &Path) -> String {
+    let list: Vec<String> = installer_args(dir)
         .iter()
         .map(|a| ps_quote(a))
         .collect();
@@ -175,15 +169,24 @@ fn installer_script(pid: u32, setup: &Path, dir: &Path, per_user: bool) -> Strin
     )
 }
 
-pub fn run_installer_after_exit(
-    setup: &Path,
-    dir: &Path,
-    per_user: bool,
-    expected: &str,
-) -> Result<(), String> {
-    let script = installer_script(std::process::id(), setup, dir, per_user);
+pub fn run_installer_after_exit(setup: &Path, dir: &Path, expected: &str) -> Result<(), String> {
+    let script = installer_script(std::process::id(), setup, dir);
     spawn_detached(powershell(), ps_args(script), expected)
         .map_err(|e| format!("cannot start the installer: {e}"))
+}
+
+/// Whether a file can be created in `dir` (the probe file is removed again).
+pub(crate) fn folder_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".manta-write-test-{}", std::process::id()));
+    let ok = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .is_ok();
+    if ok {
+        let _ = std::fs::remove_file(&probe);
+    }
+    ok
 }
 
 /// Downloads `asset` to `dest` unless a file with the right size and
@@ -230,13 +233,12 @@ pub(crate) fn prepare_with(
         .get(key)
         .ok_or_else(|| format!("the release has no {key} download"))?;
     let (root, bundle) = match kind {
-        InstallKind::WindowsInstaller { dir, per_user } => {
+        InstallKind::WindowsInstaller { dir } => {
             let setup = updates_dir().join(&asset.name);
             fetch_asset(&m.version, asset, &setup, received)?;
             return Ok(Prepared::Installer {
                 setup,
                 dir: dir.clone(),
-                per_user: *per_user,
             });
         }
         InstallKind::LinuxPackage { manager } => {
@@ -249,6 +251,17 @@ pub(crate) fn prepare_with(
             return Ok(Prepared::Manual { file, command });
         }
         InstallKind::WindowsPortable { dir } | InstallKind::LinuxTarball { dir } => (dir, false),
+        InstallKind::MacBundle { bundle }
+            if !bundle.parent().is_some_and(folder_writable) =>
+        {
+            // The new bundle cannot go beside this one: the user installs the dmg.
+            let file = updates_dir().join(&asset.name);
+            fetch_asset(&m.version, asset, &file, received)?;
+            return Ok(Prepared::Manual {
+                file,
+                command: None,
+            });
+        }
         InstallKind::MacBundle { bundle } => (bundle, true),
         InstallKind::AppImage { file } => (file, false),
         InstallKind::Source => return Err("this install cannot update itself".into()),
@@ -287,11 +300,7 @@ pub fn install_now(p: &Prepared, version: &str) -> Result<(), String> {
             }
             Ok(())
         }
-        Prepared::Installer {
-            setup,
-            dir,
-            per_user,
-        } => run_installer_after_exit(setup, dir, *per_user, version),
+        Prepared::Installer { setup, dir } => run_installer_after_exit(setup, dir, version),
         Prepared::Manual { .. } => Err("this update is installed from a terminal".into()),
     }
 }
@@ -369,17 +378,13 @@ mod tests {
     }
 
     #[test]
-    fn installer_args_per_user() {
+    fn installer_args_keep_previous_privileges() {
         let dir = Path::new(r"C:\Users\u\AppData\Local\Programs\Manta");
-        let args = installer_args(dir, true);
-        assert!(args.iter().any(|a| a == "/CURRENTUSER"));
+        let args = installer_args(dir);
         assert!(args.iter().any(|a| a == "/RELAUNCH=1"));
         assert!(args.iter().any(|a| a.contains(&*dir.to_string_lossy())));
         assert!(!args.iter().any(|a| a == "/ALLUSERS"));
-
-        let all = installer_args(dir, false);
-        assert!(all.iter().any(|a| a == "/ALLUSERS"));
-        assert!(!all.iter().any(|a| a == "/CURRENTUSER"));
+        assert!(!args.iter().any(|a| a == "/CURRENTUSER"));
     }
 
     #[test]
@@ -390,15 +395,22 @@ mod tests {
                 r"C:\Users\u\AppData\Local\manta\updates\manta-0.2.0-windows-x86_64-setup.exe",
             ),
             Path::new(r"C:\Program Files\Manta"),
-            false,
         );
         assert_eq!(
             script,
             "Wait-Process -Id 4242 -ErrorAction SilentlyContinue; \
              Start-Process 'C:\\Users\\u\\AppData\\Local\\manta\\updates\\manta-0.2.0-windows-x86_64-setup.exe' \
              -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/RELAUNCH=1',\
-             '/DIR=\"C:\\Program Files\\Manta\"','/ALLUSERS'"
+             '/DIR=\"C:\\Program Files\\Manta\"'"
         );
+    }
+
+    #[test]
+    fn folder_writable_probe() {
+        let t = tempfile::tempdir().unwrap();
+        assert!(folder_writable(t.path()));
+        assert_eq!(fs::read_dir(t.path()).unwrap().count(), 0);
+        assert!(!folder_writable(&t.path().join("missing")));
     }
 
     #[test]

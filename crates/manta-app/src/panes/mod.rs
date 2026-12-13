@@ -80,7 +80,7 @@ use manta_app::update::apply::{
 use manta_app::update::fetch::find_offer;
 use manta_app::update::install::{InstallKind, asset_key};
 use manta_app::update::model::{Phase, UpdateModel, effective_channel};
-use manta_app::update::stage::{cleanup_after_update, staged_version};
+use manta_app::update::stage::{cleanup_after_update, cleanup_downloads, staged_version};
 use manta_app::update::version::{VERSION, is_release_build};
 use manta_app::usage_state::UsageStore;
 use manta_app::workspace_store::{OpenError, Snapshot, WorkspaceStore};
@@ -512,6 +512,8 @@ pub struct Shell {
     update_download_gen: u64,
     /// Restart to Update is under way: no second restart, and asleep tabs stay asleep.
     update_restarting: bool,
+    /// The install kind is still being detected; Check now waits for it.
+    update_detecting: bool,
     /// Bridge event forwarding and the once-a-second card refresh.
     _tasks: Vec<Task<()>>,
     /// Search-field watches of the "+" menu and the palette, and the focus fallback.
@@ -769,6 +771,7 @@ impl Shell {
             update_kind: InstallKind::Source,
             update_download_gen: 0,
             update_restarting: false,
+            update_detecting: false,
             _tasks: Vec::new(),
             _watches: watches,
         };
@@ -9038,7 +9041,8 @@ impl Shell {
         }));
     }
 
-    /// Checks for updates 5 s after launch, then every 6 h. Release installs only.
+    /// Detects the install kind at launch, checks for updates 5 s later, then every 6 h.
+    /// Release installs only, and only in the window holding the workspace lock.
     fn start_update_checks(&mut self, cx: &mut Context<Self>) {
         #[cfg(debug_assertions)]
         if fake_updates() {
@@ -9047,29 +9051,40 @@ impl Shell {
             return;
         }
         // A skipped session also skips `cleanup_after_update`, so `*.old` stays for recovery.
-        if !is_release_build() || SKIP_THIS_SESSION.load(Ordering::Relaxed) {
+        // A second window (no workspace lock) neither checks nor restarts.
+        if !is_release_build()
+            || SKIP_THIS_SESSION.load(Ordering::Relaxed)
+            || self.services.workspace.is_err()
+        {
             self.update.disabled = true;
             self.sync_update_status_to_settings(cx);
             return;
         }
+        self.update_detecting = true;
         self._tasks.push(cx.spawn(async move |this, cx| {
             // Detection may spawn package-manager probes on Linux: keep it off the UI thread.
-            let detect = cx
+            let kind = cx
                 .background_executor()
-                .spawn(async { manta_app::update::install::detect() });
-            cx.background_executor().timer(Duration::from_secs(5)).await;
-            let kind = detect.await;
+                .spawn(async { manta_app::update::install::detect() })
+                .await;
             // The old copy of a swapped-in update is kept until the next start.
             if let Some(root) = update_stage_root(&kind).map(std::path::Path::to_path_buf) {
                 cx.background_executor()
                     .spawn(async move { cleanup_after_update(&root) })
                     .detach();
+            } else if matches!(kind, InstallKind::WindowsInstaller { .. }) {
+                // Nothing is prepared yet at startup, so an old setup can go.
+                cx.background_executor().spawn(async { cleanup_downloads() }).detach();
             }
             // First run on an rc build saves Beta; afterwards the saved channel wins.
             let ok = this
                 .update(cx, |shell, cx| {
+                    shell.update_detecting = false;
                     shell.update_kind = kind;
-                    if shell.update_kind == InstallKind::Source {
+                    // Source, or a system package of an unknown manager: nothing to apply.
+                    if asset_key(std::env::consts::OS, std::env::consts::ARCH, &shell.update_kind)
+                        .is_none()
+                    {
                         shell.update.disabled = true;
                         shell.sync_update_status_to_settings(cx);
                         cx.notify();
@@ -9081,12 +9096,14 @@ impl Shell {
                         shell.ui_prefs.updates.channel = Some(channel);
                         save_ui_prefs(cx, move |p| p.updates.channel = Some(channel));
                     }
+                    shell.sync_update_status_to_settings(cx);
                     true
                 })
                 .unwrap_or(false);
             if !ok {
                 return;
             }
+            cx.background_executor().timer(Duration::from_secs(5)).await;
             loop {
                 let ok = this
                     .update(cx, |shell, cx| {
@@ -9123,8 +9140,12 @@ impl Shell {
         let last = u.last_checked.map(|t| t.format("%H:%M").to_string());
         let status = UpdateStatusLine {
             disabled: u.disabled,
-            checking: u.phase == Phase::Checking,
-            text: status_text(u.disabled, u.last_error.as_deref(), last.as_deref(), available),
+            checking: u.phase == Phase::Checking || self.update_detecting,
+            text: if self.update_detecting {
+                "Checking\u{2026}".to_string()
+            } else {
+                status_text(u.disabled, u.last_error.as_deref(), last.as_deref(), available)
+            },
         };
         page.update(cx, |p, cx| p.sync_update_status(status, cx));
     }
@@ -9313,7 +9334,7 @@ impl Shell {
             Phase::Error { m: None, .. } => self.check_for_updates(true, cx),
             Phase::Ready { .. } | Phase::Blocked { .. } => self.restart_to_update(window, cx),
             Phase::Manual { command: Some(_), .. } => self.copy_update_command(cx),
-            Phase::Manual { file, .. } => cx.reveal_path(file),
+            Phase::Manual { file, .. } => cx.open_with_system(file),
             Phase::Idle | Phase::Checking | Phase::UpToDate | Phase::Downloading { .. } => {}
         }
     }
@@ -9966,12 +9987,16 @@ impl Shell {
                 let v = *v;
                 self.ui_prefs.updates.auto_check = v;
                 save_ui_prefs(cx, move |p| p.updates.auto_check = v);
+                if v {
+                    self.check_for_updates(false, cx);
+                }
                 cx.notify();
             }
             SettingsEvent::UpdateChannel(c) => {
                 let c = *c;
                 self.ui_prefs.updates.channel = Some(c);
                 save_ui_prefs(cx, move |p| p.updates.channel = Some(c));
+                self.check_for_updates(false, cx);
                 cx.notify();
             }
             SettingsEvent::CheckForUpdates => self.check_for_updates(true, cx),

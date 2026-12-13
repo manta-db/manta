@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum InstallKind {
-    WindowsInstaller { dir: PathBuf, per_user: bool },
+    WindowsInstaller { dir: PathBuf },
     WindowsPortable { dir: PathBuf },
     MacBundle { bundle: PathBuf },
     LinuxTarball { dir: PathBuf },
@@ -25,7 +25,6 @@ pub enum PackageManager {
 pub struct Probe {
     pub exe: PathBuf,
     pub appimage: Option<PathBuf>,
-    pub local_app_data: Option<PathBuf>,
     pub xdg_data_home: PathBuf,
     /// `unins000.exe` sits beside the exe (Inno Setup always writes it).
     pub has_uninstaller: bool,
@@ -50,11 +49,7 @@ pub fn classify(p: &Probe, os: &str) -> InstallKind {
     match os {
         "windows" => {
             if p.has_uninstaller {
-                let per_user = p
-                    .local_app_data
-                    .as_ref()
-                    .is_some_and(|l| exe.starts_with(strip_verbatim(l)));
-                InstallKind::WindowsInstaller { dir, per_user }
+                InstallKind::WindowsInstaller { dir }
             } else {
                 InstallKind::WindowsPortable { dir }
             }
@@ -104,9 +99,6 @@ pub fn detect() -> InstallKind {
         appimage: std::env::var_os("APPIMAGE")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from),
-        local_app_data: std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .map(|p| p.canonicalize().unwrap_or(p)),
         xdg_data_home,
         has_uninstaller: exe
             .parent()
@@ -190,7 +182,6 @@ mod tests {
         Probe {
             exe: PathBuf::from(exe),
             appimage: None,
-            local_app_data: None,
             xdg_data_home: PathBuf::from("/home/u/.local/share"),
             has_uninstaller: false,
         }
@@ -198,30 +189,13 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn classify_windows_installer_per_user() {
+    fn classify_windows_installer() {
         let mut p = probe(r"C:\Users\u\AppData\Local\Programs\Manta\manta-app.exe");
-        p.local_app_data = Some(PathBuf::from(r"C:\Users\u\AppData\Local"));
         p.has_uninstaller = true;
         assert_eq!(
             classify(&p, "windows"),
             InstallKind::WindowsInstaller {
-                dir: PathBuf::from(r"C:\Users\u\AppData\Local\Programs\Manta"),
-                per_user: true
-            }
-        );
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn classify_windows_admin_installer() {
-        let mut p = probe(r"C:\Program Files\Manta\manta-app.exe");
-        p.local_app_data = Some(PathBuf::from(r"C:\Users\u\AppData\Local"));
-        p.has_uninstaller = true;
-        assert_eq!(
-            classify(&p, "windows"),
-            InstallKind::WindowsInstaller {
-                dir: PathBuf::from(r"C:\Program Files\Manta"),
-                per_user: false
+                dir: PathBuf::from(r"C:\Users\u\AppData\Local\Programs\Manta")
             }
         );
     }
@@ -300,26 +274,13 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn classify_windows_verbatim_exe_is_per_user() {
-        let mut p = probe(r"\\?\C:\Users\u\AppData\Local\Programs\Manta\manta-app.exe");
-        p.local_app_data = Some(PathBuf::from(r"C:\Users\u\AppData\Local"));
-        p.has_uninstaller = true;
-        assert!(matches!(
-            classify(&p, "windows"),
-            InstallKind::WindowsInstaller { per_user: true, .. }
-        ));
-    }
-
-    #[test]
-    #[cfg(windows)]
     fn classify_windows_verbatim_exe_strips_prefix() {
         let mut p = probe(r"\\?\C:\Program Files\Manta\manta-app.exe");
         p.has_uninstaller = true;
         assert_eq!(
             classify(&p, "windows"),
             InstallKind::WindowsInstaller {
-                dir: PathBuf::from(r"C:\Program Files\Manta"),
-                per_user: false
+                dir: PathBuf::from(r"C:\Program Files\Manta")
             }
         );
         let p = probe(r"\\?\D:\tools\Manta\manta-app.exe");
@@ -340,10 +301,7 @@ mod tests {
             (
                 "windows",
                 "x86_64",
-                WindowsInstaller {
-                    dir: d.clone(),
-                    per_user: true,
-                },
+                WindowsInstaller { dir: d.clone() },
                 Some("windows-x86_64-setup"),
             ),
             (
