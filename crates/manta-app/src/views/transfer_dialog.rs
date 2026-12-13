@@ -599,6 +599,11 @@ impl TransferDialog {
         if selected_indices.is_empty() {
             return;
         }
+        if let Some(err) = self.multi_validation_error(cx) {
+            self.multi_outcome = Some(Err(err));
+            cx.notify();
+            return;
+        }
         let prefix = self.target_table_input.read(cx).value().trim().to_string();
         let tables: Vec<ObjectSchema> = selected_indices
             .iter()
@@ -702,22 +707,13 @@ impl TransferDialog {
             cx.emit(TransferEvent::Closed);
         }
     }
-    fn render_multi_table_modal(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let p = palette(cx);
-        let mono = mono_font(cx);
-        let (size, policy, allow_esc) = modal_spec(ModalKind::BackupRestore, self.running, false);
-
-        let dst_conn = self.target_conn().cloned();
+    /// Why the multi-table copy cannot start, if anything; checked on render and again on start.
+    fn multi_validation_error(&self, cx: &Context<Self>) -> Option<String> {
+        let dst_conn = self.target_conn();
         let prefix = self.target_table_input.read(cx).value().trim().to_string();
         let prod_confirm = self.prod_confirm_input.read(cx).value().to_string();
         let selected_count = self.table_selected.iter().filter(|&&b| b).count();
-        let total_count = self.table_selected.len();
-
-        let validation_err: Option<String> = match &dst_conn {
+        match dst_conn {
             None => Some("Select a target connection.".into()),
             Some(dc) if dc.access_mode == AccessMode::ReadOnly => {
                 Some("Target connection is read-only.".into())
@@ -743,7 +739,21 @@ impl TransferDialog {
                 ))
             }
             Some(_) => None,
-        };
+        }
+    }
+    fn render_multi_table_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = palette(cx);
+        let mono = mono_font(cx);
+        let (size, policy, allow_esc) = modal_spec(ModalKind::BackupRestore, self.running, false);
+
+        let dst_conn = self.target_conn().cloned();
+        let selected_count = self.table_selected.iter().filter(|&&b| b).count();
+        let total_count = self.table_selected.len();
+        let validation_err = self.multi_validation_error(cx);
 
         let can_start = !self.running
             && !self.tables_loading
