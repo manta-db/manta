@@ -177,7 +177,7 @@ Then the driver factory calls `SshTunnelManager::open_for_connection`:
   - `cargo test -p manta-core connection`
   - `cargo test -p manta-drivers` (store/manager: `tests/sqlite_store_manager.rs`, `tests/connection_groups.rs`; SSH/TLS in-process: `tests/ssh_tls.rs`; inline tests in `profiles.rs`, `cloud_auth.rs`, `store.rs`)
   - `cargo test -p manta-app --lib connection_url`. The same pattern works for `connection_dialog`, `connection_edit`, `connection_org`, `project_detect`, `deep_link` and `workspace_folders`; their tests are inline `#[cfg(test)]`.
-- None of these need docker. A live connect against real servers is covered only by `pg_mysql` (see drivers.md and `docs/superpowers/bug-hunt/env/docker-compose.yml`).
+- None of these need docker. A live connect against real servers is covered only by `pg_mysql` (see the Tests section of drivers.md).
 - Store tests use `InMemorySecretStore` plus a tempdir path. Never use `KeyringSecretStore` in tests.
 
 ## Common changes
