@@ -2,7 +2,7 @@
 Type=Application
 Name=Manta
 GenericName=Database Manager
-Comment=Database workspaces for SQLite, PostgreSQL, MySQL and MariaDB with agent terminals
+Comment=Native database workspace where coding agents work on your data and every write waits for approval
 Exec=manta-app
 Icon=manta
 Terminal=false

@@ -2,8 +2,10 @@
 name = "manta-core"
 version = "0.1.0"
 edition = "2024"
+description = "Shared domain types, statement classifier, approval policy, and coding agent specs for Manta"
 authors.workspace = true
 license.workspace = true
+homepage.workspace = true
 repository.workspace = true
 
 [dependencies]

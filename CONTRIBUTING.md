@@ -2,16 +2,20 @@
 
 Bug reports, documentation fixes, and pull requests are welcome. Open an issue before starting a large change so we can align on design and scope.
 
+By participating in this project, you agree to abide by the [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md). For security vulnerabilities, please follow [`SECURITY.md`](SECURITY.md) instead of opening a public issue.
+
 ## Workspace layout
 
-- [`crates/manta-core`](crates/manta-core/README.md) — shared domain types, SQL classification, approval state, and agent launch providers.
-- [`crates/manta-drivers`](crates/manta-drivers/README.md) — database engine drivers (SQLite / SQLCipher, PostgreSQL, MySQL, MariaDB).
-- [`crates/manta-bridge`](crates/manta-bridge/README.md) — local Unix socket bridge authenticating and routing agent CLI requests.
-- [`crates/manta-cli`](crates/manta-cli/README.md) — the `manta` CLI binary used by coding agents.
+See [`docs/README.md`](docs/README.md) for per-feature technical architecture and module docs.
+
+- [`crates/manta-core`](crates/manta-core/README.md) — shared domain types, declarative `EngineSpec`, SQL/Mongo/Redis statement classification, approval state, and coding agent launch providers.
+- [`crates/manta-drivers`](crates/manta-drivers/README.md) — database engine drivers (SQLite / SQLCipher, PostgreSQL, MySQL, MariaDB, DuckDB, ClickHouse, Microsoft SQL Server, Redis, MongoDB), SSH/SOCKS5 tunnels, TLS, cloud auth, and OS keyring secrets.
+- [`crates/manta-bridge`](crates/manta-bridge/README.md) — local IPC bridge (Unix domain sockets on Linux/macOS, owner-restricted Named Pipes on Windows) authenticating and routing agent CLI and MCP requests.
+- [`crates/manta-cli`](crates/manta-cli/README.md) — the `manta` CLI binary and built-in `manta mcp` stdio server used by coding agents and external MCP clients.
 - [`crates/manta-terminal`](crates/manta-terminal/README.md) — embedded PTY terminal view.
 - [`crates/manta-app`](crates/manta-app/README.md) — GPUI desktop application.
 - `crates/manta-e2e` — SQLite end-to-end agent flow tests.
-- `packaging/` — Linux (`nFPM`), macOS (`Info.plist`), and Windows (Inno Setup + `.ico` generator) release packaging configs.
+- `packaging/` — Linux (`nFPM`), macOS (`Info.plist`), Windows (Inno Setup + `.ico` generator), and one-line installer scripts.
 
 ## Building and testing
 
@@ -25,14 +29,24 @@ Run tests one crate at a time (a workspace-wide `cargo test` requires a large am
 
 ```bash
 cargo test -p manta-core
+cargo test -p manta-bridge
 cargo test -p manta-cli
+cargo test -p manta-drivers
+cargo test -p manta-terminal
 cargo test -p manta-app
+cargo test -p manta-e2e
+```
+
+If you add a database engine or touch dialect behavior, read [`docs/features/drivers.md`](docs/features/drivers.md) and [`.agents/rules/engines.md`](.agents/rules/engines.md) first, and verify the engine contract suite passes:
+
+```bash
+cargo test -p manta-app --test engine_registry_contract
 ```
 
 ## CI and releases
 
-- **CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds `manta-app` + `manta-cli` and runs per-crate tests on Linux, macOS, and Windows on every push to `main` and every pull request.
-- **Releases** ([`.github/workflows/release.yml`](.github/workflows/release.yml)) package `.deb`, `.rpm`, `.pkg.tar.zst`, `.AppImage`, `.tar.gz` (Linux), `.dmg` (macOS Apple Silicon & Intel), and `setup.exe` + `portable.zip` (Windows) with `SHA256SUMS.txt`.
+- **CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds `manta-app` + `manta-cli`, runs `clippy`, and executes per-crate tests on Linux, macOS, and Windows on every push to `main` and every pull request.
+- **Releases** ([`.github/workflows/release.yml`](.github/workflows/release.yml)) package `.deb`, `.rpm`, `.pkg.tar.zst`, `.AppImage`, `.tar.gz` (Linux), signed and notarized `.dmg` (macOS Apple Silicon & Intel), and `setup.exe` + `portable.zip` (Windows) with `SHA256SUMS.txt` and signed `manifest.json`.
   - Dry-run packaging without publishing: trigger **Actions → Release → Run workflow** (`workflow_dispatch`).
   - Publish a GitHub Release: see [Releasing](#releasing).
 
@@ -55,11 +69,12 @@ The script bumps the seven crate versions and `Cargo.lock`, sets `RELEASE_DATE` 
 
 - Keep each PR focused on one logical change.
 - Run the tests for every crate you touch before opening a PR.
+- Update the relevant doc under `docs/features/` when changing behavior or invariants.
 - If you are an AI agent working in this repository, read [`CLAUDE.md`](CLAUDE.md) before making changes.
 
 ## Reporting bugs
 
-Open a [GitHub issue](https://github.com/manta-db/manta/issues) with:
+Open a [GitHub issue](https://github.com/manta-db/manta/issues) using the issue templates and include:
 
 - Your OS / Linux distribution and desktop environment (X11 or Wayland).
 - The database engine and version (when relevant).

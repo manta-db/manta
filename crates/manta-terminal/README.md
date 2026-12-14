@@ -1,12 +1,12 @@
 # manta-terminal
 
-embedded terminal widget used by agent tabs in `manta-app`.
+embedded PTY terminal widget used by coding agent tabs and interactive database CLI tabs in `manta-app`.
 
 ## modules
 
-- `pty` — spawns and resizes child processes over `portable-pty`, feeding bytes into `alacritty_terminal`.
-- `view` — GPUI view rendering the terminal grid and forwarding keyboard, IME, and clipboard input.
-- `colors` — terminal ANSI color palette mapped to Manta's theme.
+- `pty` — spawns and resizes child processes over `portable-pty`, strips inherited `MANTA_*` env vars before applying launch specs, and feeds output into `alacritty_terminal`.
+- `view` — GPUI view rendering the terminal grid and forwarding keyboard, IME, clipboard, title, and footer events.
+- `colors` — ANSI, 256-color, and truecolor palette resolution mapped to Manta's active theme.
 
 ## notes
 

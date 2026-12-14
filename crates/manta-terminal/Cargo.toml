@@ -2,8 +2,10 @@
 name = "manta-terminal"
 version = "0.1.0"
 edition = "2024"
+description = "Embedded GPUI PTY terminal widget for Manta coding agent and database CLI tabs"
 authors.workspace = true
 license.workspace = true
+homepage.workspace = true
 repository.workspace = true
 
 [dependencies]

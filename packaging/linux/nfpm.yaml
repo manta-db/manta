@@ -9,7 +9,7 @@ maintainer: "Manta Maintainers <https://github.com/manta-db/manta>"
 description: |
   Native desktop database workspace where coding agents work on your data,
   and every write waits for your approval.
-homepage: "https://github.com/manta-db/manta"
+homepage: "https://mantadb.dev"
 license: "AGPL-3.0-or-later"
 
 overrides:

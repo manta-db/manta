@@ -6,6 +6,7 @@ resolver = "2"
 [workspace.package]
 authors = ["Manta Maintainers"]
 license = "AGPL-3.0-or-later"
+homepage = "https://mantadb.dev"
 repository = "https://github.com/manta-db/manta"
 
 [workspace.dependencies]

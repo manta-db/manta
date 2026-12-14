@@ -1,0 +1,46 @@
+name: Feature request
+description: Suggest an improvement, new capability, or engine/agent integration
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow or problem are you trying to solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe how you would like this to work in Manta.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Agent CLI / MCP / Approvals
+        - Connections / Tunnels / Cloud Auth
+        - Database Drivers / Dialects
+        - SQL Editor / Autocomplete / Formatting
+        - Data Grid / Editing / Rewind
+        - Schema / Structure / ER / Compare
+        - Import / Export / Backup / Transfer
+        - UI / Themes / Keyboard Shortcuts
+        - Packaging / Platforms
+        - Other
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Additional context
+      description: Alternatives considered, mockups, or references.
+    validations:
+      required: false
