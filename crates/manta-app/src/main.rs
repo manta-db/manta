@@ -1,4 +1,6 @@
 //! Manta desktop app: boots the backend services on a tokio runtime and opens the GPUI window.
+// Release builds on Windows: no console window. Debug keeps it for logs.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod library;
 mod panes;
