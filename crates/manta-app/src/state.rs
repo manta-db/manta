@@ -1809,6 +1809,16 @@ pub fn docked_sql_height(sql: &str, mono_font_size: f32) -> f32 {
     (rows.max(1) as f32 * line_h + DOCKED_SQL_PAD_Y).clamp(DOCKED_SQL_MIN_H, DOCKED_SQL_MAX_H)
 }
 
+/// Tallest a docked approval sheet's preview grid grows before scrolling internally.
+pub const DOCKED_PREVIEW_MAX_H: f32 = 140.;
+/// Room for the compact grid's horizontal scrollbar under the last row.
+const DOCKED_PREVIEW_SCROLLBAR_H: f32 = 10.;
+
+/// Height of a docked approval sheet's preview grid that fits `rows` rows (at least one).
+pub fn docked_preview_height(rows: usize, header_h: f32, row_h: f32) -> f32 {
+    (header_h + rows.max(1) as f32 * row_h + DOCKED_PREVIEW_SCROLLBAR_H).min(DOCKED_PREVIEW_MAX_H)
+}
+
 /// Maximum height of a docked approval sheet inside a pane of `pane_height_px`: takes at most
 /// 55% of the pane so the terminal above stays usable and footer buttons never clip, capped at
 /// 300px and floored at 140px.

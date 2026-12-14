@@ -395,6 +395,15 @@ fn docked_sql_height_fits_single_line_and_caps_tall_statements() {
 }
 
 #[test]
+fn docked_preview_height_fits_rows_and_caps() {
+    use manta_app::state::{DOCKED_PREVIEW_MAX_H, docked_preview_height};
+    assert_eq!(docked_preview_height(1, 30., 32.), 72.);
+    assert_eq!(docked_preview_height(2, 30., 32.), 104.);
+    assert_eq!(docked_preview_height(0, 30., 32.), 72.);
+    assert_eq!(docked_preview_height(50, 30., 32.), DOCKED_PREVIEW_MAX_H);
+}
+
+#[test]
 fn approval_sheet_pager_collapse_and_stale_fallback() {
     use manta_app::state::ApprovalSheetUiState;
     use std::collections::HashSet;
