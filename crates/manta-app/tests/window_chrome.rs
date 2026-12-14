@@ -1,6 +1,6 @@
 use gpui_kit::Tiling;
 use manta_app::ui::window_chrome::{
-    ChromeLayout, ChromeOs, CornerRadii, WINDOW_RADIUS, chrome_layout,
+    ChromeLayout, ChromeOs, CornerRadii, WINDOW_RADIUS, chrome_layout, needs_traffic_light_inset,
 };
 
 const ROUND: CornerRadii = CornerRadii::all(WINDOW_RADIUS);
@@ -74,4 +74,12 @@ fn macos_keeps_native_traffic_lights_and_windows_draws_controls() {
     let win = chrome_layout(ChromeOs::Windows, true, false, Tiling::default());
     assert!(win.show_controls);
     assert_eq!(win.corners, SQUARE);
+}
+
+#[test]
+fn macos_traffic_light_inset_only_applies_outside_fullscreen() {
+    assert!(needs_traffic_light_inset(ChromeOs::MacOs, false));
+    assert!(!needs_traffic_light_inset(ChromeOs::MacOs, true));
+    assert!(!needs_traffic_light_inset(ChromeOs::Linux, false));
+    assert!(!needs_traffic_light_inset(ChromeOs::Windows, false));
 }

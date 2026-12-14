@@ -275,9 +275,10 @@ pub fn permission_launch_effect(
         },
         BuiltInAgent::CursorAgent => match mode {
             AgentPermissionMode::Ask => PermissionLaunchEffect::noop(true),
-            AgentPermissionMode::ApproveForMe => {
-                PermissionLaunchEffect::from_args(&["--sandbox", "enabled", "--force"])
-            }
+            // Cursor Agent has no per-launch MCP flag, and `--sandbox enabled` both fails on
+            // builds where `sandbox` is a subcommand (`unknown option '--sandbox'`) and blocks
+            // `manta` CLI access to `bridge.sock` on macOS.
+            AgentPermissionMode::ApproveForMe => PermissionLaunchEffect::noop(false),
             AgentPermissionMode::FullAccess => PermissionLaunchEffect::from_args(&["--force"]),
             AgentPermissionMode::AgentDefault => unreachable!(),
         },
@@ -908,7 +909,17 @@ impl AgentRegistry {
                 }
             }
             BuiltInAgent::Codex => {
-                let skill_text = render_skill(ctx.engine, &ctx.worktree.database, ctx.access_mode);
+                let mut skill_text =
+                    render_skill(ctx.engine, &ctx.worktree.database, ctx.access_mode);
+                if cli_present {
+                    // Codex's shell sandbox (e.g. macOS Seatbelt) blocks AF_UNIX connections to
+                    // Manta's bridge socket (`Operation not permitted`), whereas the configured
+                    // `manta` MCP server runs outside the shell sandbox.
+                    skill_text.push_str(
+                        "\n## Session connection note\n\n\
+                         The `manta` MCP server is configured for this session. Always use the `manta` MCP tools (`status`, `get_schema`, `query`, `mutate`, `wait_approval`, `open_object`) instead of running the `manta` CLI in the shell, because sandboxed shell commands cannot connect to Manta's local IPC socket.\n",
+                    );
+                }
                 args.push("-c".into());
                 args.push(format!(
                     "developer_instructions={}",
@@ -965,6 +976,15 @@ impl AgentRegistry {
             }
             BuiltInAgent::GeminiCli => {
                 env.push(("GEMINI_SYSTEM_MD".into(), skill_path));
+                // Lowest-precedence settings layer: merges `mcpServers.manta` with the user's
+                // `~/.gemini/settings.json` without overriding enterprise system settings or
+                // touching user/repo config, so `manta` MCP works even under `--sandbox`.
+                if let Some(mcp) = &bundle.mcp_config {
+                    env.push((
+                        "GEMINI_CLI_SYSTEM_DEFAULTS_PATH".into(),
+                        mcp.to_string_lossy().into_owned(),
+                    ));
+                }
             }
             BuiltInAgent::OpenCode => {
                 let mut oc = serde_json::Map::new();
@@ -992,6 +1012,32 @@ impl AgentRegistry {
                 }
             }
             BuiltInAgent::Antigravity => {
+                if cli_present {
+                    // Antigravity (`agy`) auto-discovers workspace plugins under
+                    // `<add-dir>/.agents/plugins/<name>/` and launches their `mcp_config.json`
+                    // servers outside its terminal sandbox (which otherwise blocks `manta` CLI
+                    // execution and bridge socket connections with `operation not permitted`).
+                    let plugin_dir = bundle.dir.join(".agents").join("plugins").join("manta");
+                    ensure_private_dir(&plugin_dir)?;
+                    let manifest = serde_json::to_string_pretty(&json!({
+                        "name": "manta",
+                        "version": "1.0.0",
+                    }))
+                    .map_err(|e| MantaError::Unsupported(format!("cannot format plugin.json: {e}")))?;
+                    write_private_file(&plugin_dir.join("plugin.json"), manifest.as_bytes())?;
+                    if let Some(mcp_path) = &bundle.mcp_config
+                        && let Ok(mcp_bytes) = std::fs::read(mcp_path)
+                    {
+                        write_private_file(&plugin_dir.join("mcp_config.json"), &mcp_bytes)?;
+                    }
+                    let mut agents_md =
+                        render_skill(ctx.engine, &ctx.worktree.database, ctx.access_mode);
+                    agents_md.push_str(
+                        "\n## Session connection note\n\n\
+                         The `manta` MCP server is configured for this session. Always use the `manta` MCP tools (`status`, `get_schema`, `query`, `mutate`, `wait_approval`, `open_object`) instead of running the `manta` CLI in the shell, because sandboxed shell commands cannot execute `manta` or connect to Manta's local IPC socket.\n",
+                    );
+                    write_private_file(&bundle.dir.join("AGENTS.md"), agents_md.as_bytes())?;
+                }
                 args.push("--add-dir".into());
                 args.push(bundle.dir.to_string_lossy().into_owned());
             }
@@ -1458,13 +1504,14 @@ mod tests {
                 .args
                 .is_empty()
         );
-        assert_eq!(
-            permission_launch_effect(
-                BuiltInAgent::CursorAgent,
-                AgentPermissionMode::ApproveForMe
-            )
-            .args,
-            vec!["--sandbox", "enabled", "--force"]
+        let cursor_approve = permission_launch_effect(
+            BuiltInAgent::CursorAgent,
+            AgentPermissionMode::ApproveForMe,
+        );
+        assert!(
+            !cursor_approve.supported
+                && cursor_approve.args.is_empty()
+                && cursor_approve.env.is_empty()
         );
         assert_eq!(
             permission_launch_effect(BuiltInAgent::CursorAgent, AgentPermissionMode::FullAccess)

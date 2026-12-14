@@ -353,16 +353,31 @@ pub fn serve_mcp<R: BufRead, W: Write + Send + 'static>(
     Ok(())
 }
 
+/// Negotiates the highest MCP protocol version supported by Manta that does not exceed the
+/// client's requested version (so clients requesting e.g. `2025-06-18` still receive `2025-03-26`
+/// tool annotations instead of downgrading to `2024-11-05`).
+fn negotiate_protocol_version(requested: &str) -> &'static str {
+    let bytes = requested.as_bytes();
+    let is_iso_date = bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
+    if is_iso_date && requested >= PROTOCOL_2025 {
+        PROTOCOL_2025
+    } else {
+        PROTOCOL_2024
+    }
+}
+
 fn handle_initialize(id: Value, params: &Value, state: &Arc<Mutex<SessionState>>) -> Value {
     let requested = params
         .get("protocolVersion")
         .and_then(Value::as_str)
         .unwrap_or(PROTOCOL_2024);
-    let negotiated = if requested == PROTOCOL_2025 {
-        PROTOCOL_2025
-    } else {
-        PROTOCOL_2024
-    };
+    let negotiated = negotiate_protocol_version(requested);
     let client_name = params
         .get("clientInfo")
         .and_then(|ci| ci.get("name"))

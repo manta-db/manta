@@ -88,3 +88,10 @@ pub fn chrome_layout(
         corners,
     }
 }
+
+/// Whether macOS native traffic lights occupy the top-left of the window and need a horizontal
+/// inset in the top row. In macOS native fullscreen the system moves them into the auto-hiding
+/// menu bar, so reserving space leaves an empty gap on the left.
+pub const fn needs_traffic_light_inset(os: ChromeOs, fullscreen: bool) -> bool {
+    matches!(os, ChromeOs::MacOs) && !fullscreen
+}

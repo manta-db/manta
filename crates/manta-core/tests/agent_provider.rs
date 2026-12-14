@@ -85,6 +85,12 @@ fn all_ten_builtin_providers_build_launch_without_touching_repo() {
             }
             BuiltInAgent::GeminiCli => {
                 assert!(spec.env.iter().any(|(k, _)| k == "GEMINI_SYSTEM_MD"));
+                assert!(
+                    spec.env
+                        .iter()
+                        .any(|(k, v)| k == "GEMINI_CLI_SYSTEM_DEFAULTS_PATH"
+                            && v == bundle.mcp_config.as_ref().unwrap().to_string_lossy().as_ref())
+                );
             }
             BuiltInAgent::OpenCode => {
                 assert!(spec.env.iter().any(|(k, _)| k == "OPENCODE_CONFIG_CONTENT"));
@@ -158,6 +164,58 @@ fn skill_mentions_wait_flow() {
     assert!(MANTA_SKILL_MD.contains("do not re-send"));
     assert!(MANTA_SKILL_MD.contains("background command"));
     assert!(MANTA_SKILL_MD.contains("triggers and functions on the affected tables"));
+    assert!(MANTA_SKILL_MD.contains("get_schema"));
+    assert!(MANTA_SKILL_MD.contains("wait_approval"));
+}
+
+#[test]
+fn codex_launch_instructs_using_manta_mcp_tools_over_sandboxed_cli() {
+    let data = tempfile::tempdir().unwrap();
+    let cli_dir = tempfile::tempdir().unwrap();
+    make_fake_cli(cli_dir.path());
+    let c = ctx(None, data.path().to_path_buf(), cli_dir.path().to_path_buf());
+    let (spec, _bundle) = AgentRegistry::new()
+        .build_builtin_launch(BuiltInAgent::Codex, &c)
+        .unwrap();
+    let dev_instructions = spec
+        .args
+        .iter()
+        .find(|a| a.starts_with("developer_instructions="))
+        .expect("Codex launch must pass developer_instructions");
+    assert!(
+        dev_instructions.contains("manta` MCP tools") && dev_instructions.contains("get_schema"),
+        "Codex developer_instructions should direct Codex to use manta MCP tools: {dev_instructions}"
+    );
+}
+
+#[test]
+fn antigravity_launch_bundles_manta_mcp_plugin_and_prefers_mcp_over_sandboxed_cli() {
+    let data = tempfile::tempdir().unwrap();
+    let cli_dir = tempfile::tempdir().unwrap();
+    make_fake_cli(cli_dir.path());
+    let c = ctx(None, data.path().to_path_buf(), cli_dir.path().to_path_buf());
+    let (spec, bundle) = AgentRegistry::new()
+        .build_builtin_launch(BuiltInAgent::Antigravity, &c)
+        .unwrap();
+
+    assert!(spec.args.iter().any(|a| a == "--add-dir"));
+    let plugin_dir = bundle.dir.join(".agents").join("plugins").join("manta");
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(plugin_dir.join("plugin.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["name"], "manta");
+
+    let mcp: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(plugin_dir.join("mcp_config.json")).unwrap())
+            .unwrap();
+    assert_eq!(mcp["mcpServers"]["manta"]["args"], serde_json::json!(["mcp"]));
+    assert_eq!(mcp["mcpServers"]["manta"]["env"]["MANTA_TOKEN"], "tok123");
+
+    let agents_md = std::fs::read_to_string(bundle.dir.join("AGENTS.md")).unwrap();
+    assert!(
+        agents_md.contains("Always use the `manta` MCP tools"),
+        "Antigravity AGENTS.md should instruct preferring MCP tools over sandboxed CLI: {agents_md}"
+    );
 }
 
 #[test]

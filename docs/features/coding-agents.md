@@ -68,9 +68,9 @@ Supporting features: binary detection, permission presets, isolated per-provider
    - **Codex:**
      - `-c developer_instructions=<skill TOML string>`.
      - If the CLI exists: `-c mcp_servers.manta.{command,args,env.MANTA_SOCKET,env.MANTA_TOKEN}` and `-c notify=[manta, agent-status, idle, --then, <user notify argv>]`.
-   - **Gemini CLI:** `GEMINI_SYSTEM_MD=<skill>`.
+   - **Gemini CLI:** `GEMINI_SYSTEM_MD=<skill>` and (when the CLI exists) `GEMINI_CLI_SYSTEM_DEFAULTS_PATH=<mcp.json>`.
    - **OpenCode:** `OPENCODE_CONFIG_CONTENT` JSON with `instructions`, `mcp.manta` (local command) and the optional `permission`.
-   - **Antigravity:** `--add-dir <session dir>`.
+   - **Antigravity:** `--add-dir <session dir>` plus (when the CLI exists) a session-scoped workspace plugin at `<session dir>/.agents/plugins/manta/{plugin.json,mcp_config.json}`.
    - **Aider:** `--read <skill>`.
    - **Pi:** `--append-system-prompt <skill>`.
    - **Cursor Agent, Goose, Devin:** env only. Users can put `{{skill_file}}`/`{{mcp_config}}` in `extra_args`.

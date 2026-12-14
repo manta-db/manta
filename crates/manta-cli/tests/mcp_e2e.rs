@@ -210,6 +210,7 @@ async fn mcp_workspace_protocol_tools_resources_and_jsonrpc_errors() {
     }]);
     handle.set_mcp_config(true, Some(token.clone()), Default::default());
 
+    let handle_token_for_newer_test = token.clone();
     let cfg = McpConfig {
         socket: sock.to_string_lossy().into_owned(),
         token,
@@ -250,6 +251,35 @@ async fn mcp_workspace_protocol_tools_resources_and_jsonrpc_errors() {
     let init = by_id(&responses, &json!(1));
     assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(init["result"]["serverInfo"]["name"], "manta");
+
+    // Newer MCP protocol versions (e.g. Codex 2025-06-18) negotiate 2025-03-26 and keep annotations.
+    let newer_cfg = McpConfig {
+        socket: sock.to_string_lossy().into_owned(),
+        token: handle_token_for_newer_test.clone(),
+        default_wait_secs: 1,
+    };
+    let newer_responses = tokio::task::spawn_blocking(move || {
+        run_lines(
+            newer_cfg,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"Codex"}}}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            ],
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        by_id(&newer_responses, &json!(1))["result"]["protocolVersion"],
+        "2025-03-26"
+    );
+    let newer_tools = by_id(&newer_responses, &json!(2))["result"]["tools"]
+        .as_array()
+        .unwrap();
+    assert!(
+        newer_tools[0].get("annotations").is_some(),
+        "2025-06-18 clients must receive tool annotations"
+    );
 
     // String id echoed verbatim on ping.
     assert_eq!(by_id(&responses, &json!("two"))["result"], json!({}));

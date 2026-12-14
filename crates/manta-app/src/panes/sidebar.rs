@@ -32,7 +32,10 @@ use manta_app::ui::prefs::ConnectionViewPrefs;
 use manta_app::ui::shortcuts::SHORTCUTS_SHORTCUT_LABEL;
 use manta_app::ui::switch::MantaSwitch;
 use manta_app::ui::theme_runtime::{palette, ui_scale_factor};
-use manta_app::ui::tokens::{Palette, CONTROL_HEIGHT, ROW_HEIGHT, SIDEBAR_FOOTER_HEIGHT, SIDEBAR_HEADER_HEIGHT, SUB_ROW_HEIGHT, TypeRole, canvas_color, field_fill, field_hover_fill};
+use manta_app::ui::tokens::{
+    CONTROL_HEIGHT, Palette, ROW_HEIGHT, SIDEBAR_FOOTER_HEIGHT, SIDEBAR_HEADER_HEIGHT,
+    SUB_ROW_HEIGHT, TAB_HEIGHT, TypeRole, canvas_color, field_fill, field_hover_fill,
+};
 
 use super::Shell;
 use super::workspace_pane::status_glyph;
@@ -94,28 +97,31 @@ pub(super) fn render(shell: &mut Shell, window: &mut Window, cx: &mut Context<Sh
         .child(footer(shell, &p, cx))
 }
 
-/// The header doubles as the window's drag area; on macOS the traffic lights sit at its left.
+/// The header doubles as the window's drag area; on macOS the traffic lights sit at its left
+/// outside fullscreen. Its controls sit in the same bottom `TAB_HEIGHT` band as the tab row so
+/// the search field, tabs, and right-panel toggles share one horizontal centerline.
 fn header(
     p: &Palette,
     top_left: Pixels,
     window: &mut Window,
     cx: &mut Context<Shell>,
 ) -> Stateful<Div> {
+    let traffic_inset = window_frame::needs_traffic_light_inset(window);
     window_frame::drag_region("sidebar-header", window, cx)
         .h(ui_rem(SIDEBAR_HEADER_HEIGHT))
         .flex_none()
         .map(|d| {
-            if cfg!(target_os = "macos") {
+            if traffic_inset {
                 d.pl(px(window_frame::TRAFFIC_LIGHTS_WIDTH))
             } else {
                 d.pl(ui_rem(10.))
             }
         })
         .pr(ui_rem(8.))
-        .pt(ui_rem(11.))
+        .pt(ui_rem(SIDEBAR_HEADER_HEIGHT - TAB_HEIGHT))
         .rounded_tl(top_left)
         .flex()
-        .items_start()
+        .items_center()
         .gap(ui_rem(3.))
         .child(
             div()
@@ -158,7 +164,6 @@ fn header(
                     "Hide Sidebar (Ctrl+B)",
                 )
                 .size(ButtonSize::Icon)
-                .mt(ui_rem(1.))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_explorer(cx))),
             ),
         )

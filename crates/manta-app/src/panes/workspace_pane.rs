@@ -907,14 +907,12 @@ pub(crate) fn schema_dirty(shell: &Shell, key: &WorktreeKey, tab: &TabState, cx:
     }
 }
 
-/// The tab row's "+" menu.
-fn plus_slot(shell: &Shell, no_tabs: bool, cx: &mut Context<Shell>) -> Div {
-    // Centred on the tabs' band (bottom TAB_HEIGHT of the row); with no tabs, on the whole row
-    // so it lines up with the sidebar header.
+/// The tab row's "+" menu, centred on the bottom `TAB_HEIGHT` band shared by the tabs and header.
+fn plus_slot(shell: &Shell, cx: &mut Context<Shell>) -> Div {
     div()
         .flex()
         .flex_none()
-        .when(!no_tabs, |d| d.self_end())
+        .self_end()
         .h(ui_rem(TAB_HEIGHT))
         .items_center()
         .child(plus_menu(shell, &shell.plus_menu, cx))
@@ -1029,6 +1027,8 @@ pub fn tab_row(
         div()
             .flex()
             .flex_none()
+            .self_end()
+            .h(ui_rem(TAB_HEIGHT))
             .items_center()
             .gap_1()
             .child(
@@ -1118,7 +1118,6 @@ pub fn tab_row(
     )
     .absolute()
     .size_full();
-    let no_tabs = items.is_empty();
     let tab_list = div()
         .id("tab-row-scroll")
         .flex()
@@ -1193,7 +1192,7 @@ pub fn tab_row(
         let at_end = last_tab_visible(&shell.tab_scroll, tab_count);
         step_button("tab-row-right", IconName::ChevronRight, "Scroll tabs right", 1, at_end)
     });
-    let plus = shown.map(|_| plus_slot(shell, no_tabs, cx));
+    let plus = shown.map(|_| plus_slot(shell, cx));
     let settled_chip = shown
         .and_then(|(key, worktree)| settled_chip(shell, key, worktree, cx))
         .map(|chip| {
@@ -1234,6 +1233,7 @@ pub fn tab_row(
                 this.drop_object(dragged, DropAnchor::TabRow, window, cx);
             }));
     }
+    let traffic_inset = window_frame::needs_traffic_light_inset(window);
     div()
         .h(ui_rem(TAB_ROW_HEIGHT))
         .flex()
@@ -1241,11 +1241,12 @@ pub fn tab_row(
         .items_center()
         .gap_1()
         .map(|d| {
-            // The macOS traffic lights sit at the row's left while the sidebar is hidden.
+            // The macOS traffic lights sit at the row's left while the sidebar is hidden
+            // outside fullscreen.
             if !sidebar_hidden {
                 // The first tab lines up with the content surface's left edge.
                 d
-            } else if cfg!(target_os = "macos") {
+            } else if traffic_inset {
                 d.pl(px(window_frame::TRAFFIC_LIGHTS_WIDTH))
             } else {
                 d.pl(ui_rem(11.))

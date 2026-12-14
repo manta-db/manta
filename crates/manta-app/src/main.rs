@@ -153,14 +153,14 @@ async fn hand_launch_to_running_app(data_dir: &Path, args: Vec<String>) -> bool 
 
 /// No separate title bar: the app draws the chrome in the sidebar header and the tab row
 /// (client-side decorations on X11/Wayland, a transparent title bar with native traffic lights
-/// centered in the 42px top row on macOS) and moves the window itself.
+/// centered in the 46px top row on macOS) and moves the window itself.
 /// A platform that cannot honour client decorations falls back to server ones.
 fn window_options() -> WindowOptions {
     WindowOptions {
         titlebar: Some(TitlebarOptions {
             title: Some("Manta".into()),
             appears_transparent: true,
-            traffic_light_position: Some(point(px(12.), px(14.))),
+            traffic_light_position: Some(point(px(12.), px(16.))),
         }),
         window_decorations: Some(WindowDecorations::Client),
         app_owns_titlebar_drag: true,

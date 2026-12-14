@@ -13,7 +13,7 @@ use manta_app::ui::chrome::{CornerExt as _, TypeStyleExt as _, pane_header_frame
 use manta_app::ui::components::{empty_view, icon_button};
 use manta_app::ui::shortcuts::CloseOverlay;
 use manta_app::ui::theme_runtime::palette;
-use manta_app::ui::tokens::TypeRole;
+use manta_app::ui::tokens::{TAB_HEIGHT, TypeRole};
 use manta_core::approval::ApprovalRecord;
 use manta_core::connection::EnvTag;
 
@@ -89,14 +89,17 @@ fn collect_history(shell: &Shell) -> Vec<&HistoryEntry> {
         .collect()
 }
 
-/// One pill per panel for the tab row. The active pill is filled; Approvals carries the pending
-/// count so a waiting approval is always visible, whether or not the panel is open.
+/// One pill per panel for the tab row, centred on the bottom `TAB_HEIGHT` band so it lines up
+/// with the workspace tabs and sidebar header. The active pill is filled; Approvals carries the
+/// pending count so a waiting approval is always visible, whether or not the panel is open.
 pub fn panel_toggles(shell: &Shell, cx: &mut Context<Shell>) -> Div {
     let p = palette(cx);
     let waiting = waiting_count(shell.state.ordered_cards());
     div()
         .flex()
         .flex_none()
+        .self_end()
+        .h(ui_rem(TAB_HEIGHT))
         .items_center()
         .gap_1()
         .children(RightDockTab::ALL.into_iter().map(|t| {

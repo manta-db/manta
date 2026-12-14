@@ -28,6 +28,14 @@ pub fn chrome(window: &Window) -> ChromeLayout {
     chrome_layout(ChromeOs::current(), server, window.is_maximized(), tiling)
 }
 
+/// Whether macOS native traffic lights currently occupy the top-left of `window`.
+pub fn needs_traffic_light_inset(window: &Window) -> bool {
+    manta_app::ui::window_chrome::needs_traffic_light_inset(
+        ChromeOs::current(),
+        window.is_fullscreen(),
+    )
+}
+
 /// Whether a left press on a drag region may still turn into a window move.
 struct DragArmed(bool);
 
