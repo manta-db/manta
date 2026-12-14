@@ -24,8 +24,8 @@ use std::time::Instant;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{
-    CompletionProvider, Editor, EditorState, Enter, Escape, Input, InputEvent, InputState, Rope,
-    RopeExt as _,
+    CompletionProvider, Editor, EditorState, Enter, Escape, IndentInline, Input, InputEvent,
+    InputState, Rope, RopeExt as _,
 };
 use manta_app::ui::menu::{DropdownMenuExt as _, Menu, MenuItem};
 use gpui_kit::component::popover::Popover;
@@ -1103,32 +1103,34 @@ impl QueryView {
         cx.notify();
     }
 
-    /// Accepts the active SQL completion item on plain `Tab` (in addition to `Enter`).
-    /// When the completion menu is closed, `Tab` passes through to the editor normally.
+    /// Accepts the active SQL completion item on `Tab` (`IndentInline`) in addition to `Enter`.
+    /// Must run in `capture_action` because GPUI dispatches `"tab" -> IndentInline` keybindings
+    /// before `capture_key_down`. When the completion menu is closed, the action propagates so
+    /// `Tab` indents normally.
     fn handle_completion_tab(
         &mut self,
-        ev: &KeyDownEvent,
+        _: &IndentInline,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
-        if !is_plain_tab(&ev.keystroke) || !self.editor.read(cx).completion_menu_state().open {
-            return false;
+    ) {
+        if !self.editor.read(cx).completion_menu_state().open {
+            return;
         }
         cx.stop_propagation();
-        window.prevent_default();
         let editor = self.editor.clone();
         window.defer(cx, move |window, cx| {
             if editor.read(cx).completion_menu_state().open {
-                window.dispatch_action(
-                    Box::new(Enter {
+                let focus = editor.read(cx).focus_handle(cx);
+                focus.dispatch_action(
+                    &Enter {
                         secondary: false,
                         shift: false,
-                    }),
+                    },
+                    window,
                     cx,
                 );
             }
         });
-        true
     }
 
     fn handle_vim_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -2844,10 +2846,9 @@ impl Render for QueryView {
                 .flex_none()
                 .h(px(0.))
                 .overflow_hidden()
+                .capture_action(cx.listener(Self::handle_completion_tab))
                 .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                    if !this.handle_completion_tab(ev, window, cx) {
-                        this.handle_vim_key(ev, window, cx);
-                    }
+                    this.handle_vim_key(ev, window, cx);
                 }))
                 .child(Editor::new(&self.editor).bordered(false).size_full())
         } else {
@@ -2855,10 +2856,9 @@ impl Render for QueryView {
                 .flex_none()
                 .h(relative(self.editor_share))
                 .min_h(px(48.))
+                .capture_action(cx.listener(Self::handle_completion_tab))
                 .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                    if !this.handle_completion_tab(ev, window, cx) {
-                        this.handle_vim_key(ev, window, cx);
-                    }
+                    this.handle_vim_key(ev, window, cx);
                 }))
                 .on_mouse_down(
                     MouseButton::Left,
@@ -3181,11 +3181,6 @@ fn query_text_unsaved(text: &str, saved: Option<&str>) -> bool {
     !text.trim().is_empty() && saved != Some(text)
 }
 
-fn is_plain_tab(keystroke: &Keystroke) -> bool {
-    let m = &keystroke.modifiers;
-    keystroke.key == "tab" && !m.shift && !m.control && !m.platform && !m.alt && !m.function
-}
-
 #[cfg(test)]
 mod tests {
     use manta_app::query::QueryBottomTab;
@@ -3292,28 +3287,5 @@ mod tests {
         let label = script_result_pill_label(&read_entry);
         assert!(label.starts_with("#2 SELECT id, name FROM us"), "{label}");
         assert!(label.contains("(2 rows · 5 ms)"), "{label}");
-    }
-
-    #[test]
-    fn plain_tab_matches_only_unmodified_tab() {
-        use gpui_kit::{Keystroke, Modifiers};
-
-        let mut ks = Keystroke {
-            key: "tab".into(),
-            modifiers: Modifiers::none(),
-            ..Default::default()
-        };
-        assert!(super::is_plain_tab(&ks));
-
-        ks.modifiers.shift = true;
-        assert!(!super::is_plain_tab(&ks));
-
-        ks.modifiers = Modifiers::none();
-        ks.modifiers.control = true;
-        assert!(!super::is_plain_tab(&ks));
-
-        ks.modifiers = Modifiers::none();
-        ks.key = "enter".into();
-        assert!(!super::is_plain_tab(&ks));
     }
 }
