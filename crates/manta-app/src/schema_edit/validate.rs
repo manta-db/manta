@@ -2,7 +2,8 @@
 
 use manta_core::connection::EngineKind;
 
-use crate::schema_edit::{is_integer_type, names_equal, ColumnDraft, EditorMode, SchemaEditorState};
+use crate::ddl::ddl_dialect;
+use crate::schema_edit::{ColumnDraft, EditorMode, SchemaEditorState, names_equal};
 
 /// UI target associated with a [`ValidationIssue`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -109,17 +110,19 @@ fn validate_columns(
         }
 
         if !is_create
-            && state.engine == EngineKind::Sqlite
             && col.original.is_none()
             && !col.nullable
             && col
                 .default_value
                 .as_deref()
                 .is_none_or(|d| d.trim().is_empty())
+            && let Some(reason) = ddl_dialect(state.engine)
+                .as_supported()
+                .and_then(|d| d.add_not_null_without_default_reason())
         {
             issues.push(ValidationIssue::new(
                 ValidationTarget::Column(col.id),
-                "SQLite ADD COLUMN with NOT NULL requires a DEFAULT value.",
+                reason,
             ));
         }
 
@@ -138,20 +141,23 @@ fn validate_columns(
                         ValidationTarget::Column(col.id),
                         "Only one auto-increment column is allowed per table.",
                     ));
-                } else if !is_integer_type(state.engine, &col.data_type) {
-                    issues.push(ValidationIssue::new(
-                        ValidationTarget::Column(col.id),
-                        "Auto-increment requires an integer column type.",
-                    ));
-                } else if state.engine == EngineKind::Sqlite
-                    && (!col.is_primary_key
-                        || pk_count != 1
-                        || !col.data_type.trim().eq_ignore_ascii_case("integer"))
-                {
-                    issues.push(ValidationIssue::new(
-                        ValidationTarget::Column(col.id),
-                        "SQLite AUTOINCREMENT requires a single INTEGER PRIMARY KEY column.",
-                    ));
+                } else {
+                    let reason = ddl_dialect(state.engine).as_supported().map_or(
+                        Some("Auto-increment is not supported for this engine"),
+                        |d| {
+                            d.auto_increment_lock_reason(
+                                col.is_primary_key,
+                                pk_count,
+                                &col.data_type,
+                            )
+                        },
+                    );
+                    if let Some(reason) = reason {
+                        issues.push(ValidationIssue::new(
+                            ValidationTarget::Column(col.id),
+                            format!("{reason}."),
+                        ));
+                    }
                 }
             }
         }

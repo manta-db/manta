@@ -24,7 +24,7 @@ use manta_app::ui::theme_runtime::{
     current_ui_prefs, mono_font, mono_font_size, palette, save_ui_prefs, with_alpha,
 };
 use manta_app::ui::tokens::{Palette, TypeRole};
-use manta_core::connection::{EngineKind, EnvTag};
+use manta_core::connection::EnvTag;
 use manta_core::driver::RowErrorPolicy;
 
 const LABEL_W: f32 = 86.;
@@ -367,12 +367,19 @@ impl ImportDialog {
             }
             TargetMode::New => {
                 let mut row = div().flex().items_center().gap_1p5();
-                if self.model.engine == EngineKind::Postgres {
+                if self.model.engine.spec().uses_schema_namespace {
                     let cur_schema = self
                         .model
                         .new_schema
                         .clone()
-                        .unwrap_or_else(|| "public".into());
+                        .unwrap_or_else(|| {
+                            self.model
+                                .engine
+                                .spec()
+                                .default_schema
+                                .unwrap_or("public")
+                                .into()
+                        });
                     let open = self.active_popover == Some(ActivePopover::NewSchema);
                     let schemas = self.model.available_schemas();
                     let trigger = MantaButton::new("import-new-schema-btn")

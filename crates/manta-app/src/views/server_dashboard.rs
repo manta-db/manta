@@ -29,8 +29,7 @@ use manta_app::server_dashboard::{
     check_grant_access, check_maintenance_access, check_session_action, default_sub_tab,
     filter_sessions, format_duration, format_uptime, metrics_query, optional_status_query,
     parse_metrics, parse_role_grants, parse_roles, parse_sessions, preview_sql,
-    prune_privileges_for_scope, role_grants_query, roles_query, sessions_query, supports_sessions,
-    supports_users_roles,
+    prune_privileges_for_scope, role_grants_query, roles_query, sessions_query,
 };
 use manta_app::ui::chrome::{
     TypeStyleExt, empty_state, partition_toolbar_actions, segmented_switch, sub_strip_frame,
@@ -183,6 +182,8 @@ impl ServerDashboardView {
             .and_then(|_| initial_tables.first().cloned());
         let needs_tables = initial_tables.is_empty();
 
+        let features = engine.spec().features;
+        let has_sessions = features.supports_sessions;
         let mut view = Self {
             key,
             engine,
@@ -195,7 +196,7 @@ impl ServerDashboardView {
             inspector_open: false,
             toolbar_width: Rc::default(),
             search_open: false,
-            sessions: if supports_sessions(engine) {
+            sessions: if has_sessions {
                 Loadable::Loading
             } else {
                 Loadable::Ready((Vec::new(), ServerMetrics::default()))
@@ -236,7 +237,7 @@ impl ServerDashboardView {
             grant_exec_task: Task::ready(()),
             _subscriptions: vec![search_sub, role_search_sub, grant_cols_sub],
         };
-        if supports_sessions(engine) {
+        if has_sessions {
             view.refresh_sessions(cx);
         }
         if needs_tables {
@@ -900,7 +901,8 @@ impl ServerDashboardView {
     pub fn header_controls(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         let p = &p;
-        let has_sessions = supports_sessions(self.engine);
+        let features = self.engine.spec().features;
+        let has_sessions = features.supports_sessions;
         let sub_tab = self.sub_tab;
         let is_loading = matches!(self.sessions, Loadable::Loading);
 
@@ -909,7 +911,8 @@ impl ServerDashboardView {
             .into_iter()
             .chain([("sd-tab-maintenance", "Maintenance", DashboardSubTab::Maintenance)])
             .chain(
-                supports_users_roles(self.engine)
+                features
+                    .supports_users_roles
                     .then_some(("sd-tab-users", "Users & Roles", DashboardSubTab::UsersRoles)),
             )
             .collect();

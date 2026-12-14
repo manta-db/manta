@@ -115,7 +115,7 @@ use manta_core::agent_usage::{collect_account_usage, now_unix_secs};
 use manta_core::approval::{ApprovalEvent, ApprovalRecord, ApprovalState};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
 use manta_core::driver::{
-    DriverProvider as _, ObjectSchema, RoutineDefinition, RoutineInfo, RoutineKind,
+    DataModel, DriverProvider as _, ObjectSchema, RoutineDefinition, RoutineInfo, RoutineKind,
 };
 use manta_core::ipc::UiEvent;
 use manta_terminal::pty::PtySession;
@@ -1651,6 +1651,11 @@ impl Shell {
         self.state
             .active_worktree_key()
             .is_some_and(|k| self.is_read_only(k))
+    }
+
+    fn active_engine(&self) -> Option<EngineKind> {
+        let key = self.state.active_worktree_key()?;
+        self.connection(&key.connection_id).map(|c| c.engine)
     }
 
     /// Every agent across connections, for the sidebar's Agents section.
@@ -3443,7 +3448,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_read_only(&key) {
+        if self.is_read_only(&key)
+            || !self
+                .connection(&key.connection_id)
+                .is_some_and(|c| c.engine.spec().features.supports_ddl_editor)
+        {
             return;
         }
         self.state.worktree_mut(&key).open_new_table(schema);
@@ -3558,6 +3567,9 @@ impl Shell {
         let Some(engine) = self.connection(&key.connection_id).map(|c| c.engine) else {
             return;
         };
+        if engine.spec().data_model != DataModel::Tabular {
+            return;
+        }
         if self.state.active_worktree_key() != Some(&key) {
             self.state.select_worktree(key.clone());
         }
@@ -3617,8 +3629,15 @@ impl Shell {
             env_tag: conn.env_tag,
             access_mode: conn.access_mode,
             database: key.database.clone(),
-            schema: (conn.engine == EngineKind::Postgres)
-                .then(|| schema.unwrap_or_else(|| "public".to_string())),
+            schema: conn.engine.spec().uses_schema_namespace.then(|| {
+                schema.unwrap_or_else(|| {
+                    conn.engine
+                        .spec()
+                        .default_schema
+                        .unwrap_or("public")
+                        .to_string()
+                })
+            }),
         }
     }
 
@@ -3694,13 +3713,17 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(conn) = self.connection(&key.connection_id).cloned() else {
+            return;
+        };
+        let features = conn.engine.spec().features;
+        if !(features.supports_schema_sync || features.supports_row_sync) {
+            return;
+        }
         if !manta_app::license::is_pro(cx) {
             self.show_pro_gate(ProFeature::CompareSync, window, cx);
             return;
         }
-        let Some(conn) = self.connection(&key.connection_id).cloned() else {
-            return;
-        };
         if self.state.active_worktree_key() != Some(&key) {
             self.state.select_worktree(key.clone());
         }
@@ -3816,7 +3839,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.connection(&key.connection_id).is_none() {
+        let Some(conn) = self.connection(&key.connection_id) else {
+            return;
+        };
+        let features = conn.engine.spec().features;
+        if !(features.supports_sessions || features.supports_maintenance) {
             return;
         }
         if self.state.active_worktree_key() != Some(&key) {
@@ -4758,7 +4785,11 @@ impl Shell {
     pub(crate) fn plus_entries(&self, cx: &App) -> Vec<PlusEntry> {
         let query = self.plus_menu.search.read(cx).value().to_string();
         filter_plus_entries(
-            plus_menu_entries(&self.plus_menu.detected, self.active_read_only()),
+            plus_menu_entries(
+                &self.plus_menu.detected,
+                self.active_read_only(),
+                self.active_engine(),
+            ),
             &query,
         )
     }
@@ -5159,6 +5190,8 @@ impl Shell {
         };
 
         // Actions.
+        let active_spec = self.active_engine().map(EngineKind::spec);
+        let active_features = active_spec.map(|s| s.features);
         let active_location = active.as_ref().map(|key| self.location(key));
         if active.is_some() {
             items.push(action(
@@ -5166,37 +5199,47 @@ impl Shell {
                 active_location.clone(),
                 AppAction::NewQuery,
             ));
-            if !self.active_read_only() {
+            if !self.active_read_only()
+                && active_features.is_none_or(|f| f.supports_ddl_editor)
+            {
                 items.push(action(
                     "New Table",
                     active_location.clone(),
                     AppAction::NewTable,
                 ));
             }
-            items.push(action(
-                "View ER Diagram",
-                active_location.clone(),
-                AppAction::OpenErDiagram,
-            ));
-            items.push(action(
-                if manta_app::license::is_pro(cx) {
-                    "Compare & Sync Databases…"
-                } else {
-                    "Compare & Sync Databases… · Pro"
-                },
-                active_location.clone(),
-                AppAction::OpenCompareSync,
-            ));
-            items.push(action(
-                "Server Dashboard & Maintenance",
-                active_location.clone(),
-                AppAction::OpenServerDashboard,
-            ));
-            items.push(action(
-                "Open DB CLI Terminal",
-                active_location.clone(),
-                AppAction::OpenDbCli,
-            ));
+            if active_spec.is_none_or(|s| s.data_model == DataModel::Tabular) {
+                items.push(action(
+                    "View ER Diagram",
+                    active_location.clone(),
+                    AppAction::OpenErDiagram,
+                ));
+            }
+            if active_features.is_none_or(|f| f.supports_schema_sync || f.supports_row_sync) {
+                items.push(action(
+                    if manta_app::license::is_pro(cx) {
+                        "Compare & Sync Databases…"
+                    } else {
+                        "Compare & Sync Databases… · Pro"
+                    },
+                    active_location.clone(),
+                    AppAction::OpenCompareSync,
+                ));
+            }
+            if active_features.is_none_or(|f| f.supports_sessions || f.supports_maintenance) {
+                items.push(action(
+                    "Server Dashboard & Maintenance",
+                    active_location.clone(),
+                    AppAction::OpenServerDashboard,
+                ));
+            }
+            if active_features.is_none_or(|f| f.supports_interactive_cli) {
+                items.push(action(
+                    "Open DB CLI Terminal",
+                    active_location.clone(),
+                    AppAction::OpenDbCli,
+                ));
+            }
             items.push(action(
                 "Link SQL Folder…",
                 active_location.clone(),
@@ -5276,19 +5319,24 @@ impl Shell {
             ));
         }
         if let Some(wk) = active.as_ref() {
-            items.push(action(
-                "Backup Database…",
-                active_location.clone(),
-                AppAction::BackupDatabase,
-            ));
-            if !self.active_read_only() {
+            if active_features.is_none_or(|f| f.supports_backup_restore) {
                 items.push(action(
-                    "Restore Database…",
+                    "Backup Database…",
                     active_location.clone(),
-                    AppAction::RestoreDatabase,
+                    AppAction::BackupDatabase,
                 ));
+                if !self.active_read_only() {
+                    items.push(action(
+                        "Restore Database…",
+                        active_location.clone(),
+                        AppAction::RestoreDatabase,
+                    ));
+                }
             }
-            if !self.active_read_only() && !self.is_import_running(wk) {
+            if !self.active_read_only()
+                && !self.is_import_running(wk)
+                && active_features.is_none_or(|f| f.supports_sql_import)
+            {
                 items.push(action(
                     "Import file…",
                     active_location.clone(),
@@ -6765,6 +6813,9 @@ impl Shell {
         let Some(conn) = self.connection(&worktree.connection_id).cloned() else {
             return;
         };
+        if !conn.engine.spec().features.supports_backup_restore {
+            return;
+        }
         if self.palette.open {
             self.close_palette(window, cx);
         }
@@ -6841,6 +6892,9 @@ impl Shell {
         let Some(conn) = self.connection(&worktree.connection_id).cloned() else {
             return;
         };
+        if !conn.engine.spec().features.supports_backup_restore {
+            return;
+        }
         self.dismiss_explorer_popovers();
         let dialog = cx.new(|cx| {
             DataRewindDialog::new(worktree, object, &conn, &self.services, cx)
@@ -7673,6 +7727,9 @@ impl Shell {
         let Some(src_conn) = self.connection(&src_key.connection_id).cloned() else {
             return;
         };
+        if !src_conn.engine.spec().features.supports_transfer {
+            return;
+        }
         let connections = match &self.connections {
             Loadable::Ready(list) => list.clone(),
             _ => vec![src_conn.clone()],
@@ -7720,6 +7777,9 @@ impl Shell {
         let Some(src_conn) = self.connection(&src_key.connection_id).cloned() else {
             return;
         };
+        if !src_conn.engine.spec().features.supports_transfer {
+            return;
+        }
         let connections = match &self.connections {
             Loadable::Ready(list) => list.clone(),
             _ => vec![src_conn.clone()],
@@ -8423,7 +8483,10 @@ impl Shell {
         let conns: Vec<(String, String, EngineKind)> = match &self.connections {
             Loadable::Ready(list) => list
                 .iter()
-                .filter(|c| c.access_mode != AccessMode::ReadOnly)
+                .filter(|c| {
+                    c.access_mode != AccessMode::ReadOnly
+                        && c.engine.spec().features.supports_sql_import
+                })
                 .map(|c| (c.id.clone(), c.name.clone(), c.engine))
                 .collect(),
             _ => Vec::new(),
@@ -8446,11 +8509,7 @@ impl Shell {
                         .default_database
                         .clone()
                         .filter(|d| !d.trim().is_empty())
-                        .or_else(|| match conn.engine {
-                            EngineKind::Sqlite | EngineKind::DuckDb => Some("main".into()),
-                            EngineKind::Postgres => Some("postgres".into()),
-                            _ => None,
-                        });
+                        .or_else(|| conn.engine.implicit_default_database().map(str::to_string));
                     let path = path.clone();
                     if let Some(db) = default_db {
                         let key = WorktreeKey::new(conn.id.clone(), db);

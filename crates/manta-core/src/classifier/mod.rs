@@ -10,12 +10,13 @@ use sqlparser::ast::{
     ContextModifier, Expr, ObjectName, Select, Set, Statement, TableFactor, Visit, Visitor,
 };
 use sqlparser::dialect::{
-    ClickHouseDialect, Dialect, DuckDbDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect,
-    SQLiteDialect,
+    ClickHouseDialect, Dialect, DuckDbDialect, GenericDialect, MsSqlDialect, MySqlDialect,
+    PostgreSqlDialect, SQLiteDialect,
 };
 use sqlparser::parser::Parser;
 
 use crate::connection::EngineKind;
+use crate::engine_spec::{ClassifierKind, EngineSpec, SqlParserDialectKind, SqlSyntaxSpec};
 
 /// Coarse safety classification for a parsed SQL statement or batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -73,72 +74,90 @@ impl QueryClassifier {
     /// Any parse failure, empty statement batch, writable CTE, `SELECT ... INTO`,
     /// mutating `EXPLAIN ANALYZE`, or mixed read/write batch promotes the result away from `Read`.
     pub fn classify(engine: EngineKind, input: &str) -> Classification {
-        match engine {
-            EngineKind::MongoDb => return mongo::classify_mongo(input),
-            EngineKind::Redis => return redis::classify_redis(input),
-            _ => {}
-        }
+        classify_with_spec(engine.spec(), input)
+    }
+}
 
-        let Some(dialect) = dialect_for_engine(engine) else {
-            return Classification {
-                kind: StatementKind::Unknown,
-                statement_count: 0,
-                reason: format!("{engine:?} does not use the SQL query classifier"),
-            };
-        };
-
-        let statements = match Parser::parse_sql(dialect.as_ref(), input) {
-            Ok(stmts) => stmts,
-            Err(err) => {
-                if engine == EngineKind::ClickHouse && contains_clickhouse_into_outfile(input) {
-                    return Classification {
-                        kind: StatementKind::Write,
-                        statement_count: 1,
-                        reason: "ClickHouse `INTO OUTFILE` writes to local filesystem".into(),
-                    };
-                }
-                if engine == EngineKind::DuckDb
-                    && let Some(classification) = classify_duckdb_summarize(dialect.as_ref(), input)
-                {
-                    return classification;
-                }
+pub(crate) fn classify_with_spec(spec: &EngineSpec, input: &str) -> Classification {
+    match spec.classifier {
+        ClassifierKind::MongoMql => mongo::classify_mongo(input),
+        ClassifierKind::RedisCli => redis::classify_redis(input),
+        ClassifierKind::Sql => {
+            let Some(sql) = spec.sql.as_ref() else {
                 return Classification {
                     kind: StatementKind::Unknown,
                     statement_count: 0,
-                    reason: format!("SQL parse error: {err}"),
+                    reason: format!("{} does not use the SQL query classifier", spec.label),
+                };
+            };
+            classify_sql(sql, input)
+        }
+    }
+}
+
+fn classify_sql(sql: &SqlSyntaxSpec, input: &str) -> Classification {
+    let dialect = dialect_for_kind(sql.parser_dialect);
+
+    let statements = match Parser::parse_sql(dialect.as_ref(), input) {
+        Ok(stmts) => stmts,
+        Err(err) => {
+            if sql.parser_dialect == SqlParserDialectKind::ClickHouse
+                && contains_clickhouse_into_outfile(input)
+            {
+                return Classification {
+                    kind: StatementKind::Write,
+                    statement_count: 1,
+                    reason: "ClickHouse `INTO OUTFILE` writes to local filesystem".into(),
                 };
             }
-        };
-
-        if statements.is_empty() {
+            if sql.parser_dialect == SqlParserDialectKind::DuckDb
+                && let Some(classification) =
+                    classify_duckdb_summarize(dialect.as_ref(), sql, input)
+            {
+                return classification;
+            }
             return Classification {
                 kind: StatementKind::Unknown,
                 statement_count: 0,
-                reason: "empty SQL input".to_string(),
+                reason: format!("SQL parse error: {err}"),
             };
         }
+    };
 
-        let mut visitor = AstClassifierVisitor::new(engine);
-        let _ = statements.visit(&mut visitor);
+    if statements.is_empty() {
+        return Classification {
+            kind: StatementKind::Unknown,
+            statement_count: 0,
+            reason: "empty SQL input".to_string(),
+        };
+    }
 
-        if engine == EngineKind::ClickHouse && contains_clickhouse_into_outfile(input) {
-            visitor.promote(
-                StatementKind::Write,
-                "ClickHouse `INTO OUTFILE` writes to local filesystem",
-            );
-        }
+    let mut visitor = AstClassifierVisitor::new(sql);
+    let _ = statements.visit(&mut visitor);
 
-        Classification {
-            kind: visitor.kind,
-            statement_count: statements.len(),
-            reason: visitor.reason,
-        }
+    if sql.parser_dialect == SqlParserDialectKind::ClickHouse
+        && contains_clickhouse_into_outfile(input)
+    {
+        visitor.promote(
+            StatementKind::Write,
+            "ClickHouse `INTO OUTFILE` writes to local filesystem",
+        );
+    }
+
+    Classification {
+        kind: visitor.kind,
+        statement_count: statements.len(),
+        reason: visitor.reason,
     }
 }
 
 /// DuckDB `SUMMARIZE <table>` (or `SUMMARIZE <schema.table>`) is read-only introspection.
 /// Validates the target by parsing `SELECT * FROM <target>` with `DuckDbDialect`.
-fn classify_duckdb_summarize(dialect: &dyn Dialect, input: &str) -> Option<Classification> {
+fn classify_duckdb_summarize(
+    dialect: &dyn Dialect,
+    sql: &SqlSyntaxSpec,
+    input: &str,
+) -> Option<Classification> {
     let trimmed = input.trim().trim_end_matches(';').trim();
     let mut parts = trimmed.splitn(2, char::is_whitespace);
     let kw = parts.next()?;
@@ -154,7 +173,7 @@ fn classify_duckdb_summarize(dialect: &dyn Dialect, input: &str) -> Option<Class
     if stmts.len() != 1 {
         return None;
     }
-    let mut visitor = AstClassifierVisitor::new(EngineKind::DuckDb);
+    let mut visitor = AstClassifierVisitor::new(sql);
     let _ = stmts.visit(&mut visitor);
     if visitor.kind.is_read_only() {
         Some(Classification {
@@ -232,28 +251,28 @@ fn contains_clickhouse_into_outfile(input: &str) -> bool {
         .any(|w| w[0] == "into" && w[1] == "outfile")
 }
 
-fn dialect_for_engine(engine: EngineKind) -> Option<Box<dyn Dialect>> {
-    match engine {
-        EngineKind::Postgres => Some(Box::new(PostgreSqlDialect {})),
-        EngineKind::MySql | EngineKind::MariaDb => Some(Box::new(MySqlDialect {})),
-        EngineKind::Sqlite => Some(Box::new(SQLiteDialect {})),
-        EngineKind::MsSql => Some(Box::new(MsSqlDialect {})),
-        EngineKind::ClickHouse => Some(Box::new(ClickHouseDialect {})),
-        EngineKind::DuckDb => Some(Box::new(DuckDbDialect {})),
-        EngineKind::MongoDb | EngineKind::Redis => None,
+fn dialect_for_kind(kind: SqlParserDialectKind) -> Box<dyn Dialect> {
+    match kind {
+        SqlParserDialectKind::Postgres => Box::new(PostgreSqlDialect {}),
+        SqlParserDialectKind::MySql => Box::new(MySqlDialect {}),
+        SqlParserDialectKind::Sqlite => Box::new(SQLiteDialect {}),
+        SqlParserDialectKind::MsSql => Box::new(MsSqlDialect {}),
+        SqlParserDialectKind::ClickHouse => Box::new(ClickHouseDialect {}),
+        SqlParserDialectKind::DuckDb => Box::new(DuckDbDialect {}),
+        SqlParserDialectKind::Generic => Box::new(GenericDialect {}),
     }
 }
 
-struct AstClassifierVisitor {
-    engine: EngineKind,
+struct AstClassifierVisitor<'a> {
+    sql: &'a SqlSyntaxSpec,
     kind: StatementKind,
     reason: String,
 }
 
-impl AstClassifierVisitor {
-    fn new(engine: EngineKind) -> Self {
+impl<'a> AstClassifierVisitor<'a> {
+    fn new(sql: &'a SqlSyntaxSpec) -> Self {
         Self {
-            engine,
+            sql,
             kind: StatementKind::Read,
             reason: "read-only SQL query".to_string(),
         }
@@ -264,7 +283,7 @@ impl AstClassifierVisitor {
             return;
         };
         let lowered = last.value.to_ascii_lowercase();
-        if let Some(kind) = function_effect(self.engine, &lowered) {
+        if let Some(kind) = function_effect(self.sql, &lowered) {
             self.promote(
                 kind,
                 format!("function `{lowered}` has side effects or mutates session state"),
@@ -280,7 +299,7 @@ impl AstClassifierVisitor {
     }
 }
 
-impl Visitor for AstClassifierVisitor {
+impl Visitor for AstClassifierVisitor<'_> {
     type Break = ();
 
     fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<Self::Break> {
@@ -314,7 +333,7 @@ impl Visitor for AstClassifierVisitor {
     }
 
     fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<Self::Break> {
-        if self.engine == EngineKind::Postgres
+        if self.sql.parser_dialect == SqlParserDialectKind::Postgres
             && let Statement::Set(set) = statement
             && is_transaction_scoped_set(set)
         {
@@ -341,7 +360,7 @@ fn is_transaction_scoped_set(set: &Set) -> bool {
 }
 
 /// Side-effect classification for known dangerous functions; entries ending in `*` are prefixes.
-fn function_effect(engine: EngineKind, name: &str) -> Option<StatementKind> {
+fn function_effect(sql: &SqlSyntaxSpec, name: &str) -> Option<StatementKind> {
     const PG_WRITE: &[&str] = &[
         "pg_terminate_backend",
         "pg_cancel_backend",
@@ -411,37 +430,49 @@ fn function_effect(engine: EngineKind, name: &str) -> Option<StatementKind> {
         "sp_oamethod",
     ];
 
-    let (write, session): (&[&str], &[&str]) = match engine {
-        EngineKind::Postgres => (PG_WRITE, PG_SESSION),
-        EngineKind::MySql | EngineKind::MariaDb => (MYSQL_WRITE, MYSQL_SESSION),
-        EngineKind::Sqlite => (SQLITE_WRITE, &[]),
-        EngineKind::DuckDb => (DUCKDB_WRITE, &[]),
-        EngineKind::ClickHouse => (CLICKHOUSE_WRITE, &[]),
-        EngineKind::MsSql => (MSSQL_WRITE, &[]),
-        _ => return None,
+    let (write, session): (&[&str], &[&str]) = match sql.parser_dialect {
+        SqlParserDialectKind::Postgres => (PG_WRITE, PG_SESSION),
+        SqlParserDialectKind::MySql => (MYSQL_WRITE, MYSQL_SESSION),
+        SqlParserDialectKind::Sqlite => (SQLITE_WRITE, &[]),
+        SqlParserDialectKind::DuckDb => (DUCKDB_WRITE, &[]),
+        SqlParserDialectKind::ClickHouse => (CLICKHOUSE_WRITE, &[]),
+        SqlParserDialectKind::MsSql => (MSSQL_WRITE, &[]),
+        SqlParserDialectKind::Generic => (&[], &[]),
     };
     if session.iter().any(|p| pattern_matches(p, name)) {
         Some(StatementKind::SessionSwitch)
-    } else if write.iter().any(|p| pattern_matches(p, name)) {
+    } else if write.iter().any(|p| pattern_matches(p, name))
+        || sql
+            .extra_dangerous_functions
+            .iter()
+            .any(|p| pattern_matches(p, name))
+    {
         Some(StatementKind::Write)
     } else {
         None
     }
 }
 
-/// Matches `name` against an exact entry, or a glob where `*` matches any run of characters.
+/// Matches `name` (case-insensitively) against an exact entry, or a glob where `*` matches any run of characters.
 fn pattern_matches(pattern: &str, name: &str) -> bool {
     match pattern.split_once('*') {
-        None => pattern == name,
+        None => pattern.eq_ignore_ascii_case(name),
         Some((prefix, rest)) => {
-            let Some(tail) = name.strip_prefix(prefix) else {
+            let Some(head) = name.get(..prefix.len()) else {
                 return false;
             };
+            if !head.eq_ignore_ascii_case(prefix) {
+                return false;
+            }
             if rest.is_empty() {
                 return true;
             }
+            let tail = &name[prefix.len()..];
             // Only one wildcard form with a suffix exists (`pg_create_*_replication_slot`).
-            tail.ends_with(rest)
+            tail.len()
+                .checked_sub(rest.len())
+                .and_then(|start| tail.get(start..))
+                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(rest))
         }
     }
 }
@@ -690,6 +721,57 @@ fn classify_single_statement(statement: &Statement) -> (StatementKind, &'static 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine_spec::{ClassifierKind, SqlParserDialectKind};
+
+    #[test]
+    fn extra_dangerous_functions_on_spec_promote_select_to_write() {
+        let mut spec = *EngineKind::Postgres.spec();
+        let mut sql = spec.sql.expect("Postgres has SqlSyntaxSpec");
+        sql.extra_dangerous_functions = &["custom_side_effect_fn"];
+        spec.sql = Some(sql);
+        assert_eq!(
+            classify_with_spec(&spec, "SELECT custom_side_effect_fn(1)").kind,
+            StatementKind::Write
+        );
+        assert_eq!(
+            classify_with_spec(&spec, "SELECT CUSTOM_SIDE_EFFECT_FN(1)").kind,
+            StatementKind::Write
+        );
+    }
+
+    #[test]
+    fn extra_dangerous_functions_case_insensitive_and_generic_dialect() {
+        let mut spec = *EngineKind::Postgres.spec();
+        let mut sql = spec.sql.expect("Postgres has SqlSyntaxSpec");
+        sql.parser_dialect = SqlParserDialectKind::Generic;
+        sql.extra_dangerous_functions = &["MixedCase_Danger_Fn", "custom_prefix_*"];
+        spec.sql = Some(sql);
+        assert_eq!(
+            classify_with_spec(&spec, "SELECT mixedcase_danger_fn(1)").kind,
+            StatementKind::Write
+        );
+        assert_eq!(
+            classify_with_spec(&spec, "SELECT custom_prefix_exec('x')").kind,
+            StatementKind::Write
+        );
+        assert_eq!(
+            classify_with_spec(&spec, "SELECT 1").kind,
+            StatementKind::Read
+        );
+    }
+
+    #[test]
+    fn all_sql_engines_classify_basic_select_as_read() {
+        for &engine in EngineKind::ALL {
+            if engine.spec().classifier == ClassifierKind::Sql {
+                assert_eq!(
+                    QueryClassifier::classify(engine, "SELECT 1").kind,
+                    StatementKind::Read,
+                    "engine={engine:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn invalid_non_sql_inputs_classify_as_unknown() {

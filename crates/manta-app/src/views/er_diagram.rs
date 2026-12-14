@@ -3749,6 +3749,13 @@ mod tests {
             resolve_schema_filter(EngineKind::Sqlite, None, &sqlite_schemas),
             None
         );
+
+        let mssql_objs = vec![tbl("events", Some("audit")), tbl("orders", Some("dbo"))];
+        let mssql_schemas = collect_available_schemas(&mssql_objs);
+        assert_eq!(
+            resolve_schema_filter(EngineKind::MsSql, None, &mssql_schemas),
+            Some("dbo".to_string())
+        );
     }
 
     #[test]

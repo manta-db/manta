@@ -12,6 +12,7 @@ use manta_core::connection::{
     SshAuthMethod, SshConfig, SshJumpConfig, TlsConfig, TunnelCommandConfig, normalize_group,
     parse_tags_csv,
 };
+use manta_core::engine_spec::{ConnectionFormKind, EngineCategory};
 use manta_drivers::store::{SecretEdit, SecretEdits};
 
 /// Group of engines in the picker.
@@ -32,6 +33,14 @@ impl Category {
     }
 }
 
+const fn from_spec_category(c: EngineCategory) -> Category {
+    match c {
+        EngineCategory::Relational => Category::Relational,
+        EngineCategory::Analytics => Category::Analytics,
+        EngineCategory::DocumentKeyValue => Category::DocumentKeyValue,
+    }
+}
+
 /// Which form an engine uses: a local file, or a server reached over the network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormKind {
@@ -39,7 +48,15 @@ pub enum FormKind {
     Server,
 }
 
+const fn from_spec_form_kind(k: ConnectionFormKind) -> FormKind {
+    match k {
+        ConnectionFormKind::File => FormKind::File,
+        ConnectionFormKind::Server => FormKind::Server,
+    }
+}
+
 /// What the engine picker knows about an engine. Its name is [`engine_label`].
+#[derive(Debug, Clone, Copy)]
 pub struct EngineProfile {
     pub engine: EngineKind,
     pub category: Category,
@@ -47,69 +64,33 @@ pub struct EngineProfile {
     pub aliases: &'static [&'static str],
 }
 
+const fn profile_for(engine: EngineKind) -> EngineProfile {
+    let spec = engine.spec();
+    EngineProfile {
+        engine,
+        category: from_spec_category(spec.category),
+        aliases: spec.aliases,
+    }
+}
+
+const fn build_profiles() -> [EngineProfile; EngineKind::ALL.len()] {
+    let mut profiles = [profile_for(EngineKind::ALL[0]); EngineKind::ALL.len()];
+    let mut i = 1;
+    while i < EngineKind::ALL.len() {
+        profiles[i] = profile_for(EngineKind::ALL[i]);
+        i += 1;
+    }
+    profiles
+}
+
 /// Engines the app can connect to (those with a built-in driver), in picker order.
-pub const PROFILES: [EngineProfile; 9] = [
-    EngineProfile {
-        engine: EngineKind::Sqlite,
-        category: Category::Relational,
-        aliases: &["sqlite", "sqlite3"],
-    },
-    EngineProfile {
-        engine: EngineKind::Postgres,
-        category: Category::Relational,
-        aliases: &["pg", "postgres", "psql"],
-    },
-    EngineProfile {
-        engine: EngineKind::MySql,
-        category: Category::Relational,
-        aliases: &["mysql"],
-    },
-    EngineProfile {
-        engine: EngineKind::MariaDb,
-        category: Category::Relational,
-        aliases: &["maria", "mariadb"],
-    },
-    EngineProfile {
-        engine: EngineKind::MsSql,
-        category: Category::Relational,
-        aliases: &["mssql", "sqlserver", "tsql"],
-    },
-    EngineProfile {
-        engine: EngineKind::DuckDb,
-        category: Category::Analytics,
-        aliases: &["duckdb", "duck"],
-    },
-    EngineProfile {
-        engine: EngineKind::ClickHouse,
-        category: Category::Analytics,
-        aliases: &["clickhouse", "ch"],
-    },
-    EngineProfile {
-        engine: EngineKind::MongoDb,
-        category: Category::DocumentKeyValue,
-        aliases: &["mongo", "mongodb", "document"],
-    },
-    EngineProfile {
-        engine: EngineKind::Redis,
-        category: Category::DocumentKeyValue,
-        aliases: &["redis", "valkey", "kv"],
-    },
-];
+pub const PROFILES: [EngineProfile; EngineKind::ALL.len()] = build_profiles();
 
 const DEFAULT_SSH_PORT: &str = "22";
 
 /// The form an engine uses.
 pub fn form_kind(engine: EngineKind) -> FormKind {
-    match engine {
-        EngineKind::Sqlite | EngineKind::DuckDb => FormKind::File,
-        EngineKind::Postgres
-        | EngineKind::MySql
-        | EngineKind::MariaDb
-        | EngineKind::MsSql
-        | EngineKind::ClickHouse
-        | EngineKind::MongoDb
-        | EngineKind::Redis => FormKind::Server,
-    }
+    from_spec_form_kind(engine.spec().form_kind)
 }
 
 /// True for engines whose database is a local file rather than a server.
@@ -141,30 +122,12 @@ pub fn filter_profiles(query: &str) -> Vec<&'static EngineProfile> {
 
 /// The engine's usual server port, prefilled in the form.
 pub fn default_port(engine: EngineKind) -> Option<u16> {
-    match engine {
-        EngineKind::Postgres => Some(5432),
-        EngineKind::MySql | EngineKind::MariaDb => Some(3306),
-        EngineKind::MsSql => Some(1433),
-        EngineKind::ClickHouse => Some(8123),
-        EngineKind::MongoDb => Some(27017),
-        EngineKind::Redis => Some(6379),
-        EngineKind::Sqlite | EngineKind::DuckDb => None,
-    }
+    engine.spec().default_port
 }
 
 /// Human-readable engine name for the engine picker.
 pub fn engine_label(engine: EngineKind) -> &'static str {
-    match engine {
-        EngineKind::Postgres => "PostgreSQL",
-        EngineKind::MySql => "MySQL",
-        EngineKind::MariaDb => "MariaDB",
-        EngineKind::Sqlite => "SQLite",
-        EngineKind::MsSql => "SQL Server",
-        EngineKind::ClickHouse => "ClickHouse",
-        EngineKind::DuckDb => "DuckDB",
-        EngineKind::MongoDb => "MongoDB",
-        EngineKind::Redis => "Redis",
-    }
+    engine.spec().label
 }
 
 /// Tunnel transport selected on a server connection.
@@ -452,8 +415,8 @@ impl ConnectionForm {
                     "Database file path is required",
                 ));
             }
-            // Remote SQLite reads the file over SSH (Tunnel tab).
-            if self.engine == EngineKind::Sqlite {
+            // Remote file engines (e.g. SQLite over SSH) use the Tunnel tab.
+            if self.engine.spec().features.supports_ssh_tunnel {
                 self.validate_tunnel(&mut errors);
             }
             return errors;
@@ -610,8 +573,8 @@ impl ConnectionForm {
         if self.is_file_engine() {
             cfg.file_path = trimmed(&self.file_path).map(PathBuf::from);
             secrets.sqlcipher_key = secret(&self.sqlcipher_key);
-            // Remote SQLite reads the file over SSH (Tunnel tab).
-            if self.engine == EngineKind::Sqlite {
+            // Remote file engines (e.g. SQLite over SSH) use the Tunnel tab.
+            if self.engine.spec().features.supports_ssh_tunnel {
                 self.build_tunnel(&mut cfg, &mut secrets);
             }
             return Ok((cfg, secrets));

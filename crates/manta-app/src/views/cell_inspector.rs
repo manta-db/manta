@@ -4369,7 +4369,7 @@ pub(crate) fn json_commit_value(
 ) -> Value {
     match current {
         Value::Json(_) => Value::Json(json),
-        _ if engine == EngineKind::Sqlite => {
+        _ if engine.spec().sql.is_some_and(|s| s.json_stored_as_text) => {
             Value::Text(serde_json::to_string(&json).unwrap_or_else(|_| json.to_string()))
         }
         _ => Value::Json(json),
@@ -4679,6 +4679,10 @@ mod tests {
         );
         assert_eq!(
             json_commit_value(EngineKind::Sqlite, &Value::Json(serde_json::json!({})), doc.clone()),
+            Value::Json(doc.clone())
+        );
+        assert_eq!(
+            json_commit_value(EngineKind::MsSql, &Value::Text("{}".into()), doc.clone()),
             Value::Json(doc)
         );
     }

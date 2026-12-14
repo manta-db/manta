@@ -1919,16 +1919,14 @@ impl StagedEdits {
 
     /// One parameterised `UPDATE` per staged edit, each followed by a comment listing its
     /// parameters (new value, then the primary-key values). `table` is the driver's object
-    /// reference (`schema.table` on PostgreSQL). Display only: never executed.
+    /// reference (`schema.table` on schema-namespaced engines). Display only: never executed.
     pub fn preview_sql(&self, engine: EngineKind, table: &str) -> Vec<String> {
         self.edits
             .iter()
             .map(|edit| {
-                let sql = match (engine, table.split_once('.')) {
-                    (EngineKind::Postgres, Some((schema, name))) => {
-                        build_edit_sql_in(engine, Some(schema), name, edit)
-                    }
-                    _ => build_edit_sql(engine, table, edit),
+                let sql = match crate::grid::split_object_ref(engine, table) {
+                    (Some(schema), name) => build_edit_sql_in(engine, Some(schema), name, edit),
+                    (None, _) => build_edit_sql(engine, table, edit),
                 };
                 let params: Vec<String> = std::iter::once(&edit.new_value)
                     .chain(edit.primary_key.iter().map(|(_, v)| v))
@@ -2601,5 +2599,18 @@ mod tests {
         assert_eq!(wt.tabs[0].kind, query("keep", None));
         assert!(wt.live_agents.is_empty() && wakes.is_empty());
         assert_every_tab_in_one_layout(wt);
+    }
+
+    #[test]
+    fn staged_edit_preview_sql_qualifies_mssql_dbo_schema() {
+        let mut set = StagedEdits::default();
+        set.stage(
+            vec![("id".into(), Value::Int(7))],
+            "status",
+            Value::Text("paid".into()),
+        );
+        let sql = set.preview_sql(EngineKind::MsSql, "dbo.orders");
+        assert_eq!(sql.len(), 1);
+        assert!(sql[0].contains("UPDATE [dbo].[orders]"), "{}", sql[0]);
     }
 }

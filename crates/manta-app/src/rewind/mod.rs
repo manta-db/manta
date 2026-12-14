@@ -196,7 +196,12 @@ pub fn schema_supports_rewind(schema: &ObjectSchema) -> bool {
 }
 
 fn col_matches(engine: EngineKind, a: &str, b: &str) -> bool {
-    a == b || (engine != EngineKind::Postgres && a.eq_ignore_ascii_case(b))
+    a == b
+        || (engine
+            .spec()
+            .sql
+            .is_none_or(|s| s.case_insensitive_unquoted_idents)
+            && a.eq_ignore_ascii_case(b))
 }
 
 fn find_col_index(engine: EngineKind, cols: &[ColumnInfo], name: &str) -> Option<usize> {
@@ -345,10 +350,14 @@ pub fn build_lookup_queries(
     let mut select_cols: Vec<String> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut push_col = |name: &str| {
-        let key = if engine == EngineKind::Postgres {
-            name.to_string()
-        } else {
+        let key = if engine
+            .spec()
+            .sql
+            .is_none_or(|s| s.case_insensitive_unquoted_idents)
+        {
             name.to_ascii_lowercase()
+        } else {
+            name.to_string()
         };
         if seen.insert(key) {
             select_cols.push(name.to_string());

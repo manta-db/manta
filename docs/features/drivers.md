@@ -4,12 +4,13 @@ The driver layer turns a saved `ConnectionConfig` plus `ResolvedSecrets` into a 
 
 ## Key files
 - `crates/manta-core/src/driver.rs`: `DriverAdapter` trait, `DriverRegistry`, `DriverProvider`, the `Value` cell type, and the schema, result, mutation and import message types.
-- `crates/manta-core/src/connection.rs`: `EngineKind` (with `data_model`, `short_badge` and `implicit_default_database`), `ConnectionConfig` and `ResolvedSecrets`.
+- `crates/manta-core/src/connection.rs`: `EngineKind` (`ALL`, `spec()`, plus `data_model`, `short_badge`, and `implicit_default_database` delegating to `spec()`), `ConnectionConfig` and `ResolvedSecrets`.
+- `crates/manta-core/src/engine_spec.rs`: `EngineSpec`, `SqlSyntaxSpec`, `EngineFeatures`, `ReleaseStatus` (`ReleaseComplete` / `InProgress`), and `DialectSupport<T>` (`Supported` / `NotApplicable` / `Todo`).
 - `crates/manta-core/src/error.rs`: `MantaError` / `Result`. `Debug` is hand-written so it never prints the raw SSH host key.
 - `crates/manta-drivers/src/lib.rs`: `register_builtin_drivers`, which registers one factory per enabled cargo feature.
 - `crates/manta-drivers/src/manager.rs`: `ConnectionManager`, the cache of one driver per connection id. Also holds test-connect, retire and maintenance mode.
 - `crates/manta-drivers/src/cancel.rs`: `Executions` / `ExecGuard`, server-side cancel when a future is dropped. Used by Postgres and MySQL only.
-- `crates/manta-drivers/src/sql_util.rs`: identifier quoting, page, select, edit, insert, delete and batch-insert SQL builders, and bind-order helpers.
+- `crates/manta-drivers/src/sql_util.rs`: identifier quoting, page, select, edit, insert, delete and batch-insert SQL builders, and bind-order helpers, all driven by `EngineKind::spec().sql` (`SqlSyntaxSpec`).
 - `crates/manta-drivers/src/sqlite.rs`: rusqlite on `spawn_blocking` with one connection. Also covers remote SQLite over SSH (download, then upload after writes).
 - `crates/manta-drivers/src/postgres.rs`: `deadpool_postgres`, with one pool per database created lazily (`POOL_SIZE` = 8).
 - `crates/manta-drivers/src/mysql.rs`: `mysql_async` pool. Serves both `MySql` and `MariaDb`.
@@ -18,7 +19,7 @@ The driver layer turns a saved `ConnectionConfig` plus `ResolvedSecrets` into a 
 - `crates/manta-drivers/src/duckdb.rs`: embedded duckdb on `spawn_blocking`. Also exports `query_tabular_with_duckdb` and `write_parquet_bytes`.
 - `crates/manta-drivers/src/mongodb.rs`: official `mongodb` crate. Also has the shell-style MQL parser (`parse_mql_command`, `MqlCommand`).
 - `crates/manta-drivers/src/redis.rs`: hand-written RESP2 client over TCP or TLS.
-- `crates/manta-core/src/classifier/{mod,redis,mongo}.rs`: query read-only classifiers (`QueryClassifier`, `is_read_only_redis_tokens`). Several drivers use them.
+- `crates/manta-core/src/classifier/{mod,redis,mongo}.rs`: query read-only classifiers (`QueryClassifier`, `is_read_only_redis_tokens`), dispatched via `EngineSpec::classifier` (`ClassifierKind`), exhaustive `SqlParserDialectKind`, and `SqlSyntaxSpec::extra_dangerous_functions`. Several drivers use them.
 - `crates/manta-drivers/src/{ssh,tls,profiles,cloud_auth,store}.rs`: connection plumbing. See `docs/features/connections.md`.
 
 ## Core types & functions
@@ -96,12 +97,24 @@ Type mapping to `Value`:
 - ClickHouse: `json_to_value`. Int64/UInt64 arrive as JSON strings and are parsed to `Int`. Arrays and objects become `Json`.
 - DuckDB: `from_duck`. HugeInt and UBigInt become `Int` or, on overflow, `Text`. Decimal becomes `Text`. Nested types become `Json`.
 
-`sql_util` details:
-- `quote_ident` quote characters: backticks for MySQL/MariaDB/ClickHouse, `[...]` for MSSQL, `"..."` for every other engine.
-- Placeholders: `$n` for Postgres, `@Pn` for MSSQL, `?` for every other engine.
+`sql_util` details (driven by `EngineKind::spec().sql` / `SqlSyntaxSpec`):
+- `quote_ident` quote characters (`IdentQuoteStyle`): backticks (`Backtick`) for MySQL/MariaDB/ClickHouse, `[...]` (`Bracket`) for MSSQL, `"..."` (`DoubleQuote`) for every other engine.
+- Placeholders (`BindParamStyle`): `$n` (`DollarNumbered`) for Postgres, `@Pn` (`AtPNumbered`) for MSSQL, `?` (`QuestionMark`) for every other engine.
 - A `Value::Null` in a WHERE key emits `IS NULL` and is skipped in `*_bind_values`. Bind order must match `edit_bind_values` / `delete_bind_values`.
-- `build_page_sql_in` returns `(page_sql, count_sql)`. MSSQL uses `OFFSET .. FETCH NEXT`, with `ORDER BY (SELECT NULL)` when there is no sort.
+- `build_page_sql_in` (`PaginationStyle`) returns `(page_sql, count_sql)`. MSSQL (`OffsetFetch`) uses `OFFSET .. FETCH NEXT`, with `ORDER BY (SELECT NULL)` when there is no sort.
 - `max_bind_params`: MSSQL 2 000, SQLite 32 000, all others 60 000. `batch_row_cap` clamps rows so `rows * cols` stays within that limit.
+
+### `EngineSpec`, domain dialects & security blocklist architecture
+- **`EngineSpec` (`crates/manta-core/src/engine_spec.rs`)**: Single declarative table returned by `EngineKind::spec(self)`. Holds static form/URL metadata (`label`, `short_badge`, `category`, `aliases`, `form_kind`, `default_port`, `url_schemes`), namespace fields (`uses_schema_namespace`, `default_schema`, `implicit_default_database`), `filter_syntax`, optional `SqlSyntaxSpec`, `EngineFeatures`, and `ReleaseStatus` (`ReleaseComplete` | `InProgress`). `EngineKind::ALL` defines picker order (`form::PROFILES` and `connection_url` read directly from it).
+- **`DialectSupport<T>`**: 3-state registration (`Supported(&'static T)`, `NotApplicable(&'static str)`, `Todo(&'static str)`). Never conflate `NotApplicable` (architecturally/model-impossible) with `Todo` (unimplemented gap).
+- **6 domain dialect resolvers in `crates/manta-app/src/`** (each an exhaustive `match EngineKind` with zero `_ =>` wildcards, checked for exact parity against `EngineSpec.features` and the `ReleaseStatus::ReleaseComplete` zero-`Todo` gate by `crates/manta-app/tests/engine_registry_contract.rs`):
+  1. `explain::explain_dialect` (`crates/manta-app/src/explain/dialect.rs`) -> `DialectSupport<dyn ExplainDialect>`
+  2. `server_dashboard::dashboard_dialect` (`crates/manta-app/src/server_dashboard/dialect.rs`) -> `DialectSupport<dyn DashboardDialect>`
+  3. `backup::backup_dialect` (`crates/manta-app/src/backup/dialect.rs`) -> `DialectSupport<dyn BackupDialect>`
+  4. `backup::interactive_cli_dialect` (`crates/manta-app/src/backup/dialect.rs`) -> `DialectSupport<dyn InteractiveCliDialect>`
+  5. `ddl::ddl_dialect` (`crates/manta-app/src/ddl/mod.rs`) -> `DialectSupport<dyn DdlDialect>` (unifies `schema_edit` and `compare`)
+  6. `transfer::type_mapper` (`crates/manta-app/src/transfer.rs`) -> `DialectSupport<dyn TypeMapper>` (`O(N)` `CanonicalType` pipeline)
+- **Classifier security inheritance (`crates/manta-core/src/classifier/mod.rs`)**: `QueryClassifier::classify` dispatches on `EngineSpec::classifier` (`ClassifierKind`). For `ClassifierKind::Sql`, `dialect_for_kind` and `function_effect` match exhaustively on `SqlSyntaxSpec::parser_dialect` (`SqlParserDialectKind`), then check `SqlSyntaxSpec::extra_dangerous_functions`. Wire-compatible engines automatically inherit their parent dialect's dangerous-function blocklist, while adding a new `SqlParserDialectKind` triggers compiler-enforced security review.
 
 ## Persistence & config
 - Drivers keep no state on disk, with one exception: remote SQLite writes a working copy to `std::env::temp_dir()/manta-remote-sqlite-<uuid>.db` (0600 on unix). `RemoteSqliteSync`'s `Drop` deletes the copy and its `-wal`/`-shm` files.
@@ -133,6 +146,7 @@ Type mapping to `Value`:
   - `connection_groups`: store group persistence.
   - `pg_mysql`: unit tests always run. Live tests are `#[ignore]` and need `MANTA_TEST_PG_URL` / `MANTA_TEST_MYSQL_URL`. `MANTA_TEST_MYSQL_ENGINE=mariadb` switches the MySQL tests to MariaDB.
 - Commands:
+  - `cargo test -p manta-app --test engine_registry_contract` (enforces `EngineKind::ALL` exhaustiveness, `EngineSpec.features` parity with all 6 domain dialect resolvers, and `ReleaseStatus::ReleaseComplete` zero-`Todo` gate)
   - `cargo test -p manta-drivers`
   - `cargo test -p manta-core`
   - Live: start the containers with `docker compose -f docs/superpowers/bug-hunt/env/docker-compose.yml up -d`, then:
@@ -147,30 +161,24 @@ Type mapping to `Value`:
 ## Common changes
 - **Add a trait method:** add it to `DriverAdapter` with a default body that returns `Unsupported` or empty, so the other drivers still compile. Override it per engine. Add a `Mock` test in `driver.rs` for the default.
 - **Change value mapping:** edit `from_sql` / `from_text` / `from_my` / `column_data_to_value` / `json_to_value` / `from_duck`. Edit the reverse direction too (`to_sql`, `PgText`, `to_my`, `to_duck`, the literal renderers).
-- **New SQL builder:** put it in `sql_util.rs`. Branch on `EngineKind` for quoting and placeholders, and return a matching `*_bind_values` helper.
+- **New SQL builder:** put it in `sql_util.rs`. Drive quoting, placeholders, pagination, and bind limits from `engine.spec().sql` (`SqlSyntaxSpec`) via `quote_ident` / `param_style`, and return a matching `*_bind_values` helper.
 - **Make an engine cancellable:** see the `cancel.rs` contract, then set `supports_cancel: true`.
 
-### Adding a new engine (checklist)
-1. `manta-core/src/connection.rs`: add an `EngineKind` variant, and arms in `data_model`, `short_badge` and `implicit_default_database`. Update the `engine_kind_short_badges_are_non_empty` test.
-2. `manta-drivers/Cargo.toml`: add a feature with optional deps, and add it to `default` if appropriate.
-3. `manta-drivers/src/<engine>.rs`: write `pub struct XDriver` with `connect(cfg, secrets, ssh: Arc<SshTunnelManager>)`. Inside it:
-   - call `ssh.open_for_connection` and hold the `ActiveTunnel`;
-   - call `build_rustls_config` when `cfg.tls.enabled`;
-   - add a connect timeout (15 s convention) and a liveness check.
-4. Implement `DriverAdapter`:
-   - honest `DriverCapabilities`;
-   - a read-only `execute_read` (refuse writes server-side or by allowlist);
-   - `fetch_page` using `sql_util` or an equivalent;
-   - `apply_edits` that returns `Unsupported` if inline edit is not possible;
-   - `close` that drops pools and tunnels.
-5. `manta-drivers/src/lib.rs`: add a `#[cfg(feature)] pub mod` and a `reg.register(...)` block in `register_builtin_drivers`. Add the feature to the `cfg_attr(not(any(...)))` list.
-6. `sql_util.rs`: add quoting and placeholder rules if the engine is SQL and differs from the defaults (`"` and `?`). Also set `max_bind_params`.
-7. App side:
-   - `form.rs`: `PROFILES` (array length is 9; bump it), `form_kind`, `default_port`, `engine_label`.
-   - `connection_url.rs`: the scheme match in `parse_connection_url`, `url_scheme`, and the `UrlError::Unsupported` text.
-   - `connection_dialog.rs`: tabs.
-   - `connection_org.rs`: fingerprint (`is_file_engine`).
-   - Optional: `connection_import::map_supported_engine` and `cloud_auth::map_rds_engine`.
-   - `store::applicable_secrets` if the engine is file-based.
-8. `profiles::resolve_effective_connection`: the AWS IAM default port falls back to 5432 for non-MySQL engines; adjust it if the new engine supports IAM.
-9. Tests: inline unit tests for value mapping and SQL. Add a docker service to `docs/superpowers/bug-hunt/env/docker-compose.yml` and an `#[ignore]` live test driven by an env-var URL.
+### Adding a new engine (100% release-complete 5-step checklist)
+1. **Core spec (`manta-core`)**:
+   - `crates/manta-core/src/connection.rs`: add the variant to `EngineKind` and `EngineKind::ALL`, and wire it in `EngineKind::spec`.
+   - `crates/manta-core/src/engine_spec.rs`: define its `const EngineSpec` with `release_status: ReleaseStatus::ReleaseComplete`, identity/picker metadata, namespace settings (`uses_schema_namespace`, `default_schema`), `url_schemes`, `filter_syntax`, `sql: Option<SqlSyntaxSpec>`, and `EngineFeatures`.
+2. **Agent skill & classifier security (`manta-core`)**:
+   - `crates/manta-core/src/skill.rs`: add the compiler-enforced `EngineKind` arm in `render_skill`.
+   - `crates/manta-core/src/classifier/mod.rs`: reuse an existing `SqlParserDialectKind` in `SqlSyntaxSpec` to inherit its dangerous-function blocklist (adding engine-specific functions to `SqlSyntaxSpec::extra_dangerous_functions`), or add a new `SqlParserDialectKind` variant and review/implement its `dialect_for_kind` and `function_effect` arms.
+3. **Brand UI (`manta-app`)**:
+   - `crates/manta-app/src/ui/brand.rs`: add compiler-enforced `engine_icon` and `brand_fallback` arms (plus SVG asset under `assets/brand/` if applicable).
+   - `form::PROFILES`, `connection_url`, `sql_util`, `table_ops`, and capability-gated GPUI views automatically derive from `EngineKind::ALL` and `engine.spec()`. (Optional: update `UrlError::Unsupported` text in `crates/manta-app/src/connection_url.rs`, `connection_import::map_supported_engine`, `cloud_auth::map_rds_engine`, `connection_dialog::tabs_for_engine`, or `store::applicable_secrets` / `ConnectionManager::test` if file-based.)
+4. **Driver implementation (`manta-drivers`)**:
+   - `crates/manta-drivers/Cargo.toml`: add a feature with optional deps (and add to `default` if appropriate).
+   - `crates/manta-drivers/src/<engine>.rs`: implement `DriverAdapter` with `connect(cfg, secrets, ssh: Arc<SshTunnelManager>)`, `ssh.open_for_connection`, `tls::build_rustls_config`, connect timeout (15 s convention), liveness check, honest `DriverCapabilities`, read-only `execute_read`, and `close`.
+   - `crates/manta-drivers/src/lib.rs`: add `#[cfg(feature)] pub mod` and `reg.register(...)` in `register_builtin_drivers` (or share an existing driver).
+   - Note: `profiles::resolve_effective_connection` reads `cfg.engine.spec().default_port` for AWS IAM token signing (falling back to 5432 if `None`).
+5. **All 6 domain dialects + contract verification (`manta-app`)**:
+   - Register the engine in all 6 exhaustive resolvers — `explain::explain_dialect`, `server_dashboard::dashboard_dialect`, `backup::backup_dialect`, `backup::interactive_cli_dialect`, `ddl::ddl_dialect`, and `transfer::type_mapper` — reusing an existing family dialect where compatible or adding a new implementation, with **zero `DialectSupport::Todo` entries** (`NotApplicable` only where genuinely impossible for the engine's data model/architecture).
+   - Update the exhaustive `match engine` arms in `crates/manta-app/tests/engine_registry_contract.rs` and run `cargo test -p manta-app --test engine_registry_contract` and `cargo test --workspace`. Add unit tests for value mapping/SQL and (optionally) a Docker service in `docs/superpowers/bug-hunt/env/docker-compose.yml` + an `#[ignore]` live test.

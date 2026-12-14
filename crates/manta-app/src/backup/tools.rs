@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, ResolvedSecrets};
+use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 
+use super::dialect::{CliCommandContext, backup_dialect, interactive_cli_dialect};
 use super::temp_secrets::TempSecretDir;
 use super::{BackupFormat, BackupOptions, RestoreFormat, RestoreOptions};
 use crate::form::default_port;
@@ -26,30 +27,45 @@ pub enum ToolKind {
     DuckDbCli,
 }
 
+fn is_mariadb_flavor(engine: EngineKind) -> bool {
+    backup_dialect(engine)
+        .as_supported()
+        .and_then(|d| d.mysql_flavor())
+        == Some(MysqlFlavor::MariaDb)
+        || interactive_cli_dialect(engine)
+            .as_supported()
+            .and_then(|d| d.mysql_flavor())
+            == Some(MysqlFlavor::MariaDb)
+}
+
 impl ToolKind {
-    pub fn display_name(self, engine: EngineKind) -> &'static str {
-        match (self, engine) {
+    pub(super) fn display_name_for(self, is_mariadb: bool) -> &'static str {
+        match (self, is_mariadb) {
             (Self::PgDump, _) => "pg_dump",
             (Self::PgRestore, _) => "pg_restore",
             (Self::Psql, _) => "psql",
-            (Self::MysqlDump, EngineKind::MariaDb) => "mariadb-dump / mysqldump",
-            (Self::MysqlDump, _) => "mysqldump",
-            (Self::MysqlClient, EngineKind::MariaDb) => "mariadb / mysql",
-            (Self::MysqlClient, _) => "mysql",
+            (Self::MysqlDump, true) => "mariadb-dump / mysqldump",
+            (Self::MysqlDump, false) => "mysqldump",
+            (Self::MysqlClient, true) => "mariadb / mysql",
+            (Self::MysqlClient, false) => "mysql",
             (Self::Sqlite3, _) => "sqlite3",
             (Self::DuckDbCli, _) => "duckdb",
         }
     }
 
-    pub fn install_hint(self, engine: EngineKind) -> &'static str {
-        match (self, engine) {
+    pub fn display_name(self, engine: EngineKind) -> &'static str {
+        self.display_name_for(is_mariadb_flavor(engine))
+    }
+
+    pub(super) fn install_hint_for(self, is_mariadb: bool) -> &'static str {
+        match (self, is_mariadb) {
             (Self::PgDump | Self::PgRestore | Self::Psql, _) => {
                 "Install PostgreSQL client tools (e.g. `brew install libpq` or `apt install postgresql-client`) or set a custom binary path."
             }
-            (Self::MysqlDump | Self::MysqlClient, EngineKind::MariaDb) => {
+            (Self::MysqlDump | Self::MysqlClient, true) => {
                 "Install MariaDB or MySQL client tools (e.g. `brew install mariadb` or `apt install mariadb-client`) or set a custom binary path."
             }
-            (Self::MysqlDump | Self::MysqlClient, _) => {
+            (Self::MysqlDump | Self::MysqlClient, false) => {
                 "Install MySQL client tools (e.g. `brew install mysql-client` or `apt install mysql-client`) or set a custom binary path."
             }
             (Self::Sqlite3, _) => {
@@ -60,17 +76,31 @@ impl ToolKind {
             }
         }
     }
+
+    pub fn install_hint(self, engine: EngineKind) -> &'static str {
+        self.install_hint_for(is_mariadb_flavor(engine))
+    }
+
+    pub(super) fn binary_names_for(self, is_mariadb: bool) -> &'static [&'static str] {
+        match (self, is_mariadb) {
+            (Self::PgDump, _) => &["pg_dump"],
+            (Self::PgRestore, _) => &["pg_restore"],
+            (Self::Psql, _) => &["psql"],
+            (Self::MysqlDump, true) => &["mariadb-dump", "mysqldump"],
+            (Self::MysqlDump, false) => &["mysqldump", "mariadb-dump"],
+            (Self::MysqlClient, true) => &["mariadb", "mysql"],
+            (Self::MysqlClient, false) => &["mysql", "mariadb"],
+            (Self::Sqlite3, _) => &["sqlite3"],
+            (Self::DuckDbCli, _) => &["duckdb"],
+        }
+    }
 }
 
 /// Interactive CLI tool role for `engine`, if supported.
 pub fn interactive_cli_tool(engine: EngineKind) -> Option<ToolKind> {
-    match engine {
-        EngineKind::Postgres => Some(ToolKind::Psql),
-        EngineKind::MySql | EngineKind::MariaDb => Some(ToolKind::MysqlClient),
-        EngineKind::Sqlite => Some(ToolKind::Sqlite3),
-        EngineKind::DuckDb => Some(ToolKind::DuckDbCli),
-        _ => None,
-    }
+    interactive_cli_dialect(engine)
+        .as_supported()
+        .map(|d| d.cli_tool())
 }
 
 /// CLI flavor distinction for MySQL vs MariaDB SSL & dump flags.
@@ -146,7 +176,7 @@ impl CommandSpec {
     }
 }
 
-fn default_env_removals() -> Vec<String> {
+pub(super) fn default_env_removals() -> Vec<String> {
     AMBIENT_ENV_SCRUB.iter().map(|s| (*s).to_string()).collect()
 }
 
@@ -163,17 +193,7 @@ pub fn detect_tool(
         return is_executable_file(custom).then(|| probe_tool_info(custom.to_path_buf(), kind));
     }
 
-    let names: &[&str] = match (kind, engine) {
-        (ToolKind::PgDump, _) => &["pg_dump"],
-        (ToolKind::PgRestore, _) => &["pg_restore"],
-        (ToolKind::Psql, _) => &["psql"],
-        (ToolKind::MysqlDump, EngineKind::MariaDb) => &["mariadb-dump", "mysqldump"],
-        (ToolKind::MysqlDump, _) => &["mysqldump", "mariadb-dump"],
-        (ToolKind::MysqlClient, EngineKind::MariaDb) => &["mariadb", "mysql"],
-        (ToolKind::MysqlClient, _) => &["mysql", "mariadb"],
-        (ToolKind::Sqlite3, _) => &["sqlite3"],
-        (ToolKind::DuckDbCli, _) => &["duckdb"],
-    };
+    let names = kind.binary_names_for(is_mariadb_flavor(engine));
 
     let search_dirs = candidate_bin_dirs(kind);
     for name in names {
@@ -510,7 +530,7 @@ pub fn build_pg_restore_command(
     })
 }
 
-fn append_pg_connection(
+pub(super) fn append_pg_connection(
     cfg: &ConnectionConfig,
     secrets: &ResolvedSecrets,
     database: &str,
@@ -583,22 +603,21 @@ fn oracle_mysql_supports_column_statistics(tool: &ToolInfo) -> bool {
 }
 
 /// Builds the [`CommandSpec`] for a MySQL / MariaDB backup (`mysqldump` / `mariadb-dump`).
-pub fn build_mysql_dump_command(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_mysql_dump_command_with_flavor(
     tool: &ToolInfo,
     cfg: &ConnectionConfig,
     secrets: &ResolvedSecrets,
     database: &str,
     tunnel_port: Option<u16>,
     opts: &BackupOptions,
+    default_flavor: MysqlFlavor,
     temp_dir: &mut TempSecretDir,
 ) -> Result<CommandSpec, String> {
     if !matches!(opts.format, BackupFormat::SqlPlain | BackupFormat::SqlGzip) {
         return Err("Only Plain SQL and Gzip SQL formats are supported for MySQL/MariaDB".into());
     }
-    let flavor = tool.mysql_flavor.unwrap_or(match cfg.engine {
-        EngineKind::MariaDb => MysqlFlavor::MariaDb,
-        _ => MysqlFlavor::OracleMysql,
-    });
+    let flavor = tool.mysql_flavor.unwrap_or(default_flavor);
     let mut args = Vec::new();
     append_mysql_connection(cfg, secrets, tunnel_port, flavor, temp_dir, &mut args)?;
 
@@ -652,9 +671,34 @@ pub fn build_mysql_dump_command(
     })
 }
 
-/// Builds the [`CommandSpec`] for a MySQL / MariaDB restore (`mysql` / `mariadb`).
+/// Builds the [`CommandSpec`] for a MySQL / MariaDB backup (`mysqldump` / `mariadb-dump`).
+pub fn build_mysql_dump_command(
+    tool: &ToolInfo,
+    cfg: &ConnectionConfig,
+    secrets: &ResolvedSecrets,
+    database: &str,
+    tunnel_port: Option<u16>,
+    opts: &BackupOptions,
+    temp_dir: &mut TempSecretDir,
+) -> Result<CommandSpec, String> {
+    let default_flavor = backup_dialect(cfg.engine)
+        .as_supported()
+        .and_then(|d| d.mysql_flavor())
+        .unwrap_or(MysqlFlavor::OracleMysql);
+    build_mysql_dump_command_with_flavor(
+        tool,
+        cfg,
+        secrets,
+        database,
+        tunnel_port,
+        opts,
+        default_flavor,
+        temp_dir,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn build_mysql_restore_command(
+pub(super) fn build_mysql_restore_command_with_flavor(
     tool: &ToolInfo,
     cfg: &ConnectionConfig,
     secrets: &ResolvedSecrets,
@@ -662,15 +706,13 @@ pub fn build_mysql_restore_command(
     tunnel_port: Option<u16>,
     format: RestoreFormat,
     opts: &RestoreOptions,
+    default_flavor: MysqlFlavor,
     temp_dir: &mut TempSecretDir,
 ) -> Result<CommandSpec, String> {
     if !matches!(format, RestoreFormat::SqlPlain | RestoreFormat::SqlGzip) {
         return Err("Only SQL scripts can be restored into MySQL/MariaDB".into());
     }
-    let flavor = tool.mysql_flavor.unwrap_or(match cfg.engine {
-        EngineKind::MariaDb => MysqlFlavor::MariaDb,
-        _ => MysqlFlavor::OracleMysql,
-    });
+    let flavor = tool.mysql_flavor.unwrap_or(default_flavor);
     let mut args = Vec::new();
     append_mysql_connection(cfg, secrets, tunnel_port, flavor, temp_dir, &mut args)?;
     args.push("--default-character-set=utf8mb4".to_string());
@@ -687,6 +729,35 @@ pub fn build_mysql_restore_command(
     })
 }
 
+/// Builds the [`CommandSpec`] for a MySQL / MariaDB restore (`mysql` / `mariadb`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_mysql_restore_command(
+    tool: &ToolInfo,
+    cfg: &ConnectionConfig,
+    secrets: &ResolvedSecrets,
+    database: &str,
+    tunnel_port: Option<u16>,
+    format: RestoreFormat,
+    opts: &RestoreOptions,
+    temp_dir: &mut TempSecretDir,
+) -> Result<CommandSpec, String> {
+    let default_flavor = backup_dialect(cfg.engine)
+        .as_supported()
+        .and_then(|d| d.mysql_flavor())
+        .unwrap_or(MysqlFlavor::OracleMysql);
+    build_mysql_restore_command_with_flavor(
+        tool,
+        cfg,
+        secrets,
+        database,
+        tunnel_port,
+        format,
+        opts,
+        default_flavor,
+        temp_dir,
+    )
+}
+
 /// Builds an interactive CLI [`CommandSpec`] (`psql`, `mysql`/`mariadb`, `sqlite3`, `duckdb`)
 /// wired to `cfg`'s active database, TLS settings, credentials, and optional SSH tunnel port.
 pub fn build_interactive_cli_command(
@@ -697,68 +768,26 @@ pub fn build_interactive_cli_command(
     tunnel_port: Option<u16>,
     temp_dir: &mut TempSecretDir,
 ) -> Result<CommandSpec, String> {
-    let mut args = Vec::new();
-    let mut env = Vec::new();
-    match cfg.engine {
-        EngineKind::Postgres => {
-            append_pg_connection(cfg, secrets, database, tunnel_port, temp_dir, &mut args, &mut env)?;
-            if cfg.access_mode == AccessMode::ReadOnly {
-                env.push((
-                    "PGOPTIONS".to_string(),
-                    "-c default_transaction_read_only=on".to_string(),
-                ));
-            }
-        }
-        EngineKind::MySql | EngineKind::MariaDb => {
-            let flavor = tool.mysql_flavor.unwrap_or(match cfg.engine {
-                EngineKind::MariaDb => MysqlFlavor::MariaDb,
-                _ => MysqlFlavor::OracleMysql,
-            });
-            append_mysql_connection(cfg, secrets, tunnel_port, flavor, temp_dir, &mut args)?;
-            args.push("--default-character-set=utf8mb4".to_string());
-            if !database.trim().is_empty() {
-                args.push(format!("--database={database}"));
-            }
-        }
-        EngineKind::Sqlite => {
-            if secrets.sqlcipher_key.is_some() {
-                return Err(
-                    "Encrypted SQLCipher databases cannot be opened directly in standard `sqlite3`"
-                        .into(),
-                );
-            }
-            let path = cfg
-                .file_path
-                .as_ref()
-                .ok_or_else(|| "SQLite connection has no database file path".to_string())?;
-            if cfg.access_mode == AccessMode::ReadOnly {
-                args.push("-readonly".to_string());
-            }
-            args.push(path.display().to_string());
-        }
-        EngineKind::DuckDb => {
-            if let Some(path) = &cfg.file_path {
-                if cfg.access_mode == AccessMode::ReadOnly {
-                    args.push("-readonly".to_string());
-                }
-                args.push(path.display().to_string());
-            }
-        }
-        other => {
-            return Err(format!(
-                "Interactive CLI terminal is not supported for {other:?}"
-            ));
-        }
-    }
-    Ok(CommandSpec {
-        program: tool.path.clone(),
-        args,
-        env_additions: env,
-        env_removals: default_env_removals(),
-    })
+    let dialect = interactive_cli_dialect(cfg.engine)
+        .as_supported()
+        .ok_or_else(|| {
+            format!(
+                "Interactive CLI terminal is not supported for {:?}",
+                cfg.engine
+            )
+        })?;
+    let mut ctx = CliCommandContext {
+        tool,
+        cfg,
+        secrets,
+        database,
+        tunnel_port,
+        temp_dir,
+    };
+    dialect.build_cli_command(&mut ctx)
 }
 
-fn append_mysql_connection(
+pub(super) fn append_mysql_connection(
     cfg: &ConnectionConfig,
     secrets: &ResolvedSecrets,
     tunnel_port: Option<u16>,
@@ -862,7 +891,7 @@ fn append_mysql_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use manta_core::connection::{EnvTag, TlsConfig};
+    use manta_core::connection::{AccessMode, EnvTag, TlsConfig};
 
     fn dummy_tool(name: &str, flavor: Option<MysqlFlavor>) -> ToolInfo {
         ToolInfo {

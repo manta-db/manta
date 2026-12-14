@@ -21,7 +21,7 @@ use manta_app::ui::menu::{ContextMenuExt as _, DropdownMenuExt as _};
 use manta_app::ui::theme_runtime::{palette, with_alpha};
 use manta_app::ui::tokens::{Palette, TypeRole};
 use manta_app::workspace_folders::worktree_folder_key;
-use manta_core::connection::{AccessMode, EngineKind, WorktreeKey};
+use manta_core::connection::{AccessMode, WorktreeKey};
 
 use super::Shell;
 use super::database_panel::{
@@ -518,9 +518,11 @@ impl Shell {
                     .into_any_element()
             }
             RowKind::NoObjects { key } => {
-                let read_only = self
-                    .connection(&key.connection_id)
-                    .is_some_and(|c| c.access_mode == AccessMode::ReadOnly);
+                let conn = self.connection(&key.connection_id);
+                let can_new_table = conn.is_some_and(|c| {
+                    c.access_mode != AccessMode::ReadOnly
+                        && c.engine.spec().features.supports_ddl_editor
+                });
                 let target = key.clone();
                 row(depth)
                     .gap_1p5()
@@ -533,7 +535,7 @@ impl Shell {
                             .truncate()
                             .child("No tables or views"),
                     )
-                    .when(!read_only, |d| {
+                    .when(can_new_table, |d| {
                         d.child(
                             icon_button("new-table-empty", IconName::Plus, "New table")
                                 .size(ButtonSize::IconSm)
@@ -611,14 +613,16 @@ impl Shell {
                             .truncate()
                             .child(match_label(schema, &query, p)),
                     );
-                let has_menu = self
+                let schema_engine = self
                     .connection(&key.connection_id)
-                    .is_some_and(|c| !matches!(c.engine, EngineKind::Redis | EngineKind::MongoDb));
-                if has_menu {
+                    .map(|c| c.engine)
+                    .filter(|e| e.spec().sql.is_some());
+                if let Some(engine) = schema_engine {
                     schema_row
                         .context_menu(schema_context_menu(
                             cx.entity().downgrade(),
                             key.clone(),
+                            engine,
                             schema.clone(),
                         ))
                         .into_any_element()
@@ -633,10 +637,11 @@ impl Shell {
                 shown,
                 total,
             } => {
-                let read_only = self
-                    .connection(&key.connection_id)
-                    .is_none_or(|c| c.access_mode == AccessMode::ReadOnly);
-                let new_table = (kind == "table" && !read_only).then(|| {
+                let can_new_table = self.connection(&key.connection_id).is_some_and(|c| {
+                    c.access_mode != AccessMode::ReadOnly
+                        && c.engine.spec().features.supports_ddl_editor
+                });
+                let new_table = (kind == "table" && can_new_table).then(|| {
                     let (target, schema) = (key.clone(), schema.clone());
                     icon_button("new-table", IconName::Plus, "New table")
                         .size(ButtonSize::IconSm)
@@ -717,6 +722,7 @@ impl Shell {
                 cx.entity().downgrade(),
                 conn.id.clone(),
                 key.clone(),
+                conn.engine,
                 read_only,
                 import_disabled,
             )

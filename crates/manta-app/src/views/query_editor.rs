@@ -37,7 +37,7 @@ use lsp_types::{
     TextEdit,
 };
 use manta_app::explain::compare::{PlanHistory, PlanSnapshot};
-use manta_app::explain::{Plan, parse_plan, run_explain, strip_explain, supports_analyze};
+use manta_app::explain::{Plan, parse_plan, run_explain, strip_explain};
 use manta_app::export::dialog::ExportOrigin;
 use manta_app::fk_nav::{FkTarget, PeekSet, PeekState, fk_target, origin_key};
 use manta_app::form::engine_label;
@@ -1176,9 +1176,33 @@ impl QueryView {
     }
 
     /// Shows the plan of the text to run; `analyze` measures it where the engine can (see
-    /// [`supports_analyze`]).
+    /// `engine.spec().features.supports_explain_analyze`).
     fn explain(&mut self, analyze: bool, cx: &mut Context<Self>) {
         if self.running.is_some() {
+            return;
+        }
+        let features = self.engine.spec().features;
+        if !features.supports_explain || (analyze && !features.supports_explain_analyze) {
+            let tab = if features.supports_explain {
+                QueryBottomTab::Explain
+            } else {
+                QueryBottomTab::Results
+            };
+            self.status = None;
+            self.error = Some((
+                tab,
+                if !features.supports_explain {
+                    format!("Explain is not supported for {}.", engine_label(self.engine))
+                } else {
+                    format!(
+                        "Explain Analyze is not supported for {}.",
+                        engine_label(self.engine)
+                    )
+                },
+            ));
+            self.bottom.switch_tab(tab);
+            self.hide_drawer_for_result(cx);
+            cx.notify();
             return;
         }
         let Some((text, bound)) = self.bound_text(QueryBottomTab::Explain, cx) else {
@@ -1815,7 +1839,9 @@ impl QueryView {
                 .into_any_element()
         };
         let menu_target = self.editor.focus_handle(cx);
-        let can_analyze = supports_analyze(self.engine);
+        let features = self.engine.spec().features;
+        let can_explain = features.supports_explain;
+        let can_analyze = features.supports_explain_analyze;
         let explain = MantaButton::new("query-explain-main")
             .label("Explain")
             .icon(Icon::new(IconName::ListTree))
@@ -1892,22 +1918,22 @@ impl QueryView {
         // Only Columns (a popover that needs its button) and `⋯` are pinned; at a narrow width
         // everything else, Run/Cancel included, folds into `⋯`.
         let right_spec = [
-            (110.0, false),  // 0: Run / Cancel
-            (118.0, false),  // 1: Explain
-            (74.0, false),   // 2: AI
-            (vim_px, false), // 3: vim badge
-            (82.0, false),   // 4: Format
-            (98.0, false),   // 5: Save ▾
-            (82.0, false),   // 6: Export
-            (28.0, false),   // 7: Inspector
-            (28.0, true),    // 8: Columns (pinned)
-            (28.0, true),    // 9: More menu (pinned)
+            (110.0, false),                                // 0: Run / Cancel
+            (if can_explain { 118.0 } else { 0.0 }, false), // 1: Explain
+            (74.0, false),                                 // 2: AI
+            (vim_px, false),                               // 3: vim badge
+            (82.0, false),                                 // 4: Format
+            (98.0, false),                                 // 5: Save ▾
+            (82.0, false),                                 // 6: Export
+            (28.0, false),                                 // 7: Inspector
+            (28.0, true),                                  // 8: Columns (pinned)
+            (28.0, true),                                  // 9: More menu (pinned)
         ];
         let (inline_indices, overflow_indices) =
             partition_toolbar_actions(available_right, &right_spec, 8.0, 0.0);
         let is_inline = |idx: usize| inline_indices.contains(&idx);
         let overflow_run = overflow_indices.contains(&0);
-        let overflow_explain = overflow_indices.contains(&1);
+        let overflow_explain = can_explain && overflow_indices.contains(&1);
         let overflow_ai = overflow_indices.contains(&2);
         let overflow_format = overflow_indices.contains(&4);
         let overflow_save = overflow_indices.contains(&5);
@@ -2095,7 +2121,7 @@ impl QueryView {
             .items_center()
             .gap_2()
             .when(is_inline(0), |d| d.child(run_button))
-            .when(is_inline(1), |d| d.child(explain))
+            .when(can_explain && is_inline(1), |d| d.child(explain))
             .when(is_inline(2), |d| d.child(ai_menu))
             .when(is_inline(3), |d| d.children(vim_badge))
             .when(is_inline(4), |d| d.child(format_btn))
@@ -2260,20 +2286,22 @@ impl QueryView {
                     this.select_bottom_tab(QueryBottomTab::Map, false, window, cx);
                 })),
             )
-            .child(
-                section_tab_item(
-                    "query-tab-explain",
-                    "Explain",
-                    None,
-                    self.plan.is_some(),
-                    active == QueryBottomTab::Explain,
-                    false,
-                    &p,
+            .when(self.engine.spec().features.supports_explain || self.plan.is_some(), |d| {
+                d.child(
+                    section_tab_item(
+                        "query-tab-explain",
+                        "Explain",
+                        None,
+                        self.plan.is_some(),
+                        active == QueryBottomTab::Explain,
+                        false,
+                        &p,
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.select_bottom_tab(QueryBottomTab::Explain, false, window, cx);
+                    })),
                 )
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.select_bottom_tab(QueryBottomTab::Explain, false, window, cx);
-                })),
-            )
+            })
             .child(
                 section_tab_item(
                     "query-tab-history",

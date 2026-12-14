@@ -21,20 +21,27 @@ pub const PAGE_SIZE: usize = 500;
 /// Longest cell text rendered in the grid, in characters.
 const PREVIEW_CHARS: usize = 200;
 
-/// How drivers address an object: `schema.name` on PostgreSQL, where a database holds
-/// several schemas; the bare name elsewhere (the database is the schema).
+/// How drivers address an object: `schema.name` on schema-namespaced engines (PostgreSQL,
+/// SQL Server), where a database holds several schemas; the bare name elsewhere (the database
+/// is the schema).
 pub fn object_ref(engine: EngineKind, schema: Option<&str>, name: &str) -> String {
-    match (engine, schema) {
-        (EngineKind::Postgres, Some(schema)) => format!("{schema}.{name}"),
-        _ => name.to_string(),
+    if engine.spec().uses_schema_namespace
+        && let Some(schema) = schema
+    {
+        format!("{schema}.{name}")
+    } else {
+        name.to_string()
     }
 }
 
 /// Splits an [`object_ref`] back into its schema and name.
 pub fn split_object_ref(engine: EngineKind, object: &str) -> (Option<&str>, &str) {
-    match (engine, object.split_once('.')) {
-        (EngineKind::Postgres, Some((schema, name))) => (Some(schema), name),
-        _ => (None, object),
+    if engine.spec().uses_schema_namespace
+        && let Some((schema, name)) = object.split_once('.')
+    {
+        (Some(schema), name)
+    } else {
+        (None, object)
     }
 }
 
@@ -168,7 +175,11 @@ pub fn row_identity_mode(engine: EngineKind, object: &ObjectSchema) -> Option<Ro
         for col_name in &idx.columns {
             let found = object.columns.iter().find(|c| {
                 c.name == *col_name
-                    || (engine != EngineKind::Postgres && c.name.eq_ignore_ascii_case(col_name))
+                    || (engine
+                        .spec()
+                        .sql
+                        .is_none_or(|s| s.case_insensitive_unquoted_idents)
+                        && c.name.eq_ignore_ascii_case(col_name))
             });
             match found {
                 Some(c) if !c.nullable => resolved.push(c.name.clone()),
@@ -1358,12 +1369,11 @@ pub fn reconstruct_ddl(engine: EngineKind, object: &ObjectSchema) -> String {
         lines.push(format!("PRIMARY KEY ({})", list(&pk)));
     }
     for fk in &object.foreign_keys {
-        let referenced = match engine {
-            EngineKind::Postgres => {
-                let (s, t) = split_object_ref(engine, &fk.referenced_table);
-                quote_qualified(engine, s, t)
-            }
-            _ => q(&fk.referenced_table),
+        let referenced = if engine.spec().uses_schema_namespace {
+            let (s, t) = split_object_ref(engine, &fk.referenced_table);
+            quote_qualified(engine, s, t)
+        } else {
+            q(&fk.referenced_table)
         };
         let constraint = fk
             .name
@@ -1447,6 +1457,55 @@ mod tests {
         let ddl = reconstruct_ddl(EngineKind::Postgres, &obj);
         assert!(
             ddl.contains("REFERENCES \"sales\".\"Customers\" (\"id\")"),
+            "{ddl}"
+        );
+    }
+
+    #[test]
+    fn mssql_object_ref_split_and_ddl_use_schema_namespace() {
+        assert_eq!(object_ref(EngineKind::MsSql, Some("dbo"), "orders"), "dbo.orders");
+        assert_eq!(object_ref(EngineKind::MsSql, Some("sales"), "orders"), "sales.orders");
+        assert_eq!(object_ref(EngineKind::MsSql, None, "orders"), "orders");
+        assert_eq!(
+            split_object_ref(EngineKind::MsSql, "sales.orders"),
+            (Some("sales"), "orders")
+        );
+        assert_eq!(
+            split_object_ref(EngineKind::MsSql, "orders"),
+            (None, "orders")
+        );
+
+        let obj = ObjectSchema {
+            name: "orders".into(),
+            schema: Some("dbo".into()),
+            kind: "table".into(),
+            columns: vec![ColumnInfo {
+                name: "customer_id".into(),
+                data_type: "int".into(),
+                nullable: false,
+                is_primary_key: false,
+                default_value: None,
+                is_auto_generated: false,
+                origin: None,
+                is_generated: false,
+                on_update_expr: None,
+                enum_values: Vec::new(),
+            }],
+            indexes: vec![],
+            foreign_keys: vec![ForeignKeyInfo {
+                name: Some("FK_orders_customer".into()),
+                columns: vec!["customer_id".into()],
+                referenced_table: "sales.Customers".into(),
+                referenced_columns: vec!["id".into()],
+                referenced_database: None,
+                on_delete: None,
+                on_update: None,
+            }],
+        };
+        let ddl = reconstruct_ddl(EngineKind::MsSql, &obj);
+        assert!(ddl.contains("CREATE TABLE [dbo].[orders]"), "{ddl}");
+        assert!(
+            ddl.contains("REFERENCES [sales].[Customers] ([id])"),
             "{ddl}"
         );
     }

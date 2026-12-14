@@ -25,6 +25,7 @@ use manta_app::ui::components::{
 use manta_app::ui::theme_runtime::{mono_font, palette, ui_scale_factor, with_alpha};
 use manta_app::ui::tokens::{Palette, ROW_HEIGHT, SUB_ROW_HEIGHT, TypeRole};
 use manta_core::connection::{ConnectionConfig, EngineKind, WorktreeKey};
+use manta_core::driver::DataModel;
 
 use super::Shell;
 use super::database_panel::{INDENT, in_db};
@@ -49,10 +50,13 @@ pub(super) fn render_header_menu(
     shell: WeakEntity<Shell>,
     conn_id: String,
     key: WorktreeKey,
+    engine: EngineKind,
     read_only: bool,
     import_disabled: bool,
 ) -> impl Fn(Menu, &mut Window, &mut Context<Menu>) -> Menu + 'static {
     move |menu, _, cx| {
+        let spec = engine.spec();
+        let features = spec.features;
         // One item that runs `act` on the shell once `key` is the active database.
         let item = |label: &'static str,
                     icon: IconName,
@@ -74,71 +78,104 @@ pub(super) fn render_header_menu(
             IconName::SquareCode,
             Box::new(|this, _, cx| this.open_query(cx)),
         ));
-        if !read_only {
+        if !read_only && features.supports_ddl_editor {
             menu = menu.item(item(
                 "New Table",
                 IconName::TableProperties,
                 Box::new(move |this, window, cx| this.open_new_table(k_nt.clone(), None, window, cx)),
             ));
         }
-        menu = menu
-            .separator()
-            .item(item(
-                "View ER Diagram",
-                IconName::Network,
-                Box::new(move |this, window, cx| this.open_er_diagram(k_er.clone(), None, window, cx)),
-            ))
-            .item(item(
-                if manta_app::license::is_pro(cx) { "Compare & Sync…" } else { "Compare & Sync… · Pro" },
-                IconName::GitCompare,
-                Box::new(move |this, window, cx| {
-                    this.open_compare_sync(k_cmp.clone(), None, window, cx)
-                }),
-            ))
-            .item(item(
-                "Duplicate / Transfer Tables…",
-                IconName::Copy,
-                Box::new(move |this, window, cx| {
-                    this.open_database_transfer_dialog(k_dup.clone(), None, window, cx)
-                }),
-            ))
-            .item(item(
-                "Server Dashboard",
-                IconName::Server,
-                Box::new(move |this, window, cx| {
-                    this.open_server_dashboard(k_srv.clone(), window, cx)
-                }),
-            ))
-            .separator();
-        if !import_disabled {
-            menu = menu.item(item(
-                "Import file…",
-                IconName::Upload,
-                Box::new(move |this, window, cx| {
-                    this.start_import_picker(k_imp.clone(), None, true, window, cx)
-                }),
-            ));
+
+        let show_er = spec.data_model == DataModel::Tabular;
+        let show_compare = features.supports_schema_sync || features.supports_row_sync;
+        let show_transfer = features.supports_transfer;
+        let show_dashboard = features.supports_sessions || features.supports_maintenance;
+        if show_er || show_compare || show_transfer || show_dashboard {
+            menu = menu.separator();
+            if show_er {
+                menu = menu.item(item(
+                    "View ER Diagram",
+                    IconName::Network,
+                    Box::new(move |this, window, cx| {
+                        this.open_er_diagram(k_er.clone(), None, window, cx)
+                    }),
+                ));
+            }
+            if show_compare {
+                menu = menu.item(item(
+                    if manta_app::license::is_pro(cx) {
+                        "Compare & Sync…"
+                    } else {
+                        "Compare & Sync… · Pro"
+                    },
+                    IconName::GitCompare,
+                    Box::new(move |this, window, cx| {
+                        this.open_compare_sync(k_cmp.clone(), None, window, cx)
+                    }),
+                ));
+            }
+            if show_transfer {
+                menu = menu.item(item(
+                    "Duplicate / Transfer Tables…",
+                    IconName::Copy,
+                    Box::new(move |this, window, cx| {
+                        this.open_database_transfer_dialog(k_dup.clone(), None, window, cx)
+                    }),
+                ));
+            }
+            if show_dashboard {
+                menu = menu.item(item(
+                    "Server Dashboard",
+                    IconName::Server,
+                    Box::new(move |this, window, cx| {
+                        this.open_server_dashboard(k_srv.clone(), window, cx)
+                    }),
+                ));
+            }
         }
-        menu = menu.item(item(
-            "Backup database…",
-            IconName::HardDriveDownload,
-            Box::new(move |this, window, cx| {
-                this.open_backup_restore_dialog(k_bak.clone(), BackupRestoreTab::Backup, window, cx)
-            }),
-        ));
-        if !read_only {
-            menu = menu.item(item(
-                "Restore database…",
-                IconName::HardDriveUpload,
-                Box::new(move |this, window, cx| {
-                    this.open_backup_restore_dialog(
-                        k_rst.clone(),
-                        BackupRestoreTab::Restore,
-                        window,
-                        cx,
-                    )
-                }),
-            ));
+
+        let show_import = !import_disabled && features.supports_sql_import;
+        let show_backup = features.supports_backup_restore;
+        let show_restore = !read_only && features.supports_backup_restore;
+        if show_import || show_backup || show_restore {
+            menu = menu.separator();
+            if show_import {
+                menu = menu.item(item(
+                    "Import file…",
+                    IconName::Upload,
+                    Box::new(move |this, window, cx| {
+                        this.start_import_picker(k_imp.clone(), None, true, window, cx)
+                    }),
+                ));
+            }
+            if show_backup {
+                menu = menu.item(item(
+                    "Backup database…",
+                    IconName::HardDriveDownload,
+                    Box::new(move |this, window, cx| {
+                        this.open_backup_restore_dialog(
+                            k_bak.clone(),
+                            BackupRestoreTab::Backup,
+                            window,
+                            cx,
+                        )
+                    }),
+                ));
+            }
+            if show_restore {
+                menu = menu.item(item(
+                    "Restore database…",
+                    IconName::HardDriveUpload,
+                    Box::new(move |this, window, cx| {
+                        this.open_backup_restore_dialog(
+                            k_rst.clone(),
+                            BackupRestoreTab::Restore,
+                            window,
+                            cx,
+                        )
+                    }),
+                ));
+            }
         }
         menu.separator()
             .item(item(

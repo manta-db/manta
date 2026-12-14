@@ -26,13 +26,14 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use manta_app::ddl::ddl_dialect;
 use manta_app::form::engine_label;
 use manta_app::grid::{object_ref, row_is_zebra};
 use manta_app::history::{NewRun, Outcome, Source};
 use manta_app::schema_edit::ddl::{CompiledDdl, build_ddl, build_live_create_ddl};
 use manta_app::schema_edit::{
     ChangeSummary, ColumnDraft, EditorMode, FkAction, ForeignKeyDraft, RowState, SchemaEditorState,
-    SubTab, ValidationIssue, ValidationTarget, type_presets,
+    SubTab, ValidationIssue, ValidationTarget,
 };
 use manta_app::state::now_ms;
 use manta_app::ui::chrome::{
@@ -217,17 +218,19 @@ impl StructureEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let initial_schema = if engine == EngineKind::Postgres {
+        let spec = engine.spec();
+        let initial_schema = if spec.uses_schema_namespace {
+            let fallback = spec.default_schema.unwrap_or("public");
             let trimmed = default_schema
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("public");
+                .unwrap_or(fallback);
             Some(trimmed.to_string())
         } else {
             default_schema
         };
-        let schemas = normalize_schemas(available_schemas, initial_schema.as_deref());
+        let schemas = normalize_schemas(engine, available_schemas, initial_schema.as_deref());
         let state = SchemaEditorState::new_create(engine, initial_schema);
         let editor = Self::build_entity(
             EditorChrome::StandaloneTab,
@@ -861,13 +864,15 @@ impl StructureEditor {
 
         let sql = compiled.sql;
         let is_create = self.state.is_create();
-        let schema_opt = if self.state.engine == EngineKind::Postgres {
+        let spec = self.state.engine.spec();
+        let schema_opt = if spec.uses_schema_namespace {
+            let fallback = spec.default_schema.unwrap_or("public");
             Some(
                 self.state
                     .schema_name()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("public"),
+                    .unwrap_or(fallback),
             )
         } else {
             self.state.schema_name()
@@ -1000,9 +1005,9 @@ impl StructureEditor {
             && create_header_in_strip_at(self.view_width_px())
     }
 
-    /// The Create Table pane's header controls: engine badge, Postgres schema picker and the
-    /// table name field (it shrinks first), whose validation message shows in the footer. Alter
-    /// mode is only embedded in a table's pane, whose own header applies, so it has none.
+    /// The Create Table pane's header controls: engine badge, schema picker (where applicable)
+    /// and the table name field (it shrinks first), whose validation message shows in the footer.
+    /// Alter mode is only embedded in a table's pane, whose own header applies, so it has none.
     pub fn header_controls(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if !self.chrome.shows_standalone_toolbar()
             || !self.state.is_create()
@@ -1017,7 +1022,9 @@ impl StructureEditor {
 
     fn render_create_header(&self, p: &Palette, issues: &[ValidationIssue], cx: &mut Context<Self>) -> Div {
         let engine = self.state.engine;
-        let current_schema = self.state.schema_name().unwrap_or("public").to_string();
+        let spec = engine.spec();
+        let default_schema = spec.default_schema.unwrap_or("public");
+        let current_schema = self.state.schema_name().unwrap_or(default_schema).to_string();
         let header_err = issues
             .iter()
             .find(|i| i.target == ValidationTarget::Header)
@@ -1039,7 +1046,7 @@ impl StructureEditor {
             .when(!in_strip, |d| {
                 d.child(div().flex_none().child(engine_badge(engine, px(18.), cx)))
             })
-            .when(engine == EngineKind::Postgres, |d| {
+            .when(spec.uses_schema_namespace, |d| {
                 let schemas = self.available_schemas.clone();
                 let trigger = MantaButton::new("new-table-schema-btn")
                     .label(current_schema.clone())
@@ -1194,9 +1201,12 @@ impl StructureEditor {
                         SubTab::Indexes if !caps.can_alter_indexes => {
                             Some("Altering indexes is not supported for this engine")
                         }
-                        SubTab::ForeignKeys if !caps.can_alter_foreign_keys => {
-                            Some("SQLite cannot add foreign keys via ALTER TABLE")
-                        }
+                        SubTab::ForeignKeys if !caps.can_alter_foreign_keys => Some(
+                            ddl_dialect(self.state.engine)
+                                .as_supported()
+                                .and_then(|d| d.alter_fk_locked_reason())
+                                .unwrap_or("Altering foreign keys is not supported for this engine"),
+                        ),
                         _ => None,
                     }
                 };
@@ -1243,10 +1253,13 @@ impl StructureEditor {
             .when_some(add_btn, |d, btn| d.child(btn.flex_none()))
     }
 
-    fn render_sqlite_banner(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
-        if self.state.engine != EngineKind::Sqlite || self.state.is_create() || self.state.is_view() {
+    fn render_alter_limitation_banner(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
+        if self.state.is_create() || self.state.is_view() {
             return None;
         }
+        let banner_text = ddl_dialect(self.state.engine)
+            .as_supported()?
+            .alter_limitation_banner()?;
         let table = self.state.table_name().to_string();
         Some(
             div()
@@ -1270,16 +1283,14 @@ impl StructureEditor {
                         .min_w_0()
                         .items_center()
                         .gap_2()
-                        .child(engine_badge(EngineKind::Sqlite, px(16.), cx))
+                        .child(engine_badge(self.state.engine, px(16.), cx))
                         .child(
                             div()
                                 .min_w_0()
                                 .truncate()
                                 .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
-                                .child(
-                                    "SQLite supports adding, renaming, and dropping columns & indexes natively.",
-                                ),
+                                .child(banner_text),
                         ),
                 )
                 .child(
@@ -1305,7 +1316,11 @@ impl StructureEditor {
         let min_h = row_min_height(mono_px);
         let caps = self.state.capabilities();
         let read_only = self.is_read_only();
-        let sqlite_alter = self.state.engine == EngineKind::Sqlite && !self.state.is_create();
+        let alter_col_def_locked = !self.state.is_create() && !caps.can_alter_column_def;
+        let col_def_lock_reason = ddl_dialect(self.state.engine)
+            .as_supported()
+            .and_then(|d| d.alter_column_def_locked_reason())
+            .unwrap_or("Cannot alter existing column definitions natively");
 
         let col_header = div()
             .flex()
@@ -1322,8 +1337,8 @@ impl StructureEditor {
             .child(
                 header_cell_with_lock(
                     "Type",
-                    sqlite_alter,
-                    "SQLite cannot alter existing column types natively",
+                    alter_col_def_locked,
+                    col_def_lock_reason,
                     p,
                 )
                 .flex_1()
@@ -1332,8 +1347,8 @@ impl StructureEditor {
             .child(
                 header_cell_with_lock(
                     "Null",
-                    sqlite_alter,
-                    "SQLite cannot alter existing column nullability natively",
+                    alter_col_def_locked,
+                    col_def_lock_reason,
                     p,
                 )
                 .justify_center()
@@ -1370,7 +1385,7 @@ impl StructureEditor {
                 } else if col.is_generated && !is_dropped {
                     Some("Generated columns cannot be modified in place")
                 } else if col.original.is_some() && !caps.can_alter_column_def && !is_dropped {
-                    Some("SQLite cannot alter column definitions natively — use Open Query")
+                    Some(col_def_lock_reason)
                 } else {
                     None
                 };
@@ -2207,9 +2222,12 @@ impl StructureEditor {
 
                 // Actions cell
                 let droppable = !read_only && caps.can_alter_foreign_keys;
-                let locked_tip = self
-                    .read_only_reason()
-                    .unwrap_or("SQLite cannot drop foreign keys via ALTER TABLE");
+                let locked_tip = self.read_only_reason().unwrap_or_else(|| {
+                    ddl_dialect(self.state.engine)
+                        .as_supported()
+                        .and_then(|d| d.alter_fk_locked_reason())
+                        .unwrap_or("Cannot drop foreign keys via ALTER TABLE on this engine")
+                });
                 let actions_cell = div()
                     .flex()
                     .flex_none()
@@ -3225,7 +3243,7 @@ impl Render for StructureEditor {
                 )
             })
             .child(self.render_subtab_bar(&p, cx))
-            .children(self.render_sqlite_banner(&p, cx))
+            .children(self.render_alter_limitation_banner(&p, cx))
             .child(
                 div()
                     .id("structure-editor-body")
@@ -3734,7 +3752,11 @@ fn render_column_checklist(
 // Pure helpers (unit-tested below)
 // ---------------------------------------------------------------------------
 
-fn normalize_schemas(available: Vec<String>, default_schema: Option<&str>) -> Vec<String> {
+fn normalize_schemas(
+    engine: EngineKind,
+    available: Vec<String>,
+    default_schema: Option<&str>,
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut push_unique = |s: &str| {
@@ -3746,7 +3768,9 @@ fn normalize_schemas(available: Vec<String>, default_schema: Option<&str>) -> Ve
     if let Some(def) = default_schema {
         push_unique(def);
     }
-    push_unique("public");
+    if let Some(spec_default) = engine.spec().default_schema {
+        push_unique(spec_default);
+    }
     for s in available {
         push_unique(&s);
     }
@@ -3824,7 +3848,9 @@ fn adjacent_column_target(
 }
 
 fn filter_type_presets(engine: EngineKind, query: &str, filter_active: bool) -> Vec<&'static str> {
-    let presets = type_presets(engine);
+    let presets = ddl_dialect(engine)
+        .as_supported()
+        .map_or(&[][..], |d| d.type_presets());
     let q = query.trim().to_ascii_lowercase();
     if !filter_active || q.is_empty() {
         return presets.to_vec();
@@ -3942,62 +3968,10 @@ fn auto_lock_reason(state: &SchemaEditorState, col: &ColumnDraft) -> Option<&'st
         .iter()
         .filter(|c| !c.dropped && c.is_primary_key)
         .count();
-    match state.engine {
-        EngineKind::Sqlite => {
-            if col.is_primary_key
-                && pk_count == 1
-                && col.data_type.trim().eq_ignore_ascii_case("integer")
-            {
-                None
-            } else {
-                Some("SQLite AUTOINCREMENT requires a single INTEGER PRIMARY KEY column")
-            }
-        }
-        EngineKind::Postgres => {
-            let base = col
-                .data_type
-                .trim()
-                .split(['(', ' '])
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if matches!(
-                base.as_str(),
-                "smallint"
-                    | "integer"
-                    | "int"
-                    | "int2"
-                    | "int4"
-                    | "int8"
-                    | "bigint"
-                    | "smallserial"
-                    | "serial"
-                    | "serial2"
-                    | "serial4"
-                    | "serial8"
-                    | "bigserial"
-            ) {
-                None
-            } else {
-                Some("Auto-increment requires an integer column type")
-            }
-        }
-        EngineKind::MySql | EngineKind::MariaDb => {
-            let lower = col.data_type.trim().to_ascii_lowercase();
-            let base = lower.split(['(', ' ']).next().unwrap_or("");
-            if !lower.starts_with("tinyint(1)")
-                && matches!(
-                    base,
-                    "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint"
-                )
-            {
-                None
-            } else {
-                Some("Auto-increment requires an integer column type")
-            }
-        }
-        _ => Some("Auto-increment is not supported for this engine"),
-    }
+    ddl_dialect(state.engine).as_supported().map_or(
+        Some("Auto-increment is not supported for this engine"),
+        |d| d.auto_increment_lock_reason(col.is_primary_key, pk_count, &col.data_type),
+    )
 }
 
 fn committed_object_schema(state: &SchemaEditorState) -> Option<ObjectSchema> {
@@ -4022,7 +3996,12 @@ fn committed_object_schema(state: &SchemaEditorState) -> Option<ObjectSchema> {
                 renames
                     .iter()
                     .find(|(old, _)| {
-                        if state.engine == EngineKind::Postgres {
+                        if state
+                            .engine
+                            .spec()
+                            .sql
+                            .is_some_and(|s| !s.case_insensitive_unquoted_idents)
+                        {
                             *old == trimmed
                         } else {
                             old.eq_ignore_ascii_case(trimmed)
@@ -4178,8 +4157,9 @@ mod tests {
     }
 
     #[test]
-    fn normalize_schemas_includes_public_and_deduplicates() {
+    fn normalize_schemas_uses_engine_default_and_deduplicates() {
         let got = normalize_schemas(
+            EngineKind::Postgres,
             vec![
                 "analytics".into(),
                 "public".into(),
@@ -4189,7 +4169,15 @@ mod tests {
             Some("billing"),
         );
         assert_eq!(got, vec!["billing", "public", "analytics"]);
-        assert_eq!(normalize_schemas(Vec::new(), None), vec!["public"]);
+        assert_eq!(
+            normalize_schemas(EngineKind::Postgres, Vec::new(), None),
+            vec!["public"]
+        );
+        assert_eq!(
+            normalize_schemas(EngineKind::MsSql, vec!["sales".into()], None),
+            vec!["dbo", "sales"]
+        );
+        assert!(normalize_schemas(EngineKind::Sqlite, Vec::new(), None).is_empty());
     }
 
     #[test]

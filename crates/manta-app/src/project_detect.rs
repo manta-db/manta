@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use manta_core::connection::{
     AccessMode, ConnectionConfig, EngineKind, EnvTag, ResolvedSecrets, normalize_group,
 };
+use manta_core::engine_spec::ConnectionFormKind;
 
 use crate::connection_import::{
     ImportCandidate, ScanReport, deduplicate_candidates, is_sqlite_memory, mark_existing,
@@ -39,20 +40,6 @@ const EXCLUDED_DIRS: &[&str] = &[
     ".cargo",
     "coverage",
     "out",
-];
-
-const DB_URL_SCHEMES: &[&str] = &[
-    "postgres://",
-    "postgresql://",
-    "mysql://",
-    "mariadb://",
-    "sqlite:",
-    "file:",
-    "jdbc:postgresql://",
-    "jdbc:postgres://",
-    "jdbc:mysql://",
-    "jdbc:mariadb://",
-    "jdbc:sqlite:",
 ];
 
 /// Scans `root` for database configurations, binds `project_repo_path` to the canonicalized
@@ -554,7 +541,16 @@ fn has_unresolved_template(s: &str) -> bool {
 
 fn starts_with_db_scheme(val: &str) -> bool {
     let lower = val.trim().to_ascii_lowercase();
-    DB_URL_SCHEMES.iter().any(|s| lower.starts_with(s))
+    let rest = lower.strip_prefix("jdbc:").unwrap_or(&lower);
+    EngineKind::ALL.iter().any(|&engine| {
+        let spec = engine.spec();
+        spec.url_schemes.iter().any(|&scheme| {
+            rest.strip_prefix(scheme).is_some_and(|after| match spec.form_kind {
+                ConnectionFormKind::File => after.starts_with(':'),
+                ConnectionFormKind::Server => after.starts_with("://"),
+            })
+        })
+    })
 }
 
 fn build_root_env_map(
@@ -582,7 +578,7 @@ fn candidate_from_url_fill(
     source_label: String,
 ) -> Option<ImportCandidate> {
     let mut cfg = ConnectionConfig::new(name, fill.engine, env_tag);
-    if fill.engine == EngineKind::Sqlite {
+    if fill.engine.spec().form_kind == ConnectionFormKind::File {
         let raw_path = fill.file_path?;
         if is_sqlite_memory(&raw_path) || has_unresolved_template(&raw_path) {
             return None;
@@ -682,7 +678,7 @@ fn scan_dotenv_vars(
             _ => None,
         }
     {
-        if engine == EngineKind::Sqlite {
+        if engine.spec().form_kind == ConnectionFormKind::File {
             if let Some(db) = get(&["DB_DATABASE"])
                 && !is_sqlite_memory(&db)
             {
@@ -928,7 +924,7 @@ fn emit_prisma_datasource(
     let Ok(fill) = parse_connection_url(&resolved_url) else {
         return;
     };
-    if (is_sqlite_provider || fill.engine == EngineKind::Sqlite)
+    if (is_sqlite_provider || fill.engine.spec().form_kind == ConnectionFormKind::File)
         && let Some(var) = claimed_var
     {
         if let Some(ep) = claimed_env_path {
@@ -1514,7 +1510,7 @@ fn scan_rails_database_yml(
 
         let mut cfg =
             ConnectionConfig::new(format!("{project_label} ({sec_name})"), engine, env_tag);
-        if engine == EngineKind::Sqlite {
+        if engine.spec().form_kind == ConnectionFormKind::File {
             let Some(db) = map.get("database") else {
                 continue;
             };
@@ -1823,5 +1819,46 @@ datasource db {
             .expect("BOM-prefixed .env should be detected");
         assert!(bom.secrets.password.is_none());
         assert!(bom.needs_password);
+    }
+
+    #[test]
+    fn detects_env_urls_from_engine_spec_schemes_and_default_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join(".env"),
+            "MSSQL_URL=mssql://sa:pw@db.internal/app\n\
+             CH_URL=clickhouse://ch@analytics.internal/events\n\
+             DUCK_URL=duckdb:./warehouse.duckdb\n",
+        )
+        .unwrap();
+
+        let report = detect_project_connections(root, &[]);
+        let ms = report
+            .candidates
+            .iter()
+            .find(|c| c.config.engine == EngineKind::MsSql)
+            .expect("MSSQL URL detected");
+        assert_eq!(ms.config.port, Some(1433));
+
+        let ch = report
+            .candidates
+            .iter()
+            .find(|c| c.config.engine == EngineKind::ClickHouse)
+            .expect("ClickHouse URL detected");
+        assert_eq!(ch.config.port, Some(8123));
+
+        let dk = report
+            .candidates
+            .iter()
+            .find(|c| c.config.engine == EngineKind::DuckDb)
+            .expect("DuckDB URL detected");
+        assert!(
+            dk.config
+                .file_path
+                .as_ref()
+                .unwrap()
+                .ends_with("warehouse.duckdb")
+        );
     }
 }

@@ -84,6 +84,82 @@ pub struct TransferDialog {
     _subscriptions: Vec<Subscription>,
 }
 
+fn unsupported_transfer_target_reason(engine: EngineKind) -> Option<String> {
+    (!engine.spec().features.supports_transfer).then(|| {
+        format!(
+            "{} does not support table transfer.",
+            engine_label(engine)
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_single_transfer_target(
+    src_key: &WorktreeKey,
+    src_object: &str,
+    dst_conn: &ConnectionConfig,
+    target_db: &str,
+    target_table: &str,
+    prod_confirm: &str,
+    create_table: bool,
+    copy_data: bool,
+) -> Result<(), String> {
+    if let Some(msg) = unsupported_transfer_target_reason(dst_conn.engine) {
+        return Err(msg);
+    }
+    validate_transfer_target(
+        &src_key.connection_id,
+        &src_key.database,
+        src_object,
+        &dst_conn.id,
+        target_db,
+        target_table,
+        dst_conn.access_mode,
+        dst_conn.env_tag,
+        prod_confirm,
+        create_table,
+        copy_data,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_multi_transfer_target(
+    src_key: &WorktreeKey,
+    dst_conn: Option<&ConnectionConfig>,
+    target_db: &str,
+    prefix: &str,
+    prod_confirm: &str,
+    create_table: bool,
+    copy_data: bool,
+    selected_count: usize,
+) -> Option<String> {
+    match dst_conn {
+        None => Some("Select a target connection.".into()),
+        Some(dc) if !dc.engine.spec().features.supports_transfer => {
+            unsupported_transfer_target_reason(dc.engine)
+        }
+        Some(dc) if dc.access_mode == AccessMode::ReadOnly => {
+            Some("Target connection is read-only.".into())
+        }
+        Some(_) if target_db.trim().is_empty() => Some("Select a target database.".into()),
+        Some(_) if !create_table && !copy_data => {
+            Some("Enable at least one of Create tables or Copy data.".into())
+        }
+        Some(_) if selected_count == 0 => Some("Select at least one table.".into()),
+        Some(dc)
+            if dc.id == src_key.connection_id
+                && target_db == src_key.database
+                && prefix.is_empty() =>
+        {
+            Some("Specify a table prefix when duplicating into the same database.".into())
+        }
+        Some(dc) if dc.env_tag == EnvTag::Prod && prod_confirm.trim() != target_db => {
+            Some(format!("Target is Prod — type `{target_db}` to confirm."))
+        }
+        Some(_) => None,
+    }
+}
+
 impl TransferDialog {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -99,11 +175,16 @@ impl TransferDialog {
     ) -> Self {
         let default_idx = connections
             .iter()
-            .position(|c| c.id == src_key.connection_id && c.access_mode != AccessMode::ReadOnly)
+            .position(|c| {
+                c.id == src_key.connection_id
+                    && c.access_mode != AccessMode::ReadOnly
+                    && c.engine.spec().features.supports_transfer
+            })
             .or_else(|| {
-                connections
-                    .iter()
-                    .position(|c| c.access_mode != AccessMode::ReadOnly)
+                connections.iter().position(|c| {
+                    c.access_mode != AccessMode::ReadOnly
+                        && c.engine.spec().features.supports_transfer
+                })
             })
             .unwrap_or(0);
 
@@ -116,7 +197,9 @@ impl TransferDialog {
                 if c.id == src_key.connection_id {
                     Some(src_key.database.clone())
                 } else {
-                    c.default_database.clone()
+                    c.default_database.clone().or_else(|| {
+                        c.engine.implicit_default_database().map(str::to_string)
+                    })
                 }
             })
             .unwrap_or_else(|| "main".into());
@@ -207,11 +290,16 @@ impl TransferDialog {
     ) -> Self {
         let default_idx = connections
             .iter()
-            .position(|c| c.id != src_key.connection_id && c.access_mode != AccessMode::ReadOnly)
+            .position(|c| {
+                c.id != src_key.connection_id
+                    && c.access_mode != AccessMode::ReadOnly
+                    && c.engine.spec().features.supports_transfer
+            })
             .or_else(|| {
-                connections
-                    .iter()
-                    .position(|c| c.access_mode != AccessMode::ReadOnly)
+                connections.iter().position(|c| {
+                    c.access_mode != AccessMode::ReadOnly
+                        && c.engine.spec().features.supports_transfer
+                })
             })
             .unwrap_or(0);
         let default_db = connections
@@ -220,7 +308,9 @@ impl TransferDialog {
                 if c.id == src_key.connection_id {
                     Some(src_key.database.clone())
                 } else {
-                    c.default_database.clone()
+                    c.default_database.clone().or_else(|| {
+                        c.engine.implicit_default_database().map(str::to_string)
+                    })
                 }
             })
             .unwrap_or_else(|| "main".into());
@@ -429,7 +519,10 @@ impl TransferDialog {
             let default_db = if conn.id == self.src_key.connection_id {
                 self.src_key.database.clone()
             } else {
-                conn.default_database.clone().unwrap_or_else(|| "main".into())
+                conn.default_database
+                    .clone()
+                    .or_else(|| conn.engine.implicit_default_database().map(str::to_string))
+                    .unwrap_or_else(|| "main".into())
             };
             self.target_db = default_db.clone();
             self.target_databases = vec![default_db];
@@ -467,15 +560,12 @@ impl TransferDialog {
         };
         let target_table = self.target_table_input.read(cx).value().trim().to_string();
         let prod_confirm = self.prod_confirm_input.read(cx).value().to_string();
-        if let Err(err) = validate_transfer_target(
-            &self.src_key.connection_id,
-            &self.src_key.database,
+        if let Err(err) = validate_single_transfer_target(
+            &self.src_key,
             &self.src_object,
-            &dst_conn.id,
+            &dst_conn,
             &self.target_db,
             &target_table,
-            dst_conn.access_mode,
-            dst_conn.env_tag,
             &prod_confirm,
             self.create_table,
             self.copy_data,
@@ -713,33 +803,16 @@ impl TransferDialog {
         let prefix = self.target_table_input.read(cx).value().trim().to_string();
         let prod_confirm = self.prod_confirm_input.read(cx).value().to_string();
         let selected_count = self.table_selected.iter().filter(|&&b| b).count();
-        match dst_conn {
-            None => Some("Select a target connection.".into()),
-            Some(dc) if dc.access_mode == AccessMode::ReadOnly => {
-                Some("Target connection is read-only.".into())
-            }
-            Some(_) if self.target_db.trim().is_empty() => {
-                Some("Select a target database.".into())
-            }
-            Some(_) if !self.create_table && !self.copy_data => {
-                Some("Enable at least one of Create tables or Copy data.".into())
-            }
-            Some(_) if selected_count == 0 => Some("Select at least one table.".into()),
-            Some(dc)
-                if dc.id == self.src_key.connection_id
-                    && self.target_db == self.src_key.database
-                    && prefix.is_empty() =>
-            {
-                Some("Specify a table prefix when duplicating into the same database.".into())
-            }
-            Some(dc) if dc.env_tag == EnvTag::Prod && prod_confirm.trim() != self.target_db => {
-                Some(format!(
-                    "Target is Prod — type `{}` to confirm.",
-                    self.target_db
-                ))
-            }
-            Some(_) => None,
-        }
+        validate_multi_transfer_target(
+            &self.src_key,
+            dst_conn,
+            &self.target_db,
+            &prefix,
+            &prod_confirm,
+            self.create_table,
+            self.copy_data,
+            selected_count,
+        )
     }
     fn render_multi_table_modal(
         &mut self,
@@ -776,12 +849,15 @@ impl TransferDialog {
             for (idx, c) in conns_for_menu.iter().enumerate() {
                 let w = weak.clone();
                 let ro = c.access_mode == AccessMode::ReadOnly;
-                let label = if ro {
+                let unsupported = !c.engine.spec().features.supports_transfer;
+                let label = if unsupported {
+                    format!("{} ({}) — unsupported", c.name, engine_label(c.engine))
+                } else if ro {
                     format!("{} ({}) — read-only", c.name, engine_label(c.engine))
                 } else {
                     format!("{} ({})", c.name, engine_label(c.engine))
                 };
-                m = m.item(MenuItem::new(label).disabled(ro).on_click(
+                m = m.item(MenuItem::new(label).disabled(ro || unsupported).on_click(
                     move |_, window, cx| {
                         w.update(cx, |this, cx| this.select_target_conn(idx, window, cx))
                             .ok();
@@ -1254,26 +1330,25 @@ impl Render for TransferDialog {
         let prod_confirm = self.prod_confirm_input.read(cx).value().to_string();
 
         let plan_result = match (&self.source_schema, &dst_conn) {
-            (Ok(Some(schema)), Some(dc)) => Some(build_transfer_plan(
-                schema,
-                self.src_engine,
-                dc.engine,
-                &target_table,
-                self.if_not_exists,
-            )),
+            (Ok(Some(schema)), Some(dc)) if dc.engine.spec().features.supports_transfer => {
+                Some(build_transfer_plan(
+                    schema,
+                    self.src_engine,
+                    dc.engine,
+                    &target_table,
+                    self.if_not_exists,
+                ))
+            }
             _ => None,
         };
 
         let validation = dst_conn.as_ref().map(|dc| {
-            validate_transfer_target(
-                &self.src_key.connection_id,
-                &self.src_key.database,
+            validate_single_transfer_target(
+                &self.src_key,
                 &self.src_object,
-                &dc.id,
+                dc,
                 &self.target_db,
                 &target_table,
-                dc.access_mode,
-                dc.env_tag,
                 &prod_confirm,
                 self.create_table,
                 self.copy_data,
@@ -1300,12 +1375,15 @@ impl Render for TransferDialog {
             for (idx, c) in conns_for_menu.iter().enumerate() {
                 let w = weak.clone();
                 let ro = c.access_mode == AccessMode::ReadOnly;
-                let label = if ro {
+                let unsupported = !c.engine.spec().features.supports_transfer;
+                let label = if unsupported {
+                    format!("{} ({}) — unsupported", c.name, engine_label(c.engine))
+                } else if ro {
                     format!("{} ({}) — read-only", c.name, engine_label(c.engine))
                 } else {
                     format!("{} ({})", c.name, engine_label(c.engine))
                 };
-                m = m.item(MenuItem::new(label).disabled(ro).on_click(
+                m = m.item(MenuItem::new(label).disabled(ro || unsupported).on_click(
                     move |_, window, cx| {
                         w.update(cx, |this, cx| this.select_target_conn(idx, window, cx))
                             .ok();
@@ -1661,5 +1739,79 @@ impl Render for TransferDialog {
         .track_focus(&self.focus)
         .focus_trap("transfer-dialog-trap", &self.focus)
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{validate_multi_transfer_target, validate_single_transfer_target};
+    use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
+
+    #[test]
+    fn target_validation_rejects_non_transfer_engines_even_when_writable() {
+        let src_key = WorktreeKey::new("src", "app_db");
+        let mut redis = ConnectionConfig::new("Cache", EngineKind::Redis, EnvTag::Local);
+        redis.id = "dst-redis".into();
+        redis.access_mode = AccessMode::AutoApprove;
+
+        let mut mongo = ConnectionConfig::new("Docs", EngineKind::MongoDb, EnvTag::Local);
+        mongo.id = "dst-mongo".into();
+        mongo.access_mode = AccessMode::AutoApprove;
+
+        let mut pg = ConnectionConfig::new("Target PG", EngineKind::Postgres, EnvTag::Local);
+        pg.id = "dst-pg".into();
+        pg.access_mode = AccessMode::AutoApprove;
+
+        for unsupported in [&redis, &mongo] {
+            let single = validate_single_transfer_target(
+                &src_key,
+                "users",
+                unsupported,
+                "db0",
+                "users_copy",
+                "",
+                true,
+                true,
+            );
+            assert!(
+                single.is_err(),
+                "{:?} must be rejected in single-table validation",
+                unsupported.engine
+            );
+
+            let multi = validate_multi_transfer_target(
+                &src_key,
+                Some(unsupported),
+                "db0",
+                "",
+                "",
+                true,
+                true,
+                1,
+            );
+            assert!(
+                multi.is_some(),
+                "{:?} must be rejected in multi-table validation",
+                unsupported.engine
+            );
+        }
+
+        assert!(
+            validate_single_transfer_target(
+                &src_key,
+                "users",
+                &pg,
+                "app_db",
+                "users_copy",
+                "",
+                true,
+                true,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_multi_transfer_target(&src_key, Some(&pg), "app_db", "", "", true, true, 1)
+                .is_none()
+        );
     }
 }

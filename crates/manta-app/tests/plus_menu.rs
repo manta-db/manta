@@ -2,6 +2,7 @@ use manta_app::plus_menu::{
     PlusAction, PlusAgentItem, PlusEntry, filter_plus_entries, plus_menu_entries, step_highlight,
 };
 use manta_core::agent::{AgentId, BuiltInAgent};
+use manta_core::connection::EngineKind;
 
 fn labels(entries: &[PlusEntry]) -> Vec<&str> {
     entries.iter().map(|e| e.label.as_ref()).collect()
@@ -30,6 +31,7 @@ fn plus_menu_entries_shows_installed_agents_and_hides_uninstalled_clutter() {
             },
         ],
         false,
+        None,
     );
     assert_eq!(
         labels(&entries),
@@ -76,6 +78,7 @@ fn zero_installed_agents_shows_hints_and_configure_entry() {
             builtin_item(BuiltInAgent::Codex, false),
         ],
         false,
+        None,
     );
     assert_eq!(
         labels(&entries),
@@ -104,7 +107,7 @@ fn zero_installed_agents_shows_hints_and_configure_entry() {
 
 #[test]
 fn new_table_entry_is_disabled_with_hint_when_read_only() {
-    let ro = plus_menu_entries(&[], true);
+    let ro = plus_menu_entries(&[], true, None);
     let nt_ro = ro
         .iter()
         .find(|e| e.action == PlusAction::NewTable)
@@ -116,7 +119,7 @@ fn new_table_entry_is_disabled_with_hint_when_read_only() {
 
 #[test]
 fn highlight_steps_over_disabled_entries_and_wraps() {
-    let entries = plus_menu_entries(&[], false);
+    let entries = plus_menu_entries(&[], false, None);
     // Indices 8 (Claude Code) and 9 (Codex) are disabled; 10 is Configure AI Agents….
     assert_eq!(step_highlight(&entries, 7, 1), Some(10));
     assert_eq!(step_highlight(&entries, 10, -1), Some(7));
@@ -133,6 +136,7 @@ fn search_filters_by_label_and_keeps_separator_only_between_groups() {
             builtin_item(BuiltInAgent::Codex, true),
         ],
         false,
+        None,
     );
     assert_eq!(
         labels(&filter_plus_entries(entries.clone(), "co")),
@@ -147,4 +151,26 @@ fn search_filters_by_label_and_keeps_separator_only_between_groups() {
         .unwrap();
     assert!(first_agent > 0 && both[first_agent].separator_before);
     assert_eq!(both.iter().filter(|e| e.separator_before).count(), 1);
+}
+
+#[test]
+fn plus_menu_gates_actions_for_redis_and_postgres() {
+    let pg = plus_menu_entries(&[], false, Some(EngineKind::Postgres));
+    let pg_labels = labels(&pg);
+    assert!(pg_labels.contains(&"New Table"));
+    assert!(pg_labels.contains(&"DB CLI Terminal"));
+    assert!(pg_labels.contains(&"ER Diagram"));
+    assert!(pg_labels.contains(&"Compare & Sync"));
+    assert!(pg_labels.contains(&"Server Dashboard"));
+
+    let redis = plus_menu_entries(&[], false, Some(EngineKind::Redis));
+    let redis_labels = labels(&redis);
+    assert!(redis_labels.contains(&"New Query"));
+    assert!(redis_labels.contains(&"Open Table…"));
+    assert!(redis_labels.contains(&"Approvals"));
+    assert!(!redis_labels.contains(&"New Table"));
+    assert!(!redis_labels.contains(&"DB CLI Terminal"));
+    assert!(!redis_labels.contains(&"ER Diagram"));
+    assert!(!redis_labels.contains(&"Compare & Sync"));
+    assert!(!redis_labels.contains(&"Server Dashboard"));
 }

@@ -13,6 +13,7 @@ pub mod connection_org;
 pub mod connection_url;
 pub mod data_file;
 pub mod db_tree;
+pub mod ddl;
 pub mod deep_link;
 pub mod er;
 pub mod explain;

@@ -1,5 +1,9 @@
-use manta_app::form::{ConnectionForm, FormKind, PROFILES, filter_profiles, form_kind};
+use manta_app::form::{
+    ConnectionForm, FormKind, PROFILES, default_port, engine_label, filter_profiles, form_kind,
+    is_file_engine, profile,
+};
 use manta_core::connection::EngineKind;
+use manta_core::engine_spec::ConnectionFormKind;
 
 fn engines(profiles: Vec<&manta_app::form::EngineProfile>) -> Vec<EngineKind> {
     profiles.into_iter().map(|p| p.engine).collect()
@@ -8,6 +12,8 @@ fn engines(profiles: Vec<&manta_app::form::EngineProfile>) -> Vec<EngineKind> {
 #[test]
 fn profiles_list_only_engines_with_drivers() {
     let listed: Vec<EngineKind> = PROFILES.iter().map(|p| p.engine).collect();
+    assert_eq!(PROFILES.len(), EngineKind::ALL.len());
+    assert_eq!(listed, EngineKind::ALL);
     assert_eq!(
         listed,
         [
@@ -22,6 +28,17 @@ fn profiles_list_only_engines_with_drivers() {
             EngineKind::Redis,
         ]
     );
+    for &engine in EngineKind::ALL {
+        let spec = engine.spec();
+        assert_eq!(engine_label(engine), spec.label);
+        assert_eq!(default_port(engine), spec.default_port);
+        assert_eq!(
+            is_file_engine(engine),
+            spec.form_kind == ConnectionFormKind::File
+        );
+        let p = profile(engine).expect("profile exists for every EngineKind::ALL");
+        assert_eq!(p.aliases, spec.aliases);
+    }
 }
 
 #[test]

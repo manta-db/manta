@@ -315,52 +315,9 @@ pub struct SchemaCapabilities {
 impl SchemaCapabilities {
     /// Computes pure capability flags for `engine` in Create or Alter mode.
     pub fn for_engine(engine: EngineKind, is_create: bool) -> Self {
-        if !matches!(
-            engine,
-            EngineKind::Postgres
-                | EngineKind::MySql
-                | EngineKind::MariaDb
-                | EngineKind::Sqlite
-                | EngineKind::DuckDb
-        ) {
-            return Self::default();
-        }
-        if is_create {
-            return Self {
-                can_add_column: true,
-                can_rename_column: true,
-                can_drop_column: true,
-                can_alter_column_def: true,
-                can_edit_pk: true,
-                // DuckDB has no auto-increment column clause (it needs a sequence).
-                can_edit_auto: engine != EngineKind::DuckDb,
-                can_alter_indexes: true,
-                can_alter_foreign_keys: true,
-            };
-        }
-        match engine {
-            EngineKind::Sqlite => Self {
-                can_add_column: true,
-                can_rename_column: true,
-                can_drop_column: true,
-                can_alter_column_def: false,
-                can_edit_pk: false,
-                can_edit_auto: false,
-                can_alter_indexes: true,
-                can_alter_foreign_keys: false,
-            },
-            EngineKind::Postgres | EngineKind::MySql | EngineKind::MariaDb => Self {
-                can_add_column: true,
-                can_rename_column: true,
-                can_drop_column: true,
-                can_alter_column_def: true,
-                can_edit_pk: false,
-                can_edit_auto: false,
-                can_alter_indexes: true,
-                can_alter_foreign_keys: true,
-            },
-            _ => Self::default(),
-        }
+        crate::ddl::ddl_dialect(engine)
+            .as_supported()
+            .map_or_else(Self::default, |d| d.schema_capabilities(is_create))
     }
 }
 
@@ -499,10 +456,9 @@ impl SchemaEditorState {
 
     fn seed_create_id_column(&mut self) {
         let id = self.alloc_id();
-        let data_type = match self.engine {
-            EngineKind::Sqlite => "INTEGER",
-            _ => "bigint",
-        };
+        let dialect = crate::ddl::ddl_dialect(self.engine).as_supported();
+        let data_type = dialect.map_or("bigint", |d| d.default_pk_type());
+        let is_auto_generated = dialect.is_some_and(|d| d.schema_capabilities(true).can_edit_auto);
         self.columns.push(ColumnDraft {
             id,
             original: None,
@@ -511,7 +467,7 @@ impl SchemaEditorState {
             nullable: false,
             default_value: None,
             is_primary_key: true,
-            is_auto_generated: self.engine != EngineKind::DuckDb,
+            is_auto_generated,
             is_generated: false,
             on_update_expr: None,
             dropped: false,
@@ -670,7 +626,10 @@ impl SchemaEditorState {
         col.is_primary_key = !col.is_primary_key;
         if col.is_primary_key {
             col.nullable = false;
-        } else if engine == EngineKind::Sqlite {
+        } else if crate::ddl::ddl_dialect(engine)
+            .as_supported()
+            .is_some_and(|d| d.clears_auto_when_pk_unchecked())
+        {
             col.is_auto_generated = false;
         }
     }
@@ -699,13 +658,12 @@ impl SchemaEditorState {
             return;
         }
 
-        let eligible = if self.engine == EngineKind::Sqlite {
-            target.is_primary_key
-                && pk_count == 1
-                && target.data_type.trim().eq_ignore_ascii_case("integer")
-        } else {
-            is_integer_type(self.engine, &target.data_type)
-        };
+        let eligible = crate::ddl::ddl_dialect(self.engine)
+            .as_supported()
+            .is_some_and(|d| {
+                d.auto_increment_lock_reason(target.is_primary_key, pk_count, &target.data_type)
+                    .is_none()
+            });
         if !eligible {
             return;
         }
@@ -1029,55 +987,9 @@ impl SchemaEditorState {
 
 /// Curated common SQL column types for the type-picker popover per engine.
 pub fn type_presets(engine: EngineKind) -> &'static [&'static str] {
-    match engine {
-        EngineKind::Postgres => &[
-            "bigint",
-            "integer",
-            "smallint",
-            "text",
-            "varchar(255)",
-            "boolean",
-            "numeric(10,2)",
-            "double precision",
-            "timestamptz",
-            "timestamp",
-            "date",
-            "uuid",
-            "jsonb",
-            "json",
-            "bytea",
-        ],
-        EngineKind::MySql | EngineKind::MariaDb => &[
-            "bigint",
-            "int",
-            "smallint",
-            "varchar(255)",
-            "text",
-            "tinyint(1)",
-            "decimal(10,2)",
-            "double",
-            "datetime",
-            "timestamp",
-            "date",
-            "json",
-            "char(36)",
-            "blob",
-        ],
-        EngineKind::Sqlite => &["INTEGER", "TEXT", "REAL", "BLOB", "NUMERIC"],
-        EngineKind::DuckDb => &[
-            "INTEGER",
-            "BIGINT",
-            "DOUBLE",
-            "DECIMAL(10,2)",
-            "VARCHAR",
-            "BOOLEAN",
-            "DATE",
-            "TIMESTAMP",
-            "UUID",
-            "BLOB",
-        ],
-        _ => &[],
-    }
+    crate::ddl::ddl_dialect(engine)
+        .as_supported()
+        .map_or(&[], |d| d.type_presets())
 }
 
 pub(crate) fn trimmed_non_empty(s: Option<&str>) -> Option<&str> {
@@ -1085,67 +997,23 @@ pub(crate) fn trimmed_non_empty(s: Option<&str>) -> Option<&str> {
 }
 
 pub(crate) fn names_equal(engine: EngineKind, a: &str, b: &str) -> bool {
-    if engine == EngineKind::Postgres {
+    if engine
+        .spec()
+        .sql
+        .is_some_and(|s| !s.case_insensitive_unquoted_idents)
+    {
         a == b
     } else {
         a.eq_ignore_ascii_case(b)
     }
 }
 
-pub(crate) fn is_integer_type(engine: EngineKind, data_type: &str) -> bool {
-    let trimmed = data_type.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    match engine {
-        EngineKind::Sqlite => trimmed.eq_ignore_ascii_case("integer"),
-        EngineKind::Postgres => {
-            let base = trimmed
-                .split(['(', ' '])
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            matches!(
-                base.as_str(),
-                "smallint"
-                    | "integer"
-                    | "int"
-                    | "int2"
-                    | "int4"
-                    | "int8"
-                    | "bigint"
-                    | "smallserial"
-                    | "serial"
-                    | "serial2"
-                    | "serial4"
-                    | "serial8"
-                    | "bigserial"
-            )
-        }
-        EngineKind::MySql | EngineKind::MariaDb => {
-            let lower = trimmed.to_ascii_lowercase();
-            if lower.starts_with("tinyint(1)") {
-                return false;
-            }
-            let base = lower.split(['(', ' ']).next().unwrap_or("");
-            matches!(
-                base,
-                "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint"
-            )
-        }
-        _ => false,
-    }
-}
-
 fn is_index_immutable(engine: EngineKind, idx: &IndexInfo) -> bool {
     idx.is_primary
         || idx.is_immutable
-        || (engine == EngineKind::Sqlite
-            && idx
-                .name
-                .as_bytes()
-                .get(..17)
-                .is_some_and(|b| b.eq_ignore_ascii_case(b"sqlite_autoindex_")))
+        || crate::ddl::ddl_dialect(engine)
+            .as_supported()
+            .is_some_and(|d| d.is_engine_managed_index(&idx.name))
 }
 
 fn auto_name(prefix: &str, table: &str, columns: &[String]) -> String {

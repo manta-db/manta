@@ -67,3 +67,10 @@ Strong success criteria let you loop independently. Weak criteria ("make it work
 ## Project docs
 
 Per-feature technical docs live in `docs/features/`; index in `docs/README.md`. Read the relevant file before changing a feature.
+
+## Engine & Dialect Rules
+
+- Read [docs/features/drivers.md](docs/features/drivers.md) and [.agents/rules/engines.md](.agents/rules/engines.md) before adding a database engine or modifying engine-specific behavior.
+- Never add ad-hoc `if engine == EngineKind::...`, `matches!(engine, EngineKind::...)`, or `_ =>` wildcards in domain or UI code — read `engine.spec()` (`EngineSpec`) or query the domain `DialectSupport<T>` resolver.
+- Never conflate `DialectSupport::NotApplicable` with `DialectSupport::Todo`. Newly added engines must declare `ReleaseStatus::ReleaseComplete` (zero `Todo` entries across `explain_dialect`, `dashboard_dialect`, `backup_dialect`, `interactive_cli_dialect`, `ddl_dialect`, and `type_mapper`) and pass `cargo test -p manta-app --test engine_registry_contract`.
+- Review `crates/manta-core/src/classifier/mod.rs` (`dialect_for_kind` / `function_effect`) and `SqlSyntaxSpec::extra_dangerous_functions` whenever introducing a new `SqlParserDialectKind` or engine-specific functions.

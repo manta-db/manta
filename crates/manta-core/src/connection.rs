@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::driver::DataModel;
+use crate::engine_spec::{
+    CLICKHOUSE_SPEC, DUCKDB_SPEC, EngineSpec, MARIADB_SPEC, MONGODB_SPEC, MSSQL_SPEC, MYSQL_SPEC,
+    POSTGRES_SPEC, REDIS_SPEC, SQLITE_SPEC,
+};
 
 /// Supported database engines across tabular, document, and key-value models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -23,47 +27,47 @@ pub enum EngineKind {
 }
 
 impl EngineKind {
-    /// Returns the primary data model exposed by this engine.
-    pub fn data_model(&self) -> DataModel {
+    /// All supported database engines in connection-picker order.
+    pub const ALL: &'static [Self] = &[
+        Self::Sqlite,
+        Self::Postgres,
+        Self::MySql,
+        Self::MariaDb,
+        Self::MsSql,
+        Self::DuckDb,
+        Self::ClickHouse,
+        Self::MongoDb,
+        Self::Redis,
+    ];
+
+    /// Returns the static declarative specification for this engine.
+    pub const fn spec(self) -> &'static EngineSpec {
         match self {
-            Self::Postgres
-            | Self::MySql
-            | Self::MariaDb
-            | Self::Sqlite
-            | Self::MsSql
-            | Self::ClickHouse
-            | Self::DuckDb => DataModel::Tabular,
-            Self::MongoDb => DataModel::Document,
-            Self::Redis => DataModel::KeyValue,
+            Self::Postgres => &POSTGRES_SPEC,
+            Self::MySql => &MYSQL_SPEC,
+            Self::MariaDb => &MARIADB_SPEC,
+            Self::Sqlite => &SQLITE_SPEC,
+            Self::MsSql => &MSSQL_SPEC,
+            Self::ClickHouse => &CLICKHOUSE_SPEC,
+            Self::DuckDb => &DUCKDB_SPEC,
+            Self::MongoDb => &MONGODB_SPEC,
+            Self::Redis => &REDIS_SPEC,
         }
+    }
+
+    /// Returns the primary data model exposed by this engine.
+    pub const fn data_model(&self) -> DataModel {
+        self.spec().data_model
     }
 
     /// Returns a compact UI badge label identifying the engine.
-    pub fn short_badge(&self) -> &'static str {
-        match self {
-            Self::Postgres => "PG",
-            Self::MySql => "MY",
-            Self::MariaDb => "MA",
-            Self::Sqlite => "SQ",
-            Self::MsSql => "MS",
-            Self::ClickHouse => "CH",
-            Self::DuckDb => "DK",
-            Self::MongoDb => "MG",
-            Self::Redis => "RD",
-        }
+    pub const fn short_badge(&self) -> &'static str {
+        self.spec().short_badge
     }
 
     /// Returns the implicit default database name when a connection has no `default_database` configured.
-    pub fn implicit_default_database(&self) -> Option<&'static str> {
-        match self {
-            Self::Sqlite | Self::DuckDb => Some("main"),
-            Self::ClickHouse => Some("default"),
-            Self::Redis => Some("db0"),
-            Self::MsSql => Some("master"),
-            Self::Postgres => Some("postgres"),
-            Self::MongoDb => Some("test"),
-            Self::MySql | Self::MariaDb => None,
-        }
+    pub const fn implicit_default_database(&self) -> Option<&'static str> {
+        self.spec().implicit_default_database
     }
 }
 

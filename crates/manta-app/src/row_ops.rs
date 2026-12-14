@@ -69,7 +69,11 @@ impl StagedChanges {
         for (col, val) in columns.iter().zip(shown_row.iter()) {
             let schema_col = schema.columns.iter().find(|c| {
                 c.name == col.name
-                    || (engine != EngineKind::Postgres && c.name.eq_ignore_ascii_case(&col.name))
+                    || (engine
+                        .spec()
+                        .sql
+                        .is_none_or(|s| s.case_insensitive_unquoted_idents)
+                        && c.name.eq_ignore_ascii_case(&col.name))
             });
             let is_auto_pk = schema_col.is_some_and(|sc| {
                 sc.is_primary_key

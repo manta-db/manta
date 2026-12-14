@@ -1,0 +1,982 @@
+//! Declarative engine metadata, SQL syntax parameters, static feature flags, and 3-state
+//! domain dialect registration (`DialectSupport<T>`).
+
+use std::fmt;
+
+use crate::connection::EngineKind;
+use crate::driver::DataModel;
+
+/// Explicit 3-state registration for every domain-scoped engine dialect.
+///
+/// Prevents conflating genuinely inapplicable features (`NotApplicable`) with unimplemented gaps
+/// (`Todo`) so release-readiness tests can enforce 100% engine completeness.
+pub enum DialectSupport<T: ?Sized + 'static> {
+    /// Feature is implemented and active for this engine.
+    Supported(&'static T),
+    /// Feature does not apply to this engine's data model or architecture.
+    NotApplicable(&'static str),
+    /// Feature applies to this engine and must be implemented before release completion.
+    Todo(&'static str),
+}
+
+// Manual impls avoid requiring `T: Copy` / `T: Clone`, so `DialectSupport<dyn Trait>` is Copy.
+impl<T: ?Sized + 'static> Clone for DialectSupport<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: ?Sized + 'static> Copy for DialectSupport<T> {}
+
+impl<T: ?Sized + 'static> fmt::Debug for DialectSupport<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Supported(_) => f.debug_tuple("Supported").field(&"..").finish(),
+            Self::NotApplicable(reason) => f.debug_tuple("NotApplicable").field(reason).finish(),
+            Self::Todo(reason) => f.debug_tuple("Todo").field(reason).finish(),
+        }
+    }
+}
+
+impl<T: ?Sized + 'static> DialectSupport<T> {
+    /// Returns the dialect implementation when [`Self::Supported`].
+    pub const fn as_supported(self) -> Option<&'static T> {
+        match self {
+            Self::Supported(d) => Some(d),
+            Self::NotApplicable(_) | Self::Todo(_) => None,
+        }
+    }
+
+    /// Returns `true` when the feature is supported for this engine.
+    pub const fn is_supported(self) -> bool {
+        matches!(self, Self::Supported(_))
+    }
+
+    /// Returns `true` when the feature is applicable but not yet implemented.
+    pub const fn is_todo(self) -> bool {
+        matches!(self, Self::Todo(_))
+    }
+}
+
+/// High-level group used by the connection picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EngineCategory {
+    Relational,
+    Analytics,
+    DocumentKeyValue,
+}
+
+/// Connection form shape: local database file vs networked server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConnectionFormKind {
+    File,
+    Server,
+}
+
+/// Query language family used by the read/write safety classifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ClassifierKind {
+    Sql,
+    MongoMql,
+    RedisCli,
+}
+
+/// SQL identifier quoting delimiter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IdentQuoteStyle {
+    DoubleQuote,
+    Backtick,
+    Bracket,
+}
+
+/// SQL pagination clause syntax.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PaginationStyle {
+    LimitOffset,
+    OffsetFetch,
+}
+
+/// Engine-internal row identifier projected for editing keyless tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HiddenRowId {
+    None,
+    SqliteRowId,
+    PostgresCtid,
+}
+
+/// Parameter placeholder syntax for prepared/parameterized SQL statements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BindParamStyle {
+    DollarNumbered,
+    AtPNumbered,
+    QuestionMark,
+}
+
+/// Syntax emitted for an `INSERT` with zero explicit columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EmptyInsertSyntax {
+    EmptyParensValues,
+    DefaultValues,
+}
+
+/// SQL parser dialect family used by `manta_core::classifier`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SqlParserDialectKind {
+    Postgres,
+    MySql,
+    Sqlite,
+    MsSql,
+    ClickHouse,
+    DuckDb,
+    Generic,
+}
+
+/// Filter expression syntax accepted by the grid filter bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FilterSyntax {
+    SqlWhere,
+    MongoJson,
+    RedisGlob,
+}
+
+/// Dialect family governing schema diff/sync compatibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DdlSyncGroup {
+    Postgres,
+    MySql,
+    Sqlite,
+}
+
+/// Native column type family used for cross-engine transfer short-circuiting and mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TypeFamilyGroup {
+    Postgres,
+    MySql,
+    Sqlite,
+    DuckDb,
+    MsSql,
+    ClickHouse,
+}
+
+/// Release readiness state enforced by the dialect completeness contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReleaseStatus {
+    /// Must have zero `DialectSupport::Todo` entries across all domains.
+    ReleaseComplete,
+    /// Existing partial engine with explicitly tracked `Todo` gaps scheduled before release.
+    InProgress,
+}
+
+/// Declarative SQL dialect syntax and limit parameters for SQL engines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SqlSyntaxSpec {
+    pub quote_style: IdentQuoteStyle,
+    pub pagination: PaginationStyle,
+    pub hidden_row_id: HiddenRowId,
+    pub param_style: BindParamStyle,
+    pub supports_dml_limit_one: bool,
+    pub empty_insert_syntax: EmptyInsertSyntax,
+    pub max_bind_params: usize,
+    pub parser_dialect: SqlParserDialectKind,
+    pub ddl_transactional: bool,
+    pub ddl_sync_group: Option<DdlSyncGroup>,
+    pub type_family_group: Option<TypeFamilyGroup>,
+    pub case_insensitive_unquoted_idents: bool,
+    /// True when JSON values are stored/committed as serialized text (e.g. SQLite).
+    pub json_stored_as_text: bool,
+    /// True when the engine supports `ILIKE` for case-insensitive filtering.
+    pub supports_ilike: bool,
+    /// True when statement splitting recognizes dollar-quoted strings (`$$...$$`).
+    pub supports_dollar_quoting: bool,
+    /// True when statement splitting recognizes MySQL `DELIMITER` directives.
+    pub supports_delimiter_directive: bool,
+    /// True when SQL comments include `#` line comments (MySQL/MariaDB).
+    pub supports_hash_comments: bool,
+    /// True when `TRUNCATE TABLE` is supported natively (false on SQLite).
+    pub supports_truncate: bool,
+    /// Additional engine-specific dangerous/side-effecting SQL functions layered on
+    /// top of the parent `parser_dialect`'s security blocklist in `classifier`.
+    pub extra_dangerous_functions: &'static [&'static str],
+}
+
+/// Static offline capability matrix governing UI surfaces and feature availability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineFeatures {
+    pub supports_ddl_editor: bool,
+    pub supports_schema_sync: bool,
+    pub supports_row_sync: bool,
+    pub supports_explain: bool,
+    pub supports_explain_analyze: bool,
+    pub supports_sessions: bool,
+    pub supports_users_roles: bool,
+    pub supports_maintenance: bool,
+    pub supports_backup_restore: bool,
+    pub supports_interactive_cli: bool,
+    pub supports_sql_import: bool,
+    pub supports_transfer: bool,
+    pub supports_tls: bool,
+    pub supports_ssh_tunnel: bool,
+    pub supports_aws_iam: bool,
+}
+
+/// Single declarative specification of a database engine's static metadata and capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineSpec {
+    pub kind: EngineKind,
+    pub release_status: ReleaseStatus,
+    pub label: &'static str,
+    pub short_badge: &'static str,
+    pub category: EngineCategory,
+    pub aliases: &'static [&'static str],
+    pub data_model: DataModel,
+    pub classifier: ClassifierKind,
+    pub form_kind: ConnectionFormKind,
+    pub default_port: Option<u16>,
+    pub default_host: Option<&'static str>,
+    pub implicit_default_database: Option<&'static str>,
+    pub uses_schema_namespace: bool,
+    pub default_schema: Option<&'static str>,
+    pub url_schemes: &'static [&'static str],
+    pub filter_syntax: FilterSyntax,
+    pub sql: Option<SqlSyntaxSpec>,
+    pub features: EngineFeatures,
+}
+
+const MYSQL_FAMILY_SQL: SqlSyntaxSpec = SqlSyntaxSpec {
+    quote_style: IdentQuoteStyle::Backtick,
+    pagination: PaginationStyle::LimitOffset,
+    hidden_row_id: HiddenRowId::None,
+    param_style: BindParamStyle::QuestionMark,
+    supports_dml_limit_one: true,
+    empty_insert_syntax: EmptyInsertSyntax::EmptyParensValues,
+    max_bind_params: 60_000,
+    parser_dialect: SqlParserDialectKind::MySql,
+    ddl_transactional: false,
+    ddl_sync_group: Some(DdlSyncGroup::MySql),
+    type_family_group: Some(TypeFamilyGroup::MySql),
+    case_insensitive_unquoted_idents: true,
+    json_stored_as_text: false,
+    supports_ilike: false,
+    supports_dollar_quoting: false,
+    supports_delimiter_directive: true,
+    supports_hash_comments: true,
+    supports_truncate: true,
+    extra_dangerous_functions: &[],
+};
+
+const NON_SQL_SERVER_FEATURES: EngineFeatures = EngineFeatures {
+    supports_ddl_editor: false,
+    supports_schema_sync: false,
+    supports_row_sync: false,
+    supports_explain: false,
+    supports_explain_analyze: false,
+    supports_sessions: false,
+    supports_users_roles: false,
+    supports_maintenance: false,
+    supports_backup_restore: false,
+    supports_interactive_cli: false,
+    supports_sql_import: false,
+    supports_transfer: false,
+    supports_tls: true,
+    supports_ssh_tunnel: true,
+    supports_aws_iam: false,
+};
+
+pub(crate) const SQLITE_SPEC: EngineSpec = EngineSpec {
+    kind: EngineKind::Sqlite,
+    release_status: ReleaseStatus::ReleaseComplete,
+    label: "SQLite",
+    short_badge: "SQ",
+    category: EngineCategory::Relational,
+    aliases: &["sqlite", "sqlite3"],
+    data_model: DataModel::Tabular,
+    classifier: ClassifierKind::Sql,
+    form_kind: ConnectionFormKind::File,
+    default_port: None,
+    default_host: None,
+    implicit_default_database: Some("main"),
+    uses_schema_namespace: false,
+    default_schema: None,
+    url_schemes: &["sqlite", "file"],
+    filter_syntax: FilterSyntax::SqlWhere,
+    sql: Some(SqlSyntaxSpec {
+        quote_style: IdentQuoteStyle::DoubleQuote,
+        pagination: PaginationStyle::LimitOffset,
+        hidden_row_id: HiddenRowId::SqliteRowId,
+        param_style: BindParamStyle::QuestionMark,
+        supports_dml_limit_one: false,
+        empty_insert_syntax: EmptyInsertSyntax::DefaultValues,
+        max_bind_params: 32_000,
+        parser_dialect: SqlParserDialectKind::Sqlite,
+        ddl_transactional: true,
+        ddl_sync_group: Some(DdlSyncGroup::Sqlite),
+        type_family_group: Some(TypeFamilyGroup::Sqlite),
+        case_insensitive_unquoted_idents: true,
+        json_stored_as_text: true,
+        supports_ilike: false,
+        supports_dollar_quoting: false,
+        supports_delimiter_directive: false,
+        supports_hash_comments: false,
+        supports_truncate: false,
+        extra_dangerous_functions: &[],
+    }),
+    features: EngineFeatures {
+        supports_ddl_editor: true,
+        supports_schema_sync: true,
+        supports_row_sync: true,
+        supports_explain: true,
+        supports_explain_analyze: false,
+        supports_sessions: false,
+        supports_users_roles: false,
+        supports_maintenance: true,
+        supports_backup_restore: true,
+        supports_interactive_cli: true,
+        supports_sql_import: true,
+        supports_transfer: true,
+        supports_tls: false,
+        supports_ssh_tunnel: true,
+        supports_aws_iam: false,
+    },
+};
+
+pub(crate) const POSTGRES_SPEC: EngineSpec = EngineSpec {
+    kind: EngineKind::Postgres,
+    release_status: ReleaseStatus::ReleaseComplete,
+    label: "PostgreSQL",
+    short_badge: "PG",
+    category: EngineCategory::Relational,
+    aliases: &["pg", "postgres", "psql"],
+    data_model: DataModel::Tabular,
+    classifier: ClassifierKind::Sql,
+    form_kind: ConnectionFormKind::Server,
+    default_port: Some(5432),
+    default_host: Some("localhost"),
+    implicit_default_database: Some("postgres"),
+    uses_schema_namespace: true,
+    default_schema: Some("public"),
+    url_schemes: &["postgresql", "postgres"],
+    filter_syntax: FilterSyntax::SqlWhere,
+    sql: Some(SqlSyntaxSpec {
+        quote_style: IdentQuoteStyle::DoubleQuote,
+        pagination: PaginationStyle::LimitOffset,
+        hidden_row_id: HiddenRowId::PostgresCtid,
+        param_style: BindParamStyle::DollarNumbered,
+        supports_dml_limit_one: false,
+        empty_insert_syntax: EmptyInsertSyntax::DefaultValues,
+        max_bind_params: 60_000,
+        parser_dialect: SqlParserDialectKind::Postgres,
+        ddl_transactional: true,
+        ddl_sync_group: Some(DdlSyncGroup::Postgres),
+        type_family_group: Some(TypeFamilyGroup::Postgres),
+        case_insensitive_unquoted_idents: false,
+        json_stored_as_text: false,
+        supports_ilike: true,
+        supports_dollar_quoting: true,
+        supports_delimiter_directive: false,
+        supports_hash_comments: false,
+        supports_truncate: true,
+        extra_dangerous_functions: &[],
+    }),
+    features: EngineFeatures {
+        supports_ddl_editor: true,
+        supports_schema_sync: true,
+        supports_row_sync: true,
+        supports_explain: true,
+        supports_explain_analyze: true,
+        supports_sessions: true,
+        supports_users_roles: true,
+        supports_maintenance: true,
+        supports_backup_restore: true,
+        supports_interactive_cli: true,
+        supports_sql_import: true,
+        supports_transfer: true,
+        supports_tls: true,
+        supports_ssh_tunnel: true,
+        supports_aws_iam: true,
+    },
+};
+
+pub(crate) const MYSQL_SPEC: EngineSpec = EngineSpec {
+    kind: EngineKind::MySql,
+    release_status: ReleaseStatus::ReleaseComplete,
+    label: "MySQL",
+    short_badge: "MY",
+    category: EngineCategory::Relational,
+    aliases: &["mysql"],
+    data_model: DataModel::Tabular,
+    classifier: ClassifierKind::Sql,
+    form_kind: ConnectionFormKind::Server,
+    default_port: Some(3306),
+    default_host: Some("localhost"),
+    implicit_default_database: None,
+    uses_schema_namespace: false,
+    default_schema: None,
+    url_schemes: &["mysql"],
+    filter_syntax: FilterSyntax::SqlWhere,
+    sql: Some(MYSQL_FAMILY_SQL),
+    features: EngineFeatures {
+        supports_ddl_editor: true,
+        supports_schema_sync: true,
+        supports_row_sync: true,
+        supports_explain: true,
+        supports_explain_analyze: true,
+        supports_sessions: true,
+        supports_users_roles: true,
+        supports_maintenance: true,
+        supports_backup_restore: true,
+        supports_interactive_cli: true,
+        supports_sql_import: true,
+        supports_transfer: true,
+        supports_tls: true,
+        supports_ssh_tunnel: true,
+        supports_aws_iam: true,
+    },
+};
+
+pub(crate) const MARIADB_SPEC: EngineSpec = EngineSpec {
+    kind: EngineKind::MariaDb,
+    release_status: ReleaseStatus::ReleaseComplete,
+    label: "MariaDB",
+    short_badge: "MA",
+    category: EngineCategory::Relational,
+    aliases: &["maria", "mariadb"],
+    data_model: DataModel::Tabular,
+    classifier: ClassifierKind::Sql,
+    form_kind: ConnectionFormKind::Server,
+    default_port: Some(3306),
+    default_host: Some("localhost"),
+    implicit_default_database: None,
+    uses_schema_namespace: false,
+    default_schema: None,
+    url_schemes: &["mariadb"],
+    filter_syntax: FilterSyntax::SqlWhere,
+    sql: Some(MYSQL_FAMILY_SQL),
+    features: EngineFeatures {
+        supports_explain_analyze: false,
+        ..MYSQL_SPEC.features
+    },
+};
+
+pub(crate) const MSSQL_SPEC: EngineSpec = EngineSpec {
+    kind: EngineKind::MsSql,
+    release_status: ReleaseStatus::InProgress,
+    label: "SQL Server",
+    short_badge: "MS",
+    category: EngineCategory::Relational,
+    aliases: &["mssql", "sqlserver", "tsql"],
+    data_model: DataModel::Tabular,
+    classifier: ClassifierKind::Sql,
+    form_kind: ConnectionFormKind::Server,
+    default_port: Some(1433),
+    default_host: Some("127.0.0.1"),
+    implicit_default_database: Some("master"),
+    uses_schema_namespace: true,
+    default_schema: Some("dbo"),
+    url_schemes: &["mssql", "sqlserver"],
+    filter_syntax: FilterSyntax::SqlWhere,
+    sql: Some(SqlSyntaxSpec {
+        quote_style: IdentQuoteStyle::Bracket,
+        pagination: PaginationStyle::OffsetFetch,
+        hidden_row_id: HiddenRowId::None,
+        param_style: BindParamStyle::AtPNumbered,
+        supports_dml_limit_one: false,
+        empty_insert_syntax: EmptyInsertSyntax::DefaultValues,
+        max_bind_params: 2_000,
+        parser_dialect: SqlParserDialectKind::MsSql,
+        ddl_transactional: true,
+        ddl_sync_group: None,
+        type_family_group: Some(TypeFamilyGroup::MsSql),
+        case_insensitive_unquoted_idents: true,
+        json_stored_as_text: false,
+        supports_ilike: false,
+        supports_dollar_quoting: false,
+        supports_delimiter_directive: false,
+        supports_hash_comments: false,
+        supports_truncate: true,
+        extra_dangerous_functions: &[],
+    }),
+    features: EngineFeatures {
+        supports_ddl_editor: false,
+        supports_schema_sync: false,
+        supports_row_sync: false,
+        supports_explain: true,
+        supports_explain_analyze: false,
+        supports_sessions: false,
+        supports_users_roles: false,
+        supports_maintenance: false,
+        supports_backup_restore: false,
+        supports_interactive_cli: false,
+        supports_sql_import: false,
+        supports_transfer: true,
+        supports_tls: true,
+        supports_ssh_tunnel: true,
+        supports_aws_iam: false,
+    },
+};
+
+pub(crate) const DUCKDB_SPEC: EngineSpec = EngineSpec {
+    kind: EngineKind::DuckDb,
+    release_status: ReleaseStatus::InProgress,
+    label: "DuckDB",
+    short_badge: "DK",
+    category: EngineCategory::Analytics,
+    aliases: &["duckdb", "duck"],
+    data_model: DataModel::Tabular,
+    classifier: ClassifierKind::Sql,
+    form_kind: ConnectionFormKind::File,
+    default_port: None,
+    default_host: None,
+    implicit_default_database: Some("main"),
+    uses_schema_namespace: false,
+    default_schema: None,
+    url_schemes: &["duckdb"],
+    filter_syntax: FilterSyntax::SqlWhere,
+    sql: Some(SqlSyntaxSpec {
+        quote_style: IdentQuoteStyle::DoubleQuote,
+        pagination: PaginationStyle::LimitOffset,
+        hidden_row_id: HiddenRowId::None,
+        param_style: BindParamStyle::QuestionMark,
+        supports_dml_limit_one: false,
+        empty_insert_syntax: EmptyInsertSyntax::DefaultValues,
+        max_bind_params: 60_000,
+        parser_dialect: SqlParserDialectKind::DuckDb,
+        ddl_transactional: false,
+        ddl_sync_group: None,
+        type_family_group: Some(TypeFamilyGroup::DuckDb),
+        case_insensitive_unquoted_idents: true,
+        json_stored_as_text: false,
+        supports_ilike: true,
+        supports_dollar_quoting: false,
+        supports_delimiter_directive: false,
+        supports_hash_comments: false,
+        supports_truncate: true,
+        extra_dangerous_functions: &[],
+    }),
+    features: EngineFeatures {
+        supports_ddl_editor: true,
+        supports_schema_sync: false,
+        supports_row_sync: true,
+        supports_explain: true,
+        supports_explain_analyze: false,
+        supports_sessions: false,
+        supports_users_roles: false,
+        supports_maintenance: true,
+        supports_backup_restore: false,
+        supports_interactive_cli: true,
+        supports_sql_import: true,
+        supports_transfer: true,
+        supports_tls: false,
+        supports_ssh_tunnel: false,
+        supports_aws_iam: false,
+    },
+};
+
+pub(crate) const CLICKHOUSE_SPEC: EngineSpec = EngineSpec {
+    kind: EngineKind::ClickHouse,
+    release_status: ReleaseStatus::InProgress,
+    label: "ClickHouse",
+    short_badge: "CH",
+    category: EngineCategory::Analytics,
+    aliases: &["clickhouse", "ch"],
+    data_model: DataModel::Tabular,
+    classifier: ClassifierKind::Sql,
+    form_kind: ConnectionFormKind::Server,
+    default_port: Some(8123),
+    default_host: Some("127.0.0.1"),
+    implicit_default_database: Some("default"),
+    uses_schema_namespace: false,
+    default_schema: None,
+    url_schemes: &["clickhouse", "clickhouses"],
+    filter_syntax: FilterSyntax::SqlWhere,
+    sql: Some(SqlSyntaxSpec {
+        quote_style: IdentQuoteStyle::Backtick,
+        pagination: PaginationStyle::LimitOffset,
+        hidden_row_id: HiddenRowId::None,
+        param_style: BindParamStyle::QuestionMark,
+        supports_dml_limit_one: false,
+        empty_insert_syntax: EmptyInsertSyntax::DefaultValues,
+        max_bind_params: 60_000,
+        parser_dialect: SqlParserDialectKind::ClickHouse,
+        ddl_transactional: false,
+        ddl_sync_group: None,
+        type_family_group: Some(TypeFamilyGroup::ClickHouse),
+        case_insensitive_unquoted_idents: true,
+        json_stored_as_text: false,
+        supports_ilike: false,
+        supports_dollar_quoting: false,
+        supports_delimiter_directive: false,
+        supports_hash_comments: false,
+        supports_truncate: true,
+        extra_dangerous_functions: &[],
+    }),
+    features: EngineFeatures {
+        supports_ddl_editor: false,
+        supports_schema_sync: false,
+        supports_row_sync: false,
+        supports_explain: true,
+        supports_explain_analyze: false,
+        supports_sessions: false,
+        supports_users_roles: false,
+        supports_maintenance: false,
+        supports_backup_restore: false,
+        supports_interactive_cli: false,
+        supports_sql_import: false,
+        supports_transfer: true,
+        supports_tls: true,
+        supports_ssh_tunnel: true,
+        supports_aws_iam: false,
+    },
+};
+
+pub(crate) const MONGODB_SPEC: EngineSpec = EngineSpec {
+    kind: EngineKind::MongoDb,
+    release_status: ReleaseStatus::InProgress,
+    label: "MongoDB",
+    short_badge: "MG",
+    category: EngineCategory::DocumentKeyValue,
+    aliases: &["mongo", "mongodb", "document"],
+    data_model: DataModel::Document,
+    classifier: ClassifierKind::MongoMql,
+    form_kind: ConnectionFormKind::Server,
+    default_port: Some(27017),
+    default_host: Some("127.0.0.1"),
+    implicit_default_database: Some("test"),
+    uses_schema_namespace: false,
+    default_schema: None,
+    url_schemes: &["mongodb", "mongodb+srv"],
+    filter_syntax: FilterSyntax::MongoJson,
+    sql: None,
+    features: NON_SQL_SERVER_FEATURES,
+};
+
+pub(crate) const REDIS_SPEC: EngineSpec = EngineSpec {
+    kind: EngineKind::Redis,
+    release_status: ReleaseStatus::InProgress,
+    label: "Redis",
+    short_badge: "RD",
+    category: EngineCategory::DocumentKeyValue,
+    aliases: &["redis", "valkey", "kv"],
+    data_model: DataModel::KeyValue,
+    classifier: ClassifierKind::RedisCli,
+    form_kind: ConnectionFormKind::Server,
+    default_port: Some(6379),
+    default_host: Some("127.0.0.1"),
+    implicit_default_database: Some("db0"),
+    uses_schema_namespace: false,
+    default_schema: None,
+    url_schemes: &["redis", "rediss"],
+    filter_syntax: FilterSyntax::RedisGlob,
+    sql: None,
+    features: NON_SQL_SERVER_FEATURES,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use crate::connection::EngineKind;
+    use crate::driver::DataModel;
+    use crate::engine_spec::{
+        BindParamStyle, ClassifierKind, ConnectionFormKind, DdlSyncGroup, DialectSupport,
+        EmptyInsertSyntax, EngineCategory, FilterSyntax, HiddenRowId, IdentQuoteStyle,
+        PaginationStyle, ReleaseStatus, SqlParserDialectKind, TypeFamilyGroup,
+    };
+
+    #[test]
+    fn all_engines_order_and_exhaustive_spec_parity() {
+        assert_eq!(
+            EngineKind::ALL,
+            [
+                EngineKind::Sqlite,
+                EngineKind::Postgres,
+                EngineKind::MySql,
+                EngineKind::MariaDb,
+                EngineKind::MsSql,
+                EngineKind::DuckDb,
+                EngineKind::ClickHouse,
+                EngineKind::MongoDb,
+                EngineKind::Redis,
+            ]
+        );
+
+        let mut seen_schemes = HashSet::new();
+        let mut covered = 0usize;
+
+        for &engine in EngineKind::ALL {
+            match engine {
+                EngineKind::Postgres
+                | EngineKind::MySql
+                | EngineKind::MariaDb
+                | EngineKind::Sqlite
+                | EngineKind::MsSql
+                | EngineKind::ClickHouse
+                | EngineKind::DuckDb
+                | EngineKind::MongoDb
+                | EngineKind::Redis => covered += 1,
+            }
+
+            let spec = engine.spec();
+            assert_eq!(spec.kind, engine);
+            assert_eq!(spec.data_model, engine.data_model());
+            assert_eq!(spec.short_badge, engine.short_badge());
+            assert_eq!(
+                spec.implicit_default_database,
+                engine.implicit_default_database()
+            );
+            assert!(!spec.label.is_empty(), "{engine:?} has empty label");
+            assert!(!spec.aliases.is_empty(), "{engine:?} has empty aliases");
+            assert!(
+                !spec.url_schemes.is_empty(),
+                "{engine:?} has empty url_schemes"
+            );
+            for &scheme in spec.url_schemes {
+                assert!(
+                    seen_schemes.insert(scheme),
+                    "duplicate url scheme {scheme} on {engine:?}"
+                );
+            }
+            assert_eq!(
+                spec.sql.is_some(),
+                spec.classifier == ClassifierKind::Sql,
+                "{engine:?} sql/classifier mismatch"
+            );
+        }
+
+        assert_eq!(covered, 9);
+    }
+
+    #[test]
+    fn engine_kind_serde_pascal_case_unchanged() {
+        let cases = [
+            (EngineKind::Postgres, "\"Postgres\""),
+            (EngineKind::MySql, "\"MySql\""),
+            (EngineKind::MariaDb, "\"MariaDb\""),
+            (EngineKind::Sqlite, "\"Sqlite\""),
+            (EngineKind::MsSql, "\"MsSql\""),
+            (EngineKind::ClickHouse, "\"ClickHouse\""),
+            (EngineKind::DuckDb, "\"DuckDb\""),
+            (EngineKind::MongoDb, "\"MongoDb\""),
+            (EngineKind::Redis, "\"Redis\""),
+        ];
+        for (engine, expected_json) in cases {
+            let json = serde_json::to_string(&engine).unwrap();
+            assert_eq!(json, expected_json);
+            let round_trip: EngineKind = serde_json::from_str(&json).unwrap();
+            assert_eq!(round_trip, engine);
+        }
+    }
+
+    #[test]
+    fn mssql_and_postgres_enable_schema_namespaces() {
+        let pg = EngineKind::Postgres.spec();
+        assert!(pg.uses_schema_namespace);
+        assert_eq!(pg.default_schema, Some("public"));
+
+        let mssql = EngineKind::MsSql.spec();
+        assert!(mssql.uses_schema_namespace);
+        assert_eq!(mssql.default_schema, Some("dbo"));
+
+        for engine in [
+            EngineKind::MySql,
+            EngineKind::MariaDb,
+            EngineKind::Sqlite,
+            EngineKind::DuckDb,
+            EngineKind::ClickHouse,
+            EngineKind::MongoDb,
+            EngineKind::Redis,
+        ] {
+            let spec = engine.spec();
+            assert!(!spec.uses_schema_namespace, "{engine:?}");
+            assert_eq!(spec.default_schema, None, "{engine:?}");
+        }
+    }
+
+    #[test]
+    fn dialect_support_helpers_distinguish_three_states() {
+        trait DummyDialect {
+            fn id(&self) -> &'static str;
+        }
+        struct PgDummy;
+        impl DummyDialect for PgDummy {
+            fn id(&self) -> &'static str {
+                "pg"
+            }
+        }
+        static PG_DUMMY: PgDummy = PgDummy;
+
+        fn assert_copy_clone<C: Copy + Clone>(v: C) -> C {
+            v
+        }
+
+        let supported: DialectSupport<dyn DummyDialect> = DialectSupport::Supported(&PG_DUMMY);
+        let copied = assert_copy_clone(supported);
+        assert!(copied.is_supported());
+        assert!(!copied.is_todo());
+        assert_eq!(copied.as_supported().unwrap().id(), "pg");
+        assert!(format!("{supported:?}").contains("Supported"));
+
+        let na: DialectSupport<dyn DummyDialect> = DialectSupport::NotApplicable("non-relational");
+        assert!(!na.is_supported());
+        assert!(!na.is_todo());
+        assert!(na.as_supported().is_none());
+        assert!(format!("{na:?}").contains("non-relational"));
+
+        let todo: DialectSupport<dyn DummyDialect> = DialectSupport::Todo("pending impl");
+        assert!(!todo.is_supported());
+        assert!(todo.is_todo());
+        assert!(todo.as_supported().is_none());
+        assert!(format!("{todo:?}").contains("pending impl"));
+    }
+
+    #[test]
+    fn spec_values_match_existing_engine_contracts() {
+        // Release statuses
+        for e in [
+            EngineKind::Postgres,
+            EngineKind::MySql,
+            EngineKind::MariaDb,
+            EngineKind::Sqlite,
+        ] {
+            assert_eq!(e.spec().release_status, ReleaseStatus::ReleaseComplete);
+        }
+        for e in [
+            EngineKind::MsSql,
+            EngineKind::ClickHouse,
+            EngineKind::DuckDb,
+            EngineKind::MongoDb,
+            EngineKind::Redis,
+        ] {
+            assert_eq!(e.spec().release_status, ReleaseStatus::InProgress);
+        }
+
+        // Categories, forms, ports, data models, filters
+        let pg = EngineKind::Postgres.spec();
+        assert_eq!(pg.label, "PostgreSQL");
+        assert_eq!(pg.category, EngineCategory::Relational);
+        assert_eq!(pg.form_kind, ConnectionFormKind::Server);
+        assert_eq!(pg.default_port, Some(5432));
+        assert_eq!(pg.data_model, DataModel::Tabular);
+        assert_eq!(pg.filter_syntax, FilterSyntax::SqlWhere);
+        let pg_sql = pg.sql.unwrap();
+        assert_eq!(pg_sql.quote_style, IdentQuoteStyle::DoubleQuote);
+        assert_eq!(pg_sql.pagination, PaginationStyle::LimitOffset);
+        assert_eq!(pg_sql.hidden_row_id, HiddenRowId::PostgresCtid);
+        assert_eq!(pg_sql.param_style, BindParamStyle::DollarNumbered);
+        assert!(!pg_sql.supports_dml_limit_one);
+        assert_eq!(pg_sql.empty_insert_syntax, EmptyInsertSyntax::DefaultValues);
+        assert_eq!(pg_sql.max_bind_params, 60_000);
+        assert_eq!(pg_sql.parser_dialect, SqlParserDialectKind::Postgres);
+        assert!(pg_sql.ddl_transactional);
+        assert_eq!(pg_sql.ddl_sync_group, Some(DdlSyncGroup::Postgres));
+        assert_eq!(pg_sql.type_family_group, Some(TypeFamilyGroup::Postgres));
+        assert!(!pg_sql.case_insensitive_unquoted_idents);
+        assert!(!pg_sql.json_stored_as_text);
+        assert!(pg_sql.supports_ilike);
+        assert!(pg_sql.supports_dollar_quoting);
+        assert!(!pg_sql.supports_delimiter_directive);
+        assert!(!pg_sql.supports_hash_comments);
+        assert!(pg_sql.supports_truncate);
+        assert!(pg_sql.extra_dangerous_functions.is_empty());
+        assert!(pg.features.supports_explain_analyze);
+        assert!(pg.features.supports_aws_iam);
+        assert!(pg.features.supports_sessions);
+        assert!(pg.features.supports_users_roles);
+
+        // MySQL & MariaDB
+        for e in [EngineKind::MySql, EngineKind::MariaDb] {
+            let s = e.spec();
+            let sql = s.sql.unwrap();
+            assert_eq!(s.default_port, Some(3306));
+            assert_eq!(sql.quote_style, IdentQuoteStyle::Backtick);
+            assert_eq!(sql.param_style, BindParamStyle::QuestionMark);
+            assert!(sql.supports_dml_limit_one);
+            assert_eq!(
+                sql.empty_insert_syntax,
+                EmptyInsertSyntax::EmptyParensValues
+            );
+            assert_eq!(sql.parser_dialect, SqlParserDialectKind::MySql);
+            assert!(!sql.ddl_transactional);
+            assert_eq!(sql.ddl_sync_group, Some(DdlSyncGroup::MySql));
+            assert_eq!(sql.type_family_group, Some(TypeFamilyGroup::MySql));
+            assert!(sql.supports_delimiter_directive);
+            assert!(sql.supports_hash_comments);
+            assert!(s.features.supports_aws_iam);
+        }
+        assert!(EngineKind::MySql.spec().features.supports_explain_analyze);
+        assert!(!EngineKind::MariaDb.spec().features.supports_explain_analyze);
+
+        // SQLite
+        let sq = EngineKind::Sqlite.spec();
+        assert_eq!(sq.form_kind, ConnectionFormKind::File);
+        assert!(!sq.features.supports_tls);
+        assert!(sq.features.supports_ssh_tunnel);
+        assert!(sq.features.supports_backup_restore);
+        assert!(sq.features.supports_interactive_cli);
+        let sq_sql = sq.sql.unwrap();
+        assert_eq!(sq_sql.hidden_row_id, HiddenRowId::SqliteRowId);
+        assert_eq!(sq_sql.max_bind_params, 32_000);
+        assert!(sq_sql.ddl_transactional);
+        assert!(sq_sql.json_stored_as_text);
+        assert!(!sq_sql.supports_truncate);
+
+        // MSSQL
+        let ms = EngineKind::MsSql.spec();
+        let ms_sql = ms.sql.unwrap();
+        assert_eq!(ms_sql.quote_style, IdentQuoteStyle::Bracket);
+        assert_eq!(ms_sql.pagination, PaginationStyle::OffsetFetch);
+        assert_eq!(ms_sql.param_style, BindParamStyle::AtPNumbered);
+        assert_eq!(ms_sql.max_bind_params, 2_000);
+        assert_eq!(ms_sql.ddl_sync_group, None);
+        assert_eq!(ms_sql.type_family_group, Some(TypeFamilyGroup::MsSql));
+        assert!(!ms.features.supports_sql_import);
+
+        // DuckDB
+        let dk = EngineKind::DuckDb.spec();
+        assert_eq!(dk.form_kind, ConnectionFormKind::File);
+        assert!(!dk.features.supports_tls);
+        assert!(!dk.features.supports_ssh_tunnel);
+        assert!(dk.features.supports_ddl_editor);
+        assert!(!dk.features.supports_schema_sync);
+        assert!(dk.features.supports_maintenance);
+        assert!(!dk.features.supports_backup_restore);
+        assert!(dk.features.supports_interactive_cli);
+        assert!(dk.sql.unwrap().supports_ilike);
+
+        // ClickHouse
+        let ch = EngineKind::ClickHouse.spec();
+        assert_eq!(ch.sql.unwrap().quote_style, IdentQuoteStyle::Backtick);
+        assert_eq!(
+            ch.sql.unwrap().type_family_group,
+            Some(TypeFamilyGroup::ClickHouse)
+        );
+        assert!(ch.features.supports_explain);
+        assert!(ch.features.supports_transfer);
+        assert!(!ch.features.supports_ddl_editor);
+        assert!(!ch.features.supports_sql_import);
+
+        // SQL import matches drivers implementing DriverAdapter::import_sql
+        for e in [
+            EngineKind::Sqlite,
+            EngineKind::Postgres,
+            EngineKind::MySql,
+            EngineKind::MariaDb,
+            EngineKind::DuckDb,
+        ] {
+            assert!(e.spec().features.supports_sql_import, "{e:?}");
+        }
+
+        // MongoDB & Redis
+        assert_eq!(
+            EngineKind::MongoDb.spec().filter_syntax,
+            FilterSyntax::MongoJson
+        );
+        assert_eq!(
+            EngineKind::Redis.spec().filter_syntax,
+            FilterSyntax::RedisGlob
+        );
+        assert!(EngineKind::MongoDb.spec().sql.is_none());
+        assert!(EngineKind::Redis.spec().sql.is_none());
+        assert!(!EngineKind::MongoDb.spec().features.supports_explain);
+        assert!(!EngineKind::Redis.spec().features.supports_transfer);
+    }
+}
