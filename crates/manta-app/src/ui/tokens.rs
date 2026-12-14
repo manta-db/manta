@@ -326,6 +326,8 @@ pub const TAB_FOOT: f32 = 9.0;
 pub const TAB_PAD_X: f32 = 13.0;
 /// Tabs shrink (titles ellipsized) down to this width before the tab row starts to scroll.
 pub const TAB_MIN_WIDTH: f32 = 96.0;
+/// Uniform target width for every non-renaming tab while the row has room.
+pub const TAB_MAX_WIDTH: f32 = 200.0;
 /// Space between tabs in the tab row.
 pub const TAB_GAP: f32 = 4.0;
 pub const TAB_RADIUS: f32 = RADIUS_TAB;

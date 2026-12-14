@@ -18,6 +18,7 @@ use crate::views::pro_gate::pro_gate_panel;
 use manta_app::ui::menu::{ContextMenuExt as _, DropdownMenuExt as _, Menu, MenuItem};
 use gpui_kit::component::Icon;
 use gpui_kit::component::popover::Popover;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode, ScrollbarPlacement};
 use manta_app::agent_status::AgentState;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::tooltip::Tooltip;
@@ -43,8 +44,8 @@ use manta_app::ui::components::{
 use manta_app::ui::shortcuts::{effective_shortcut_label, shortcut_reference_entries};
 use manta_app::ui::theme_runtime::{current_ui_prefs, mono_font, palette, with_alpha};
 use manta_app::ui::tokens::{
-    CARD_GAP, Palette, RADIUS_LG, TAB_FOOT, TAB_GAP, TAB_HEIGHT, TAB_MIN_WIDTH, TAB_PAD_X,
-    TAB_ROW_HEIGHT, TypeRole,
+    CARD_GAP, Palette, RADIUS_LG, TAB_FOOT, TAB_GAP, TAB_HEIGHT, TAB_MAX_WIDTH, TAB_MIN_WIDTH,
+    TAB_PAD_X, TAB_ROW_HEIGHT, TypeRole,
 };
 use manta_app::ui::assets::{TAB_FOOT_LEFT_ASSET, TAB_FOOT_RIGHT_ASSET};
 use manta_app::ui::window_chrome::ChromeLayout;
@@ -157,7 +158,27 @@ fn render_approval_toast(
     ))
 }
 
-fn render_agent_error_banner(shell: &Shell, cx: &mut Context<Shell>) -> Option<Div> {
+/// Top-left and top-right radii for a full-width banner sitting at the top edge of the center
+/// surface. GPUI's `overflow_hidden` clips to a rectangle, so any tinted banner touching the
+/// sheet's `.corner_lg()` corners must round its own matching corners.
+fn top_banner_corners(
+    first_tab_joins: bool,
+    right_dock_open: bool,
+    at_sheet_top: bool,
+) -> (f32, f32) {
+    if !at_sheet_top {
+        return (0.0, 0.0);
+    }
+    let tl = if first_tab_joins { 0.0 } else { RADIUS_LG };
+    let tr = if right_dock_open { 0.0 } else { RADIUS_LG };
+    (tl, tr)
+}
+
+fn render_agent_error_banner(
+    shell: &Shell,
+    (tl, tr): (f32, f32),
+    cx: &mut Context<Shell>,
+) -> Option<Div> {
     let err = shell.agent_error.clone()?;
     let p = palette(cx);
     Some(
@@ -168,6 +189,8 @@ fn render_agent_error_banner(shell: &Shell, cx: &mut Context<Shell>) -> Option<D
             .gap_2()
             .px_3()
             .py_1()
+            .rounded_tl(px(tl))
+            .rounded_tr(px(tr))
             .border_b_1()
             .border_color(rgb(p.border))
             .bg(with_alpha(p.danger, 0.08))
@@ -207,7 +230,11 @@ fn prompt_hidden_in_tree(sidebar_collapsed: bool, rows: &[TreeRow], conn_id: &st
 }
 
 /// Points at a failed reconnect's prompt (host-key trust, retry) in the sidebar tree.
-fn render_connect_banner(shell: &Shell, cx: &mut Context<Shell>) -> Option<Div> {
+fn render_connect_banner(
+    shell: &Shell,
+    (tl, tr): (f32, f32),
+    cx: &mut Context<Shell>,
+) -> Option<Div> {
     let conn = shell
         .state
         .selected_connection()
@@ -240,6 +267,8 @@ fn render_connect_banner(shell: &Shell, cx: &mut Context<Shell>) -> Option<Div> 
             .gap_2()
             .px_3()
             .py_1()
+            .rounded_tl(px(tl))
+            .rounded_tr(px(tr))
             .border_b_1()
             .border_color(rgb(p.border))
             .bg(with_alpha(p.danger, 0.08))
@@ -264,8 +293,17 @@ fn render_connect_banner(shell: &Shell, cx: &mut Context<Shell>) -> Option<Div> 
 }
 
 pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
-    let error_banner = render_agent_error_banner(shell, cx);
-    let connect_banner = render_connect_banner(shell, cx);
+    let first_tab_joins = first_tab_joins_surface(shell);
+    let right_dock_open = shell.right_dock.open;
+    let at_sheet_top = shell.services.bridge.is_ok();
+    let error_corners = top_banner_corners(first_tab_joins, right_dock_open, at_sheet_top);
+    let error_banner = render_agent_error_banner(shell, error_corners, cx);
+    let connect_corners = top_banner_corners(
+        first_tab_joins,
+        right_dock_open,
+        at_sheet_top && error_banner.is_none(),
+    );
+    let connect_banner = render_connect_banner(shell, connect_corners, cx);
     let pane = div()
         .size_full()
         .flex()
@@ -1123,6 +1161,7 @@ pub fn tab_row(
         .flex()
         .items_end()
         .gap(ui_rem(TAB_GAP))
+        .w_full()
         .h_full()
         .min_w_0()
         .overflow_x_scroll()
@@ -1172,6 +1211,44 @@ pub fn tab_row(
         });
     // Orca-style "‹" / "›" around the list while it overflows: each click scrolls one tab.
     let overflowing = shell.tab_scroll.max_offset().x > px(0.);
+    let p = palette(cx);
+    let track_hover_bg: Hsla = with_alpha(p.border, 0.35).into();
+    // Draggable horizontal scrollbar along the bottom edge of the tab list while overflowing.
+    let tab_list_wrap = div()
+        .relative()
+        .flex()
+        .h_full()
+        .min_w_0()
+        .child(tab_list)
+        .when(overflowing, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(7.))
+                    .child(
+                        Scrollbar::horizontal(&shell.tab_scroll)
+                            .id("tab-row-h-scrollbar")
+                            .placement(ScrollbarPlacement::BottomLeft)
+                            .mode(ScrollbarMode::Always)
+                            .viewport_from_layout()
+                            .styles(move |s| {
+                                s.track(|t| t.width(px(7.)))
+                                    .track_hover(|t| t.bg(track_hover_bg).width(px(7.)))
+                                    .track_active(|t| t.bg(track_hover_bg).width(px(7.)))
+                                    .thumb(|t| t.width(px(4.)).inset(px(1.)).radius(px(2.)))
+                                    .thumb_hover(|t| {
+                                        t.width(px(5.)).inset(px(1.)).radius(px(2.5))
+                                    })
+                                    .thumb_active(|t| {
+                                        t.width(px(5.)).inset(px(1.)).radius(px(2.5))
+                                    })
+                            }),
+                    ),
+            )
+        });
     let step_button = |id: &'static str, icon: IconName, tip: &'static str, step: i32, at_end: bool| {
         let handle = shell.tab_scroll.clone();
         div().flex().flex_none().self_end().h(ui_rem(TAB_HEIGHT)).items_center().child(
@@ -1258,7 +1335,7 @@ pub fn tab_row(
         }))
         .children(leading)
         .children(scroll_left)
-        .child(tab_list)
+        .child(tab_list_wrap)
         .children(scroll_right)
         .children(overflow)
         .children(plus)
@@ -1400,6 +1477,7 @@ fn layout_tab_item(
         .id(name.clone())
         .group(name.clone())
         .flex()
+        .flex_1()
         .min_w_0()
         .overflow_hidden()
         .items_center()
@@ -1470,8 +1548,8 @@ fn layout_tab_item(
                         .child(Input::new(input).manta_input(InputSize::Regular))
                         .into_any_element(),
                     None => div()
+                        .flex_1()
                         .min_w_0()
-                        .max_w(ui_rem(170.))
                         .truncate()
                         .child(label)
                         .into_any_element(),
@@ -1542,13 +1620,15 @@ fn layout_tab_item(
     div()
         .relative()
         .flex()
-        // Overflowing: an even slot (see `overflow_slot_width`). Otherwise shrink to fit,
-        // titles ellipsized, down to TAB_MIN_WIDTH. A tab being renamed keeps its full width so
-        // the input stays usable.
+        // Overflowing: an even slot (see `overflow_slot_width`). Otherwise every tab shares
+        // the same target width (`TAB_MAX_WIDTH`) and shrinks evenly down to `TAB_MIN_WIDTH`.
+        // A tab being renamed keeps its natural width so the input stays usable.
         .map(|d| match slot.filter(|_| !renaming) {
             Some(w) => d.flex_none().w(w),
+            None if renaming => d.flex_shrink_0().min_w(ui_rem(TAB_MIN_WIDTH)),
             None => d
-                .flex_shrink(if renaming { 0. } else { 1. })
+                .w(ui_rem(TAB_MAX_WIDTH))
+                .flex_shrink(1.)
                 .min_w(ui_rem(TAB_MIN_WIDTH)),
         })
         .self_end()
@@ -2440,7 +2520,19 @@ fn pane_card(
 
 #[cfg(test)]
 mod tests {
-    use super::{RowKind, TreeRow, connect_banner_shown, prompt_hidden_in_tree};
+    use super::{
+        RADIUS_LG, RowKind, TreeRow, connect_banner_shown, prompt_hidden_in_tree,
+        top_banner_corners,
+    };
+
+    #[test]
+    fn top_banner_rounds_only_sheet_corners_it_touches() {
+        assert_eq!(top_banner_corners(false, false, true), (RADIUS_LG, RADIUS_LG));
+        assert_eq!(top_banner_corners(true, false, true), (0.0, RADIUS_LG));
+        assert_eq!(top_banner_corners(false, true, true), (RADIUS_LG, 0.0));
+        assert_eq!(top_banner_corners(true, true, true), (0.0, 0.0));
+        assert_eq!(top_banner_corners(false, false, false), (0.0, 0.0));
+    }
 
     #[test]
     fn connect_banner_shows_only_when_the_tree_prompt_is_hidden() {
