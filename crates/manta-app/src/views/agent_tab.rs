@@ -89,6 +89,7 @@ pub fn hook_coverage(id: &AgentId, status_hooks: bool) -> HookCoverage {
     match id {
         AgentId::BuiltIn(BuiltInAgent::ClaudeCode) => HookCoverage::CLAUDE,
         AgentId::BuiltIn(BuiltInAgent::Codex) => HookCoverage::CODEX,
+        AgentId::BuiltIn(BuiltInAgent::Antigravity) => HookCoverage::ANTIGRAVITY,
         _ => HookCoverage::NONE,
     }
 }

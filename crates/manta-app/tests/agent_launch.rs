@@ -448,6 +448,25 @@ fn only_codex_takes_a_reported_session_id() {
         })
     );
 
+    let mut agy = AgentLaunchRequest::new(
+        AgentId::BuiltIn(BuiltInAgent::Antigravity),
+        sqlite_connection(),
+        "main",
+        "/data",
+        "/bin",
+    )
+    .session_record("/w".into());
+    note_reported_session(&mut agy, Some("--dangerously-skip-permissions".into()));
+    assert_eq!(agy.provider_session, None);
+    note_reported_session(&mut agy, Some(thread.into()));
+    assert_eq!(
+        agy.provider_session,
+        Some(ProviderSession {
+            id: thread.into(),
+            transcript_path: None,
+        })
+    );
+
     let mut claude = AgentLaunchRequest::new(
         AgentId::BuiltIn(BuiltInAgent::ClaudeCode),
         sqlite_connection(),
@@ -575,6 +594,30 @@ fn resume_picks_account_session_and_note_from_record() {
     );
     let (req, note) = resume(&rec(BuiltInAgent::Codex, "system", None), Some(&home));
     assert_eq!((req.session, note), (None, not_resumed("Codex")));
+
+    // Antigravity resumes a reported conversation when its .db exists; a deleted one falls back.
+    let agy_dir = home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("conversations");
+    std::fs::create_dir_all(&agy_dir).unwrap();
+    let agy_id = "79ef2f3e-5af5-47a2-bd4e-8571cdb7bbd0";
+    std::fs::write(agy_dir.join(format!("{agy_id}.db")), "").unwrap();
+    let (req, note) = resume(
+        &rec(BuiltInAgent::Antigravity, "system", Some(agy_id)),
+        Some(&home),
+    );
+    assert_eq!(
+        (req.session, note),
+        (Some(SessionStart::Resume(ps(agy_id))), None)
+    );
+    let (req, note) = resume(
+        &rec(BuiltInAgent::Antigravity, "system", Some("deleted-id")),
+        Some(&home),
+    );
+    assert_eq!((req.session, note), (None, not_resumed("Antigravity")));
+    let (req, note) = resume(&rec(BuiltInAgent::Antigravity, "system", None), Some(&home));
+    assert_eq!((req.session, note), (None, not_resumed("Antigravity")));
 
     // An ad-hoc command comes back from the record; a missing cwd launches where it would today.
     let mut adhoc = rec(BuiltInAgent::ClaudeCode, "system", None);

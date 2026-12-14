@@ -70,7 +70,7 @@ Supporting features: binary detection, permission presets, isolated per-provider
      - If the CLI exists: `-c mcp_servers.manta.{command,args,env.MANTA_SOCKET,env.MANTA_TOKEN}` and `-c notify=[manta, agent-status, idle, --then, <user notify argv>]`.
    - **Gemini CLI:** `GEMINI_SYSTEM_MD=<skill>` and (when the CLI exists) `GEMINI_CLI_SYSTEM_DEFAULTS_PATH=<mcp.json>`.
    - **OpenCode:** `OPENCODE_CONFIG_CONTENT` JSON with `instructions`, `mcp.manta` (local command) and the optional `permission`.
-   - **Antigravity:** `--add-dir <session dir>` plus (when the CLI exists) a session-scoped workspace plugin at `<session dir>/.agents/plugins/manta/{plugin.json,mcp_config.json}`.
+   - **Antigravity:** `--add-dir <session dir>` plus (when the CLI exists) a session-scoped workspace plugin at `<session dir>/.agents/plugins/manta/{plugin.json,mcp_config.json,hooks.json}`. `hooks.json` wires `SessionStart` (`idle`), `PreInvocation` (`working`), and `Stop` (`idle`) to `manta agent-status <state> --stdin-json`, which reads `conversationId` from stdin and writes `{}` on stdout.
    - **Aider:** `--read <skill>`.
    - **Pi:** `--append-system-prompt <skill>`.
    - **Cursor Agent, Goose, Devin:** env only. Users can put `{{skill_file}}`/`{{mcp_config}}` in `extra_args`.
@@ -95,6 +95,7 @@ Supporting features: binary detection, permission presets, isolated per-provider
   - If the saved account no longer exists, start fresh with a notice.
   - Claude: `--resume <id>` only if `claude_conversation_exists(config_dir, id)`. The config dir is the account's `CLAUDE_CONFIG_DIR`, else the app's `CLAUDE_CONFIG_DIR` env, else `~/.claude`. Otherwise start fresh with the same id.
   - Codex: `resume <id>`. The id comes from the `notify` payload `thread-id` via `codex_thread_id` -> `ReportedStatus` hook -> `note_reported_session`; it must be a UUID.
+  - Antigravity: `--resume <id>`. The id comes from the plugin hook stdin JSON `conversationId` via `antigravity_conversation_id` -> `ReportedStatus` hook -> `note_reported_session` (UUID only). Skipped (starting fresh with a notice) if `~/.gemini/antigravity-cli/conversations/` exists and `<id>.db` is absent, or if the user passed `--resume`/`-r`/`--conversation`/`--continue`/`-c` in `extra_args`.
   - Custom and ad-hoc agents cannot resume.
 - `session_args` returns nothing if the id or value starts with `-` (flag injection guard).
 - `sweep_session_files` deletes Pi session files not referenced by a restored tab and older than 7 days.
@@ -105,6 +106,7 @@ Supporting features: binary detection, permission presets, isolated per-provider
 - `HookCoverage`:
   - `CLAUDE`: all three statuses.
   - `CODEX`: idle only.
+  - `ANTIGRAVITY`: working and idle (falls back to `footer_says_working` before hooks report).
   - `NONE` for other agents. The title spinner/marks (`on_title`) and Antigravity's footer (`footer_says_working`, "esc to cancel") fill the gaps.
 - Typing into the terminal (`TerminalInput` -> `on_user_input`) clears a hook-reported NeedsYou.
 - A pending Manta approval (`set_approval_pending`) forces NeedsYou.

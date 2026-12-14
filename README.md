@@ -55,7 +55,7 @@
 | **Codex** | `codex` | developer instructions, ephemeral MCP, notify hook, thread resume, multi-account & quota |
 | **Gemini CLI** | `gemini` | system instructions, ephemeral MCP defaults, multi-account |
 | **OpenCode** | `opencode` | inline config with instructions, MCP, and permission presets |
-| **Antigravity** | `agy` | session-scoped workspace plugin & MCP config, usage telemetry |
+| **Antigravity** | `agy` | session-scoped workspace plugin, MCP config, status hooks, conversation resume, usage telemetry |
 | **Aider** | `aider` | skill instructions via `--read` |
 | **Pi** | `pi` | system prompt & persistent session resume |
 | **Cursor Agent · Goose · Devin** | `cursor-agent`, `goose`, `devin` | scoped `MANTA_*` env + customizable `{{skill_file}}` / `{{mcp_config}}` args |

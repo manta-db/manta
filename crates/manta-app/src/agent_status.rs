@@ -78,6 +78,11 @@ impl HookCoverage {
         needs_you: false,
         idle: true,
     };
+    pub const ANTIGRAVITY: Self = Self {
+        working: true,
+        needs_you: false,
+        idle: true,
+    };
     pub const NONE: Self = Self {
         working: false,
         needs_you: false,

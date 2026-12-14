@@ -106,6 +106,9 @@ pub fn session_args(agent: BuiltInAgent, start: &SessionStart) -> SessionArgs {
         (BuiltInAgent::Codex, SessionStart::Resume(s)) => {
             vec!["resume".to_string(), s.id.clone()]
         }
+        (BuiltInAgent::Antigravity, SessionStart::Resume(s)) => {
+            vec!["--resume".to_string(), s.id.clone()]
+        }
         (BuiltInAgent::Pi, SessionStart::Fresh(s) | SessionStart::Resume(s)) => s
             .transcript_path
             .as_ref()
@@ -128,6 +131,31 @@ pub fn codex_thread_id(notify_payload: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(notify_payload).ok()?;
     let id = v.get("thread-id")?.as_str()?;
     uuid::Uuid::parse_str(id).is_ok().then(|| id.to_string())
+}
+
+/// Extracts the conversation id from an Antigravity (`agy`) hook JSON payload on stdin;
+/// only a UUID is accepted, as it is later passed to `agy --resume`.
+pub fn antigravity_conversation_id(hook_payload: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(hook_payload).ok()?;
+    let id = v.get("conversationId")?.as_str()?;
+    uuid::Uuid::parse_str(id).is_ok().then(|| id.to_string())
+}
+
+/// Directory where Antigravity CLI stores saved conversation databases (`<id>.db`).
+pub fn antigravity_conversations_dir(home: &Path) -> PathBuf {
+    home.join(".gemini")
+        .join("antigravity-cli")
+        .join("conversations")
+}
+
+/// True when `id`'s saved conversation file exists under `<home>/.gemini/antigravity-cli/conversations/`.
+pub fn antigravity_conversation_exists(home: &Path, id: &str) -> bool {
+    if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
+        return false;
+    }
+    antigravity_conversations_dir(home)
+        .join(format!("{id}.db"))
+        .is_file()
 }
 
 /// Claude stores transcripts at `<config_dir>/projects/<slug>/<id>.jsonl`.
@@ -307,6 +335,41 @@ mod tests {
                 assert_eq!(session_args(a, &start), SessionArgs::default(), "{a:?}");
             }
         }
+    }
+
+    #[test]
+    fn antigravity_args() {
+        let r = session_args(Antigravity, &SessionStart::Resume(ps("i")));
+        assert_eq!(r.trailing, ["--resume", "i"]);
+        let f = session_args(Antigravity, &SessionStart::Fresh(ps("i")));
+        assert_eq!(f, SessionArgs::default());
+    }
+
+    #[test]
+    fn antigravity_conversation_id_parses_and_validates_uuid() {
+        let id = "79ef2f3e-5af5-47a2-bd4e-8571cdb7bbd0";
+        let p = format!(r#"{{"conversationId":"{id}","hookEventName":"SessionStart"}}"#);
+        assert_eq!(antigravity_conversation_id(&p).as_deref(), Some(id));
+        assert_eq!(antigravity_conversation_id("not json"), None);
+        assert_eq!(antigravity_conversation_id(r#"{"hookEventName":"Stop"}"#), None);
+        assert_eq!(antigravity_conversation_id(r#"{"conversationId":""}"#), None);
+        assert_eq!(
+            antigravity_conversation_id(r#"{"conversationId":"--dangerously-skip-permissions"}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn antigravity_conversation_exists_checks_db_file() {
+        let t = tempfile::tempdir().unwrap();
+        let id = "79ef2f3e-5af5-47a2-bd4e-8571cdb7bbd0";
+        assert!(!antigravity_conversation_exists(t.path(), id));
+        let dir = antigravity_conversations_dir(t.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{id}.db")), "").unwrap();
+        assert!(antigravity_conversation_exists(t.path(), id));
+        assert!(!antigravity_conversation_exists(t.path(), "other"));
+        assert!(!antigravity_conversation_exists(t.path(), "../escape"));
     }
 
     #[test]

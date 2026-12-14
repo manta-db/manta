@@ -13,7 +13,8 @@ use manta_core::agent::{
 use manta_core::agent_account::{resolve_account_env, system_provider_dir};
 use manta_core::agent_detect::AgentSearchEnv;
 use manta_core::agent_resume::{
-    AgentSessionRecord, ProviderSession, SessionStart, claude_conversation_exists, fresh_session,
+    AgentSessionRecord, ProviderSession, SessionStart, antigravity_conversation_exists,
+    antigravity_conversations_dir, claude_conversation_exists, fresh_session,
 };
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
 use manta_core::{MantaError, Result};
@@ -245,6 +246,17 @@ impl AgentLaunchRequest {
                             SessionStart::Fresh(s)
                         });
                     }
+                    Some(s) if b == BuiltInAgent::Antigravity => {
+                        let missing_on_disk = home.is_some_and(|h| {
+                            antigravity_conversations_dir(h).is_dir()
+                                && !antigravity_conversation_exists(h, &s.id)
+                        });
+                        if missing_on_disk {
+                            self.session = None;
+                            return not_resumed;
+                        }
+                        self.session = Some(SessionStart::Resume(s));
+                    }
                     Some(s) => self.session = Some(SessionStart::Resume(s)),
                     None => {
                         self.session = fresh_session(b, &self.data_dir).map(SessionStart::Fresh);
@@ -266,11 +278,16 @@ impl AgentLaunchRequest {
     }
 }
 
-/// Records the session id a Codex status hook reports (Codex picks its own thread id). Only a
-/// UUID is kept: the id reaches `codex resume`, and any token holder can report one.
+/// Records the session id a Codex or Antigravity status hook reports (both providers pick their
+/// own UUID). Only a UUID is kept: the id reaches `codex resume` / `agy --resume`, and any token
+/// holder can report one.
 pub fn note_reported_session(record: &mut AgentSessionRecord, id: Option<String>) {
     let id = id.filter(|id| uuid::Uuid::parse_str(id).is_ok());
-    if let (AgentId::BuiltIn(BuiltInAgent::Codex), Some(id)) = (&record.agent, id) {
+    if let (
+        AgentId::BuiltIn(BuiltInAgent::Codex | BuiltInAgent::Antigravity),
+        Some(id),
+    ) = (&record.agent, id)
+    {
         record.provider_session = Some(ProviderSession {
             id,
             transcript_path: None,

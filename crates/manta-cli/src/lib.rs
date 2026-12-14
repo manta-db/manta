@@ -138,7 +138,7 @@ mod imp {
             return run_claude_statusline(&args[2..], out);
         }
         if cmd == "agent-status" {
-            return Ok(run_agent_status(&args[2..], env, err));
+            return Ok(run_agent_status(&args[2..], env, out, err));
         }
         let opts = parse_opts(&args[2..])?;
         let max_positional = match cmd.as_str() {
@@ -292,8 +292,9 @@ mod imp {
         Ok(code)
     }
 
-    /// Codex appends its JSON payload as the last argv element; other providers don't.
-    fn agent_status_method(rest: &[String]) -> Option<BridgeMethod> {
+    /// Codex appends its JSON payload as the last argv element; Antigravity (`--stdin-json`)
+    /// passes its hook JSON payload (with `conversationId`) on stdin.
+    fn agent_status_method(rest: &[String], stdin_json: Option<&str>) -> Option<BridgeMethod> {
         let status_arg = match rest.iter().position(|a| a == "--then") {
             Some(i) => &rest[..i],
             None => rest,
@@ -301,30 +302,51 @@ mod imp {
         let status = status_arg.first().and_then(|w| {
             serde_json::from_value::<manta_core::ipc::ReportedStatus>(Value::String(w.clone())).ok()
         })?;
+        let provider_session_id = stdin_json
+            .and_then(manta_core::agent_resume::antigravity_conversation_id)
+            .or_else(|| {
+                rest.last()
+                    .and_then(|p| manta_core::agent_resume::codex_thread_id(p))
+            });
         Some(BridgeMethod::AgentStatus {
             status,
-            provider_session_id: rest
-                .last()
-                .and_then(|p| manta_core::agent_resume::codex_thread_id(p)),
+            provider_session_id,
         })
+    }
+
+    fn has_stdin_json_flag(rest: &[String]) -> bool {
+        let status_arg = match rest.iter().position(|a| a == "--then") {
+            Some(i) => &rest[..i],
+            None => rest,
+        };
+        status_arg.iter().any(|a| a == "--stdin-json")
     }
 
     /// Hook entry point: reports status, optionally runs `--then <argv>...`, always exits 0.
     fn run_agent_status(
         rest: &[String],
         env: &HashMap<String, String>,
+        out: &mut dyn Write,
         err: &mut dyn Write,
     ) -> i32 {
         let then = match rest.iter().position(|a| a == "--then") {
             Some(i) => &rest[i + 1..],
             None => &rest[..0],
         };
-        let method = agent_status_method(rest);
+        let stdin_mode = has_stdin_json_flag(rest);
+        let stdin_buf = if stdin_mode {
+            let mut buf = String::new();
+            let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf);
+            Some(buf)
+        } else {
+            None
+        };
+        let method = agent_status_method(rest, stdin_buf.as_deref());
         match (method, env.get("MANTA_SOCKET"), env.get("MANTA_TOKEN")) {
             (None, ..) => {
                 let _ = writeln!(
                     err,
-                    "usage: manta agent-status <working|needs-you|idle> [--then <argv>...]"
+                    "usage: manta agent-status <working|needs-you|idle> [--stdin-json] [--then <argv>...]"
                 );
             }
             (Some(method), Some(socket), Some(token)) => {
@@ -346,6 +368,10 @@ mod imp {
             _ => {
                 let _ = writeln!(err, "manta agent-status: MANTA_SOCKET/MANTA_TOKEN not set");
             }
+        }
+        if stdin_mode {
+            // Antigravity hooks strictly parse stdout as protojson; emit an empty JSON object.
+            let _ = writeln!(out, "{{}}");
         }
         if let Some((prog, args)) = then.split_first()
             && let Err(e) = std::process::Command::new(prog).args(args).status()
@@ -412,16 +438,37 @@ mod imp {
             .map(String::from)
             .to_vec();
             assert_eq!(
-                agent_status_method(&argv),
+                agent_status_method(&argv, None),
                 Some(BridgeMethod::AgentStatus {
                     status: ReportedStatus::Idle,
                     provider_session_id: Some("0199a213-81c0-7800-8aa1-bbab2a035a53".into()),
                 })
             );
             assert_eq!(
-                agent_status_method(&["idle".to_string()]),
+                agent_status_method(&["idle".to_string()], None),
                 Some(BridgeMethod::AgentStatus {
                     status: ReportedStatus::Idle,
+                    provider_session_id: None,
+                })
+            );
+        }
+
+        #[test]
+        fn agent_status_forwards_antigravity_conversation_id_from_stdin() {
+            let argv = vec!["working".to_string(), "--stdin-json".to_string()];
+            let payload =
+                r#"{"conversationId":"79ef2f3e-5af5-47a2-bd4e-8571cdb7bbd0","hookEventName":"PreInvocation"}"#;
+            assert_eq!(
+                agent_status_method(&argv, Some(payload)),
+                Some(BridgeMethod::AgentStatus {
+                    status: ReportedStatus::Working,
+                    provider_session_id: Some("79ef2f3e-5af5-47a2-bd4e-8571cdb7bbd0".into()),
+                })
+            );
+            assert_eq!(
+                agent_status_method(&argv, Some(r#"{"conversationId":"not-a-uuid"}"#)),
+                Some(BridgeMethod::AgentStatus {
+                    status: ReportedStatus::Working,
                     provider_session_id: None,
                 })
             );

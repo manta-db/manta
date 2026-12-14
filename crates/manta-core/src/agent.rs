@@ -1030,6 +1030,32 @@ impl AgentRegistry {
                     {
                         write_private_file(&plugin_dir.join("mcp_config.json"), &mcp_bytes)?;
                     }
+                    let hook_cmd = |word: &str| {
+                        format!(
+                            "{} agent-status {word} --stdin-json",
+                            shell_quote_arg(&cli_path.to_string_lossy()),
+                        )
+                    };
+                    let handler = |word: &str| {
+                        json!([{
+                            "type": "command",
+                            "command": hook_cmd(word),
+                            "timeout": 5,
+                        }])
+                    };
+                    let hooks_doc = json!({
+                        "manta-status": {
+                            "SessionStart": handler("idle"),
+                            "PreInvocation": handler("working"),
+                            "Stop": handler("idle"),
+                        }
+                    });
+                    if let Ok(body) = serde_json::to_string_pretty(&hooks_doc)
+                        && write_private_file(&plugin_dir.join("hooks.json"), body.as_bytes())
+                            .is_ok()
+                    {
+                        bundle.status_hooks = true;
+                    }
                     let mut agents_md =
                         render_skill(ctx.engine, &ctx.worktree.database, ctx.access_mode);
                     agents_md.push_str(
@@ -1059,13 +1085,20 @@ impl AgentRegistry {
         args.extend(perm_effect.args);
         env.extend(perm_effect.env);
 
-        // The user's own Claude session flag wins over Manta's.
-        let user_session = agent == BuiltInAgent::ClaudeCode
-            && extra.iter().any(|a| {
+        // The user's own session flag wins over Manta's.
+        let user_session = match agent {
+            BuiltInAgent::ClaudeCode => extra.iter().any(|a| {
                 ["--continue", "-c", "--resume", "-r", "--session-id"].contains(&a.as_str())
                     || a.starts_with("--resume=")
                     || a.starts_with("--session-id=")
-            });
+            }),
+            BuiltInAgent::Antigravity => extra.iter().any(|a| {
+                ["--continue", "-c", "--resume", "-r", "--conversation"].contains(&a.as_str())
+                    || a.starts_with("--resume=")
+                    || a.starts_with("--conversation=")
+            }),
+            _ => false,
+        };
         let session = ctx
             .session
             .as_ref()
@@ -1674,6 +1707,71 @@ mod tests {
             .as_str();
         let v_def: serde_json::Value = serde_json::from_str(raw_def).unwrap();
         assert!(v_def.get("permission").is_none());
+    }
+
+    #[test]
+    fn antigravity_launch_writes_plugin_hooks_and_respects_resume_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let cli_name = if cfg!(windows) { "manta.exe" } else { "manta" };
+        std::fs::write(bin.join(cli_name), b"").unwrap();
+        let mut ctx = AgentLaunchContext {
+            data_dir: dir.path().join("data"),
+            cli_bin_dir: bin,
+            socket_path: dir.path().join("bridge.sock"),
+            token: "tok".into(),
+            agent_session_id: "sess-agy".into(),
+            worktree: WorktreeKey::new("c1", "main"),
+            engine: EngineKind::Sqlite,
+            access_mode: AccessMode::ApprovalRequired,
+            project_repo_path: Some(dir.path().to_path_buf()),
+            binary_override: None,
+            extra_args: None,
+            permission_mode: AgentPermissionMode::AgentDefault,
+            custom_command: None,
+            search_env: None,
+            account_env: Vec::new(),
+            account_id: None,
+            session: Some(SessionStart::Resume(crate::agent_resume::ProviderSession {
+                id: "79ef2f3e-5af5-47a2-bd4e-8571cdb7bbd0".into(),
+                transcript_path: None,
+            })),
+            cwd: None,
+        };
+        let reg = AgentRegistry::new();
+        let (spec, bundle) = reg
+            .build_builtin_launch(BuiltInAgent::Antigravity, &ctx)
+            .unwrap();
+        assert!(bundle.status_hooks);
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|w| w == ["--resume", "79ef2f3e-5af5-47a2-bd4e-8571cdb7bbd0"])
+        );
+        let hooks_path = bundle
+            .dir
+            .join(".agents")
+            .join("plugins")
+            .join("manta")
+            .join("hooks.json");
+        let hooks: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        for (event, word) in [
+            ("SessionStart", "idle"),
+            ("PreInvocation", "working"),
+            ("Stop", "idle"),
+        ] {
+            let cmd = hooks["manta-status"][event][0]["command"].as_str().unwrap();
+            assert!(cmd.contains(&format!("agent-status {word} --stdin-json")), "{cmd}");
+        }
+
+        ctx.extra_args = Some("--continue".into());
+        let (override_spec, _) = reg
+            .build_builtin_launch(BuiltInAgent::Antigravity, &ctx)
+            .unwrap();
+        assert!(!override_spec.args.iter().any(|a| a == "--resume"));
+        assert!(override_spec.args.iter().any(|a| a == "--continue"));
     }
 
     #[test]
