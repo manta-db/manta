@@ -289,11 +289,17 @@ jobs:
           mkdir -p build/dmg-root
           cp -R "$app" build/dmg-root/Manta.app
           ln -s /Applications build/dmg-root/Applications
-          hdiutil create \
-            -volname "Manta" \
-            -srcfolder build/dmg-root \
-            -ov -format UDZO \
-            "dist/Manta-${VERSION}-macos-${{ matrix.arch }}.dmg"
+          # hdiutil fails now and then on hosted runners ("Resource busy"); try three times
+          for try in 1 2 3; do
+            hdiutil create \
+              -volname "Manta" \
+              -srcfolder build/dmg-root \
+              -ov -format UDZO \
+              "dist/Manta-${VERSION}-macos-${{ matrix.arch }}.dmg" && break
+            if [[ $try == 3 ]]; then exit 1; fi
+            echo "::warning::hdiutil create failed (try $try of 3), retrying in 10s"
+            sleep 10
+          done
           if [[ -n "${SIGN_ID:-}" ]]; then
             codesign --force --timestamp --sign "$SIGN_ID" "dist/Manta-${VERSION}-macos-${{ matrix.arch }}.dmg"
           fi
