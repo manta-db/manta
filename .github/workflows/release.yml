@@ -193,7 +193,7 @@ jobs:
     name: build (macos ${{ matrix.arch }})
     needs: meta
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -220,6 +220,38 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --locked --target ${{ matrix.target }} -p manta-app -p manta-cli
 
+      # Tag builds sign with the Developer ID certificate when MACOS_CERT_P12 is set; every other
+      # build, and a tag build without it, is ad-hoc signed and not notarized.
+      - name: Import Developer ID certificate
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${MACOS_CERT_P12:-}" ]]; then
+            echo "::warning::MACOS_CERT_P12 is not set: the .dmg is ad-hoc signed and not notarized"
+            exit 0
+          fi
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          kcpass="$(openssl rand -hex 16)"
+          printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$kcpass" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kcpass" "$kc"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpass" "$kc" >/dev/null
+          # keep the existing keychains in the search list; their paths have no spaces
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          id="$(security find-identity -v -p codesigning "$kc" | grep -m1 -o '"Developer ID Application: [^"]*"' | tr -d '"' || true)"
+          if [[ -z "$id" ]]; then
+            echo "::error::MACOS_CERT_P12 holds no Developer ID Application identity"
+            exit 1
+          fi
+          echo "SIGN_ID=$id" >> "$GITHUB_ENV"
+
       - name: Package Manta.app and .dmg
         run: |
           set -euo pipefail
@@ -245,7 +277,14 @@ jobs:
           cp "target/${{ matrix.target }}/release/manta" "$app/Contents/MacOS/"
           cp build/Manta.icns "$app/Contents/Resources/Manta.icns"
           cp LICENSE TRADEMARKS.md "$app/Contents/Resources/"
-          codesign --force --deep --sign - "$app"
+          if [[ -n "${SIGN_ID:-}" ]]; then
+            # nested binary first, then the bundle (its main executable); hardened runtime for notarization
+            codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$app/Contents/MacOS/manta"
+            codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$app"
+            codesign --verify --strict --verbose=2 "$app"
+          else
+            codesign --force --deep --sign - "$app"
+          fi
 
           mkdir -p build/dmg-root
           cp -R "$app" build/dmg-root/Manta.app
@@ -255,6 +294,40 @@ jobs:
             -srcfolder build/dmg-root \
             -ov -format UDZO \
             "dist/Manta-${VERSION}-macos-${{ matrix.arch }}.dmg"
+          if [[ -n "${SIGN_ID:-}" ]]; then
+            codesign --force --timestamp --sign "$SIGN_ID" "dist/Manta-${VERSION}-macos-${{ matrix.arch }}.dmg"
+          fi
+
+      - name: Notarize and staple .dmg
+        if: env.SIGN_ID != ''
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${APPLE_API_KEY_P8:-}" || -z "${APPLE_API_KEY_ID:-}" || -z "${APPLE_API_ISSUER_ID:-}" ]]; then
+            echo "::error::MACOS_CERT_P12 is set but APPLE_API_KEY_P8, APPLE_API_KEY_ID or APPLE_API_ISSUER_ID is missing"
+            exit 1
+          fi
+          dmg="dist/Manta-${VERSION}-macos-${{ matrix.arch }}.dmg"
+          key="$RUNNER_TEMP/AuthKey.p8"
+          printf '%s\n' "$APPLE_API_KEY_P8" > "$key"
+          auth=(--key "$key" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID")
+          out="$(xcrun notarytool submit "$dmg" "${auth[@]}" --wait --timeout 30m --output-format json)"
+          echo "$out"
+          status="$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status", ""))')"
+          if [[ "$status" != "Accepted" ]]; then
+            subid="$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id", ""))')"
+            [[ -n "$subid" ]] && xcrun notarytool log "$subid" "${auth[@]}" || true
+            rm -f "$key"
+            echo "::error::notarization ended with status '$status'"
+            exit 1
+          fi
+          rm -f "$key"
+          xcrun stapler staple "$dmg"
+          xcrun stapler validate "$dmg"
+          spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
 
       - name: Upload macOS DMG
         uses: actions/upload-artifact@v4
