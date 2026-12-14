@@ -1811,12 +1811,19 @@ pub fn docked_sql_height(sql: &str, mono_font_size: f32) -> f32 {
 
 /// Tallest a docked approval sheet's preview grid grows before scrolling internally.
 pub const DOCKED_PREVIEW_MAX_H: f32 = 140.;
-/// Room for the compact grid's horizontal scrollbar under the last row.
-const DOCKED_PREVIEW_SCROLLBAR_H: f32 = 10.;
+/// The compact grid's always-drawn horizontal scrollbar row (16px) plus the box's 1px borders.
+const DOCKED_PREVIEW_SCROLLBAR_H: f32 = 18.;
 
 /// Height of a docked approval sheet's preview grid that fits `rows` rows (at least one).
 pub fn docked_preview_height(rows: usize, header_h: f32, row_h: f32) -> f32 {
     (header_h + rows.max(1) as f32 * row_h + DOCKED_PREVIEW_SCROLLBAR_H).min(DOCKED_PREVIEW_MAX_H)
+}
+
+/// Label over a docked approval sheet's preview grid; `truncated` marks a capped preview.
+pub fn docked_preview_label(rows: usize, truncated: bool) -> String {
+    let plus = if truncated { "+" } else { "" };
+    let noun = if rows == 1 && !truncated { "row" } else { "rows" };
+    format!("Preview · {rows}{plus} {noun}")
 }
 
 /// Maximum height of a docked approval sheet inside a pane of `pane_height_px`: takes at most

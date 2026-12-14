@@ -397,10 +397,19 @@ fn docked_sql_height_fits_single_line_and_caps_tall_statements() {
 #[test]
 fn docked_preview_height_fits_rows_and_caps() {
     use manta_app::state::{DOCKED_PREVIEW_MAX_H, docked_preview_height};
-    assert_eq!(docked_preview_height(1, 30., 32.), 72.);
-    assert_eq!(docked_preview_height(2, 30., 32.), 104.);
-    assert_eq!(docked_preview_height(0, 30., 32.), 72.);
+    // header + rows + 16px scrollbar row + 2px border
+    assert_eq!(docked_preview_height(1, 30., 32.), 80.);
+    assert_eq!(docked_preview_height(2, 30., 32.), 112.);
+    assert_eq!(docked_preview_height(0, 30., 32.), 80.);
     assert_eq!(docked_preview_height(50, 30., 32.), DOCKED_PREVIEW_MAX_H);
+}
+
+#[test]
+fn docked_preview_label_counts_rows_and_marks_truncation() {
+    use manta_app::state::docked_preview_label;
+    assert_eq!(docked_preview_label(1, false), "Preview · 1 row");
+    assert_eq!(docked_preview_label(2, false), "Preview · 2 rows");
+    assert_eq!(docked_preview_label(50, true), "Preview · 50+ rows");
 }
 
 #[test]

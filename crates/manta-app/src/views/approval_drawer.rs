@@ -14,8 +14,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::state::{
     ApprovalRisk, HistoryEntry, OffScreenToastSummary, approval_strip_text, card_actions_enabled,
-    card_status, classify_approval_risk, docked_preview_height, docked_sql_height, now_ms,
-    outcome_text, sql_block_height,
+    card_status, classify_approval_risk, docked_preview_height, docked_preview_label,
+    docked_sql_height, now_ms, outcome_text, sql_block_height,
 };
 use manta_app::ui::brand::IconRef;
 use manta_app::ui::button::{ButtonSize, MantaButton};
@@ -338,7 +338,7 @@ impl ApprovalCard {
 
     /// Docked sheet header (no bottom divider): a sentence row — status dot, agent, "wants to
     /// run", verb pill, optional PROD pill, "on" location — with wait status, optional
-    /// `‹ 1 / N ›` pager and collapse on the right; then the full reason on its own line.
+    /// `‹ 1 / N ›` pager and collapse on the right. The reason sits at the top of the body.
     fn docked_header(
         &self,
         risk: &ApprovalRisk,
@@ -348,7 +348,6 @@ impl ApprovalCard {
     ) -> Div {
         let p = palette(cx);
         let accent = if risk.high_risk { p.danger } else { p.accent };
-        let reason = self.record.request.reason.trim().to_string();
         let words = |text: &'static str, color: u32| {
             div()
                 .flex_none()
@@ -356,11 +355,14 @@ impl ApprovalCard {
                 .text_color(rgb(color))
                 .child(text)
         };
-        let top = div()
+        // The sentence clips first in narrow panes so status, pager and collapse stay visible.
+        let sentence = div()
             .flex()
+            .flex_1()
             .items_center()
             .gap_1p5()
             .min_w_0()
+            .overflow_hidden()
             .child(
                 div()
                     .flex_none()
@@ -390,8 +392,13 @@ impl ApprovalCard {
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.text))
                     .child(self.meta.location.clone()),
-            )
-            .child(div().flex_1())
+            );
+        let top = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .child(sentence)
             .child(self.status_line(cx).flex_none())
             .when(total > 1, |d| {
                 d.child(
@@ -438,26 +445,7 @@ impl ApprovalCard {
                         cx.emit(SheetAction::Collapse)
                     })),
             );
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .gap_0p5()
-            .px_3()
-            .pt_2()
-            .pb_1p5()
-            .min_w_0()
-            .child(top)
-            .when(!reason.is_empty(), |d| {
-                // Indent past the dot so the reason lines up with the agent name.
-                d.child(
-                    div()
-                        .pl(px(12.))
-                        .type_role(TypeRole::Secondary)
-                        .text_color(with_alpha(p.text, 0.8))
-                        .child(reason),
-                )
-            })
+        top.flex_none().px_3().pt_2().pb_1()
     }
 
     /// Reject, Edit / Edit & Run, and Approve & Run (solid accent or solid danger on high-risk);
@@ -672,7 +660,12 @@ impl ApprovalCard {
         let r = &self.record;
         let pending = self.pending();
         let top_hairline = if risk.high_risk { p.danger } else { p.accent };
-        let preview_rows = r.request.preview.as_ref().map(|pr| pr.result.rows.len());
+        let reason = r.request.reason.trim().to_string();
+        let preview_rows = r
+            .request
+            .preview
+            .as_ref()
+            .map(|pr| (pr.result.rows.len(), pr.result.truncated));
         // Side by side, both blocks stretch to the taller one; stacked, each keeps its own height.
         let side_by_side = wide && self.mode == Mode::View && self.preview.is_some();
         let section = |label: String, block: Div| {
@@ -691,24 +684,31 @@ impl ApprovalCard {
                 .child(block)
         };
         let m = grid_metrics(cx);
-        let preview_pane = self.preview.clone().zip(preview_rows).map(|(grid, rows)| {
-            let h = px(docked_preview_height(rows, m.header_height, m.row_height));
-            section(
-                format!("Affected rows · {rows}"),
-                div()
-                    .when(side_by_side, |d| d.flex_1().min_h(h))
-                    .when(!side_by_side, |d| d.h(h))
-                    .corner_md()
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(rgb(p.border))
-                    .bg(rgb(p.bg))
-                    .child(grid),
-            )
-        });
+        let preview_pane = self
+            .preview
+            .clone()
+            .zip(preview_rows)
+            .map(|(grid, (rows, cut))| {
+                let h = px(docked_preview_height(rows, m.header_height, m.row_height));
+                section(
+                    docked_preview_label(rows, cut),
+                    div()
+                        // Grows to match a taller SQL block; the row measures its basis, not
+                        // the list's full height, so long previews scroll inside.
+                        .when(side_by_side, |d| d.flex_grow(1.).flex_basis(h))
+                        .when(!side_by_side, |d| d.h(h))
+                        .corner_md()
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .bg(rgb(p.bg))
+                        .child(grid),
+                )
+            });
         let sql_pane = section(
             "SQL".into(),
-            self.sql_block(true, cx).when(side_by_side, |d| d.flex_1()),
+            self.sql_block(true, cx)
+                .when(side_by_side, |d| d.flex_grow(1.)),
         );
         let content = div()
             .flex()
@@ -729,6 +729,14 @@ impl ApprovalCard {
             .flex()
             .flex_col()
             .gap_1p5()
+            .when(!reason.is_empty(), |d| {
+                d.child(
+                    div()
+                        .type_role(TypeRole::Secondary)
+                        .text_color(with_alpha(p.text, 0.8))
+                        .child(reason),
+                )
+            })
             .child(content)
             .children(self.message_banner(cx));
         // Status lives in the header, so the footer is only the actions, right under the content.
