@@ -5,7 +5,7 @@
 //! and errors render in the center or under the connection's tree row.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::Input;
+use gpui_kit::component::input::{Escape, Input};
 use manta_app::ui::menu::{DropdownMenuExt as _, MenuItem};
 use manta_app::ui::components::{InputSize, MantaInputExt as _, logo_or, popover_frame};
 use gpui_kit::component::popover::Popover;
@@ -31,7 +31,7 @@ use manta_app::ui::components::{
 use manta_app::ui::prefs::ConnectionViewPrefs;
 use manta_app::ui::shortcuts::SHORTCUTS_SHORTCUT_LABEL;
 use manta_app::ui::switch::MantaSwitch;
-use manta_app::ui::theme_runtime::{palette, ui_scale_factor};
+use manta_app::ui::theme_runtime::{palette, ui_scale_factor, with_alpha};
 use manta_app::ui::tokens::{
     CONTROL_HEIGHT, Palette, ROW_HEIGHT, SIDEBAR_FOOTER_HEIGHT, SIDEBAR_HEADER_HEIGHT,
     SUB_ROW_HEIGHT, TAB_HEIGHT, TypeRole, canvas_color, field_fill, field_hover_fill,
@@ -78,6 +78,7 @@ pub(super) fn render(shell: &mut Shell, window: &mut Window, cx: &mut Context<Sh
         // The sidebar touches the window's top-left corner, so it rounds its own corner.
         .rounded_tl(top_left)
         .child(header(&p, top_left, window, cx))
+        .child(command_bar(&p, cx))
         .child(
             div().flex_1().min_h_0().child(
                 v_resizable("sidebar-split")
@@ -97,9 +98,9 @@ pub(super) fn render(shell: &mut Shell, window: &mut Window, cx: &mut Context<Sh
         .child(footer(shell, &p, cx))
 }
 
-/// The header doubles as the window's drag area; on macOS the traffic lights sit at its left
-/// outside fullscreen. Its controls sit in the same bottom `TAB_HEIGHT` band as the tab row so
-/// the search field, tabs, and right-panel toggles share one horizontal centerline.
+/// The `46px` header doubles as the window's drag area; on macOS the traffic lights sit at its
+/// left outside fullscreen, centered vertically with the sidebar toggle. When traffic lights are
+/// absent (fullscreen, Linux, Windows), the Manta brand mark anchors the left edge instead.
 fn header(
     p: &Palette,
     top_left: Pixels,
@@ -114,49 +115,34 @@ fn header(
             if traffic_inset {
                 d.pl(px(window_frame::TRAFFIC_LIGHTS_WIDTH))
             } else {
-                d.pl(ui_rem(10.))
+                d.pl(ui_rem(12.))
             }
         })
-        .pr(ui_rem(8.))
+        .pr(ui_rem(10.))
         .pt(ui_rem(SIDEBAR_HEADER_HEIGHT - TAB_HEIGHT))
         .rounded_tl(top_left)
         .flex()
         .items_center()
-        .gap(ui_rem(3.))
+        .gap(ui_rem(8.))
+        .when(!traffic_inset, |d| {
+            d.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(ui_rem(7.))
+                    .child(img(APP_LOGO_ASSET).size(ui_rem(17.)).flex_none())
+                    .child(
+                        div()
+                            .type_role(TypeRole::Control)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.text))
+                            .child("Manta"),
+                    ),
+            )
+        })
+        .child(div().flex_1())
         .child(
-            div()
-                .id("sidebar-search")
-                .flex_1()
-                .min_w_0()
-                .h(ui_rem(CONTROL_HEIGHT))
-                .px(ui_rem(9.))
-                .flex()
-                .items_center()
-                .gap(ui_rem(8.))
-                .corner_md()
-                .bg(rgb(field_fill(p)))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(field_hover_fill(p))))
-                .type_role(TypeRole::Control)
-                .text_color(rgb(p.muted))
-                // Windows hit-tests the header as a caption (drag area) unless this occludes it.
-                .occlude()
-                // A press here must not start a window move.
-                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.open_palette(None, window, cx)
-                }))
-                .child(img(APP_LOGO_ASSET).size(ui_rem(16.)).flex_none())
-                .child(div().flex_1().min_w_0().truncate().child("Search or run"))
-                .child(
-                    div()
-                        .flex_none()
-                        .type_role(TypeRole::Micro)
-                        .child(SEARCH_HINT),
-                ),
-        )
-        .child(
-            // Occluding wrapper: see the search field above.
+            // Occluding wrapper: Windows hit-tests the header as a caption unless this occludes it.
             div().flex_none().occlude().child(
                 icon_button(
                     "sidebar-toggle",
@@ -167,6 +153,55 @@ fn header(
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_explorer(cx))),
             ),
         )
+}
+
+/// Full-width Command Palette trigger tucked cleanly beneath the sidebar header.
+fn command_bar(p: &Palette, cx: &mut Context<Shell>) -> Div {
+    div()
+        .px(ui_rem(10.))
+        .pt(px(2.))
+        .pb(ui_rem(8.))
+        .flex_none()
+        .child(
+        div()
+            .id("sidebar-search")
+            .w_full()
+            .h(ui_rem(CONTROL_HEIGHT))
+            .px(ui_rem(9.))
+            .flex()
+            .items_center()
+            .gap(ui_rem(7.))
+            .corner_md()
+            .border_1()
+            .border_color(rgb(p.border))
+            .bg(rgb(field_fill(p)))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(field_hover_fill(p))))
+            .type_role(TypeRole::Control)
+            .text_color(rgb(p.muted))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.open_palette(None, window, cx)
+            }))
+            .child(
+                Icon::new(IconName::Search)
+                    .size(ui_rem(13.))
+                    .text_color(rgb(p.muted)),
+            )
+            .child(div().flex_1().min_w_0().truncate().child("Search or run…"))
+            .child(
+                div()
+                    .flex_none()
+                    .px(ui_rem(5.))
+                    .py(px(1.))
+                    .corner_sm()
+                    .bg(with_alpha(p.text, 0.04))
+                    .border_1()
+                    .border_color(with_alpha(p.text, 0.06))
+                    .type_role(TypeRole::Micro)
+                    .text_color(rgb(p.muted))
+                    .child(SEARCH_HINT),
+            ),
+    )
 }
 
 /// The Connections section: its header, the search input, and the list.
@@ -309,18 +344,23 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
     let can_new_group =
         shell.ui_prefs.connection_view.group_by == GroupBy::Group && !filter.is_active();
 
+    let filter_visible = has_connections && (shell.conn_filter_open || query_non_empty);
     div()
         .flex_1()
         .min_h_0()
         .flex()
         .flex_col()
+        .border_t_1()
+        .border_color(with_alpha(p.border, 0.7))
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap_0p5()
-                .h(ui_rem(ROW_HEIGHT))
-                .px_2()
+                .h(ui_rem(32.))
+                .pl(ui_rem(12.))
+                .pr(ui_rem(10.))
+                .pt(px(4.))
                 .child(
                     div()
                         .type_role(TypeRole::GroupLabel)
@@ -328,6 +368,24 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                         .child("Connections"),
                 )
                 .child(div().flex_1())
+                .when(has_connections, |d| {
+                    d.child(
+                        icon_button(
+                            "toggle-conn-filter",
+                            IconName::Search,
+                            if filter_visible {
+                                "Hide filter"
+                            } else {
+                                "Filter connections & tables"
+                            },
+                        )
+                        .size(ButtonSize::IconSm)
+                        .selected(filter_visible)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.toggle_connection_filter(window, cx)
+                        })),
+                    )
+                })
                 .child(display_popover(shell, p, cx))
                 .child(
                     icon_button(
@@ -337,7 +395,8 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                     )
                     .size(ButtonSize::IconSm)
                     .dropdown_menu(move |menu, _, _| {
-                        let (group_this, import_this) = (view_this.clone(), view_this.clone());
+                        let (group_this, import_this, collapse_this) =
+                            (view_this.clone(), view_this.clone(), view_this.clone());
                         menu.item(
                             MenuItem::new("New group")
                                 .icon(IconName::Folder)
@@ -365,27 +424,37 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                                         .ok();
                                 }),
                         )
+                        .separator()
+                        .item(
+                            MenuItem::new("Collapse all")
+                                .icon(IconName::ChevronsDownUp)
+                                .on_click(move |_, _, cx| {
+                                    collapse_this
+                                        .update(cx, |this, cx| this.collapse_all_tree(cx))
+                                        .ok();
+                                }),
+                        )
                     }),
                 )
                 .child(
-                    icon_button("collapse-tree", IconName::ChevronsDownUp, "Collapse all")
-                        .size(ButtonSize::IconSm)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.collapse_all_tree(cx)
-                        })),
-                )
-                .child(
-                    icon_button("new-connection", IconName::Plus, "New connection")
-                        .size(ButtonSize::IconSm)
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.open_form(window, cx)
-                        })),
+                    div()
+                        .ml(px(2.))
+                        .corner_sm()
+                        .bg(with_alpha(p.text, 0.08))
+                        .child(
+                            icon_button("new-connection", IconName::Plus, "New connection")
+                                .size(ButtonSize::IconSm)
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.open_form(window, cx)
+                                })),
+                        ),
                 ),
         )
-        .when(has_connections, |d| {
+        .when(filter_visible, |d| {
             d.child(
                 div()
-                    .px_2()
+                    .px(ui_rem(10.))
+                    .pt(px(2.))
                     .pb_1p5()
                     .flex()
                     .flex_col()
@@ -399,11 +468,18 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .h(ui_rem(28.))
+                                    .h(ui_rem(26.))
                                     .corner_md()
+                                    .border_1()
+                                    .border_color(rgb(p.border))
                                     .bg(rgb(field_fill(p)))
-                                    // `↓` enters the tree (the single-line input has no use
-                                    // for it, so it reaches this listener).
+                                    // `Esc` clears and collapses the filter; `↓` enters the tree.
+                                    .capture_action(cx.listener(
+                                        |this, _: &Escape, window, cx| {
+                                            cx.stop_propagation();
+                                            this.close_connection_filter(window, cx);
+                                        },
+                                    ))
                                     .on_key_down(cx.listener(
                                         |this, ev: &KeyDownEvent, window, cx| {
                                             if ev.keystroke.key == "down"
@@ -421,24 +497,20 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                                             .appearance(false),
                                     ),
                             )
-                            .when(query_non_empty, |d| {
-                                d.child(
-                                    icon_button(
-                                        "clear-conn-search",
-                                        IconName::Close,
-                                        "Clear search",
-                                    )
-                                    .size(ButtonSize::IconSm)
-                                    .on_click(cx.listener(
-                                        |this, _: &ClickEvent, window, cx| {
-                                            this.conn_filter
-                                                .update(cx, |s, cx| s.set_value("", window, cx));
-                                            cx.notify();
-                                        },
-                                    )),
+                            .child(
+                                icon_button(
+                                    "clear-conn-search",
+                                    IconName::Close,
+                                    "Close filter",
                                 )
-                            }),
-                    )
+                                .size(ButtonSize::IconSm)
+                                .on_click(cx.listener(
+                                    |this, _: &ClickEvent, window, cx| {
+                                        this.close_connection_filter(window, cx);
+                                    },
+                                )),
+                            ),
+                    ),
             )
         })
         .when_some(shell.delete_error.clone(), |d, err| {

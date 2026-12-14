@@ -66,7 +66,7 @@ use manta_app::table_ops::{TableOpKind, TableOpState};
 use manta_app::table_prefs::default_table_prefs_path;
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::{
-    CornerExt as _, TypeStyleExt as _, env_label, prod_safety_strip, quiet_resize_handle,
+    CornerExt as _, TypeStyleExt as _, env_label, quiet_resize_handle,
 };
 use manta_app::ui::palette_search::{AppAction, PaletteItem, PaletteKind, PaletteTarget};
 use manta_app::settings_state::{SettingsRoute, SettingsSection};
@@ -269,6 +269,8 @@ pub struct Shell {
     pub(crate) connections: Loadable<Vec<ConnectionConfig>>,
     /// The sidebar tree's filter: connections, databases and the objects of loaded databases.
     pub(crate) conn_filter: Entity<InputState>,
+    /// Whether the sidebar tree filter input is expanded under the Connections header.
+    pub(crate) conn_filter_open: bool,
     /// Inline filename input for creating a new `.sql` file in a linked SQL folder, with the
     /// sidebar section it draws in.
     pub(crate) new_sql_input: Option<(WorktreeKey, String, Entity<InputState>, Subscription)>,
@@ -659,6 +661,7 @@ impl Shell {
             state,
             connections: Loadable::Loading,
             conn_filter,
+            conn_filter_open: false,
             new_sql_input: None,
             new_folder_input: None,
             confirm_delete_folder: None,
@@ -6465,7 +6468,40 @@ impl Shell {
     ) {
         self.conn_filter
             .update(cx, |state, cx| state.set_value("", window, cx));
+        self.conn_filter_open = false;
         self.set_connection_view(|v| v.favorites_only = false, cx);
+    }
+
+    pub(crate) fn toggle_connection_filter(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let non_empty = !self.conn_filter.read(cx).value().is_empty();
+        if self.conn_filter_open || non_empty {
+            self.close_connection_filter(window, cx);
+        } else {
+            self.conn_filter_open = true;
+            let input = self.conn_filter.clone();
+            window.defer(cx, move |window, cx| {
+                input.update(cx, |state, cx| state.focus(window, cx));
+            });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn close_connection_filter(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.conn_filter.read(cx).value().is_empty() {
+            self.conn_filter
+                .update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        self.conn_filter_open = false;
+        window.focus(&self.focus, cx);
+        cx.notify();
     }
 
     pub(crate) fn is_connection_group_collapsed(&self, key: &str) -> bool {
@@ -10699,12 +10735,6 @@ impl Render for Shell {
         let explorer_collapsed = self.ui_prefs.explorer_collapsed;
         let explorer_visible = !explorer_collapsed;
         let right_dock_visible = self.right_dock.open;
-        // Stays visible for a selected Prod connection in every state, above the tab row.
-        let prod_strip = self
-            .state
-            .selected_connection()
-            .and_then(|id| self.connection(id))
-            .and_then(|c| prod_safety_strip(c.env_tag));
         let chrome = window_frame::chrome(window);
         let corners = chrome.corners;
         // Surfaces that touch a window corner follow the frame's rounding (GPUI clips to
@@ -10897,10 +10927,6 @@ impl Render for Shell {
                     .rounded_tr(px(corners.top_right))
                     .rounded_bl(px(main_corners.bottom_left))
                     .rounded_br(px(main_corners.bottom_right))
-                    .children(prod_strip.map(|strip| {
-                        // Inset so the 2px strip stays inside the rounded top corners.
-                        strip.w_auto().ml(main_tl).mr(px(corners.top_right))
-                    }))
                     .child(tab_row)
                     // One rounded surface under the tab row holds the panes and the right
                     // panel; the panel's divider is the only line inside it.

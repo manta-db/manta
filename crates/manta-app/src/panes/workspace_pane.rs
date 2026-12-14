@@ -1238,7 +1238,7 @@ pub fn tab_row(
                                 s.track(|t| t.width(px(7.)))
                                     .track_hover(|t| t.bg(track_hover_bg).width(px(7.)))
                                     .track_active(|t| t.bg(track_hover_bg).width(px(7.)))
-                                    .thumb(|t| t.width(px(4.)).inset(px(1.)).radius(px(2.)))
+                                    .thumb(|t| t.width(px(3.)).inset(px(1.5)).radius(px(1.5)))
                                     .thumb_hover(|t| {
                                         t.width(px(5.)).inset(px(1.)).radius(px(2.5))
                                     })

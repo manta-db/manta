@@ -160,7 +160,7 @@ fn window_options() -> WindowOptions {
         titlebar: Some(TitlebarOptions {
             title: Some("Manta".into()),
             appears_transparent: true,
-            traffic_light_position: Some(point(px(12.), px(16.))),
+            traffic_light_position: Some(point(px(14.), px(21.5))),
         }),
         window_decorations: Some(WindowDecorations::Client),
         app_owns_titlebar_drag: true,

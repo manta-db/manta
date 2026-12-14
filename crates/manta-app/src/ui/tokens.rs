@@ -323,9 +323,10 @@ pub const TAB_ROW_HEIGHT: f32 = 46.0;
 pub const TAB_HEIGHT: f32 = 35.0;
 /// Side of the concave foot beside the active tab, which is also its slot's side padding.
 pub const TAB_FOOT: f32 = 9.0;
-pub const TAB_PAD_X: f32 = 13.0;
+pub const TAB_PAD_X: f32 = 11.0;
 /// Tabs shrink (titles ellipsized) down to this width before the tab row starts to scroll.
-pub const TAB_MIN_WIDTH: f32 = 96.0;
+/// Must leave readable room after icon, close button, status dot, padding, and active tab feet (~90px).
+pub const TAB_MIN_WIDTH: f32 = 160.0;
 /// Uniform target width for every non-renaming tab while the row has room.
 pub const TAB_MAX_WIDTH: f32 = 200.0;
 /// Space between tabs in the tab row.
