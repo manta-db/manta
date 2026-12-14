@@ -149,14 +149,24 @@ Type mapping to `Value`:
   - `cargo test -p manta-app --test engine_registry_contract` (enforces `EngineKind::ALL` exhaustiveness, `EngineSpec.features` parity with all 6 domain dialect resolvers, and `ReleaseStatus::ReleaseComplete` zero-`Todo` gate)
   - `cargo test -p manta-drivers`
   - `cargo test -p manta-core`
-  - Live: start the containers with `docker compose -f docs/superpowers/bug-hunt/env/docker-compose.yml up -d`, then:
+  - Live: start the containers (no compose file is checked in):
     ```
-    MANTA_TEST_PG_URL=postgres://manta:manta@127.0.0.1:15432/bughunt \
-    MANTA_TEST_MYSQL_URL=mysql://root:manta@127.0.0.1:13306/bughunt \
+    docker run -d --name manta-test-pg -p 127.0.0.1:15432:5432 \
+      -e POSTGRES_USER=manta -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=bughunt postgres:16
+    docker run -d --name manta-test-mysql -p 127.0.0.1:13306:3306 \
+      -e MYSQL_ALLOW_EMPTY_PASSWORD=yes -e MYSQL_DATABASE=bughunt mysql:8.4
+    docker run -d --name manta-test-mariadb -p 127.0.0.1:13307:3306 \
+      -e MARIADB_ALLOW_EMPTY_ROOT_PASSWORD=1 -e MARIADB_DATABASE=bughunt mariadb:11
+    ```
+    Containers created with another database name need `CREATE DATABASE bughunt` first. Then:
+    ```
+    MANTA_TEST_PG_URL=postgres://manta@127.0.0.1:15432/bughunt \
+    MANTA_TEST_MYSQL_URL=mysql://root@127.0.0.1:13306/bughunt \
     cargo test -p manta-drivers --test pg_mysql -- --ignored
     ```
   - MariaDB: port 13307 with `MANTA_TEST_MYSQL_ENGINE=mariadb`.
-- The compose file also starts ClickHouse (18123), MSSQL (11433), Redis (16379) and Mongo (27018). No integration test in `crates/manta-drivers/tests` targets those four; their coverage is the inline unit tests.
+  - The same env vars run the `manta-app` live tests (`data_rewind`, `server_dashboard`): `cargo test -p manta-app -- --ignored live_`.
+- No live test targets ClickHouse, MSSQL, Redis or Mongo; their coverage is the inline unit tests.
 
 ## Common changes
 - **Add a trait method:** add it to `DriverAdapter` with a default body that returns `Unsupported` or empty, so the other drivers still compile. Override it per engine. Add a `Mock` test in `driver.rs` for the default.
@@ -181,4 +191,4 @@ Type mapping to `Value`:
    - Note: `profiles::resolve_effective_connection` reads `cfg.engine.spec().default_port` for AWS IAM token signing (falling back to 5432 if `None`).
 5. **All 6 domain dialects + contract verification (`manta-app`)**:
    - Register the engine in all 6 exhaustive resolvers — `explain::explain_dialect`, `server_dashboard::dashboard_dialect`, `backup::backup_dialect`, `backup::interactive_cli_dialect`, `ddl::ddl_dialect`, and `transfer::type_mapper` — reusing an existing family dialect where compatible or adding a new implementation, with **zero `DialectSupport::Todo` entries** (`NotApplicable` only where genuinely impossible for the engine's data model/architecture).
-   - Update the exhaustive `match engine` arms in `crates/manta-app/tests/engine_registry_contract.rs` and run `cargo test -p manta-app --test engine_registry_contract` and `cargo test --workspace`. Add unit tests for value mapping/SQL and (optionally) a Docker service in `docs/superpowers/bug-hunt/env/docker-compose.yml` + an `#[ignore]` live test.
+   - Update the exhaustive `match engine` arms in `crates/manta-app/tests/engine_registry_contract.rs` and run `cargo test -p manta-app --test engine_registry_contract` and `cargo test --workspace`. Add unit tests for value mapping/SQL and (optionally) a `docker run` line in the Tests section above + an `#[ignore]` live test.
