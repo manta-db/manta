@@ -36,6 +36,15 @@ pub fn meter_color(tone: UsageMeterTone, p: &Palette) -> u32 {
     }
 }
 
+/// Value text color in the Compact popover, where tone replaces the progress track.
+fn compact_value_color(tone: UsageMeterTone, p: &Palette) -> u32 {
+    match tone {
+        UsageMeterTone::Warning => p.warning,
+        UsageMeterTone::Critical => p.danger,
+        UsageMeterTone::Healthy | UsageMeterTone::Activity => p.text,
+    }
+}
+
 /// Renders `RefreshCw` icon — spinning smoothly while `spinning` is true.
 pub fn refresh_icon(spinning: bool, size: Pixels, p: &Palette) -> AnyElement {
     if spinning {
@@ -207,6 +216,7 @@ fn build_bar_segments(
     cx: &App,
 ) -> Vec<AnyElement> {
     let mode = shell.ui_prefs.ai_usage.display_mode;
+    let compact = shell.ui_prefs.ai_usage.popover_density == UsagePopoverDensity::Compact;
     let mut out: Vec<AnyElement> = Vec::new();
     let mut shown = 0usize;
 
@@ -240,13 +250,41 @@ fn build_bar_segments(
         let fill = visual_fill_fraction(headline_window, mode);
         let fill_color = meter_color(meter_tone(headline_window), p);
 
-        let summary_text = snap
-            .windows
-            .iter()
-            .take(3)
-            .map(|w| format!("{} {}", w.label, format_window_value(w, mode)))
-            .collect::<Vec<_>>()
-            .join(" · ");
+        // Compact: no track, values colored by tone instead, at most 2 windows.
+        let summary = if compact {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(p.text))
+                .children(snap.windows.iter().take(2).enumerate().map(|(i, w)| {
+                    div()
+                        .flex()
+                        .gap_1()
+                        .when(i > 0, |d| d.child("·"))
+                        .child(w.label.clone())
+                        .child(
+                            div()
+                                .text_color(rgb(compact_value_color(meter_tone(w), p)))
+                                .child(format_window_value(w, mode)),
+                        )
+                }))
+                .into_any_element()
+        } else {
+            let summary_text = snap
+                .windows
+                .iter()
+                .take(3)
+                .map(|w| format!("{} {}", w.label, format_window_value(w, mode)))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            div()
+                .text_color(rgb(p.text))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(summary_text)
+                .into_any_element()
+        };
 
         out.push(
             div()
@@ -257,17 +295,14 @@ fn build_bar_segments(
                 .child(logo_or(agent_icon(&AgentId::BuiltIn(agent)), 13., cx, |i| {
                     i.size(ui_rem(13.)).text_color(rgb(tint))
                 }))
-                .child(
-                    div()
-                        .w(px(30.))
-                        .child(progress_track(fill, fill_color, 5., p)),
-                )
-                .child(
-                    div()
-                        .text_color(rgb(p.text))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(summary_text),
-                )
+                .when(!compact, |d| {
+                    d.child(
+                        div()
+                            .w(px(30.))
+                            .child(progress_track(fill, fill_color, 5., p)),
+                    )
+                })
+                .child(summary)
                 .into_any_element(),
         );
     }
@@ -423,6 +458,7 @@ fn render_left_overview_card(
                         .flex()
                         .flex_wrap()
                         .items_center()
+                        .justify_end()
                         .gap_3()
                         .children(
                             s.windows
@@ -445,10 +481,75 @@ fn render_left_overview_card(
                 .into_any_element(),
         };
 
+        let body = if detailed {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(agent_icon_tile(agent, 20., 11.).flex_none())
+                        .child(
+                            div()
+                                .flex_none()
+                                .type_role(TypeRole::Body)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.text))
+                                .child(agent.display_name()),
+                        )
+                        // Account names are emails now; long ones end in "…" inside the row.
+                        .when(acct_label != SYSTEM_ACCOUNT_LABEL, |d| {
+                            d.child(
+                                div()
+                                    .min_w_0()
+                                    .type_role(TypeRole::Secondary)
+                                    .text_color(rgb(p.muted))
+                                    .truncate()
+                                    .child(format!("· {acct_label}")),
+                            )
+                        })
+                        .when_some(reset, |d, r| {
+                            d.child(
+                                div()
+                                    .type_role(TypeRole::Secondary)
+                                    .text_color(rgb(p.muted))
+                                    .truncate()
+                                    .child(r),
+                            )
+                        }),
+                )
+                .child(div().pl(px(26.)).child(metrics_el))
+        } else {
+            // Compact: one line per agent; reset caption and account live in Detailed.
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(agent_icon_tile(agent, 20., 11.).flex_none())
+                .child(
+                    div()
+                        .flex_none()
+                        .type_role(TypeRole::Body)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.text))
+                        .child(agent.display_name()),
+                )
+                // Long status text (e.g. a CLI error) ends in "…" instead of overflowing.
+                .child(div().flex_1().min_w_0().truncate().child(metrics_el))
+        };
+
         div()
             .id(("pop-usage-agent", agent as usize))
             .px_2p5()
-            .py_2p5()
+            .map(|d| if detailed { d.py_2p5() } else { d.py_1p5() })
             .corner_lg()
             .when(selected, |d| d.bg(rgb(p.selected)))
             .flex()
@@ -465,51 +566,7 @@ fn render_left_overview_card(
                 }
                 cx.notify();
             }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(agent_icon_tile(agent, 20., 11.).flex_none())
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .type_role(TypeRole::Body)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(p.text))
-                                    .child(agent.display_name()),
-                            )
-                            // Account names are emails now; long ones end in "…" inside the row.
-                            .when(acct_label != SYSTEM_ACCOUNT_LABEL, |d| {
-                                d.child(
-                                    div()
-                                        .min_w_0()
-                                        .type_role(TypeRole::Secondary)
-                                        .text_color(rgb(p.muted))
-                                        .truncate()
-                                        .child(format!("· {acct_label}")),
-                                )
-                            })
-                            .when_some(reset, |d, r| {
-                                d.child(
-                                    div()
-                                        .type_role(TypeRole::Secondary)
-                                        .text_color(rgb(p.muted))
-                                        .truncate()
-                                        .child(r),
-                                )
-                            }),
-                    )
-                    .child(div().pl(px(26.)).child(metrics_el)),
-            )
+            .child(body)
             .child(
                 Icon::new(IconName::ChevronRight)
                     .size_3p5()
@@ -912,7 +969,9 @@ fn render_inline_metric_chip(
     p: &Palette,
 ) -> Div {
     let fill = visual_fill_fraction(w, mode);
-    let color = meter_color(meter_tone(w), p);
+    let tone = meter_tone(w);
+    let color = meter_color(tone, p);
+    let val_color = if show_bar { p.text } else { compact_value_color(tone, p) };
     let val = format_window_value(w, mode);
 
     div()
@@ -927,7 +986,7 @@ fn render_inline_metric_chip(
         .child(
             div()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(p.text))
+                .text_color(rgb(val_color))
                 .child(val),
         )
 }
@@ -971,4 +1030,18 @@ fn popover_footer_link(
                 .size_3p5()
                 .text_color(rgb(p.muted)),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::v1::test] // `use super::*` pulls in gpui::test
+    fn compact_value_color_follows_tone() {
+        let p = manta_app::ui::tokens::DARK;
+        assert_eq!(compact_value_color(UsageMeterTone::Healthy, &p), p.text);
+        assert_eq!(compact_value_color(UsageMeterTone::Activity, &p), p.text);
+        assert_eq!(compact_value_color(UsageMeterTone::Warning, &p), p.warning);
+        assert_eq!(compact_value_color(UsageMeterTone::Critical, &p), p.danger);
+    }
 }

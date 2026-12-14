@@ -2773,8 +2773,8 @@ impl SettingsPage {
                 p,
             ))
             .child(Self::card_row(
-                "Usage popover",
-                Some("Detailed shows a progress track per window.".into()),
+                "Usage density",
+                Some("Popover and status bar. Compact: one line per agent, no progress tracks.".into()),
                 density_switch,
                 true,
                 p,

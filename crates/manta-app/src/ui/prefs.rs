@@ -160,7 +160,7 @@ impl UsageDisplayMode {
     }
 }
 
-/// Density mode inside the floating Usage popover.
+/// Density of the Usage popover and the status bar usage meters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UsagePopoverDensity {
