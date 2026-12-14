@@ -145,7 +145,7 @@ pub(crate) trait ResultGridHost: Sized + Render + 'static {
     }
 }
 
-fn grid_metrics(cx: &App) -> GridMetrics {
+pub(crate) fn grid_metrics(cx: &App) -> GridMetrics {
     current_ui_prefs(cx)
         .grid_density
         .metrics(mono_font_size(cx), ui_scale_factor(cx))

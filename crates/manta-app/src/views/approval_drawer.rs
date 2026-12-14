@@ -14,7 +14,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::state::{
     ApprovalRisk, HistoryEntry, OffScreenToastSummary, approval_strip_text, card_actions_enabled,
-    card_status, classify_approval_risk, docked_sql_height, now_ms, outcome_text, sql_block_height,
+    card_status, classify_approval_risk, docked_preview_height, docked_sql_height, now_ms,
+    outcome_text, sql_block_height,
 };
 use manta_app::ui::brand::IconRef;
 use manta_app::ui::button::{ButtonSize, MantaButton};
@@ -32,7 +33,7 @@ use manta_core::connection::{AccessMode, ConnectionConfig, EnvTag};
 use manta_core::policy::{ExecutionIntent, check_execution};
 use tokio::runtime::Handle;
 
-use crate::views::result_grid::ResultGrid;
+use crate::views::result_grid::{ResultGrid, grid_metrics};
 
 /// The user dismissed a finished (expired) card.
 pub struct DismissCard;
@@ -335,8 +336,9 @@ impl ApprovalCard {
             )
     }
 
-    /// Docked sheet compact 1-line header (no bottom divider): status dot, truncatable title,
-    /// verb pill, optional PROD pill, truncated reason, optional `‹ 1 / N ›` pager, and collapse.
+    /// Docked sheet header (no bottom divider): a sentence row — status dot, agent, "wants to
+    /// run", verb pill, optional PROD pill, "on" location — with wait status, optional
+    /// `‹ 1 / N ›` pager and collapse on the right; then the full reason on its own line.
     fn docked_header(
         &self,
         risk: &ApprovalRisk,
@@ -347,14 +349,17 @@ impl ApprovalCard {
         let p = palette(cx);
         let accent = if risk.high_risk { p.danger } else { p.accent };
         let reason = self.record.request.reason.trim().to_string();
-        div()
+        let words = |text: &'static str, color: u32| {
+            div()
+                .flex_none()
+                .type_role(TypeRole::Secondary)
+                .text_color(rgb(color))
+                .child(text)
+        };
+        let top = div()
             .flex()
-            .flex_none()
             .items_center()
-            .gap_2()
-            .px_3()
-            .pt_2()
-            .pb_1()
+            .gap_1p5()
             .min_w_0()
             .child(
                 div()
@@ -365,24 +370,29 @@ impl ApprovalCard {
             )
             .child(
                 div()
-                    .min_w_0()
-                    .truncate()
+                    .flex_none()
                     .type_role(TypeRole::Control)
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(if risk.high_risk { p.danger } else { p.text }))
-                    .child(risk.title()),
+                    .text_color(rgb(p.text))
+                    .child(self.record.request.agent_name.clone()),
             )
+            .child(words(
+                "wants to run",
+                if risk.high_risk { p.danger } else { p.muted },
+            ))
             .child(verb_pill(risk, &p))
             .when(risk.is_prod, |d| d.child(prod_pill(&p)))
+            .child(words("on", p.muted))
             .child(
                 div()
-                    .flex_1()
                     .min_w_0()
                     .truncate()
                     .type_role(TypeRole::Secondary)
-                    .text_color(rgb(p.muted))
-                    .child(reason),
+                    .text_color(rgb(p.text))
+                    .child(self.meta.location.clone()),
             )
+            .child(div().flex_1())
+            .child(self.status_line(cx).flex_none())
             .when(total > 1, |d| {
                 d.child(
                     div()
@@ -427,7 +437,27 @@ impl ApprovalCard {
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                         cx.emit(SheetAction::Collapse)
                     })),
-            )
+            );
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_0p5()
+            .px_3()
+            .pt_2()
+            .pb_1p5()
+            .min_w_0()
+            .child(top)
+            .when(!reason.is_empty(), |d| {
+                // Indent past the dot so the reason lines up with the agent name.
+                d.child(
+                    div()
+                        .pl(px(12.))
+                        .type_role(TypeRole::Secondary)
+                        .text_color(with_alpha(p.text, 0.8))
+                        .child(reason),
+                )
+            })
     }
 
     /// Reject, Edit / Edit & Run, and Approve & Run (solid accent or solid danger on high-risk);
@@ -435,11 +465,7 @@ impl ApprovalCard {
     fn actions(&self, risk: &ApprovalRisk, docked: bool, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let off = !self.enabled();
-        let size = if docked {
-            ButtonSize::Compact
-        } else {
-            ButtonSize::Regular
-        };
+        let size = ButtonSize::Regular;
         let row = div()
             .flex()
             .flex_wrap()
@@ -452,13 +478,16 @@ impl ApprovalCard {
                     MantaButton::new("reject")
                         .label("Reject")
                         .ghost()
+                        .outline()
                         .size(size)
                         .text_color(rgb(p.danger))
                 } else {
                     danger_button("reject", "Reject", None).size(size)
                 };
                 let edit_btn = if docked {
-                    ghost_button("edit", "Edit", Some(IconName::FileCode)).size(size)
+                    ghost_button("edit", "Edit", Some(IconName::FileCode))
+                        .outline()
+                        .size(size)
                 } else {
                     ghost_button("edit", "Edit & Run", Some(IconName::FileCode)).size(size)
                 };
@@ -644,44 +673,49 @@ impl ApprovalCard {
         let pending = self.pending();
         let top_hairline = if risk.high_risk { p.danger } else { p.accent };
         let preview_rows = r.request.preview.as_ref().map(|pr| pr.result.rows.len());
-        let preview_pane = self.preview.clone().zip(preview_rows).map(|(grid, rows)| {
-            let label = format!("Preview · {rows} {}", if rows == 1 { "row" } else { "rows" });
+        // Side by side, both blocks stretch to the taller one; stacked, each keeps its own height.
+        let side_by_side = wide && self.mode == Mode::View && self.preview.is_some();
+        let section = |label: String, block: Div| {
             div()
                 .flex()
                 .flex_col()
                 .gap_1()
                 .min_w_0()
+                .when(side_by_side, |d| d.flex_1())
                 .child(
                     div()
                         .type_role(TypeRole::Micro)
                         .text_color(rgb(p.muted))
                         .child(label),
                 )
-                .child(
-                    div()
-                        .h(px(108.))
-                        .corner_md()
-                        .overflow_hidden()
-                        .border_1()
-                        .border_color(rgb(p.border))
-                        .child(grid),
-                )
-        });
-        let content = if wide && self.mode == Mode::View && preview_pane.is_some() {
-            div()
-                .flex()
-                .items_start()
-                .gap_2()
-                .child(div().w(relative(0.57)).min_w_0().child(self.sql_block(true, cx)))
-                .children(preview_pane.map(|pane| div().flex_1().min_w_0().child(pane)))
-        } else {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1p5()
-                .child(self.sql_block(true, cx))
-                .children(preview_pane)
+                .child(block)
         };
+        let m = grid_metrics(cx);
+        let preview_pane = self.preview.clone().zip(preview_rows).map(|(grid, rows)| {
+            let h = px(docked_preview_height(rows, m.header_height, m.row_height));
+            section(
+                format!("Affected rows · {rows}"),
+                div()
+                    .when(side_by_side, |d| d.flex_1().min_h(h))
+                    .when(!side_by_side, |d| d.h(h))
+                    .corner_md()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .bg(rgb(p.bg))
+                    .child(grid),
+            )
+        });
+        let sql_pane = section(
+            "SQL".into(),
+            self.sql_block(true, cx).when(side_by_side, |d| d.flex_1()),
+        );
+        let content = div()
+            .flex()
+            .gap_2()
+            .when(!side_by_side, |d| d.flex_col())
+            .child(sql_pane)
+            .children(preview_pane);
         let body = div()
             .id(SharedString::from(format!(
                 "docked-sheet-body-{}",
@@ -697,33 +731,15 @@ impl ApprovalCard {
             .gap_1p5()
             .child(content)
             .children(self.message_banner(cx));
-        let status_line = self.status_line(cx);
-        let footer = if pending && self.mode == Mode::View {
-            div()
-                .flex()
+        // Status lives in the header, so the footer is only the actions, right under the content.
+        let footer = if pending {
+            self.actions(risk, true, cx)
                 .flex_none()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
                 .px_3()
-                .pt_1()
+                .pt_2()
                 .pb_2()
-                .child(status_line)
-                .child(div().flex_1())
-                .child(self.actions(risk, true, cx))
-        } else if pending {
-            div()
-                .flex()
-                .flex_none()
-                .flex_col()
-                .gap_1p5()
-                .px_3()
-                .pt_1()
-                .pb_2()
-                .child(status_line)
-                .child(self.actions(risk, true, cx))
         } else {
-            div().flex_none().px_3().pt_1().pb_2().child(status_line)
+            div().flex_none().h_2()
         };
         div()
             .id(SharedString::from(format!("docked-sheet-{}", r.request.id)))
