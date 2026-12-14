@@ -1,6 +1,6 @@
 # Manta changelog
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-14
 
 The first release of Manta: a desktop database client where AI agents work beside your data, and every write they ask for waits for you.
 
