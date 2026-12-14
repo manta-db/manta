@@ -582,7 +582,7 @@ fn blend(fg: u32, bg: u32, alpha: f32) -> u32 {
 
 #[test]
 fn sheet_tab_metrics_match_herdr() {
-    assert_eq!((TAB_HEIGHT, TAB_FOOT, TAB_PAD_X, TAB_RADIUS), (35., 9., 13., 9.));
+    assert_eq!((TAB_HEIGHT, TAB_FOOT, TAB_PAD_X, TAB_RADIUS), (35., 9., 11., 9.));
     // Manta's row is 46 (it lines up with the sidebar header), 4 taller than herdr's 42.
     assert_eq!(TAB_ROW_HEIGHT - TAB_HEIGHT, 11.);
 }
