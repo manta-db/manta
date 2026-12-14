@@ -36,30 +36,11 @@
 
 ### supported engines
 
-| engine | model | highlights |
-|---|---|---|
-| **PostgreSQL** | relational | schemas, server-side cancel, `EXPLAIN`, `pg_dump`/restore, dashboard, AWS IAM RDS |
-| **MySQL / MariaDB** | relational | server-side cancel, `EXPLAIN`, `mysqldump`/restore, dashboard, routines & events |
-| **SQLite** | relational | bundled driver, optional SQLCipher build, remote SQLite over SSH, backup/restore |
-| **DuckDB** | analytical | bundled driver, offline CSV/JSON/XLSX querying, Parquet export, macros |
-| **ClickHouse** | analytical | HTTP/1.1 `JSONCompact` client, `readonly=1` guard, `EXPLAIN`, dashboard |
-| **Microsoft SQL Server** | relational | TDS 7.3+ (`tiberius`), `dbo`/custom schemas, `EXPLAIN`, dashboard |
-| **MongoDB** | document | Extended JSON document editor, shell-style MQL queries, read-only guard |
-| **Redis** | key-value | key & TTL browser, interactive RESP2 CLI, read-only command allowlist |
+PostgreSQL · MySQL · MariaDB · SQLite · DuckDB · ClickHouse · Microsoft SQL Server · MongoDB · Redis
 
 ### supported coding agents
 
-| built-in agent | binary | integration |
-|---|---|---|
-| **Claude Code** | `claude` | system prompt, ephemeral MCP, status hooks, session resume, multi-account & quota |
-| **Codex** | `codex` | developer instructions, ephemeral MCP, notify hook, thread resume, multi-account & quota |
-| **Gemini CLI** | `gemini` | system instructions, ephemeral MCP defaults, multi-account |
-| **OpenCode** | `opencode` | inline config with instructions, MCP, and permission presets |
-| **Antigravity** | `agy` | session-scoped workspace plugin, MCP config, status hooks, conversation resume, usage telemetry |
-| **Aider** | `aider` | skill instructions via `--read` |
-| **Pi** | `pi` | system prompt & persistent session resume |
-| **Cursor Agent · Goose · Devin** | `cursor-agent`, `goose`, `devin` | scoped `MANTA_*` env + customizable `{{skill_file}}` / `{{mcp_config}}` args |
-| **Custom CLI profiles** | any | saved profiles in **Settings → Agents** with custom args & templates |
+Claude Code · Codex · Gemini CLI · OpenCode · Antigravity · Cursor Agent · Aider · Goose · Devin · Pi · custom CLI profiles
 
 ---
 
