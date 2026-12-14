@@ -47,7 +47,7 @@ Release flow:
 2. Run `git push origin main vX`. A `v*` tag push starts `release.yml` with `MANTA_RELEASE=1`. Pushes to `main` and `workflow_dispatch` produce dev builds: packages without update checks and no publish.
 3. The `meta` job runs three guards on tags. The license guard checks for no `PLACEHOLDER` and a `RELEASE_DATE` within 7 days of the tag commit. The version guard checks that the tag equals the `manta-app` version. The update key guard checks for no `UPDATE_KEY_PLACEHOLDER` in `update/manifest.rs`. The job also outputs `version`.
 4. `build-linux` (ubuntu, `x86_64-unknown-linux-gnu`) does `cargo build --release --locked`. It copies the binaries to `build/linux-bin/` (nFPM does not expand env vars in `contents.src`), then runs nFPM for deb, rpm and archlinux. It builds an AppImage with `appimagetool` (custom `AppRun`, hicolor icons) and a portable `.tar.gz` (binaries, `.desktop`, `icons/`).
-5. `build-macos` (matrix: arm64 and x86_64) builds an iconset and `.icns`, assembles `Manta.app` with both binaries in `Contents/MacOS`, ad-hoc signs it (`codesign --sign -`), and creates a UDZO `.dmg`. It is not notarized.
+5. `build-macos` (matrix: arm64 and x86_64) builds an iconset and `.icns`, assembles `Manta.app` with both binaries in `Contents/MacOS`, and creates a UDZO `.dmg`. On a tag with secret `MACOS_CERT_P12` set, it imports the certificate into a temporary keychain and signs `manta`, then the bundle, with the `Developer ID Application` identity (`--options runtime --timestamp`). It then signs the `.dmg`, notarizes it with `xcrun notarytool submit --wait` (App Store Connect API key) and staples the ticket. A rejected submission prints the notary log and fails the job. Main and dispatch builds, and tag builds without `MACOS_CERT_P12` (a `::warning::`), are ad-hoc signed (`codesign --sign -`) and not notarized.
 6. `build-windows` creates the portable zip. It runs `make_ico.py`, then Inno Setup `iscc` with `/DMyAppVersion /DBinDir /DOutputDir /DIconPath`, installing it via choco if missing. There is no Authenticode signing.
 7. `publish` (tags only) downloads all artifacts, adds `install.sh`/`install.ps1`, and writes `SHA256SUMS.txt`. It runs `update-manifest.sh` (prerelease when the tag contains `-`) and signs `manifest.json` with `openssl pkeyutl -sign -rawin` (Ed25519) using secret `UPDATE_SIGNING_KEY`. It re-verifies the signature against the `k1` public key bytes parsed from `crates/manta-app/src/update/manifest.rs`, appends both files to `SHA256SUMS.txt`, and runs `gh release create` (`--prerelease` for `-rc` tags).
 
@@ -64,6 +64,7 @@ Installers:
 - CI env: `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_{DEV,TEST}_DEBUG=0` (ci.yml), `CARGO_PROFILE_RELEASE_STRIP=symbols` (release.yml), `NFPM_VERSION=2.49.0`, `APPIMAGETOOL_VERSION=1.9.1`.
 - Installer env: `MANTA_VERSION`, `MANTA_RELEASES_URL`.
 - Secrets: `UPDATE_SIGNING_KEY` (the `k1` Ed25519 private key PEM) is in repo secrets. The spare `k2` key stays offline. Never commit a private key.
+- macOS signing secrets (optional; without `MACOS_CERT_P12` tag builds stay ad-hoc): `MACOS_CERT_P12` (base64 of the Developer ID Application `.p12`), `MACOS_CERT_PASSWORD`, and for notarization `APPLE_API_KEY_P8` (the `AuthKey_*.p8` text), `APPLE_API_KEY_ID`, `APPLE_API_ISSUER_ID`. With the certificate set, a missing API key fails the job.
 - Test env: `MANTA_TEST_PG_URL`, `MANTA_TEST_MYSQL_URL` (and `MANTA_TEST_MYSQL_ENGINE` in drivers) enable `#[ignore]`d live-DB tests.
 
 ## Invariants & gotchas
@@ -77,7 +78,7 @@ Installers:
 - ci.yml ignores `**/*.md`, `docs/**`, `packaging/**` and `release.yml` changes. Packaging changes are only exercised by `release.yml` (main push or dispatch).
 - The release concurrency group cancels superseded main and dispatch dev builds, but never tag builds.
 - Vendored crates are excluded from the workspace and tested separately. Every patch carries a `// MANTA:` comment and a row in `vendor/PATCHES.md`.
-- The macOS and Windows binaries are unsigned (ad-hoc codesign only). The Linux AppImage needs `APPIMAGE_EXTRACT_AND_RUN=1` in CI (no FUSE).
+- The Windows binaries are unsigned. The macOS app is signed and notarized only on tag builds with the signing secrets set; otherwise it is ad-hoc signed and Gatekeeper blocks its first open from a browser download. The Linux AppImage needs `APPIMAGE_EXTRACT_AND_RUN=1` in CI (no FUSE).
 - `nfpm.yaml` reads `ARCH` and `VERSION` from env. `contents.src` paths must be literal.
 
 ## Tests
