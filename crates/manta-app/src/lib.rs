@@ -47,6 +47,7 @@ pub mod sidebar;
 pub mod sql_complete;
 pub mod sql_format;
 pub mod sql_spans;
+pub mod star_prompt;
 pub mod state;
 pub mod tab_wheel;
 pub mod table_ops;

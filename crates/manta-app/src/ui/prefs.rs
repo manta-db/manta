@@ -454,6 +454,8 @@ pub struct UiPrefs {
     pub ai_usage: AiUsagePrefs,
     /// In-app update preferences.
     pub updates: UpdatePrefs,
+    /// "Star on GitHub" prompt state.
+    pub star: crate::star_prompt::StarPrefs,
     /// Connections sidebar View options popover state.
     pub connection_view: ConnectionViewPrefs,
 }
@@ -493,6 +495,7 @@ impl Default for UiPrefs {
             ai_agents: AiAgentPrefs::default(),
             ai_usage: AiUsagePrefs::default(),
             updates: UpdatePrefs::default(),
+            star: crate::star_prompt::StarPrefs::default(),
             connection_view: ConnectionViewPrefs::default(),
         }
     }
@@ -792,6 +795,23 @@ impl UiPrefs {
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
             {
                 prefs.updates.channel = Some(c);
+            }
+        }
+        // Per-field so one bad value keeps the rest.
+        if let Some(st) = value.get("star").and_then(|v| v.as_object()) {
+            let count = |k: &str| {
+                st.get(k)
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n.min(u32::MAX as u64) as u32)
+            };
+            if let Some(n) = count("launches") {
+                prefs.star.launches = n;
+            }
+            if let Some(n) = count("next_ask") {
+                prefs.star.next_ask = n;
+            }
+            if let Some(b) = st.get("done").and_then(|v| v.as_bool()) {
+                prefs.star.done = b;
             }
         }
         // Per-field so one bad value keeps the rest.
@@ -1262,6 +1282,34 @@ mod tests {
         let bad = load_text(r#"{"updates":{"auto_check":false,"channel":"Nightly"}}"#);
         assert!(!bad.updates.auto_check);
         assert_eq!(bad.updates.channel, None);
+    }
+
+    #[test]
+    fn prefs_roundtrip_star() {
+        use crate::star_prompt::StarPrefs;
+        let legacy = load_text(r#"{"theme":"dark"}"#);
+        assert_eq!(legacy.star, StarPrefs::default());
+
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("ui.json");
+        let mut prefs = UiPrefs::default();
+        prefs.star = StarPrefs {
+            launches: 4,
+            next_ask: 9,
+            done: true,
+        };
+        prefs.save(&p).unwrap();
+        assert_eq!(UiPrefs::load(&p).star, prefs.star);
+
+        let bad = load_text(r#"{"star":{"launches":"x","next_ask":9,"done":true}}"#);
+        assert_eq!(
+            bad.star,
+            StarPrefs {
+                launches: 0,
+                next_ask: 9,
+                done: true
+            }
+        );
     }
 
     #[test]
