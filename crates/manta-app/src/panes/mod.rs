@@ -79,7 +79,7 @@ use manta_app::settings_state::{UpdateStatusLine, status_text};
 use manta_app::update::apply::{
     Prepared, SKIP_THIS_SESSION, install_now, install_on_quit, prepare,
 };
-use manta_app::star_prompt::{GhStatus, REPO_URL, gh_star, gh_star_status};
+use manta_app::star_prompt::{REPO_URL, gh_star, gh_star_status};
 use manta_app::update::fetch::find_offer;
 use manta_app::update::install::{InstallKind, asset_key};
 use manta_app::update::model::{Phase, UpdateModel, effective_channel};
@@ -9742,11 +9742,12 @@ impl Shell {
                 .spawn(async { gh_star_status() })
                 .await;
             this.update(cx, |shell, cx| {
-                match status {
-                    GhStatus::Starred => shell.finish_star_prompt(cx),
-                    GhStatus::NotStarred => shell.star = StarCard::Ask { gh: true },
-                    GhStatus::Unavailable => shell.star = StarCard::Ask { gh: false },
+                if let Some(gh) = shell.ui_prefs.star.check_result(status) {
+                    shell.star = StarCard::Ask { gh };
                 }
+                save_ui_prefs(cx, move |p| {
+                    p.star.check_result(status);
+                });
                 cx.notify();
             })
             .ok();

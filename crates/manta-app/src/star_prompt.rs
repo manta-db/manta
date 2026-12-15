@@ -38,6 +38,17 @@ impl StarPrefs {
     pub fn finish(&mut self) {
         self.done = true;
     }
+
+    /// Applies the `gh` check. `Some(gh)` shows the card; it already counts as "Later",
+    /// so a card that is ignored (or hidden by the update card) waits too.
+    pub fn check_result(&mut self, status: GhStatus) -> Option<bool> {
+        if status == GhStatus::Starred {
+            self.finish();
+            return None;
+        }
+        self.later();
+        Some(status == GhStatus::NotStarred)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +119,31 @@ mod tests {
         assert!(!s.is_due()); // launch 7
         s.record_launch();
         assert!(s.is_due()); // launch 8
+    }
+
+    #[test]
+    fn ignored_card_waits_like_later() {
+        let mut s = StarPrefs {
+            launches: 3,
+            ..Default::default()
+        };
+        assert_eq!(s.check_result(GhStatus::NotStarred), Some(true));
+        assert!(!s.is_due());
+        assert_eq!(s.next_ask, 8);
+
+        let mut s = StarPrefs {
+            launches: 3,
+            ..Default::default()
+        };
+        assert_eq!(s.check_result(GhStatus::Unavailable), Some(false));
+        assert_eq!(s.next_ask, 8);
+
+        let mut s = StarPrefs {
+            launches: 3,
+            ..Default::default()
+        };
+        assert_eq!(s.check_result(GhStatus::Starred), None);
+        assert!(s.done);
     }
 
     #[test]

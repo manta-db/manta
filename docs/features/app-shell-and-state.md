@@ -79,7 +79,7 @@ Keyboard: chords that terminals use (Ctrl+K/N/O/B, Esc) are bound in `Workspace 
 
 Settings: `open_settings_route(SettingsRoute)` opens `SettingsPage`. The page emits `SettingsEvent`s that `Shell::handle_settings_event` applies (theme, scale, grid density, agents, updates, license...). Esc uses `step_back_on_escape` before closing.
 
-Star prompt: `start_star_prompt` (primary window only) counts the launch in `UiPrefs.star` (`manta_app::star_prompt::StarPrefs`). Once `is_due` (launch 3, or 5 launches after "Later"), it runs `gh api user/starred/manta-db/manta` off the UI thread. Already starred finishes silently. Otherwise `views/star_card.rs` shows in the update card's corner, and it is hidden while the update card is visible. Star goes through `gh api -X PUT`, or opens the repo page when `gh` is missing, logged out or fails. Star and "Don't ask again" set `done`.
+Star prompt: `start_star_prompt` (primary window only) counts the launch in `UiPrefs.star` (`manta_app::star_prompt::StarPrefs`). Once `is_due` (launch 3, then 5 launches after each time it asks), it runs `gh api user/starred/manta-db/manta` off the UI thread. Already starred finishes silently. Otherwise `views/star_card.rs` shows in the update card's corner, and it is hidden while the update card is visible. Star goes through `gh api -X PUT`, or opens the repo page when `gh` is missing, logged out or fails. Star and "Don't ask again" set `done`.
 
 ## Persistence & config
 
