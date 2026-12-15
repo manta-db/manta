@@ -736,6 +736,11 @@ impl DriverRegistry {
 pub trait DriverProvider: Send + Sync {
     /// Returns the (possibly cached) driver adapter for `connection_id`.
     async fn driver(&self, connection_id: &str) -> Result<Arc<dyn DriverAdapter>>;
+
+    /// Whether `connection_id` currently has an open connection. Defaults to `false`.
+    fn is_connected(&self, _connection_id: &str) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

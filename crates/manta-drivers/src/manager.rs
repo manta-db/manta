@@ -237,6 +237,10 @@ impl ConnectionManager {
 
 #[async_trait]
 impl DriverProvider for ConnectionManager {
+    fn is_connected(&self, connection_id: &str) -> bool {
+        ConnectionManager::is_connected(self, connection_id)
+    }
+
     async fn driver(&self, connection_id: &str) -> Result<Arc<dyn DriverAdapter>> {
         let slot = {
             let maint = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());

@@ -181,6 +181,8 @@ pub struct StatusPayload {
     pub database: String,
     pub access_mode: AccessMode,
     pub env_tag: EnvTag,
+    #[serde(default)]
+    pub cross_connection: bool,
 }
 
 /// Public, secret-free metadata of one connection exposed to workspace MCP clients.
@@ -246,6 +248,14 @@ pub enum UiEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_payload_cross_connection_defaults_false() {
+        let v = serde_json::json!({"connection_name":"c","engine":"Postgres","database":"d",
+            "access_mode":"ReadOnly","env_tag":"Local"});
+        let s: StatusPayload = serde_json::from_value(v).unwrap();
+        assert!(!s.cross_connection);
+    }
 
     #[test]
     fn agent_status_round_trips() {

@@ -261,6 +261,7 @@ async fn dispatch(
                 database: scope.database.clone(),
                 access_mode: scope.access_mode,
                 env_tag: scope.env_tag,
+                cross_connection: false,
             })),
             AuthContext::Workspace { .. } => json(&BridgeCapabilities::Workspace {
                 connections: shared.workspace.enabled_connections(),
@@ -273,6 +274,7 @@ async fn dispatch(
                 database: scope.database.clone(),
                 access_mode: scope.access_mode,
                 env_tag: scope.env_tag,
+                cross_connection: false,
             }),
             AuthContext::Workspace { .. } => Err(MantaError::Unsupported(
                 "status is only available for worktree-scoped tokens; use list_connections or capabilities".into(),
