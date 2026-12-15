@@ -97,6 +97,7 @@ struct WorkspaceCatalog {
     token: Option<String>,
     connections: Vec<WorkspaceConnectionInfo>,
     disabled_ids: HashSet<String>,
+    agent_cross_connection: bool,
 }
 
 /// Live workspace MCP configuration and connection catalog shared with the bridge router.
@@ -198,38 +199,90 @@ impl WorkspaceCatalogStore {
             .filter(|c| !guard.disabled_ids.contains(&c.id))
             .collect();
 
-        if let Some(by_id) = enabled.iter().find(|c| c.id == needle) {
-            return Ok((*by_id).clone());
-        }
+        match_selector(
+            &enabled,
+            needle,
+            format!("connection {needle:?} not found or disabled for MCP"),
+        )
+        .cloned()
+    }
 
-        let exact_name: Vec<&WorkspaceConnectionInfo> =
-            enabled.iter().copied().filter(|c| c.name == needle).collect();
-        if exact_name.len() == 1 {
-            return Ok(exact_name[0].clone());
-        }
-        if exact_name.len() > 1 {
-            return Err(MantaError::Unsupported(format!(
-                "multiple enabled connections are named {needle:?}; specify the connection id instead"
-            )));
-        }
+    pub fn set_agent_cross_connection(&self, on: bool) {
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .agent_cross_connection = on;
+    }
 
-        let ci_name: Vec<&WorkspaceConnectionInfo> = enabled
+    pub fn agent_cross_connection(&self) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .agent_cross_connection
+    }
+
+    /// Token-free variant of `resolve_connection` for in-app agents: ignores the MCP `enabled`
+    /// flag and token, honours only the cross-connection flag and `disabled_ids`.
+    pub fn resolve_for_agent(&self, selector: &str) -> Result<WorkspaceConnectionInfo> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if !guard.agent_cross_connection {
+            return Err(MantaError::Unsupported(
+                "worktree-scoped token cannot override connection or database".into(),
+            ));
+        }
+        let needle = selector.trim();
+        if needle.is_empty() {
+            return Err(MantaError::Unsupported(
+                "connection name or id is required".into(),
+            ));
+        }
+        let allowed: Vec<&WorkspaceConnectionInfo> = guard
+            .connections
             .iter()
-            .copied()
-            .filter(|c| c.name.eq_ignore_ascii_case(needle))
+            .filter(|c| !guard.disabled_ids.contains(&c.id))
             .collect();
-        if ci_name.len() == 1 {
-            return Ok(ci_name[0].clone());
-        }
-        if ci_name.len() > 1 {
-            return Err(MantaError::Unsupported(format!(
-                "multiple enabled connections match {needle:?}; specify the connection id instead"
-            )));
-        }
+        match_selector(
+            &allowed,
+            needle,
+            format!("connection {needle:?} not found or not allowed for agents"),
+        )
+        .cloned()
+    }
 
-        Err(MantaError::Unsupported(format!(
-            "connection {needle:?} not found or disabled for MCP"
-        )))
+    /// Re-checks the flag and exclusion list and fetches live metadata for a cross target.
+    pub fn resolve_live_for_agent(&self, connection_id: &str) -> Result<WorkspaceConnectionInfo> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let off = || {
+            MantaError::Auth(
+                "cross-connection access was turned off or the connection is no longer allowed"
+                    .into(),
+            )
+        };
+        if !guard.agent_cross_connection || guard.disabled_ids.contains(connection_id) {
+            return Err(off());
+        }
+        guard
+            .connections
+            .iter()
+            .find(|c| c.id == connection_id)
+            .cloned()
+            .ok_or_else(off)
+    }
+
+    /// Same exclusion filter as `enabled_connections`; connected filtering is the router's job.
+    pub fn agent_connections(&self) -> Vec<WorkspaceConnectionInfo> {
+        self.enabled_connections()
+    }
+
+    /// Unfiltered lookup by id (the tab's own connection).
+    pub fn find(&self, connection_id: &str) -> Option<WorkspaceConnectionInfo> {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .connections
+            .iter()
+            .find(|c| c.id == connection_id)
+            .cloned()
     }
 
     /// Re-verifies workspace auth and fetches live metadata for `connection_id` (used to close
@@ -261,5 +314,112 @@ impl WorkspaceCatalogStore {
             .find(|c| c.id == connection_id)
             .cloned()
             .ok_or_else(|| MantaError::Unsupported("connection is no longer available".into()))
+    }
+}
+
+/// Matches `needle` by exact id, else unique exact name, else unique case-insensitive name.
+fn match_selector<'a>(
+    candidates: &[&'a WorkspaceConnectionInfo],
+    needle: &str,
+    not_found: String,
+) -> Result<&'a WorkspaceConnectionInfo> {
+    if let Some(by_id) = candidates.iter().find(|c| c.id == needle) {
+        return Ok(by_id);
+    }
+
+    let exact_name: Vec<&WorkspaceConnectionInfo> =
+        candidates.iter().copied().filter(|c| c.name == needle).collect();
+    if exact_name.len() == 1 {
+        return Ok(exact_name[0]);
+    }
+    if exact_name.len() > 1 {
+        return Err(MantaError::Unsupported(format!(
+            "multiple enabled connections are named {needle:?}; specify the connection id instead"
+        )));
+    }
+
+    let ci_name: Vec<&WorkspaceConnectionInfo> = candidates
+        .iter()
+        .copied()
+        .filter(|c| c.name.eq_ignore_ascii_case(needle))
+        .collect();
+    if ci_name.len() == 1 {
+        return Ok(ci_name[0]);
+    }
+    if ci_name.len() > 1 {
+        return Err(MantaError::Unsupported(format!(
+            "multiple enabled connections match {needle:?}; specify the connection id instead"
+        )));
+    }
+
+    Err(MantaError::Unsupported(not_found))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use manta_core::connection::EngineKind;
+
+    fn info(id: &str, name: &str) -> WorkspaceConnectionInfo {
+        WorkspaceConnectionInfo {
+            id: id.into(),
+            name: name.into(),
+            engine: EngineKind::Sqlite,
+            env_tag: EnvTag::Local,
+            access_mode: AccessMode::ReadOnly,
+            default_database: None,
+            agent_query_timeout_secs: 30,
+        }
+    }
+
+    fn store(excluded: &[&str]) -> WorkspaceCatalogStore {
+        let s = WorkspaceCatalogStore::default();
+        s.set_connections(vec![info("c1", "Main"), info("c2", "Main")]);
+        s.set_config(false, None, excluded.iter().map(|x| x.to_string()).collect());
+        s
+    }
+
+    #[test]
+    fn agent_resolve_refused_when_flag_off() {
+        let s = store(&[]);
+        assert!(matches!(
+            s.resolve_for_agent("c1"),
+            Err(MantaError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn agent_resolve_skips_excluded_and_hides_ambiguity() {
+        let s = store(&["c2"]);
+        s.set_agent_cross_connection(true);
+        assert_eq!(s.resolve_for_agent("Main").unwrap().id, "c1");
+        let msg = s.resolve_for_agent("c2").unwrap_err().to_string();
+        assert!(!msg.contains("multiple"), "{msg}");
+    }
+
+    #[test]
+    fn agent_resolve_ignores_mcp_enabled_and_token() {
+        let s = store(&[]);
+        s.set_config(false, None, HashSet::new());
+        s.set_agent_cross_connection(true);
+        assert!(s.resolve_for_agent("c1").is_ok());
+    }
+
+    #[test]
+    fn agent_live_fails_after_flag_off_or_exclusion() {
+        let s = store(&[]);
+        s.set_agent_cross_connection(true);
+        assert!(s.resolve_live_for_agent("c1").is_ok());
+        s.set_agent_cross_connection(false);
+        assert!(matches!(
+            s.resolve_live_for_agent("c1"),
+            Err(MantaError::Auth(_))
+        ));
+        s.set_agent_cross_connection(true);
+        s.set_config(false, None, HashSet::from(["c1".to_string()]));
+        assert!(matches!(
+            s.resolve_live_for_agent("c1"),
+            Err(MantaError::Auth(_))
+        ));
     }
 }

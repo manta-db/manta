@@ -167,6 +167,11 @@ impl BridgeHandle {
             .set_config(enabled, token, disabled_ids);
     }
 
+    /// Turns in-app agents' cross-connection access on or off.
+    pub fn set_agent_cross_connection(&self, on: bool) {
+        self.shared.workspace.set_agent_cross_connection(on);
+    }
+
     /// Replaces the live snapshot of workspace connections exposed to MCP (filtered by
     /// `disabled_ids` at request time).
     pub fn set_workspace_connections(&self, connections: Vec<WorkspaceConnectionInfo>) {
