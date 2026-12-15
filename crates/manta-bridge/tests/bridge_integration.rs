@@ -2037,7 +2037,7 @@ async fn agent_cross_approval_owned_by_tab() {
 
 #[tokio::test]
 async fn agent_cross_switch_off_before_approve_refuses_write() {
-    let (h, _, t) = cross_harness(
+    let (h, p, t) = cross_harness(
         AccessMode::ApprovalRequired,
         vec![pg("c2", "Other", AccessMode::ApprovalRequired)],
         &["c2"],
@@ -2062,6 +2062,7 @@ async fn agent_cross_switch_off_before_approve_refuses_write() {
     }
 
     h.handle.set_agent_cross_connection(false);
+    let calls = p.calls.load(Ordering::SeqCst);
     h.approvals
         .decide(&cross_id, ApprovalDecision::Approve)
         .await
@@ -2074,10 +2075,112 @@ async fn agent_cross_switch_off_before_approve_refuses_write() {
         "{r:?}"
     );
     assert_eq!(h.mock.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(p.calls.load(Ordering::SeqCst), calls);
     assert!(matches!(
         h.approvals.get(&tab_id).await.unwrap().state,
         ApprovalState::Pending
     ));
+}
+
+#[tokio::test]
+async fn agent_cross_switch_off_refuses_own_database_override() {
+    let (h, _, t) = cross_harness(AccessMode::ApprovalRequired, vec![], &[], &[]).await;
+    let mut other_db = Client::connect(&h.path).await;
+    other_db
+        .send(
+            &t,
+            BridgeMethod::Mutate {
+                statement: "DELETE FROM x".into(),
+                reason: "because".into(),
+                preview: None,
+                wait_secs: Some(5),
+                connection: None,
+                database: Some("other".into()),
+            },
+        )
+        .await;
+    let override_id = wait_pending(&h.approvals).await;
+    let mut tab = Client::connect(&h.path).await;
+    tab.send(&t, mutate("DELETE FROM y", None, Some(5))).await;
+    eventually(|| {
+        let a = h.approvals.clone();
+        async move { a.all_pending().await.len() == 2 }
+    })
+    .await;
+    let tab_id = h
+        .approvals
+        .all_pending()
+        .await
+        .into_iter()
+        .find(|r| r.request.id != override_id)
+        .unwrap()
+        .request
+        .id;
+
+    h.handle.set_agent_cross_connection(false);
+    h.approvals
+        .decide(&override_id, ApprovalDecision::Approve)
+        .await
+        .unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(5), other_db.recv())
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome(&r).state, ApprovalState::Failed { .. }),
+        "{r:?}"
+    );
+    assert_eq!(h.mock.writes.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        h.approvals.get(&tab_id).await.unwrap().state,
+        ApprovalState::Pending
+    ));
+}
+
+#[tokio::test]
+async fn agent_cross_duplicate_own_name_is_ambiguous() {
+    let (h, _, t) = cross_harness(
+        AccessMode::AutoApprove,
+        vec![pg("c2", "local", AccessMode::AutoApprove)],
+        &["c2"],
+        &[],
+    )
+    .await;
+    let r = call(&h, &t, query_on("local", None, false)).await;
+    assert_eq!(code(&r), "bad_request");
+    assert!(
+        r.error.unwrap().message.contains("specify the connection id"),
+    );
+}
+
+#[tokio::test]
+async fn agent_cross_case_variant_name_targets_other_connection() {
+    let (h, _, _) = cross_harness(
+        AccessMode::AutoApprove,
+        vec![pg("c2", "STAGING", AccessMode::ReadOnly)],
+        &["c2"],
+        &[],
+    )
+    .await;
+    let t = h.handle.issue_token(SessionScope {
+        connection_name: "staging".into(),
+        ..scope("s1", AccessMode::AutoApprove)
+    });
+    let r = call(&h, &t, mutate_on("STAGING", None)).await;
+    assert_eq!(code(&r), "read_only_blocked", "{r:?}");
+    assert_eq!(h.mock.writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn agent_cross_excluded_duplicate_name_not_ambiguous() {
+    let (h, _, t) = cross_harness(
+        AccessMode::AutoApprove,
+        vec![pg("c2", "local", AccessMode::AutoApprove)],
+        &["c2"],
+        &["c2"],
+    )
+    .await;
+    let r = call(&h, &t, query_on("local", None, false)).await;
+    assert!(r.ok, "{r:?}");
 }
 
 #[tokio::test]

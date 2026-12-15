@@ -231,21 +231,64 @@ fn live_cross_target(shared: &Shared, connection_id: &str) -> Result<WorkspaceCo
     Ok(conn)
 }
 
+/// The in-app tab's token, or an auth error once the agent session ended.
+fn tab_live(shared: &Shared, token: &str) -> Result<SessionScope> {
+    shared
+        .tokens
+        .lookup(token)
+        .ok_or_else(|| MantaError::Auth("session token revoked".into()))
+}
+
+/// A tab-scoped database override is a cross-connection capability: refused once the switch is off.
+fn check_own_database_override(shared: &Shared, database: &str, original: &str) -> Result<()> {
+    if database != original && !shared.workspace.agent_cross_connection() {
+        return Err(MantaError::Unsupported(
+            "cross-connection access was turned off; the database override is no longer allowed"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Resolves an in-app agent's `connection` selector: `None` for the tab's own connection (never
 /// subject to exclusion or connected checks), else an allowed, connected cross target.
+/// Order: tab id; exact name across the tab and allowed connections (duplicates are ambiguous);
+/// the catalog resolver; finally a case-insensitive match on the tab's own name.
 fn resolve_agent_target(
     shared: &Shared,
     tab: &SessionScope,
     selector: &str,
 ) -> Result<Option<WorkspaceConnectionInfo>> {
     let needle = selector.trim();
-    if needle == tab.connection_id
-        || needle == tab.connection_name
-        || needle.eq_ignore_ascii_case(&tab.connection_name)
-    {
+    if needle == tab.connection_id {
         return Ok(None);
     }
-    let conn = shared.workspace.resolve_for_agent(needle)?;
+    // Allowed only: excluded connections must never cause (and so reveal) ambiguity.
+    let others: Vec<WorkspaceConnectionInfo> = shared
+        .workspace
+        .agent_connections()
+        .into_iter()
+        .filter(|c| c.id != tab.connection_id)
+        .collect();
+    if needle == tab.connection_name {
+        if others.iter().any(|c| c.name == needle) {
+            return Err(MantaError::Unsupported(format!(
+                "multiple enabled connections are named {needle:?}; specify the connection id instead"
+            )));
+        }
+        return Ok(None);
+    }
+    let conn = match shared.workspace.resolve_for_agent(needle) {
+        Ok(conn) => conn,
+        // No other connection matches even case-insensitively, so this was a not-found.
+        Err(_)
+            if needle.eq_ignore_ascii_case(&tab.connection_name)
+                && !others.iter().any(|c| c.name.eq_ignore_ascii_case(needle)) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
     if conn.id == tab.connection_id {
         return Ok(None);
     }
@@ -317,15 +360,10 @@ fn reverify_live_scope(
     token: &str,
     prev: &SessionScope,
 ) -> Result<SessionScope> {
-    let tab_live = || {
-        shared
-            .tokens
-            .lookup(token)
-            .ok_or_else(|| MantaError::Auth("session token revoked".into()))
-    };
     match kind {
         ScopeKind::Tab => {
-            let live = tab_live()?;
+            let live = tab_live(shared, token)?;
+            check_own_database_override(shared, &prev.database, &live.database)?;
             // A database override survives re-verification; everything else comes from the live tab.
             Ok(SessionScope {
                 database: prev.database.clone(),
@@ -333,7 +371,7 @@ fn reverify_live_scope(
             })
         }
         ScopeKind::AgentCross => {
-            tab_live()?;
+            tab_live(shared, token)?;
             let conn = live_cross_target(shared, &prev.connection_id)?;
             let mut scope = scope_from_workspace(&conn, prev.database.clone(), &prev.agent_name);
             scope.agent_session_id = prev.agent_session_id.clone();
@@ -426,6 +464,7 @@ async fn dispatch(
                     }
                     Some(conn) => {
                         let driver = shared.drivers.driver(&conn.id).await?;
+                        tab_live(shared, token)?;
                         live_cross_target(shared, &conn.id)?;
                         json(&driver.list_databases().await?)
                     }
@@ -792,7 +831,9 @@ async fn execute_when_approved(
                 // A stopped in-app agent's session is gone; its approved write still runs under
                 // the scope it was submitted with unless the connection was edited while live.
                 let live = shared.tokens.lookup(&token);
-                live.as_ref().unwrap_or(&scope).access_mode
+                let base = live.as_ref().unwrap_or(&scope);
+                check_own_database_override(&shared, &scope.database, &base.database)?;
+                base.access_mode
             }
         };
         check_execution(

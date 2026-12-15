@@ -253,7 +253,7 @@ impl WorkspaceCatalogStore {
     pub fn resolve_live_for_agent(&self, connection_id: &str) -> Result<WorkspaceConnectionInfo> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let off = || {
-            MantaError::Auth(
+            MantaError::Unsupported(
                 "cross-connection access was turned off or the connection is no longer allowed"
                     .into(),
             )
@@ -413,13 +413,13 @@ mod tests {
         s.set_agent_cross_connection(false);
         assert!(matches!(
             s.resolve_live_for_agent("c1"),
-            Err(MantaError::Auth(_))
+            Err(MantaError::Unsupported(_))
         ));
         s.set_agent_cross_connection(true);
         s.set_config(false, None, HashSet::from(["c1".to_string()]));
         assert!(matches!(
             s.resolve_live_for_agent("c1"),
-            Err(MantaError::Auth(_))
+            Err(MantaError::Unsupported(_))
         ));
     }
 }

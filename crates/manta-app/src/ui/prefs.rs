@@ -1118,6 +1118,18 @@ mod tests {
         assert!(!v.show_group && !v.show_tags);
     }
 
+    #[test]
+    fn mcp_agent_cross_connection_loads_and_round_trips() {
+        assert!(load_text(r#"{"mcp":{"agent_cross_connection":true}}"#).mcp.agent_cross_connection);
+        assert!(!load_text("{}").mcp.agent_cross_connection);
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("ui.json");
+        let mut prefs = UiPrefs::default();
+        prefs.mcp.agent_cross_connection = true;
+        prefs.save(&p).unwrap();
+        assert!(UiPrefs::load(&p).mcp.agent_cross_connection);
+    }
+
     fn load_text(text: &str) -> UiPrefs {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("ui.json");
