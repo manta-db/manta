@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::update::fetch::command;
 
 pub const REPO_URL: &str = "https://github.com/manta-db/manta";
-const STAR_PATH: &str = "/user/starred/manta-db/manta";
+// No leading slash: Git Bash-launched `gh` would read it as a file path.
+const STAR_PATH: &str = "user/starred/manta-db/manta";
 /// The first launch that asks.
 pub const FIRST_ASK: u32 = 3;
 /// Launches to wait after "Later".

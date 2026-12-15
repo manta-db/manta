@@ -79,6 +79,7 @@ use manta_app::settings_state::{UpdateStatusLine, status_text};
 use manta_app::update::apply::{
     Prepared, SKIP_THIS_SESSION, install_now, install_on_quit, prepare,
 };
+use manta_app::star_prompt::{GhStatus, REPO_URL, gh_star, gh_star_status};
 use manta_app::update::fetch::find_offer;
 use manta_app::update::install::{InstallKind, asset_key};
 use manta_app::update::model::{Phase, UpdateModel, effective_channel};
@@ -149,6 +150,7 @@ use crate::views::profiles_dialog::{ProfilesDialog, ProfilesDialogEvent};
 use crate::views::transfer_dialog::{TransferDialog, TransferEvent};
 use crate::views::server_dashboard::{ServerDashboardEvent, ServerDashboardView};
 use crate::views::pro_gate::{self, ProGateModal};
+use crate::views::star_card::{self, StarCard};
 use crate::views::update_card;
 use manta_app::license::ProFeature;
 use crate::views::confirm_dialog::{
@@ -524,6 +526,8 @@ pub struct Shell {
     update_restarting: bool,
     /// The install kind is still being detected; Check now waits for it.
     update_detecting: bool,
+    /// The "star us on GitHub" card.
+    star: StarCard,
     /// Bridge event forwarding and the once-a-second card refresh.
     _tasks: Vec<Task<()>>,
     /// Search-field watches of the "+" menu and the palette, and the focus fallback.
@@ -785,6 +789,7 @@ impl Shell {
             update_download_gen: 0,
             update_restarting: false,
             update_detecting: false,
+            star: StarCard::Hidden,
             _tasks: Vec::new(),
             _watches: watches,
         };
@@ -795,6 +800,7 @@ impl Shell {
         shell.start_usage_polling(window, cx);
         shell.start_workspace_saving(cx);
         shell.start_update_checks(cx);
+        shell.start_star_prompt(cx);
         shell.schedule_license_validation(cx);
         shell
     }
@@ -9719,6 +9725,94 @@ impl Shell {
         .detach();
     }
 
+    /// Counts this launch; when the star prompt is due, asks `gh` off the UI thread.
+    fn start_star_prompt(&mut self, cx: &mut Context<Self>) {
+        // A second window (no workspace lock) neither counts nor asks.
+        if self.services.workspace.is_err() {
+            return;
+        }
+        self.ui_prefs.star.record_launch();
+        save_ui_prefs(cx, |p| p.star.record_launch());
+        if !current_ui_prefs(cx).star.is_due() {
+            return;
+        }
+        self._tasks.push(cx.spawn(async move |this, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async { gh_star_status() })
+                .await;
+            this.update(cx, |shell, cx| {
+                match status {
+                    GhStatus::Starred => shell.finish_star_prompt(cx),
+                    GhStatus::NotStarred => shell.star = StarCard::Ask { gh: true },
+                    GhStatus::Unavailable => shell.star = StarCard::Ask { gh: false },
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn finish_star_prompt(&mut self, cx: &mut Context<Self>) {
+        self.ui_prefs.star.finish();
+        save_ui_prefs(cx, |p| p.star.finish());
+    }
+
+    /// Star: through `gh` when it works, else the repo page in the browser.
+    pub(crate) fn star_card_star(&mut self, cx: &mut Context<Self>) {
+        let StarCard::Ask { gh } = self.star else {
+            return;
+        };
+        self.finish_star_prompt(cx);
+        if !gh {
+            cx.open_url(REPO_URL);
+            self.star = StarCard::Hidden;
+            cx.notify();
+            return;
+        }
+        // Hidden while `gh` runs, so a second click cannot star twice.
+        self.star = StarCard::Hidden;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let ok = cx.background_executor().spawn(async { gh_star() }).await;
+            let shown = this
+                .update(cx, |shell, cx| {
+                    if ok {
+                        shell.star = StarCard::Thanks;
+                    } else {
+                        cx.open_url(REPO_URL);
+                    }
+                    cx.notify();
+                    ok
+                })
+                .unwrap_or(false);
+            if !shown {
+                return;
+            }
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            this.update(cx, |shell, cx| {
+                shell.star = StarCard::Hidden;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Later or ×: ask again after `LATER_GAP` more launches.
+    pub(crate) fn star_card_later(&mut self, cx: &mut Context<Self>) {
+        self.ui_prefs.star.later();
+        save_ui_prefs(cx, |p| p.star.later());
+        self.star = StarCard::Hidden;
+        cx.notify();
+    }
+
+    pub(crate) fn star_card_never(&mut self, cx: &mut Context<Self>) {
+        self.finish_star_prompt(cx);
+        self.star = StarCard::Hidden;
+        cx.notify();
+    }
+
     /// × (or – while downloading): the status-bar chip takes over; × on an error clears it.
     pub(crate) fn hide_update_card(&mut self, cx: &mut Context<Self>) {
         self.update.dismiss();
@@ -10999,6 +11093,10 @@ impl Render for Shell {
                     .child(resizable_panel().child(main_column))
             }))
             .children(update_card::render(&self.update, cx))
+            // The update card wins the corner.
+            .when(!self.update.card_visible(), |d| {
+                d.children(star_card::render(self.star, cx))
+            })
             .when(self.palette.open, |d| {
                 d.child(command_palette::render(&self.palette, cx))
             })
