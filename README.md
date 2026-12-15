@@ -24,6 +24,10 @@
   <a href="https://github.com/manta-db/manta/stargazers"><img src="https://img.shields.io/github/stars/manta-db/manta?labelColor=333333&color=666666&logo=github" alt="GitHub stars" /></a>
 </p>
 
+
+https://github.com/user-attachments/assets/b93e97b4-999a-4017-bbec-9131d8ddd15d
+
+
 ---
 
 ## features
