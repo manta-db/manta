@@ -1423,6 +1423,10 @@ impl Shell {
                     max_h_px: docked_sheet_max_height(pane_h).round() as u16,
                     index,
                     total,
+                    foreign: self
+                        .agents
+                        .get(session_id)
+                        .is_some_and(|a| a.worktree != active.request.worktree),
                 },
             );
         }
@@ -1697,16 +1701,10 @@ impl Shell {
 
     /// Pending Manta approvals of agent `session_id`.
     fn pending_approvals(&self, session_id: &str) -> usize {
-        let Some(agent) = self.agents.get(session_id) else {
+        if !self.agents.contains_key(session_id) {
             return 0;
-        };
-        self.state.worktree(&agent.worktree).map_or(0, |wt| {
-            wt.cards()
-                .filter(|r| {
-                    r.request.agent_session_id == session_id && r.state == ApprovalState::Pending
-                })
-                .count()
-        })
+        }
+        self.state.session_pending_count(session_id)
     }
 
     pub(crate) fn agent_state(&self, session_id: &str) -> Option<AgentState> {

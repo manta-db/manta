@@ -50,7 +50,7 @@ use manta_app::ui::tokens::{
 use manta_app::ui::assets::{TAB_FOOT_LEFT_ASSET, TAB_FOOT_RIGHT_ASSET};
 use manta_app::ui::window_chrome::ChromeLayout;
 use manta_core::agent::AgentId;
-use manta_core::approval::{ApprovalRecord, ApprovalState};
+use manta_core::approval::ApprovalState;
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
 
 use super::{Shell, database_panel};
@@ -67,8 +67,6 @@ use crate::views::window_frame;
 /// feedback bar) anchored full-bleed under an agent terminal.
 fn docked_approval_sheet(
     shell: &Shell,
-    key: &WorktreeKey,
-    worktree: &WorktreeState,
     agent_session_id: &str,
     cx: &mut Context<Shell>,
 ) -> Option<AnyElement> {
@@ -77,7 +75,8 @@ fn docked_approval_sheet(
     if !is_docked_session(agent_session_id, &shell.docked_approval_sessions) {
         return None;
     }
-    let cards: Vec<&ApprovalRecord> = worktree.cards().collect();
+    // Spans worktrees: a cross-connection approval is stored under its target worktree.
+    let cards = shell.state.ordered_cards();
     if let Some((active, _, total)) = shell
         .approval_ui
         .active_for_session(agent_session_id, &cards)
@@ -101,12 +100,7 @@ fn docked_approval_sheet(
         let (card, _) = shell.cards.get(&active.request.id)?;
         return Some(card.clone().into_any_element());
     }
-    if let Some(finished) = worktree
-        .finished_cards
-        .iter()
-        .rev()
-        .find(|c| c.record.request.agent_session_id == agent_session_id)
-    {
+    if let Some((key, finished)) = shell.state.latest_finished_for_session(agent_session_id) {
         let on_dismiss = (finished.record.state == ApprovalState::Expired).then(|| {
             let target = key.clone();
             let id = finished.record.request.id.clone();
@@ -442,10 +436,7 @@ fn peek_overlay(shell: &Shell, cx: &mut Context<Shell>) -> Option<Div> {
         AgentState::Idle => "idle",
         AgentState::Exited => "exited",
     };
-    let sheet = shell
-        .state
-        .worktree(&agent.worktree)
-        .and_then(|wt| docked_approval_sheet(shell, &agent.worktree, wt, session, cx));
+    let sheet = docked_approval_sheet(shell, session, cx);
     let body = match sheet {
         None => agent.render(cx).into_any_element(),
         Some(sheet) => div()
@@ -2407,7 +2398,7 @@ fn pane_card(
                 }
                 .into_any_element(),
             };
-            match docked_approval_sheet(shell, key, worktree, agent_session_id, cx) {
+            match docked_approval_sheet(shell, agent_session_id, cx) {
                 None => agent,
                 Some(sheet) => div()
                     .size_full()

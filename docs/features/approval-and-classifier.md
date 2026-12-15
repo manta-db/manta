@@ -110,6 +110,7 @@ Every change publishes to the record's `watch` channel and to the `broadcast` ch
 - `Shell` seeds from `approvals.all_pending()` and listens on `approvals.subscribe()`. On each event it re-syncs (`resync_approvals`) and creates or updates `ApprovalCard` entities (`set_record`).
 - Card placement (`CardPresentation`, set by `Shell::sync_approval_sheets`):
   - Docked full-bleed under the requesting agent's pane when that pane is visible.
+  - Cards stay in their target worktree. The docked sheet and the tab badge find a session's cards across all worktrees (`session_pending_count`, `latest_finished_for_session`), so a cross-connection approval docks under the asking tab. Its header then shows `→ <connection>/<database>` and a `not this tab's database` pill (`CardPresentation::Docked { foreign }`).
   - Otherwise in `RightDock::Approvals`.
   - Off-tab and external-MCP pending approvals also raise `offscreen_toast`.
 - A card shows:

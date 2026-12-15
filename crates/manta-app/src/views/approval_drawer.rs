@@ -48,6 +48,8 @@ pub enum CardPresentation {
         max_h_px: u16,
         index: usize,
         total: usize,
+        /// The approval targets another worktree than the asking agent's tab.
+        foreign: bool,
     },
 }
 
@@ -348,6 +350,10 @@ impl ApprovalCard {
     ) -> Div {
         let p = palette(cx);
         let accent = if risk.high_risk { p.danger } else { p.accent };
+        let foreign = matches!(
+            self.presentation,
+            CardPresentation::Docked { foreign: true, .. }
+        );
         let words = |text: &'static str, color: u32| {
             div()
                 .flex_none()
@@ -391,8 +397,13 @@ impl ApprovalCard {
                     .truncate()
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.text))
-                    .child(self.meta.location.clone()),
-            );
+                    .child(if foreign {
+                        format!("→ {}", self.meta.location).into()
+                    } else {
+                        self.meta.location.clone()
+                    }),
+            )
+            .when(foreign, |d| d.child(foreign_pill(&p)));
         let top = div()
             .flex()
             .items_center()
@@ -794,6 +805,11 @@ fn prod_pill(p: &Palette) -> Div {
         .flex_none()
 }
 
+fn foreign_pill(p: &Palette) -> Div {
+    let bg = composite(p.warning, 0.16, p.panel);
+    pill("not this tab's database", None, p.warning, rgb(bg)).flex_none()
+}
+
 fn approve_button(
     id: impl Into<ElementId>,
     label: &'static str,
@@ -839,6 +855,7 @@ impl Render for ApprovalCard {
                 max_h_px,
                 index,
                 total,
+                ..
             } => self.render_docked(&risk, wide, max_h_px, index, total, cx),
         };
         el.on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {

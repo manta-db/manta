@@ -1238,6 +1238,30 @@ impl WorkspaceState {
         self.worktrees.values().flat_map(WorktreeState::cards)
     }
 
+    /// Approvals of agent `session_id` still waiting for a decision, in any worktree (a
+    /// cross-connection approval lives in its target's worktree).
+    pub fn session_pending_count(&self, session_id: &str) -> usize {
+        self.worktrees
+            .values()
+            .flat_map(|wt| &wt.pending_approvals)
+            .filter(|r| {
+                r.request.agent_session_id == session_id && r.state == ApprovalState::Pending
+            })
+            .count()
+    }
+
+    /// The newest finished card of agent `session_id` in any worktree, with that worktree.
+    pub fn latest_finished_for_session(
+        &self,
+        session_id: &str,
+    ) -> Option<(&WorktreeKey, &FinishedCard)> {
+        self.worktrees
+            .iter()
+            .flat_map(|(k, wt)| wt.finished_cards.iter().map(move |c| (k, c)))
+            .filter(|(_, c)| c.record.request.agent_session_id == session_id)
+            .max_by_key(|(_, c)| c.finished_at_ms)
+    }
+
     /// The ⚠ count of a worktree: its pending approvals, unless it is active (the status bar's
     /// approvals count and the Agents section already show them).
     pub fn badge_count(&self, key: &WorktreeKey) -> usize {

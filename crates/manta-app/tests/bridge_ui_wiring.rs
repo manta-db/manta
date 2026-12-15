@@ -1024,3 +1024,31 @@ impl WorktreeStateProbe {
         self.0.apply_ui_event(e);
     }
 }
+
+#[test]
+fn session_pending_count_spans_worktrees() {
+    let (a, b) = (db("a"), db("b"));
+    let mut ws = WorkspaceState::default();
+    for (id, key, session) in [("p1", &a, "s1"), ("p2", &b, "s1"), ("p3", &b, "s2")] {
+        let r = record(id, key, session, ApprovalState::Pending);
+        ws.apply_approval_event(changed(&r), NOW);
+    }
+    assert_eq!(ws.session_pending_count("s1"), 2);
+    assert_eq!(ws.session_pending_count("s2"), 1);
+}
+
+#[test]
+fn latest_finished_for_session_picks_newest_any_worktree() {
+    let (a, b) = (db("a"), db("b"));
+    let mut ws = WorkspaceState::default();
+    for (id, key, at) in [("f1", &a, NOW), ("f2", &b, NOW + 5)] {
+        let r = record(id, key, "s1", ApprovalState::Pending);
+        ws.apply_approval_event(changed(&r), at);
+        let r = record(id, key, "s1", executed(1));
+        ws.apply_approval_event(changed(&r), at);
+    }
+    let (key, card) = ws.latest_finished_for_session("s1").unwrap();
+    assert_eq!(key, &b);
+    assert_eq!(card.record.request.id, "f2");
+    assert!(ws.latest_finished_for_session("s2").is_none());
+}
