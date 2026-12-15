@@ -555,3 +555,83 @@ async fn mcp_exposes_implicit_default_db_for_clickhouse_and_multi_engine_tool_do
 
     handle.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_worktree_tools_follow_cross_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("bridge.sock");
+    let (handle, _events) = BridgeServer::start(
+        BridgeConfig::new(&sock),
+        Arc::new(MockProvider),
+        ApprovalManager::new(Duration::from_secs(60)),
+    )
+    .await
+    .unwrap();
+    let token = handle.issue_token(SessionScope {
+        connection_id: "c1".into(),
+        connection_name: "Local".into(),
+        engine: EngineKind::Postgres,
+        env_tag: EnvTag::Local,
+        database: "app".into(),
+        access_mode: AccessMode::ApprovalRequired,
+        agent_session_id: "s1".into(),
+        agent_name: "claude".into(),
+        agent_query_timeout_secs: 30,
+    });
+    let list = |sock: String, token: String| {
+        tokio::task::spawn_blocking(move || {
+            let cfg = McpConfig {
+                socket: sock,
+                token,
+                default_wait_secs: 5,
+            };
+            let res = run_lines(
+                cfg,
+                &[
+                    json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}),
+                    json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+                ],
+            );
+            by_id(&res, &json!(2))["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .clone()
+        })
+    };
+    let sock_s = sock.to_string_lossy().into_owned();
+    let names = |t: &[Value]| -> Vec<String> {
+        t.iter()
+            .map(|x| x["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    let off = list(sock_s.clone(), token.clone()).await.unwrap();
+    assert_eq!(
+        names(&off),
+        [
+            "status",
+            "get_schema",
+            "query",
+            "mutate",
+            "wait_approval",
+            "open_object"
+        ]
+    );
+    assert!(
+        off[2]["inputSchema"]["properties"]
+            .get("connection")
+            .is_none()
+    );
+
+    handle.set_agent_cross_connection(true);
+    let on = list(sock_s, token).await.unwrap();
+    let n = names(&on);
+    assert!(
+        n.contains(&"list_connections".to_string()) && n.contains(&"list_databases".to_string())
+    );
+    let q = on.iter().find(|t| t["name"] == "query").unwrap();
+    assert!(q["inputSchema"]["properties"].get("connection").is_some());
+    assert!(q["inputSchema"]["properties"].get("database").is_some());
+    assert_eq!(q["inputSchema"]["required"], json!(["sql"]));
+    handle.shutdown().await;
+}

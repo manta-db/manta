@@ -422,14 +422,14 @@ fn handle_request(
     match method {
         "ping" => rpc_ok(id, json!({})),
         "tools/list" => {
-            let is_worktree = call_bridge(cfg, client_name.as_deref(), BridgeMethod::Capabilities)
+            let caps = call_bridge(cfg, client_name.as_deref(), BridgeMethod::Capabilities)
                 .ok()
-                .and_then(|v| serde_json::from_value::<BridgeCapabilities>(v).ok())
-                .is_some_and(|c| matches!(c, BridgeCapabilities::Worktree(_)));
-            let tools = if is_worktree {
-                worktree_tools(include_annotations)
-            } else {
-                workspace_tools(include_annotations)
+                .and_then(|v| serde_json::from_value::<BridgeCapabilities>(v).ok());
+            let tools = match caps {
+                Some(BridgeCapabilities::Worktree(s)) => {
+                    worktree_tools(include_annotations, s.cross_connection)
+                }
+                _ => workspace_tools(include_annotations),
             };
             rpc_ok(id, json!({ "tools": tools }))
         }
@@ -850,31 +850,39 @@ fn tool_def(
     Value::Object(obj)
 }
 
+fn list_connections_tool(ann: bool) -> Value {
+    tool_def(
+        "list_connections",
+        "List enabled database connections in Manta (id, name, engine, env tag, access mode, default database). Never returns secrets.",
+        json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        true,
+        false,
+        ann,
+    )
+}
+
+fn list_databases_tool(ann: bool) -> Value {
+    tool_def(
+        "list_databases",
+        "List databases available on an enabled Manta connection.",
+        json!({
+            "type": "object",
+            "properties": {
+                "connection": { "type": "string", "description": "Connection id or unique name from list_connections" }
+            },
+            "required": ["connection"],
+            "additionalProperties": false
+        }),
+        true,
+        false,
+        ann,
+    )
+}
+
 fn workspace_tools(ann: bool) -> Vec<Value> {
     vec![
-        tool_def(
-            "list_connections",
-            "List enabled database connections in Manta (id, name, engine, env tag, access mode, default database). Never returns secrets.",
-            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
-            true,
-            false,
-            ann,
-        ),
-        tool_def(
-            "list_databases",
-            "List databases available on an enabled Manta connection.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "connection": { "type": "string", "description": "Connection id or unique name from list_connections" }
-                },
-                "required": ["connection"],
-                "additionalProperties": false
-            }),
-            true,
-            false,
-            ann,
-        ),
+        list_connections_tool(ann),
+        list_databases_tool(ann),
         tool_def(
             "get_schema",
             "Inspect tables, views, columns, primary keys, indexes, and foreign keys in a database (optionally filtered to one object), plus functions, procedures, triggers, sequences, events and macros (pass one as object to get its DDL).",
@@ -967,8 +975,8 @@ fn workspace_tools(ann: bool) -> Vec<Value> {
     ]
 }
 
-fn worktree_tools(ann: bool) -> Vec<Value> {
-    vec![
+fn worktree_tools(ann: bool, cross: bool) -> Vec<Value> {
+    let mut tools = vec![
         tool_def(
             "status",
             "Show the active worktree's connection name, engine, database, environment tag, and access mode.",
@@ -1057,7 +1065,22 @@ fn worktree_tools(ann: bool) -> Vec<Value> {
             false,
             ann,
         ),
-    ]
+    ];
+    if cross {
+        for t in &mut tools {
+            if matches!(
+                t["name"].as_str(),
+                Some("get_schema" | "query" | "mutate" | "open_object")
+            ) {
+                let props = &mut t["inputSchema"]["properties"];
+                props["connection"] = json!({ "type": "string", "description": "Connection id or name; defaults to this tab's connection. See list_connections." });
+                props["database"] = json!({ "type": "string", "description": "Database on that connection; defaults to the connection's default." });
+            }
+        }
+        tools.push(list_connections_tool(ann));
+        tools.push(list_databases_tool(ann));
+    }
+    tools
 }
 
 #[cfg(test)]

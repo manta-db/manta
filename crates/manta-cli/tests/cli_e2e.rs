@@ -12,7 +12,7 @@ use manta_core::driver::{
     CellEdit, ColumnInfo, DriverAdapter, DriverCapabilities, DriverProvider, PageRequest,
     QueryResult, SchemaSummary, Value,
 };
-use manta_core::ipc::UiEvent;
+use manta_core::ipc::{UiEvent, WorkspaceConnectionInfo};
 use serde_json::{Value as Json, json};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -76,6 +76,9 @@ struct Provider;
 impl DriverProvider for Provider {
     async fn driver(&self, _id: &str) -> Result<Arc<dyn DriverAdapter>> {
         Ok(Arc::new(Mock))
+    }
+    fn is_connected(&self, id: &str) -> bool {
+        matches!(id, "c1" | "c2" | "c3")
     }
 }
 
@@ -392,4 +395,89 @@ fn agent_status_then_runs_user_command_with_payload() {
         .unwrap();
     assert_eq!(o.status.code(), Some(0));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), payload);
+}
+
+fn conn_info(id: &str, name: &str) -> WorkspaceConnectionInfo {
+    WorkspaceConnectionInfo {
+        id: id.into(),
+        name: name.into(),
+        engine: EngineKind::Postgres,
+        env_tag: EnvTag::Local,
+        access_mode: AccessMode::ApprovalRequired,
+        default_database: Some("main".into()),
+        agent_query_timeout_secs: 30,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_query_passes_connection_flags() {
+    let h = harness(Duration::from_secs(60)).await;
+    h.handle
+        .set_workspace_connections(vec![conn_info("c1", "local"), conn_info("c2", "other")]);
+    let off = cli(
+        &h,
+        &[
+            "query",
+            "SELECT 1",
+            "--connection",
+            "c2",
+            "--database",
+            "d2",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(off.code, 1);
+    assert!(off.stderr.contains("cannot override"), "{}", off.stderr);
+
+    h.handle.set_agent_cross_connection(true);
+    let q = cli(
+        &h,
+        &[
+            "query",
+            "SELECT 1",
+            "--connection",
+            "c2",
+            "--database",
+            "d2",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(q.code, 0, "{}", q.stderr);
+    let s = cli(
+        &h,
+        &[
+            "schema",
+            "--connection",
+            "other",
+            "--database",
+            "d2",
+            "--json",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(s.code, 0, "{}", s.stderr);
+    assert_eq!(json_of(&s)["database"], "d2");
+    h.handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_connections_lists_allowed_open() {
+    let h = harness(Duration::from_secs(60)).await;
+    h.handle.set_workspace_connections(vec![
+        conn_info("c1", "local"),
+        conn_info("c2", "other"),
+        conn_info("c3", "secret"),
+    ]);
+    h.handle
+        .set_mcp_config(false, None, ["c3".to_string()].into_iter().collect());
+    h.handle.set_agent_cross_connection(true);
+    let o = cli(&h, &["connections"], None).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("local\tPostgres\tc1"), "{}", o.stdout);
+    assert!(o.stdout.contains("other\tPostgres\tc2"), "{}", o.stdout);
+    assert!(!o.stdout.contains("secret"), "{}", o.stdout);
+    h.handle.shutdown().await;
 }

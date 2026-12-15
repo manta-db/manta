@@ -32,7 +32,7 @@ mod imp {
 
     use manta_core::approval::ApprovalState;
     use manta_core::driver::{QueryResult, SchemaResponse};
-    use manta_core::ipc::{BridgeMethod, MutateOutcome, StatusPayload};
+    use manta_core::ipc::{BridgeMethod, MutateOutcome, StatusPayload, WorkspaceConnectionInfo};
     use serde_json::Value;
 
     use crate::{client, format};
@@ -46,7 +46,12 @@ mod imp {
         \x20 mutate <statement> --reason <why> [--preview <read query>]\n\
         \x20 wait <approval-id>\n\
         \x20 open <object>\n\
+        \x20 connections\n\
+        \x20 databases <connection>\n\
         \x20 mcp [--socket <path>] [--token <token>]\n\
+        \n\
+        schema/query/mutate/open also accept --connection <id|name> and --database <name>\n\
+        when Manta allows agents to reach other open connections.\n\
         \n\
         All commands accept --json. Env: MANTA_SOCKET, MANTA_TOKEN, MANTA_WAIT_SECS.\n";
 
@@ -58,6 +63,8 @@ mod imp {
         limit: Option<usize>,
         reason: Option<String>,
         preview: Option<String>,
+        connection: Option<String>,
+        database: Option<String>,
     }
 
     fn parse_opts(rest: &[String]) -> Result<Opts, String> {
@@ -81,6 +88,8 @@ mod imp {
                 }
                 "--reason" => o.reason = Some(value("--reason")?),
                 "--preview" => o.preview = Some(value("--preview")?),
+                "--connection" => o.connection = Some(value("--connection")?),
+                "--database" => o.database = Some(value("--database")?),
                 s if s.starts_with("--") => return Err(format!("unknown option: {s}")),
                 _ => o.positional.push(a.clone()),
             }
@@ -142,8 +151,8 @@ mod imp {
         }
         let opts = parse_opts(&args[2..])?;
         let max_positional = match cmd.as_str() {
-            "status" => 0,
-            "schema" | "query" | "mutate" | "wait" | "open" => 1,
+            "status" | "connections" => 0,
+            "schema" | "databases" | "query" | "mutate" | "wait" | "open" => 1,
             _ => usize::MAX,
         };
         if let Some(extra) = opts.positional.get(max_positional) {
@@ -159,25 +168,29 @@ mod imp {
         };
         let method = match cmd.as_str() {
             "status" => BridgeMethod::Status,
+            "connections" => BridgeMethod::ListConnections,
+            "databases" => BridgeMethod::ListDatabases {
+                connection: arg(0, "connection")?,
+            },
             "schema" => BridgeMethod::Schema {
                 object: opts.positional.first().cloned(),
-                connection: None,
-                database: None,
+                connection: opts.connection.clone(),
+                database: opts.database.clone(),
             },
             "query" => BridgeMethod::Query {
                 query: arg(0, "sql")?,
                 limit: opts.limit,
                 open_tab: opts.open_tab,
-                connection: None,
-                database: None,
+                connection: opts.connection.clone(),
+                database: opts.database.clone(),
             },
             "mutate" => BridgeMethod::Mutate {
                 statement: arg(0, "statement")?,
                 reason: opts.reason.clone().ok_or("mutate: --reason is required")?,
                 preview: opts.preview.clone(),
                 wait_secs: wait_secs(env)?,
-                connection: None,
-                database: None,
+                connection: opts.connection.clone(),
+                database: opts.database.clone(),
             },
             "wait" => BridgeMethod::Wait {
                 approval_id: arg(0, "approval-id")?,
@@ -185,8 +198,8 @@ mod imp {
             },
             "open" => BridgeMethod::Open {
                 target: arg(0, "object")?,
-                connection: None,
-                database: None,
+                connection: opts.connection.clone(),
+                database: opts.database.clone(),
             },
             other => return Err(format!("unknown command: {other}\n{USAGE}")),
         };
@@ -208,6 +221,14 @@ mod imp {
             "status" => human(opts.json, out, &data, |s: StatusPayload| format::status(&s))?,
             "schema" => human(opts.json, out, &data, |s: SchemaResponse| format::schema(&s))?,
             "query" => human(opts.json, out, &data, |r: QueryResult| format::table(&r))?,
+            "connections" => human(opts.json, out, &data, |c: Vec<WorkspaceConnectionInfo>| {
+                c.iter()
+                    .map(|c| format!("{}\t{:?}\t{}\n", c.name, c.engine, c.id))
+                    .collect::<String>()
+            })?,
+            "databases" => human(opts.json, out, &data, |d: Vec<String>| {
+                d.iter().map(|n| format!("{n}\n")).collect::<String>()
+            })?,
             "mutate" | "wait" => {
                 let outcome: MutateOutcome = serde_json::from_value(data)
                     .map_err(|e| format!("unexpected response: {e}"))?;
