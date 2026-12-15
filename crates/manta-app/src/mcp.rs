@@ -17,6 +17,9 @@ pub struct McpSettings {
     /// Connection IDs explicitly excluded from external MCP clients.
     #[serde(default)]
     pub disabled_connections: Vec<String>,
+    /// In-app agent tabs may query other open, allowed connections.
+    #[serde(default)]
+    pub agent_cross_connection: bool,
 }
 
 impl McpSettings {
@@ -353,6 +356,18 @@ pub fn client_snippet_for_shell(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_settings_agent_cross_defaults_off_and_round_trips() {
+        let s: McpSettings = serde_json::from_str("{\"enabled\":true}").unwrap();
+        assert!(!s.agent_cross_connection);
+        let on = McpSettings {
+            agent_cross_connection: true,
+            ..s
+        };
+        let back: McpSettings = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
+        assert_eq!(back, on);
+    }
 
     #[test]
     fn token_is_persisted_with_0600_and_regenerated_cleanly() {

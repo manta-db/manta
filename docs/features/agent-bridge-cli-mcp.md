@@ -3,7 +3,7 @@
 The bridge (`manta-bridge`) is the in-app local IPC server. It is the only component that touches drivers on behalf of agents. The `manta` CLI (`manta-cli`) is a thin, blocking client that agents run from their shell. `manta mcp` is the same binary acting as a stdio JSON-RPC MCP server that forwards tool calls to the bridge.
 
 The bridge accepts two kinds of token:
-- **worktree session tokens**: one per in-app agent tab, bound to a single `(connection, database)`.
+- **worktree session tokens**: one per in-app agent tab, bound to a single `(connection, database)`. With the global cross-connection switch on (`StatusPayload.cross_connection`), the token may also target other open, allowed connections (see Invariants).
 - **the workspace MCP token**: one per app install, for external MCP clients; may target any connection the user has not excluded.
 
 ## Key files
@@ -30,6 +30,7 @@ The bridge accepts two kinds of token:
 - `BridgeHandle::revoke_token(token)` — removes the scope and calls `ApprovalManager::close_session(agent_session_id)`.
 - `BridgeHandle::update_connection(id, name, env_tag, access_mode, timeout)` — rewrites live scopes and the workspace catalog after a connection edit.
 - `BridgeHandle::set_mcp_config(enabled, token, disabled_ids)`, `set_workspace_connections`, `remove_workspace_connection` — maintain the workspace MCP catalog.
+- `BridgeHandle::set_agent_cross_connection(on)` — live switch (off by default) for in-app agents targeting other connections. `set_mcp_config` exclusions also apply to in-app agents, so the app pushes them even when MCP is off.
 - `BridgeHandle::revoke_mcp_session()`, `reject_mcp_connection(id, note)` — clean up external MCP approvals.
 - `BridgeHandle::shutdown()` — stops accepting and removes the socket file (Unix).
 - `WorkspaceCatalogStore::resolve_connection(token, selector)` — match order: exact id, then a unique exact name, then a unique case-insensitive name. Matches only enabled connections.
@@ -57,7 +58,7 @@ The bridge accepts two kinds of token:
    - Otherwise authenticates and dispatches. Errors map to codes via `map_error`: `auth`, `query_rejected`, `query_timeout`, `session_switch_blocked`, `read_only_blocked`, `ssh_host_key_unknown`, `ssh_host_key_mismatch`, `approval_not_found`, `bad_request`, `driver`.
 6. Method availability:
    - `Status`: worktree tokens only.
-   - `ListConnections` and `ListDatabases`: workspace tokens only.
+   - `ListConnections` and `ListDatabases`: workspace tokens, and worktree tokens while the cross-connection switch is on.
    - `AgentStatus`: worktree tokens only. It sends `UiEvent::AgentStatus`.
    - `Capabilities`: returns `BridgeCapabilities::Worktree(StatusPayload)` or `BridgeCapabilities::Workspace { connections }`.
    - `Schema`: returns `SchemaResponse { summary, routines }`. On "object not found" it adds `did you mean` suggestions (`close_names`, Levenshtein).
@@ -67,7 +68,7 @@ The bridge accepts two kinds of token:
 
 ### CLI (`manta`)
 
-- Commands: `status`, `schema [object]`, `query <sql> [--limit N] [--open-tab]`, `mutate <stmt> --reason <why> [--preview <read query>]`, `wait <approval-id>`, `open <object>`, `mcp [--socket P] [--token T]`. All accept `--json`.
+- Commands: `status`, `schema [object]`, `query <sql> [--limit N] [--open-tab]`, `mutate <stmt> --reason <why> [--preview <read query>]`, `wait <approval-id>`, `open <object>`, `connections`, `databases <connection>`, `mcp [--socket P] [--token T]`. All accept `--json`. `connections`/`databases` and the `--connection`/`--database` flags (on `schema`, `query`, `mutate`, `open`) work for worktree tokens only while the cross-connection switch is on.
 - Hidden hook commands: `agent-status <working|needs-you|idle> [--then argv...]` and `claude-statusline --cache <path>`.
 - Env: `MANTA_SOCKET`, `MANTA_TOKEN`, `MANTA_WAIT_SECS` (whole seconds, forwarded as `wait_secs`).
 - Exactly one positional argument is allowed. A second one errors with "quote the whole statement as one argument".
@@ -93,7 +94,7 @@ The bridge accepts two kinds of token:
    - Every other request runs on its own thread, so a long `mutate` never blocks `ping`.
    - Notifications (no `id`) get no response. `id: null` is rejected.
 3. `tools/list` calls `Capabilities`:
-   - Worktree tokens get `worktree_tools`: `status`, `get_schema`, `query`, `mutate`, `wait_approval`, `open_object`.
+   - Worktree tokens get `worktree_tools`: `status`, `get_schema`, `query`, `mutate`, `wait_approval`, `open_object`. When capabilities report `cross_connection`, these gain optional `connection`/`database` params and the list adds `list_connections` and `list_databases`.
    - Anything else gets `workspace_tools`: `list_connections`, `list_databases`, `get_schema`, `query`, `mutate`, `wait_approval`, `open_object`. These take `connection`/`database` args.
    - `readOnlyHint`/`destructiveHint` annotations are emitted only for protocol `2025-03-26`.
 4. Resources:
@@ -115,7 +116,7 @@ The bridge accepts two kinds of token:
 6. On agent exit, `Shell::agent_exited` revokes the token and deletes the bundle. Closing the tab does the same.
 7. On a connection edit, `Shell` calls `bridge.update_connection(...)`, so live scopes pick up the new access mode or timeout.
 8. Workspace MCP:
-   - At startup `main.rs` seeds `set_workspace_connections` (from `ConnectionStore::list`) and, if `ui.json` has `mcp.enabled`, calls `set_mcp_config(true, load_or_create_mcp_token(..), disabled_set)`.
+   - At startup `main.rs` seeds `set_workspace_connections` (from `ConnectionStore::list`) and, if `ui.json` has `mcp.enabled`, calls `set_mcp_config(true, load_or_create_mcp_token(..), disabled_set)`. It always calls `set_mcp_config` (with `false, None` when MCP is off, so exclusions still bind in-app agents) and `set_agent_cross_connection(mcp.agent_cross_connection)`.
    - Settings actions: disabling MCP or regenerating the token calls `revoke_mcp_session`. Excluding a connection calls `reject_mcp_connection`. Deleting a connection calls `remove_workspace_connection` before the async delete.
 
 ## Persistence & config
@@ -124,14 +125,17 @@ The bridge accepts two kinds of token:
 - Workspace MCP token:
   - Stored at `<data_dir>/mcp_token`: 64 hex chars, written atomically (temp file + rename), mode `0600`, in a `0700` dir.
   - Never stored in `ui.json`. An invalid file content gets regenerated.
-- `McpSettings { enabled, disabled_connections }` lives in `ui.json`.
+- `McpSettings { enabled, disabled_connections, agent_cross_connection }` lives in `ui.json`.
 - External client snippets (`client_snippet_for_shell`) pass `MANTA_TOKEN` via env, never via argv. They set no `MANTA_SOCKET`, so `manta mcp` falls back to `default_socket_path`.
 - Session tokens are in-memory only. They do not survive an app restart; restored agent tabs get new tokens.
 
 ## Invariants & gotchas
 
 - Token comparison for the workspace token uses `constant_time_eq`. Session tokens are HashMap lookups.
-- A worktree token cannot override `connection`/`database`. Passing either returns `bad_request`.
+- With the cross-connection switch off, a worktree token cannot override `connection`/`database`: either returns `bad_request` (`worktree-scoped token cannot override connection or database`).
+- With the switch on, a cross target must be currently connected (`ConnectionManager::is_connected`) and not excluded; otherwise `bad_request` (`connection "<name>" is not open in Manta; ask the user to open it first`). The bridge never creates a driver for a non-connected cross target.
+- The tab's own connection is always allowed (even if excluded or not yet connected) and keeps on-demand connect. Each target keeps its own access mode, env tag and query timeout. The workspace MCP token is never given to agents.
+- `ScopeKind { Tab, AgentCross, Workspace }` (router.rs) replaced `is_workspace: bool`. `AgentCross` scopes keep the tab's `agent_session_id`/`agent_name` but are re-resolved live like workspace scopes. Switching the setting off (or excluding the target) mid-flight makes the pending mutate refuse at re-verify/execution without closing the tab's approval session.
 - Workspace MCP sessions all share `agent_session_id = "mcp-workspace"` (`MCP_WORKSPACE_SESSION_ID`). Any external client holding the token can `wait` on another external client's approval.
 - Disabled connections are filtered out before name matching, so their existence never leaks through ambiguity errors.
 - Auto-approved and approved writes run in detached tasks. A client disconnect must not cancel a write mid-flight or skip its audit line.

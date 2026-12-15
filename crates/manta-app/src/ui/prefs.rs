@@ -675,6 +675,12 @@ impl UiPrefs {
             if let Some(b) = mcp_val.get("enabled").and_then(|v| v.as_bool()) {
                 prefs.mcp.enabled = b;
             }
+            if let Some(b) = mcp_val
+                .get("agent_cross_connection")
+                .and_then(|v| v.as_bool())
+            {
+                prefs.mcp.agent_cross_connection = b;
+            }
             if let Some(arr) = mcp_val
                 .get("disabled_connections")
                 .and_then(|v| v.as_array())

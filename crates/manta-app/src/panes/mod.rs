@@ -2080,6 +2080,7 @@ impl Shell {
         if let Some(dbs) = ready {
             self.maybe_activate_initial_worktree(&id, &dbs, cx);
         }
+        self.sync_mcp_dialog_view(cx); // refresh connected dots
     }
 
     fn maybe_activate_initial_worktree(
@@ -2137,6 +2138,7 @@ impl Shell {
         Self::on_done(cx, job, move |shell, result, cx| {
             let ready = result.as_ref().ok().cloned();
             shell.databases.insert(id.clone(), result.into());
+            shell.sync_mcp_dialog_view(cx); // refresh connected dots
             if let Some(dbs) = ready {
                 shell.maybe_activate_initial_worktree(&id, &dbs, cx);
                 let trees: Vec<WorktreeKey> = shell
@@ -9244,7 +9246,17 @@ impl Shell {
                 self.mcp_token.clone(),
                 self.ui_prefs.mcp.disabled_set(),
             );
+            bridge
+                .handle
+                .set_agent_cross_connection(self.ui_prefs.mcp.agent_cross_connection);
         }
+    }
+
+    fn set_agent_cross_connection(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.ui_prefs.mcp.agent_cross_connection = on;
+        save_ui_prefs(cx, move |p| p.mcp.agent_cross_connection = on);
+        self.sync_mcp_config();
+        self.sync_mcp_dialog_view(cx);
     }
 
     fn build_mcp_section_props(&mut self) -> McpSectionProps {
@@ -9266,6 +9278,11 @@ impl Shell {
             .services
             .cli_bin_dir
             .join(format!("manta{}", std::env::consts::EXE_SUFFIX));
+        let connected_ids = connections
+            .iter()
+            .filter(|c| self.services.manager.is_connected(&c.id))
+            .map(|c| c.id.clone())
+            .collect();
         McpSectionProps {
             enabled: self.ui_prefs.mcp.enabled,
             bridge_error: self.services.bridge.as_ref().err().cloned(),
@@ -9281,6 +9298,8 @@ impl Shell {
             token_error: self.mcp_token_error.clone(),
             connections,
             disabled_connections: self.ui_prefs.mcp.disabled_connections.clone(),
+            agent_cross_connection: self.ui_prefs.mcp.agent_cross_connection,
+            connected_ids,
         }
     }
 
@@ -10495,6 +10514,9 @@ impl Shell {
             }
             SettingsEvent::ToggleMcpEnabled(on) => self.set_mcp_enabled(*on, cx),
             SettingsEvent::ToggleMcpConnection(id) => self.toggle_mcp_connection(id.clone(), cx),
+            SettingsEvent::ToggleAgentCrossConnection(on) => {
+                self.set_agent_cross_connection(*on, cx)
+            }
             SettingsEvent::RegenerateMcpToken => self.regenerate_mcp_token_now(cx),
             SettingsEvent::UpdateAutoCheck(v) => {
                 let v = *v;

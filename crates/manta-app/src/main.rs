@@ -404,18 +404,21 @@ fn main() {
             b.handle.set_workspace_connections(
                 initial_conns.iter().map(workspace_connection_info).collect(),
             );
-            if initial_prefs.mcp.enabled {
-                match load_or_create_mcp_token(&app_data_dir) {
-                    Ok(tok) => {
-                        b.handle.set_mcp_config(
-                            true,
-                            Some(tok),
-                            initial_prefs.mcp.disabled_set(),
-                        );
-                    }
-                    Err(err) => eprintln!("manta: cannot load MCP token: {err}"),
-                }
-            }
+            // Exclusions also gate in-app agents, so push them even when MCP is off.
+            let token = if initial_prefs.mcp.enabled {
+                load_or_create_mcp_token(&app_data_dir)
+                    .map_err(|err| eprintln!("manta: cannot load MCP token: {err}"))
+                    .ok()
+            } else {
+                None
+            };
+            b.handle.set_mcp_config(
+                token.is_some(),
+                token,
+                initial_prefs.mcp.disabled_set(),
+            );
+            b.handle
+                .set_agent_cross_connection(initial_prefs.mcp.agent_cross_connection);
         }
         Err(err) => {
             eprintln!("manta: agent bridge unavailable: {err}");

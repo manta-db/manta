@@ -8,7 +8,7 @@
 
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::cell::Cell;
 use std::time::Duration;
 use std::rc::Rc;
@@ -145,6 +145,8 @@ pub struct McpSectionProps {
     pub token_error: Option<String>,
     pub connections: Vec<ConnectionConfig>,
     pub disabled_connections: Vec<String>,
+    pub agent_cross_connection: bool,
+    pub connected_ids: HashSet<String>,
 }
 
 pub enum SettingsEvent {
@@ -189,6 +191,7 @@ pub enum SettingsEvent {
     CancelAccountLogin,
     ToggleMcpEnabled(bool),
     ToggleMcpConnection(String),
+    ToggleAgentCrossConnection(bool),
     RegenerateMcpToken,
     Closed,
 }
@@ -2846,6 +2849,17 @@ impl SettingsPage {
                 false,
                 p,
             ))
+            .child(Self::card_row(
+                "In-app agents can query other connections",
+                Some("Agent tabs still default to their own database. When on, agents can query connections that are open and allowed below. Each connection keeps its own access mode. Running tabs need a restart to see the new tools.".into()),
+                MantaSwitch::new("settings-agent-cross")
+                    .checked(self.mcp.agent_cross_connection)
+                    .on_click(cx.listener(|_, checked: &bool, _, cx| {
+                        cx.emit(SettingsEvent::ToggleAgentCrossConnection(*checked));
+                    })),
+                false,
+                p,
+            ))
             .when_some(self.mcp.socket_path.clone(), |d, sock| {
                 d.child(Self::card_row(
                     "Endpoint",
@@ -3004,6 +3018,20 @@ impl SettingsPage {
                             .flex()
                             .items_center()
                             .gap_2()
+                            .child({
+                                let c = if self.mcp.connected_ids.contains(&conn.id) {
+                                    p.success
+                                } else {
+                                    p.muted
+                                };
+                                div()
+                                    .size(px(7.))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(rgb(c))
+                                    .when(self.mcp.connected_ids.contains(&conn.id), |d| d.bg(rgb(c)))
+                            })
                             .child(engine_badge(conn.engine, px(16.), cx))
                             .child(env_dot(conn.env_tag, cx))
                             .child(
@@ -3084,6 +3112,10 @@ impl SettingsPage {
                     .child(conns_card)
                     .child(Self::caption(
                         "Writes always follow each connection's Access Mode and appear in Approvals.",
+                        p,
+                    ))
+                    .child(Self::caption(
+                        "Applies to external MCP clients and in-app agents.",
                         p,
                     )),
             )
