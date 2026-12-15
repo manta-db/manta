@@ -1799,3 +1799,299 @@ async fn concurrent_parallel_clients_all_succeed() {
         res.unwrap();
     }
 }
+
+// ---------- in-app agent cross-connection ----------
+
+/// Reports `connected` ids as open and counts every `driver()` call.
+struct ConnectedProvider {
+    mock: Arc<Mock>,
+    connected: std::collections::HashSet<String>,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl DriverProvider for ConnectedProvider {
+    async fn driver(&self, _id: &str) -> Result<Arc<dyn DriverAdapter>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self.mock.clone())
+    }
+    fn is_connected(&self, connection_id: &str) -> bool {
+        self.connected.contains(connection_id)
+    }
+}
+
+/// Tab `s1` on `c1`; catalog `conns`; `excluded` ids; cross flag on.
+async fn cross_harness(
+    tab_access: AccessMode,
+    conns: Vec<WorkspaceConnectionInfo>,
+    connected: &[&str],
+    excluded: &[&str],
+) -> (H, Arc<ConnectedProvider>, String) {
+    let mock = Arc::new(Mock::default());
+    let provider = Arc::new(ConnectedProvider {
+        mock: mock.clone(),
+        connected: connected.iter().map(|s| s.to_string()).collect(),
+        calls: AtomicUsize::new(0),
+    });
+    let h = harness_provider(mock, provider.clone(), Duration::from_secs(30)).await;
+    h.handle.set_workspace_connections(conns);
+    h.handle.set_mcp_config(
+        false,
+        None,
+        excluded.iter().map(|s| s.to_string()).collect(),
+    );
+    h.handle.set_agent_cross_connection(true);
+    let t = h.handle.issue_token(scope("s1", tab_access));
+    (h, provider, t)
+}
+
+fn pg(id: &str, name: &str, access: AccessMode) -> WorkspaceConnectionInfo {
+    ws_conn(id, name, EngineKind::Postgres, access, Some("app"))
+}
+
+fn query_on(conn: &str, db: Option<&str>, open_tab: bool) -> BridgeMethod {
+    BridgeMethod::Query {
+        query: "SELECT 1".into(),
+        limit: None,
+        open_tab,
+        connection: Some(conn.into()),
+        database: db.map(String::from),
+    }
+}
+
+fn mutate_on(conn: &str, wait: Option<u64>) -> BridgeMethod {
+    BridgeMethod::Mutate {
+        statement: "DELETE FROM x".into(),
+        reason: "because".into(),
+        preview: None,
+        wait_secs: wait,
+        connection: Some(conn.into()),
+        database: None,
+    }
+}
+
+fn list_ids(r: &BridgeResponse) -> Vec<String> {
+    assert!(r.ok, "{r:?}");
+    let conns: Vec<WorkspaceConnectionInfo> =
+        serde_json::from_value(r.data.clone().unwrap()).unwrap();
+    conns.into_iter().map(|c| c.id).collect()
+}
+
+#[tokio::test]
+async fn agent_cross_off_rejects_override() {
+    let (h, _, t) = cross_harness(
+        AccessMode::AutoApprove,
+        vec![pg("c2", "Other", AccessMode::AutoApprove)],
+        &["c2"],
+        &[],
+    )
+    .await;
+    h.handle.set_agent_cross_connection(false);
+    let r = call(&h, &t, query_on("c2", None, false)).await;
+    assert_eq!(code(&r), "bad_request");
+    assert!(
+        r.error
+            .unwrap()
+            .message
+            .contains("worktree-scoped token cannot override connection or database")
+    );
+}
+
+#[tokio::test]
+async fn agent_cross_query_uses_target_access_mode() {
+    let (h, _, t) = cross_harness(
+        AccessMode::AutoApprove,
+        vec![pg("c2", "Other", AccessMode::ReadOnly)],
+        &["c2"],
+        &[],
+    )
+    .await;
+    let r = call(&h, &t, query_on("c2", None, false)).await;
+    assert!(r.ok, "{r:?}");
+    let r = call(&h, &t, mutate_on("c2", None)).await;
+    assert_eq!(code(&r), "read_only_blocked");
+    assert_eq!(h.mock.writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn agent_cross_not_open_refused_without_driver() {
+    let (h, p, t) = cross_harness(
+        AccessMode::AutoApprove,
+        vec![pg("c3", "Closed", AccessMode::AutoApprove)],
+        &[],
+        &[],
+    )
+    .await;
+    let r = call(&h, &t, query_on("c3", None, false)).await;
+    assert_eq!(code(&r), "bad_request");
+    assert!(r.error.unwrap().message.contains("is not open in Manta"));
+    let r = call(&h, &t, mutate_on("Closed", None)).await;
+    assert_eq!(code(&r), "bad_request");
+    let r = call(
+        &h,
+        &t,
+        BridgeMethod::ListDatabases {
+            connection: "c3".into(),
+        },
+    )
+    .await;
+    assert_eq!(code(&r), "bad_request");
+    assert_eq!(p.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn agent_cross_excluded_hidden() {
+    let (h, _, t) = cross_harness(
+        AccessMode::AutoApprove,
+        vec![
+            pg("c1", "local", AccessMode::AutoApprove),
+            pg("c2", "Hidden", AccessMode::AutoApprove),
+            pg("c3", "Open", AccessMode::AutoApprove),
+            pg("c4", "Closed", AccessMode::AutoApprove),
+        ],
+        &["c1", "c2", "c3"],
+        &["c2"],
+    )
+    .await;
+    let r = call(&h, &t, query_on("c2", None, false)).await;
+    assert_eq!(code(&r), "bad_request");
+    assert!(!r.error.unwrap().message.contains("Hidden"));
+    let ids = list_ids(&call(&h, &t, BridgeMethod::ListConnections).await);
+    assert_eq!(ids, vec!["c1".to_string(), "c3".to_string()]);
+    let r = call(
+        &h,
+        &t,
+        BridgeMethod::ListDatabases {
+            connection: "c3".into(),
+        },
+    )
+    .await;
+    assert!(r.ok, "{r:?}");
+}
+
+#[tokio::test]
+async fn agent_cross_own_connection_always_allowed() {
+    let (mut h, _, t) = cross_harness(
+        AccessMode::AutoApprove,
+        vec![pg("c1", "local", AccessMode::AutoApprove)],
+        &[],
+        &["c1"],
+    )
+    .await;
+    for selector in ["c1", "local", "LOCAL"] {
+        let r = call(&h, &t, query_on(selector, Some("other"), true)).await;
+        assert!(r.ok, "{selector}: {r:?}");
+        let ev = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), h.events.recv())
+                .await
+                .expect("no event")
+                .expect("closed");
+            if let UiEvent::OpenQueryResultTab {
+                worktree,
+                agent_session_id,
+                ..
+            } = ev
+            {
+                break (worktree, agent_session_id);
+            }
+        };
+        assert_eq!(ev.0, WorktreeKey::new("c1", "other"));
+        assert_eq!(ev.1.as_deref(), Some("s1"));
+    }
+    // Own connection lists databases even when excluded and not open.
+    let r = call(
+        &h,
+        &t,
+        BridgeMethod::ListDatabases {
+            connection: "c1".into(),
+        },
+    )
+    .await;
+    assert!(r.ok, "{r:?}");
+}
+
+#[tokio::test]
+async fn agent_cross_approval_owned_by_tab() {
+    let (h, _, t) = cross_harness(
+        AccessMode::AutoApprove,
+        vec![pg("c2", "Other", AccessMode::ApprovalRequired)],
+        &["c2"],
+        &[],
+    )
+    .await;
+    let t2 = h.handle.issue_token(scope("s2", AccessMode::AutoApprove));
+    let r = call(&h, &t, mutate_on("c2", Some(1))).await;
+    let id = outcome(&r).approval_id.unwrap();
+    let rec = h.approvals.get(&id).await.unwrap();
+    assert_eq!(rec.request.agent_session_id, "s1");
+    assert_eq!(rec.request.worktree.connection_id, "c2");
+    let wait = || BridgeMethod::Wait {
+        approval_id: id.clone(),
+        wait_secs: Some(1),
+    };
+    let r = call(&h, &t2, wait()).await;
+    assert_eq!(code(&r), "approval_not_found");
+    let r = call(&h, &t, wait()).await;
+    assert!(r.ok, "{r:?}");
+}
+
+#[tokio::test]
+async fn agent_cross_switch_off_before_approve_refuses_write() {
+    let (h, _, t) = cross_harness(
+        AccessMode::ApprovalRequired,
+        vec![pg("c2", "Other", AccessMode::ApprovalRequired)],
+        &["c2"],
+        &[],
+    )
+    .await;
+    let mut cross = Client::connect(&h.path).await;
+    cross.send(&t, mutate_on("c2", Some(5))).await;
+    let cross_id = wait_pending(&h.approvals).await;
+    let mut tab = Client::connect(&h.path).await;
+    tab.send(&t, mutate("DELETE FROM y", None, Some(5))).await;
+    let mut tab_id = String::new();
+    eventually(|| {
+        let a = h.approvals.clone();
+        async move { a.all_pending().await.len() == 2 }
+    })
+    .await;
+    for r in h.approvals.all_pending().await {
+        if r.request.id != cross_id {
+            tab_id = r.request.id;
+        }
+    }
+
+    h.handle.set_agent_cross_connection(false);
+    h.approvals
+        .decide(&cross_id, ApprovalDecision::Approve)
+        .await
+        .unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(5), cross.recv())
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome(&r).state, ApprovalState::Failed { .. }),
+        "{r:?}"
+    );
+    assert_eq!(h.mock.writes.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        h.approvals.get(&tab_id).await.unwrap().state,
+        ApprovalState::Pending
+    ));
+}
+
+#[tokio::test]
+async fn agent_cross_capabilities_flag() {
+    let (h, _, t) = cross_harness(AccessMode::AutoApprove, vec![], &[], &[]).await;
+    for on in [true, false] {
+        h.handle.set_agent_cross_connection(on);
+        let r = call(&h, &t, BridgeMethod::Capabilities).await;
+        assert!(r.ok, "{r:?}");
+        match serde_json::from_value::<BridgeCapabilities>(r.data.unwrap()).unwrap() {
+            BridgeCapabilities::Worktree(s) => assert_eq!(s.cross_connection, on),
+            other => panic!("expected Worktree, got {other:?}"),
+        }
+        let r = call(&h, &t, BridgeMethod::Status).await;
+        assert_eq!(r.data.unwrap()["cross_connection"], on);
+    }
+}

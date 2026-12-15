@@ -179,21 +179,121 @@ async fn with_agent_timeout<T>(
         })?
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopeKind {
+    Tab,
+    AgentCross,
+    Workspace,
+}
+
+impl ScopeKind {
+    /// Re-resolved from the catalog after every await (workspace and cross scopes).
+    fn live_catalog(self) -> bool {
+        !matches!(self, ScopeKind::Tab)
+    }
+    /// Owned by an in-app tab: UI events carry its agent_session_id.
+    fn tab_owned(self) -> bool {
+        !matches!(self, ScopeKind::Workspace)
+    }
+}
+
+/// Explicit database argument, else the connection default, else the engine's implicit one.
+fn pick_database(conn: &WorkspaceConnectionInfo, database: Option<String>) -> Result<String> {
+    database
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+        .or_else(|| {
+            conn.default_database
+                .clone()
+                .filter(|d| !d.trim().is_empty())
+        })
+        .or_else(|| conn.engine.implicit_default_database().map(str::to_string))
+        .ok_or_else(|| {
+            MantaError::Unsupported(format!(
+                "database is required for connection {:?}",
+                conn.name
+            ))
+        })
+}
+
+fn not_open(name: &str) -> MantaError {
+    MantaError::Unsupported(format!(
+        "connection {name:?} is not open in Manta; ask the user to open it first"
+    ))
+}
+
+/// Live cross target for an in-app agent: allowed by the catalog and currently connected.
+fn live_cross_target(shared: &Shared, connection_id: &str) -> Result<WorkspaceConnectionInfo> {
+    let conn = shared.workspace.resolve_live_for_agent(connection_id)?;
+    if !shared.drivers.is_connected(&conn.id) {
+        return Err(not_open(&conn.name));
+    }
+    Ok(conn)
+}
+
+/// Resolves an in-app agent's `connection` selector: `None` for the tab's own connection (never
+/// subject to exclusion or connected checks), else an allowed, connected cross target.
+fn resolve_agent_target(
+    shared: &Shared,
+    tab: &SessionScope,
+    selector: &str,
+) -> Result<Option<WorkspaceConnectionInfo>> {
+    let needle = selector.trim();
+    if needle == tab.connection_id
+        || needle == tab.connection_name
+        || needle.eq_ignore_ascii_case(&tab.connection_name)
+    {
+        return Ok(None);
+    }
+    let conn = shared.workspace.resolve_for_agent(needle)?;
+    if conn.id == tab.connection_id {
+        return Ok(None);
+    }
+    if !shared.drivers.is_connected(&conn.id) {
+        return Err(not_open(&conn.name));
+    }
+    Ok(Some(conn))
+}
+
 fn resolve_target_scope(
     shared: &Shared,
     auth: &AuthContext,
     token: &str,
     connection: Option<String>,
     database: Option<String>,
-) -> Result<(SessionScope, bool)> {
+) -> Result<(SessionScope, ScopeKind)> {
     match auth {
         AuthContext::Worktree(scope) => {
-            if connection.is_some() || database.is_some() {
+            if connection.is_none() && database.is_none() {
+                return Ok((scope.clone(), ScopeKind::Tab));
+            }
+            if !shared.workspace.agent_cross_connection() {
                 return Err(MantaError::Unsupported(
                     "worktree-scoped token cannot override connection or database".into(),
                 ));
             }
-            Ok((scope.clone(), false))
+            let target = match connection.as_deref() {
+                Some(selector) => resolve_agent_target(shared, scope, selector)?,
+                None => None,
+            };
+            match target {
+                None => {
+                    let mut own = scope.clone();
+                    if let Some(db) = database
+                        .map(|d| d.trim().to_string())
+                        .filter(|d| !d.is_empty())
+                    {
+                        own.database = db;
+                    }
+                    Ok((own, ScopeKind::Tab))
+                }
+                Some(conn) => {
+                    let db = pick_database(&conn, database)?;
+                    let mut cross = scope_from_workspace(&conn, db, &scope.agent_name);
+                    cross.agent_session_id = scope.agent_session_id.clone();
+                    Ok((cross, ScopeKind::AgentCross))
+                }
+            }
         }
         AuthContext::Workspace { client_name } => {
             let selector = connection.ok_or_else(|| {
@@ -202,46 +302,53 @@ fn resolve_target_scope(
                 )
             })?;
             let conn = shared.workspace.resolve_connection(token, &selector)?;
-            let db = database
-                .map(|d| d.trim().to_string())
-                .filter(|d| !d.is_empty())
-                .or_else(|| {
-                    conn.default_database
-                        .clone()
-                        .filter(|d| !d.trim().is_empty())
-                })
-                .or_else(|| conn.engine.implicit_default_database().map(str::to_string))
-                .ok_or_else(|| {
-                    MantaError::Unsupported(format!(
-                        "database is required for connection {:?}",
-                        conn.name
-                    ))
-                })?;
-            Ok((scope_from_workspace(&conn, db, client_name), true))
+            let db = pick_database(&conn, database)?;
+            Ok((
+                scope_from_workspace(&conn, db, client_name),
+                ScopeKind::Workspace,
+            ))
         }
     }
 }
 
 fn reverify_live_scope(
     shared: &Shared,
-    is_workspace: bool,
+    kind: ScopeKind,
     token: &str,
     prev: &SessionScope,
 ) -> Result<SessionScope> {
-    if is_workspace {
-        let conn = shared
-            .workspace
-            .resolve_live_connection(token, &prev.connection_id)?;
-        Ok(scope_from_workspace(
-            &conn,
-            prev.database.clone(),
-            &prev.agent_name,
-        ))
-    } else {
+    let tab_live = || {
         shared
             .tokens
             .lookup(token)
             .ok_or_else(|| MantaError::Auth("session token revoked".into()))
+    };
+    match kind {
+        ScopeKind::Tab => {
+            let live = tab_live()?;
+            // A database override survives re-verification; everything else comes from the live tab.
+            Ok(SessionScope {
+                database: prev.database.clone(),
+                ..live
+            })
+        }
+        ScopeKind::AgentCross => {
+            tab_live()?;
+            let conn = live_cross_target(shared, &prev.connection_id)?;
+            let mut scope = scope_from_workspace(&conn, prev.database.clone(), &prev.agent_name);
+            scope.agent_session_id = prev.agent_session_id.clone();
+            Ok(scope)
+        }
+        ScopeKind::Workspace => {
+            let conn = shared
+                .workspace
+                .resolve_live_connection(token, &prev.connection_id)?;
+            Ok(scope_from_workspace(
+                &conn,
+                prev.database.clone(),
+                &prev.agent_name,
+            ))
+        }
     }
 }
 
@@ -261,7 +368,7 @@ async fn dispatch(
                 database: scope.database.clone(),
                 access_mode: scope.access_mode,
                 env_tag: scope.env_tag,
-                cross_connection: false,
+                cross_connection: shared.workspace.agent_cross_connection(),
             })),
             AuthContext::Workspace { .. } => json(&BridgeCapabilities::Workspace {
                 connections: shared.workspace.enabled_connections(),
@@ -274,7 +381,7 @@ async fn dispatch(
                 database: scope.database.clone(),
                 access_mode: scope.access_mode,
                 env_tag: scope.env_tag,
-                cross_connection: false,
+                cross_connection: shared.workspace.agent_cross_connection(),
             }),
             AuthContext::Workspace { .. } => Err(MantaError::Unsupported(
                 "status is only available for worktree-scoped tokens; use list_connections or capabilities".into(),
@@ -282,9 +389,21 @@ async fn dispatch(
         },
         BridgeMethod::ListConnections => match auth {
             AuthContext::Workspace { .. } => json(&shared.workspace.enabled_connections()),
-            AuthContext::Worktree(_) => Err(MantaError::Unsupported(
-                "list_connections is not available for worktree-scoped tokens".into(),
-            )),
+            AuthContext::Worktree(scope) => {
+                if !shared.workspace.agent_cross_connection() {
+                    return Err(MantaError::Unsupported(
+                        "list_connections is not available for worktree-scoped tokens".into(),
+                    ));
+                }
+                let mut conns: Vec<WorkspaceConnectionInfo> =
+                    shared.workspace.find(&scope.connection_id).into_iter().collect();
+                for conn in shared.workspace.agent_connections() {
+                    if conn.id != scope.connection_id && shared.drivers.is_connected(&conn.id) {
+                        conns.push(conn);
+                    }
+                }
+                json(&conns)
+            }
         },
         BridgeMethod::ListDatabases { connection } => match auth {
             AuthContext::Workspace { .. } => {
@@ -293,19 +412,35 @@ async fn dispatch(
                 shared.workspace.resolve_live_connection(token, &conn.id)?;
                 json(&driver.list_databases().await?)
             }
-            AuthContext::Worktree(_) => Err(MantaError::Unsupported(
-                "list_databases is not available for worktree-scoped tokens".into(),
-            )),
+            AuthContext::Worktree(scope) => {
+                if !shared.workspace.agent_cross_connection() {
+                    return Err(MantaError::Unsupported(
+                        "list_databases is not available for worktree-scoped tokens".into(),
+                    ));
+                }
+                match resolve_agent_target(shared, scope, &connection)? {
+                    None => {
+                        let driver = shared.drivers.driver(&scope.connection_id).await?;
+                        reverify_live_scope(shared, ScopeKind::Tab, token, scope)?;
+                        json(&driver.list_databases().await?)
+                    }
+                    Some(conn) => {
+                        let driver = shared.drivers.driver(&conn.id).await?;
+                        live_cross_target(shared, &conn.id)?;
+                        json(&driver.list_databases().await?)
+                    }
+                }
+            }
         },
         BridgeMethod::Schema {
             object,
             connection,
             database,
         } => {
-            let (scope, is_workspace) =
+            let (scope, kind) =
                 resolve_target_scope(shared, auth, token, connection, database)?;
             let driver = shared.drivers.driver(&scope.connection_id).await?;
-            let live = reverify_live_scope(shared, is_workspace, token, &scope)?;
+            let live = reverify_live_scope(shared, kind, token, &scope)?;
             let summary = driver.get_schema(&live.database, object.as_deref()).await;
             let Some(name) = object.as_deref() else {
                 // A routine listing failure must never hide the tables.
@@ -372,7 +507,7 @@ async fn dispatch(
             connection,
             database,
         } => {
-            let (scope, is_workspace) =
+            let (scope, kind) =
                 resolve_target_scope(shared, auth, token, connection, database)?;
             check_execution(
                 scope.engine,
@@ -381,7 +516,7 @@ async fn dispatch(
                 &query,
             )?;
             let driver = shared.drivers.driver(&scope.connection_id).await?;
-            let live = reverify_live_scope(shared, is_workspace, token, &scope)?;
+            let live = reverify_live_scope(shared, kind, token, &scope)?;
             check_execution(live.engine, live.access_mode, ExecutionIntent::Read, &query)?;
             let result = with_agent_timeout(
                 &live,
@@ -393,7 +528,7 @@ async fn dispatch(
                     worktree: worktree(&live),
                     title: query.chars().take(60).collect(),
                     result: result.clone(),
-                    agent_session_id: (!is_workspace).then(|| live.agent_session_id.clone()),
+                    agent_session_id: kind.tab_owned().then(|| live.agent_session_id.clone()),
                 });
             }
             json(&result)
@@ -403,12 +538,12 @@ async fn dispatch(
             connection,
             database,
         } => {
-            let (scope, is_workspace) =
+            let (scope, kind) =
                 resolve_target_scope(shared, auth, token, connection, database)?;
             let _ = shared.events.send(UiEvent::OpenObjectTab {
                 worktree: worktree(&scope),
                 object: target,
-                agent_session_id: (!is_workspace).then(|| scope.agent_session_id.clone()),
+                agent_session_id: kind.tab_owned().then(|| scope.agent_session_id.clone()),
             });
             Ok(Value::Null)
         }
@@ -437,12 +572,12 @@ async fn dispatch(
             connection,
             database,
         } => {
-            let (scope, is_workspace) =
+            let (scope, kind) =
                 resolve_target_scope(shared, auth, token, connection, database)?;
             mutate(
                 shared,
                 &scope,
-                is_workspace,
+                kind,
                 token,
                 statement,
                 reason,
@@ -488,7 +623,7 @@ fn audit(shared: &Shared, scope: &SessionScope, statement: &str, outcome: String
 async fn mutate(
     shared: &Arc<Shared>,
     scope: &SessionScope,
-    is_workspace: bool,
+    kind: ScopeKind,
     token: &str,
     statement: String,
     reason: String,
@@ -505,7 +640,7 @@ async fn mutate(
     let driver = shared.drivers.driver(&scope.connection_id).await?;
     // Re-verify immediately after `driver().await` so a revoked token or disabled MCP
     // connection cannot even execute the optional `preview` read query.
-    let live = reverify_live_scope(shared, is_workspace, token, scope)?;
+    let live = reverify_live_scope(shared, kind, token, scope)?;
 
     let preview = match preview {
         Some(query) => {
@@ -526,7 +661,7 @@ async fn mutate(
     };
 
     // The connection or MCP config may have been edited again while we awaited `preview`.
-    let live = reverify_live_scope(shared, is_workspace, token, &live)?;
+    let live = reverify_live_scope(shared, kind, token, &live)?;
     let scope = &live;
     let decision = check_execution(
         scope.engine,
@@ -578,8 +713,8 @@ async fn mutate(
             let id = shared.approvals.submit(request).await;
             // Re-check after submit: if the token/connection was revoked concurrently, clean up
             // so this fresh record cannot outlive its authorization.
-            if let Err(err) = reverify_live_scope(shared, is_workspace, token, scope) {
-                if is_workspace {
+            if let Err(err) = reverify_live_scope(shared, kind, token, scope) {
+                if kind.live_catalog() {
                     if shared
                         .approvals
                         .decide(
@@ -606,7 +741,7 @@ async fn mutate(
             tokio::spawn(execute_when_approved(
                 shared.clone(),
                 scope.clone(),
-                is_workspace,
+                kind,
                 token.to_string(),
                 id.clone(),
             ));
@@ -628,7 +763,7 @@ async fn mutate(
 async fn execute_when_approved(
     shared: Arc<Shared>,
     scope: SessionScope,
-    is_workspace: bool,
+    kind: ScopeKind,
     token: String,
     id: String,
 ) {
@@ -638,19 +773,27 @@ async fn execute_when_approved(
         return;
     };
     let outcome = async {
+        // Never create a driver for a cross target that was closed or disallowed meanwhile.
+        if kind == ScopeKind::AgentCross {
+            live_cross_target(&shared, &scope.connection_id)?;
+        }
         let driver = shared.drivers.driver(&scope.connection_id).await?;
         // Re-check right before the write: a human-edited statement bypassed the submit-time
         // check, and the access mode (or MCP workspace exposure) may have changed since.
-        let access_mode = if is_workspace {
-            shared
-                .workspace
-                .resolve_live_connection(&token, &scope.connection_id)?
-                .access_mode
-        } else {
-            // A stopped in-app agent's session is gone; its approved write still runs under the
-            // scope it was submitted with unless the connection was edited while live.
-            let live = shared.tokens.lookup(&token);
-            live.as_ref().unwrap_or(&scope).access_mode
+        let access_mode = match kind {
+            ScopeKind::Workspace => {
+                shared
+                    .workspace
+                    .resolve_live_connection(&token, &scope.connection_id)?
+                    .access_mode
+            }
+            ScopeKind::AgentCross => live_cross_target(&shared, &scope.connection_id)?.access_mode,
+            ScopeKind::Tab => {
+                // A stopped in-app agent's session is gone; its approved write still runs under
+                // the scope it was submitted with unless the connection was edited while live.
+                let live = shared.tokens.lookup(&token);
+                live.as_ref().unwrap_or(&scope).access_mode
+            }
         };
         check_execution(
             scope.engine,
