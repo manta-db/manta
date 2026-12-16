@@ -556,129 +556,6 @@ fn parse_codex_rl_window(
     }
 }
 
-/// Parses `orca account list --json` output for `provider` (`claude` or `codex`) rate limits.
-/// Returns `None` if `orca` has no active rate-limit entry for `provider`.
-pub fn parse_orca_rate_limits_json(
-    raw: &str,
-    provider: BuiltInAgent,
-    account_id: &str,
-    now_secs: i64,
-) -> Option<AccountUsageSnapshot> {
-    let key = match provider {
-        BuiltInAgent::ClaudeCode => "claude",
-        BuiltInAgent::Codex => "codex",
-        _ => return None,
-    };
-    let doc: Value = serde_json::from_str(raw).ok()?;
-    let rl = doc
-        .pointer(&format!("/result/rateLimits/{key}"))
-        .or_else(|| doc.pointer(&format!("/rateLimits/{key}")))
-        .and_then(|v| v.as_object())?;
-    if rl.get("status").and_then(|s| s.as_str()) != Some("ok") {
-        return None;
-    }
-
-    let parse_win = |field: &str, id: &str, label: &str| -> Option<UsageWindow> {
-        let obj = rl.get(field)?.as_object()?;
-        let used = obj
-            .get("usedPercent")
-            .or_else(|| obj.get("used_percent"))
-            .and_then(|v| v.as_f64())
-            .map(|p| p.clamp(0.0, 100.0).round() as u8)?;
-        let resets_at = obj
-            .get("resetsAt")
-            .or_else(|| obj.get("resets_at"))
-            .and_then(|v| {
-                v.as_i64()
-                    .map(|n| if n > 10_000_000_000 { n / 1000 } else { n })
-                    .or_else(|| v.as_str().and_then(parse_rfc3339_utc_secs))
-            })
-            .filter(|&ts| ts > 0);
-        let expired = resets_at.is_some_and(|ts| ts <= now_secs);
-        let effective_used = if expired { 0 } else { used };
-        let effective_reset = (!expired).then_some(resets_at).flatten();
-        Some(UsageWindow {
-            id: id.to_string(),
-            label: label.to_string(),
-            used_percent: Some(effective_used),
-            resets_at_secs: effective_reset,
-            reset_short: effective_reset.map(|ts| format_relative_reset(ts, now_secs)),
-            local_tokens: None,
-            local_messages: None,
-        })
-    };
-
-    let mut windows = Vec::new();
-    if let Some(w) = parse_win("session", "5h", "5h") {
-        windows.push(w);
-    }
-    if let Some(w) = parse_win("weekly", "weekly", "wk") {
-        windows.push(w);
-    }
-    if windows.is_empty() {
-        return None;
-    }
-    let updated_at = rl
-        .get("updatedAt")
-        .and_then(|v| v.as_i64())
-        .map(|n| if n > 10_000_000_000 { n / 1000 } else { n })
-        .unwrap_or(now_secs);
-
-    Some(AccountUsageSnapshot {
-        provider,
-        account_id: account_id.to_string(),
-        status: UsageStatus::Ready,
-        windows,
-        fetched_at_secs: updated_at,
-    })
-}
-
-/// Optional read-only probe of the documented `orca account list --json` CLI when installed.
-/// Silently returns `None` if `orca` is not installed or fails.
-fn try_collect_orca_rate_limits(
-    provider: BuiltInAgent,
-    account_id: &str,
-    now_secs: i64,
-) -> Option<AccountUsageSnapshot> {
-    if account_id != "system" {
-        return None;
-    }
-    let search = crate::agent_detect::AgentSearchEnv::from_process_env();
-    let bin = search.find_binary("orca")?;
-    let mut cmd = Command::new(bin);
-    cmd.args(["account", "list", "--json"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let mut child = cmd.spawn().ok()?;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    let out = child.wait_with_output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    parse_orca_rate_limits_json(&stdout, provider, account_id, now_secs)
-}
-
 /// Aggregates Claude Code's local 5h and 7d activity from `<claude_dir>/projects/**/*.jsonl`.
 pub fn collect_claude_usage_from_dir(
     claude_dir: &Path,
@@ -974,13 +851,7 @@ pub fn collect_account_usage(
                 if snap.status == UsageStatus::Ready {
                     return snap;
                 }
-                if let Some(orca) = try_collect_orca_rate_limits(provider, account_id, now_secs) {
-                    return orca;
-                }
                 return snap;
-            }
-            if let Some(orca) = try_collect_orca_rate_limits(provider, account_id, now_secs) {
-                return orca;
             }
             AccountUsageSnapshot {
                 provider,
@@ -997,9 +868,6 @@ pub fn collect_account_usage(
                 {
                     return snap;
                 }
-            }
-            if let Some(orca) = try_collect_orca_rate_limits(provider, account_id, now_secs) {
-                return orca;
             }
             match account_dir {
                 Some(dir) => collect_claude_usage_from_dir(dir, account_id, now_secs),
@@ -1206,31 +1074,4 @@ mod tests {
         assert_eq!(later.windows[1].used_percent, Some(60));
     }
 
-    #[test]
-    fn parses_orca_rate_limits_json_for_claude_session_and_weekly() {
-        let now = 1_796_674_400i64;
-        let fixture = r#"{
-            "ok": true,
-            "result": {
-                "rateLimits": {
-                    "claude": {
-                        "provider": "claude",
-                        "status": "ok",
-                        "updatedAt": 1796674389899,
-                        "session": { "usedPercent": 0, "windowMinutes": 300, "resetsAt": null },
-                        "weekly": { "usedPercent": 60, "windowMinutes": 10080, "resetsAt": 1796936399626 }
-                    }
-                }
-            }
-        }"#;
-        let snap =
-            parse_orca_rate_limits_json(fixture, BuiltInAgent::ClaudeCode, "system", now).unwrap();
-        assert_eq!(snap.status, UsageStatus::Ready);
-        assert_eq!(snap.windows.len(), 2);
-        assert_eq!(snap.windows[0].label, "5h");
-        assert_eq!(snap.windows[0].used_percent, Some(0));
-        assert_eq!(snap.windows[1].label, "wk");
-        assert_eq!(snap.windows[1].used_percent, Some(60));
-        assert_eq!(snap.windows[1].reset_short.as_deref(), Some("3d"));
-    }
 }

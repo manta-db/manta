@@ -135,12 +135,10 @@ Supporting features: binary detection, permission presets, isolated per-provider
 - Antigravity: `agy usage --json` with a timeout.
 - Codex:
   1. Rate limits from `<codex_home>/sessions/**/*.jsonl`.
-  2. Fallback: `orca account list --json` if installed.
-  3. Else local activity.
+  2. Else local activity.
 - Claude:
   1. The cache `<data_dir>/usage_cache/claude/<account>.json`, written by `manta claude-statusline` from Claude's statusLine payload.
-  2. Then `orca`.
-  3. Then local 5h/7d activity from `<claude_dir>/projects/**/*.jsonl`.
+  2. Then local 5h/7d activity from `<claude_dir>/projects/**/*.jsonl`.
 - Other providers: `Unavailable`.
 - `UsageStore` caches the snapshots. `usage_bar.rs` renders the meters: tones from `meter_tone` (<60 / 60-85 / >=85 %), display in Used or Remaining mode (`UsageDisplayMode`).
 
