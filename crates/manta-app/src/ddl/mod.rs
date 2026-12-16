@@ -1,6 +1,7 @@
 //! Domain dialect trait and exhaustive 3-state registration for SQL Table DDL,
 //! schema editing (`schema_edit`), and schema comparison/sync (`compare`).
 
+pub mod clickhouse;
 pub mod duckdb;
 pub mod mysql;
 pub mod postgres;
@@ -212,9 +213,7 @@ pub fn ddl_dialect(engine: EngineKind) -> DialectSupport<dyn DdlDialect> {
         EngineKind::Sqlite => DialectSupport::Supported(&sqlite::SQLITE_DDL),
         EngineKind::DuckDb => DialectSupport::Supported(&duckdb::DUCKDB_DDL),
         EngineKind::MsSql => DialectSupport::Todo("MSSQL table DDL editor and schema sync"),
-        EngineKind::ClickHouse => {
-            DialectSupport::Todo("ClickHouse table DDL editor and schema sync")
-        }
+        EngineKind::ClickHouse => DialectSupport::Supported(&clickhouse::CLICKHOUSE_DDL),
         EngineKind::MongoDb | EngineKind::Redis => {
             DialectSupport::NotApplicable("Non-relational engine has no SQL table DDL")
         }
@@ -359,7 +358,7 @@ pub(crate) fn format_default_create_column_line(
     line
 }
 
-fn remap_columns(
+pub(crate) fn remap_columns(
     engine: EngineKind,
     renames: &[(&str, &str)],
     active_cols: &[&ColumnDraft],
@@ -616,8 +615,18 @@ mod tests {
         );
         assert!(duckdb.compile_schema_sync(&duck_diff, None).is_empty());
 
-        // Basic table ops remain available on ClickHouse and MsSql via SqlSyntaxSpec even while
-        // DdlDialect is Todo.
+        // ClickHouse is Supported (create + alter) with sync_group() == None.
+        let clickhouse = ddl_dialect(EngineKind::ClickHouse)
+            .as_supported()
+            .expect("ClickHouse should be Supported");
+        assert_eq!(clickhouse.sync_group(), None);
+        assert!(clickhouse.schema_capabilities(true).can_edit_pk);
+        assert!(!clickhouse.schema_capabilities(true).can_edit_auto);
+        assert!(!clickhouse.schema_capabilities(true).can_alter_indexes);
+        assert!(!clickhouse.schema_capabilities(true).can_alter_foreign_keys);
+        assert!(clickhouse.schema_capabilities(false).can_alter_column_def);
+
+        // Basic table ops remain available on ClickHouse and MsSql via SqlSyntaxSpec.
         assert_eq!(
             crate::schema_edit::build_rename_table_sql(EngineKind::ClickHouse, "events", "ev2"),
             "ALTER TABLE `events` RENAME TO `ev2`;"
@@ -631,12 +640,10 @@ mod tests {
             "TRUNCATE TABLE `events`;"
         );
 
-        for engine in [EngineKind::MsSql, EngineKind::ClickHouse] {
-            assert!(
-                matches!(ddl_dialect(engine), DialectSupport::Todo(_)),
-                "{engine:?} should be Todo"
-            );
-        }
+        assert!(
+            matches!(ddl_dialect(EngineKind::MsSql), DialectSupport::Todo(_)),
+            "MsSql should be Todo"
+        );
 
         for engine in [EngineKind::MongoDb, EngineKind::Redis] {
             assert!(

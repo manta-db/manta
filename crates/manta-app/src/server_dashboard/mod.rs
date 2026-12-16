@@ -1,6 +1,7 @@
 //! GPUI-free domain logic for the Server Dashboard & Maintenance tab:
 //! dialect SQL builders, session/metric parsers, filters, safety checks, and formatters.
 
+mod clickhouse;
 pub mod dialect;
 mod duckdb;
 mod mysql;

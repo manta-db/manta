@@ -9,10 +9,12 @@ use manta_core::engine_spec::DialectSupport;
 use super::duckdb::is_duckdb_magic;
 use super::temp_secrets::TempSecretDir;
 use super::tools::{
-    CommandSpec, MysqlFlavor, ToolInfo, ToolKind, append_mysql_connection, append_pg_connection,
-    build_mysql_dump_command_with_flavor, build_mysql_restore_command_with_flavor,
-    build_pg_dump_command, build_pg_restore_command, default_env_removals,
+    CommandSpec, MysqlFlavor, ToolInfo, ToolKind, append_clickhouse_connection,
+    append_mysql_connection, append_pg_connection, build_mysql_dump_command_with_flavor,
+    build_mysql_restore_command_with_flavor, build_pg_dump_command, build_pg_restore_command,
+    clickhouse_native_port, default_env_removals,
 };
+use crate::form::default_port;
 use super::{BackupFormat, BackupOptions, RestoreFileProbe, RestoreFormat, RestoreOptions};
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
@@ -53,6 +55,11 @@ pub trait InteractiveCliDialect: Send + Sync {
     /// MySQL/MariaDB client flavor hint when probing or choosing binary order.
     fn mysql_flavor(&self) -> Option<MysqlFlavor> {
         None
+    }
+
+    /// Target remote TCP port when opening an SSH/SOCKS5/command tunnel for this CLI.
+    fn remote_port(&self, cfg: &ConnectionConfig) -> Option<u16> {
+        cfg.port.or_else(|| default_port(cfg.engine))
     }
 }
 
@@ -131,6 +138,7 @@ pub struct MysqlCli {
 }
 pub struct SqliteCli;
 pub struct DuckDbCli;
+pub struct ClickHouseCli;
 
 pub static POSTGRES_CLI: PostgresCli = PostgresCli;
 pub static MYSQL_CLI: MysqlCli = MysqlCli {
@@ -141,6 +149,7 @@ pub static MARIADB_CLI: MysqlCli = MysqlCli {
 };
 pub static SQLITE_CLI: SqliteCli = SqliteCli;
 pub static DUCKDB_CLI: DuckDbCli = DuckDbCli;
+pub static CLICKHOUSE_CLI: ClickHouseCli = ClickHouseCli;
 
 impl InteractiveCliDialect for PostgresCli {
     fn cli_tool(&self) -> ToolKind {
@@ -283,6 +292,42 @@ impl InteractiveCliDialect for DuckDbCli {
             }
             args.push(path.display().to_string());
         }
+        Ok(CommandSpec {
+            program: ctx.tool.path.clone(),
+            args,
+            env_additions: Vec::new(),
+            env_removals: default_env_removals(),
+        })
+    }
+}
+
+impl InteractiveCliDialect for ClickHouseCli {
+    fn cli_tool(&self) -> ToolKind {
+        ToolKind::ClickHouseClient
+    }
+
+    fn display_name(&self) -> &'static str {
+        ToolKind::ClickHouseClient.display_name_for(false)
+    }
+
+    fn install_hint(&self) -> &'static str {
+        ToolKind::ClickHouseClient.install_hint_for(false)
+    }
+
+    fn remote_port(&self, cfg: &ConnectionConfig) -> Option<u16> {
+        Some(clickhouse_native_port(cfg))
+    }
+
+    fn build_cli_command(&self, ctx: &mut CliCommandContext<'_>) -> Result<CommandSpec, String> {
+        let mut args = Vec::new();
+        append_clickhouse_connection(
+            ctx.cfg,
+            ctx.secrets,
+            ctx.database,
+            ctx.tunnel_port,
+            ctx.temp_dir,
+            &mut args,
+        )?;
         Ok(CommandSpec {
             program: ctx.tool.path.clone(),
             args,
@@ -677,7 +722,9 @@ pub fn backup_dialect(engine: EngineKind) -> DialectSupport<dyn BackupDialect> {
         EngineKind::Sqlite => DialectSupport::Supported(&SQLITE_BACKUP),
         EngineKind::DuckDb => DialectSupport::Supported(&DUCKDB_BACKUP),
         EngineKind::MsSql => DialectSupport::Todo("SQL Server sqlcmd/bacpac backup & restore"),
-        EngineKind::ClickHouse => DialectSupport::Todo("ClickHouse clickhouse-backup"),
+        EngineKind::ClickHouse => DialectSupport::NotApplicable(
+            "Distributed ClickHouse uses server-side BACKUP ... TO S3/Disk or host-side clickhouse-backup rather than client-side local dumps",
+        ),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB mongodump/mongorestore"),
         EngineKind::Redis => DialectSupport::Todo("Redis RDB/AOF backup & restore"),
     }
@@ -692,7 +739,7 @@ pub fn interactive_cli_dialect(engine: EngineKind) -> DialectSupport<dyn Interac
         EngineKind::Sqlite => DialectSupport::Supported(&SQLITE_CLI),
         EngineKind::DuckDb => DialectSupport::Supported(&DUCKDB_CLI),
         EngineKind::MsSql => DialectSupport::Todo("SQL Server sqlcmd interactive CLI"),
-        EngineKind::ClickHouse => DialectSupport::Todo("ClickHouse clickhouse-client CLI"),
+        EngineKind::ClickHouse => DialectSupport::Supported(&CLICKHOUSE_CLI),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB mongosh interactive CLI"),
         EngineKind::Redis => DialectSupport::Todo("Redis redis-cli interactive CLI"),
     }
@@ -777,9 +824,13 @@ mod tests {
         assert!(duckdb.probe_restore_file(b"SELECT 1;\n", Path::new("snap.sql")).is_err());
         assert!(duckdb.probe_restore_file(b"NOT A DUCKDB FILE", Path::new("bad.duckdb")).is_err());
 
+        assert!(matches!(
+            backup_dialect(EngineKind::ClickHouse),
+            DialectSupport::NotApplicable(_)
+        ));
+
         for engine in [
             EngineKind::MsSql,
-            EngineKind::ClickHouse,
             EngineKind::MongoDb,
             EngineKind::Redis,
         ] {
@@ -832,9 +883,14 @@ mod tests {
         assert_eq!(duckdb.cli_tool(), ToolKind::DuckDbCli);
         assert_eq!(duckdb.display_name(), "duckdb");
 
+        let ch = interactive_cli_dialect(EngineKind::ClickHouse)
+            .as_supported()
+            .expect("ClickHouse CLI supported");
+        assert_eq!(ch.cli_tool(), ToolKind::ClickHouseClient);
+        assert_eq!(ch.display_name(), "clickhouse-client");
+
         for engine in [
             EngineKind::MsSql,
-            EngineKind::ClickHouse,
             EngineKind::MongoDb,
             EngineKind::Redis,
         ] {
@@ -966,5 +1022,132 @@ mod tests {
         let sql_file = base.path().join("x.sql");
         std::fs::write(&sql_file, b"SELECT 1;\n").unwrap();
         assert!(crate::backup::probe_restore_file(&sql_file, EngineKind::DuckDb).is_err());
+    }
+
+    #[test]
+    fn clickhouse_cli_uses_native_port_default_and_override() {
+        use manta_core::connection::{EngineOptions, EnvTag};
+
+        assert!(matches!(
+            backup_dialect(EngineKind::ClickHouse),
+            DialectSupport::NotApplicable(_)
+        ));
+
+        let cli = interactive_cli_dialect(EngineKind::ClickHouse)
+            .as_supported()
+            .expect("ClickHouse interactive CLI should be Supported");
+        assert_eq!(cli.display_name(), "clickhouse-client");
+
+        let base = tempfile::tempdir().unwrap();
+        let mut tmp = TempSecretDir::new(base.path()).unwrap();
+        let tool = ToolInfo {
+            path: PathBuf::from("/usr/bin/clickhouse-client"),
+            version_line: None,
+            mysql_flavor: None,
+        };
+
+        // Default HTTP 8123 -> native port 9000 (plain, no --secure).
+        let mut ch_plain = ConnectionConfig::new("ch-plain", EngineKind::ClickHouse, EnvTag::Local);
+        ch_plain.host = Some("ch.internal".into());
+        ch_plain.port = Some(8123);
+        ch_plain.username = Some("default".into());
+        let plain_spec = cli
+            .build_cli_command(&mut CliCommandContext {
+                tool: &tool,
+                cfg: &ch_plain,
+                secrets: &ResolvedSecrets::default(),
+                database: "analytics",
+                tunnel_port: None,
+                temp_dir: &mut tmp,
+            })
+            .unwrap();
+        assert!(plain_spec.args.windows(2).any(|w| w == ["--port", "9000"]));
+        assert!(!plain_spec.args.contains(&"--secure".to_string()));
+        assert!(plain_spec.args.windows(2).any(|w| w == ["--host", "ch.internal"]));
+        assert!(plain_spec.args.windows(2).any(|w| w == ["--database", "analytics"]));
+
+        // TLS 8443 -> native port 9440 + --secure.
+        let mut ch_tls = ConnectionConfig::new("ch-tls", EngineKind::ClickHouse, EnvTag::Prod);
+        ch_tls.host = Some("ch.prod.internal".into());
+        ch_tls.port = Some(8443);
+        ch_tls.tls.enabled = true;
+        let tls_spec = cli
+            .build_cli_command(&mut CliCommandContext {
+                tool: &tool,
+                cfg: &ch_tls,
+                secrets: &ResolvedSecrets {
+                    password: Some("s3cr3t&pw<1>".into()),
+                    ..Default::default()
+                },
+                database: "default",
+                tunnel_port: None,
+                temp_dir: &mut tmp,
+            })
+            .unwrap();
+        assert!(tls_spec.args.windows(2).any(|w| w == ["--port", "9440"]));
+        assert!(tls_spec.args.contains(&"--secure".to_string()));
+        assert!(!tls_spec.args.iter().any(|a| a.contains("s3cr3t")));
+        assert!(!format!("{tls_spec:?}").contains("s3cr3t"));
+
+        // Explicit native_port: Some(19000) -> --port 19000.
+        let mut ch_custom = ch_tls.clone();
+        ch_custom.engine_options = Some(EngineOptions::ClickHouse {
+            native_port: Some(19000),
+        });
+        assert_eq!(
+            crate::backup::tools::interactive_cli_remote_port(&ch_plain),
+            Some(9000)
+        );
+        assert_eq!(
+            crate::backup::tools::interactive_cli_remote_port(&ch_tls),
+            Some(9440)
+        );
+        assert_eq!(
+            crate::backup::tools::interactive_cli_remote_port(&ch_custom),
+            Some(19000)
+        );
+        let custom_spec = cli
+            .build_cli_command(&mut CliCommandContext {
+                tool: &tool,
+                cfg: &ch_custom,
+                secrets: &ResolvedSecrets::default(),
+                database: "default",
+                tunnel_port: None,
+                temp_dir: &mut tmp,
+            })
+            .unwrap();
+        assert!(custom_spec.args.windows(2).any(|w| w == ["--port", "19000"]));
+        assert!(custom_spec.args.contains(&"--secure".to_string()));
+
+        // Tunnel port overrides host/port to 127.0.0.1:<tunnel_port>, and ReadOnly adds --readonly=1.
+        let mut ch_ro = ch_tls.clone();
+        ch_ro.access_mode = AccessMode::ReadOnly;
+        ch_ro.tls.ca_cert_path = Some(PathBuf::from("/certs/ca.pem"));
+        let tunneled_spec = cli
+            .build_cli_command(&mut CliCommandContext {
+                tool: &tool,
+                cfg: &ch_ro,
+                secrets: &ResolvedSecrets {
+                    password: Some("pw&<1>\"'".into()),
+                    ..Default::default()
+                },
+                database: "analytics",
+                tunnel_port: Some(49000),
+                temp_dir: &mut tmp,
+            })
+            .unwrap();
+        assert!(tunneled_spec.args.windows(2).any(|w| w == ["--host", "127.0.0.1"]));
+        assert!(tunneled_spec.args.windows(2).any(|w| w == ["--port", "49000"]));
+        assert!(tunneled_spec.args.contains(&"--readonly=1".to_string()));
+        let cfg_arg = tunneled_spec
+            .args
+            .iter()
+            .find(|a| a.starts_with("--config-file="))
+            .expect("XML config file passed for password/TLS");
+        let xml_path = cfg_arg.strip_prefix("--config-file=").unwrap();
+        let xml_body = std::fs::read_to_string(xml_path).unwrap();
+        assert!(xml_body.contains("<password>pw&amp;&lt;1&gt;&quot;&apos;</password>"));
+        assert!(xml_body.contains("<caConfig>/certs/ca.pem</caConfig>"));
+        assert!(xml_body.contains("<verificationMode>relaxed</verificationMode>"));
     }
 }

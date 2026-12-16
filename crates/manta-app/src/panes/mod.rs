@@ -2575,11 +2575,12 @@ impl Shell {
                 .map_err(|e| format!("Secret load task failed: {e}"))?
                 .map_err(|e| format!("Could not resolve secrets: {e}"))?;
 
-            let tunnel = if conn_for_job.ssh.is_some() || conn_for_job.tunnel_command.is_some() {
+            let tunnel = if conn_for_job.ssh.is_some()
+                || conn_for_job.tunnel_command.is_some()
+                || conn_for_job.socks5_proxy.is_some()
+            {
                 let remote_host = conn_for_job.host.as_deref().unwrap_or("localhost");
-                let remote_port = conn_for_job
-                    .port
-                    .or_else(|| manta_app::form::default_port(conn_for_job.engine))
+                let remote_port = manta_app::backup::tools::interactive_cli_remote_port(&conn_for_job)
                     .unwrap_or(5432);
                 ssh.open_for_connection(&conn_for_job, &secrets, remote_host, remote_port)
                     .await

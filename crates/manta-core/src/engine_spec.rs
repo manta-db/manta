@@ -710,7 +710,7 @@ pub(crate) const DUCKDB_SPEC: EngineSpec = EngineSpec {
 
 pub(crate) const CLICKHOUSE_SPEC: EngineSpec = EngineSpec {
     kind: EngineKind::ClickHouse,
-    release_status: ReleaseStatus::InProgress,
+    release_status: ReleaseStatus::ReleaseComplete,
     label: "ClickHouse",
     short_badge: "CH",
     category: EngineCategory::Analytics,
@@ -749,16 +749,16 @@ pub(crate) const CLICKHOUSE_SPEC: EngineSpec = EngineSpec {
     server_extra_fields: CLICKHOUSE_EXTRA_FIELDS,
     options_kind: EngineOptionsKind::ClickHouse,
     features: EngineFeatures {
-        supports_ddl_editor: false,
+        supports_ddl_editor: true,
         supports_schema_sync: false,
         supports_row_sync: false,
         supports_explain: true,
         supports_explain_analyze: false,
-        supports_sessions: false,
-        supports_users_roles: false,
-        supports_maintenance: false,
+        supports_sessions: true,
+        supports_users_roles: true,
+        supports_maintenance: true,
         supports_backup_restore: false,
-        supports_interactive_cli: false,
+        supports_interactive_cli: true,
         supports_sql_import: false,
         supports_transfer: true,
         supports_tls: true,
@@ -981,12 +981,12 @@ mod tests {
             EngineKind::MariaDb,
             EngineKind::Sqlite,
             EngineKind::DuckDb,
+            EngineKind::ClickHouse,
         ] {
             assert_eq!(e.spec().release_status, ReleaseStatus::ReleaseComplete);
         }
         for e in [
             EngineKind::MsSql,
-            EngineKind::ClickHouse,
             EngineKind::MongoDb,
             EngineKind::Redis,
         ] {
@@ -1095,7 +1095,13 @@ mod tests {
         );
         assert!(ch.features.supports_explain);
         assert!(ch.features.supports_transfer);
-        assert!(!ch.features.supports_ddl_editor);
+        assert!(ch.features.supports_ddl_editor);
+        assert!(!ch.features.supports_schema_sync);
+        assert!(ch.features.supports_sessions);
+        assert!(ch.features.supports_users_roles);
+        assert!(ch.features.supports_maintenance);
+        assert!(!ch.features.supports_backup_restore);
+        assert!(ch.features.supports_interactive_cli);
         assert!(!ch.features.supports_sql_import);
 
         // SQL import matches drivers implementing DriverAdapter::import_sql
