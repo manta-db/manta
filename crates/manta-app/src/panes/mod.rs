@@ -5866,15 +5866,9 @@ impl Shell {
         let job = self.services.runtime.spawn_blocking(move || {
             let cfg = store.get(&id)?;
             let stored = cfg.as_ref().map(|_| {
-                store.resolve_secrets(&id).map(|s| StoredSecrets {
-                    password: s.password.is_some(),
-                    sqlcipher_key: s.sqlcipher_key.is_some(),
-                    ssh_password: s.ssh_password.is_some(),
-                    ssh_passphrase: s.ssh_passphrase.is_some(),
-                    jump_ssh_password: s.jump_ssh_password.is_some(),
-                    jump_ssh_passphrase: s.jump_ssh_passphrase.is_some(),
-                    tls_client_key: s.tls_client_key_pem.is_some(),
-                })
+                store
+                    .resolve_secrets(&id)
+                    .map(|s| StoredSecrets::from_resolved(&s))
             });
             Ok::<_, manta_core::MantaError>(cfg.zip(stored))
         });

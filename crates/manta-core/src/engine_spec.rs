@@ -66,11 +66,117 @@ pub enum EngineCategory {
     DocumentKeyValue,
 }
 
-/// Connection form shape: local database file vs networked server.
+/// Input widget and validation kind for a declarative cloud or server-extra form field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CloudFieldKind {
+    Text,
+    Secret,
+    MultilineSecret,
+    FilePath,
+    Port,
+    Integer,
+}
+
+impl CloudFieldKind {
+    /// Returns `true` when values of this field kind belong in `ResolvedSecrets` rather than config.
+    pub const fn is_secret(self) -> bool {
+        matches!(self, Self::Secret | Self::MultilineSecret)
+    }
+}
+
+/// Declarative specification of one field in a [`CloudFormSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CloudFieldSpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub placeholder: &'static str,
+    pub help: Option<&'static str>,
+    pub kind: CloudFieldKind,
+    pub required: bool,
+    pub default_value: Option<&'static str>,
+    pub file_picker: bool,
+}
+
+impl CloudFieldSpec {
+    /// Returns `true` when values of this field hold secret material stored in `ResolvedSecrets`.
+    pub const fn is_secret(&self) -> bool {
+        self.kind.is_secret()
+    }
+}
+
+/// Declarative specification of one authentication mode in a [`CloudFormSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CloudAuthModeSpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub visible_fields: &'static [&'static str],
+    pub required_fields: &'static [&'static str],
+    pub uses_interactive_oauth: bool,
+    pub description: Option<&'static str>,
+}
+
+/// Declarative form definition for a cloud warehouse / SaaS engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CloudFormSpec {
+    pub fields: &'static [CloudFieldSpec],
+    pub auth_modes: &'static [CloudAuthModeSpec],
+    pub supports_tunnel: bool,
+}
+
+impl CloudFormSpec {
+    /// Returns the default authentication mode (the first configured mode, if any).
+    pub const fn default_auth_mode(&self) -> Option<&'static CloudAuthModeSpec> {
+        if self.auth_modes.is_empty() {
+            None
+        } else {
+            Some(&self.auth_modes[0])
+        }
+    }
+
+    /// Finds an authentication mode by `id`.
+    pub fn auth_mode(&self, id: &str) -> Option<&'static CloudAuthModeSpec> {
+        self.auth_modes.iter().find(|m| m.id == id)
+    }
+
+    /// Returns `true` if any authentication mode uses interactive browser OAuth/SSO.
+    pub fn supports_interactive_oauth(&self) -> bool {
+        self.auth_modes.iter().any(|m| m.uses_interactive_oauth)
+    }
+}
+
+/// Declarative specification of an engine-specific extra field on a server connection form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExtraFieldSpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub placeholder: &'static str,
+    pub help: Option<&'static str>,
+    pub kind: CloudFieldKind,
+    pub required: bool,
+    pub default_value: Option<&'static str>,
+}
+
+/// Which [`crate::connection::EngineOptions`] variant (if any) a connection form persists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EngineOptionsKind {
+    None,
+    ClickHouse,
+    Redshift,
+    TrinoPresto,
+    Druid,
+    Pinot,
+    Snowflake,
+    BigQuery,
+    Databricks,
+    Athena,
+}
+
+/// Connection form shape: local database file, networked server, or declarative cloud form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConnectionFormKind {
     File,
     Server,
+    Cloud(&'static CloudFormSpec),
 }
 
 /// Query language family used by the read/write safety classifier.
@@ -217,6 +323,7 @@ pub struct EngineFeatures {
     pub supports_tls: bool,
     pub supports_ssh_tunnel: bool,
     pub supports_aws_iam: bool,
+    pub supports_file_encryption: bool,
 }
 
 /// Single declarative specification of a database engine's static metadata and capabilities.
@@ -239,6 +346,8 @@ pub struct EngineSpec {
     pub url_schemes: &'static [&'static str],
     pub filter_syntax: FilterSyntax,
     pub sql: Option<SqlSyntaxSpec>,
+    pub server_extra_fields: &'static [ExtraFieldSpec],
+    pub options_kind: EngineOptionsKind,
     pub features: EngineFeatures,
 }
 
@@ -280,7 +389,18 @@ const NON_SQL_SERVER_FEATURES: EngineFeatures = EngineFeatures {
     supports_tls: true,
     supports_ssh_tunnel: true,
     supports_aws_iam: false,
+    supports_file_encryption: false,
 };
+
+const CLICKHOUSE_EXTRA_FIELDS: &[ExtraFieldSpec] = &[ExtraFieldSpec {
+    id: "native_port",
+    label: "Native TCP port (optional)",
+    placeholder: "Auto (8123→9000, 8443→9440)",
+    help: Some("Optional TCP port for clickhouse-client (defaults to 9000, or 9440 for TLS / 8443)."),
+    kind: CloudFieldKind::Port,
+    required: false,
+    default_value: None,
+}];
 
 pub(crate) const SQLITE_SPEC: EngineSpec = EngineSpec {
     kind: EngineKind::Sqlite,
@@ -320,6 +440,8 @@ pub(crate) const SQLITE_SPEC: EngineSpec = EngineSpec {
         supports_truncate: false,
         extra_dangerous_functions: &[],
     }),
+    server_extra_fields: &[],
+    options_kind: EngineOptionsKind::None,
     features: EngineFeatures {
         supports_ddl_editor: true,
         supports_schema_sync: true,
@@ -336,6 +458,7 @@ pub(crate) const SQLITE_SPEC: EngineSpec = EngineSpec {
         supports_tls: false,
         supports_ssh_tunnel: true,
         supports_aws_iam: false,
+        supports_file_encryption: true,
     },
 };
 
@@ -377,6 +500,8 @@ pub(crate) const POSTGRES_SPEC: EngineSpec = EngineSpec {
         supports_truncate: true,
         extra_dangerous_functions: &[],
     }),
+    server_extra_fields: &[],
+    options_kind: EngineOptionsKind::None,
     features: EngineFeatures {
         supports_ddl_editor: true,
         supports_schema_sync: true,
@@ -393,6 +518,7 @@ pub(crate) const POSTGRES_SPEC: EngineSpec = EngineSpec {
         supports_tls: true,
         supports_ssh_tunnel: true,
         supports_aws_iam: true,
+        supports_file_encryption: false,
     },
 };
 
@@ -414,6 +540,8 @@ pub(crate) const MYSQL_SPEC: EngineSpec = EngineSpec {
     url_schemes: &["mysql"],
     filter_syntax: FilterSyntax::SqlWhere,
     sql: Some(MYSQL_FAMILY_SQL),
+    server_extra_fields: &[],
+    options_kind: EngineOptionsKind::None,
     features: EngineFeatures {
         supports_ddl_editor: true,
         supports_schema_sync: true,
@@ -430,6 +558,7 @@ pub(crate) const MYSQL_SPEC: EngineSpec = EngineSpec {
         supports_tls: true,
         supports_ssh_tunnel: true,
         supports_aws_iam: true,
+        supports_file_encryption: false,
     },
 };
 
@@ -451,6 +580,8 @@ pub(crate) const MARIADB_SPEC: EngineSpec = EngineSpec {
     url_schemes: &["mariadb"],
     filter_syntax: FilterSyntax::SqlWhere,
     sql: Some(MYSQL_FAMILY_SQL),
+    server_extra_fields: &[],
+    options_kind: EngineOptionsKind::None,
     features: EngineFeatures {
         supports_explain_analyze: false,
         ..MYSQL_SPEC.features
@@ -495,6 +626,8 @@ pub(crate) const MSSQL_SPEC: EngineSpec = EngineSpec {
         supports_truncate: true,
         extra_dangerous_functions: &[],
     }),
+    server_extra_fields: &[],
+    options_kind: EngineOptionsKind::None,
     features: EngineFeatures {
         supports_ddl_editor: false,
         supports_schema_sync: false,
@@ -511,6 +644,7 @@ pub(crate) const MSSQL_SPEC: EngineSpec = EngineSpec {
         supports_tls: true,
         supports_ssh_tunnel: true,
         supports_aws_iam: false,
+        supports_file_encryption: false,
     },
 };
 
@@ -552,6 +686,8 @@ pub(crate) const DUCKDB_SPEC: EngineSpec = EngineSpec {
         supports_truncate: true,
         extra_dangerous_functions: &[],
     }),
+    server_extra_fields: &[],
+    options_kind: EngineOptionsKind::None,
     features: EngineFeatures {
         supports_ddl_editor: true,
         supports_schema_sync: false,
@@ -568,6 +704,7 @@ pub(crate) const DUCKDB_SPEC: EngineSpec = EngineSpec {
         supports_tls: false,
         supports_ssh_tunnel: false,
         supports_aws_iam: false,
+        supports_file_encryption: false,
     },
 };
 
@@ -609,6 +746,8 @@ pub(crate) const CLICKHOUSE_SPEC: EngineSpec = EngineSpec {
         supports_truncate: true,
         extra_dangerous_functions: &[],
     }),
+    server_extra_fields: CLICKHOUSE_EXTRA_FIELDS,
+    options_kind: EngineOptionsKind::ClickHouse,
     features: EngineFeatures {
         supports_ddl_editor: false,
         supports_schema_sync: false,
@@ -625,6 +764,7 @@ pub(crate) const CLICKHOUSE_SPEC: EngineSpec = EngineSpec {
         supports_tls: true,
         supports_ssh_tunnel: true,
         supports_aws_iam: false,
+        supports_file_encryption: false,
     },
 };
 
@@ -646,6 +786,8 @@ pub(crate) const MONGODB_SPEC: EngineSpec = EngineSpec {
     url_schemes: &["mongodb", "mongodb+srv"],
     filter_syntax: FilterSyntax::MongoJson,
     sql: None,
+    server_extra_fields: &[],
+    options_kind: EngineOptionsKind::None,
     features: NON_SQL_SERVER_FEATURES,
 };
 
@@ -667,6 +809,8 @@ pub(crate) const REDIS_SPEC: EngineSpec = EngineSpec {
     url_schemes: &["redis", "rediss"],
     filter_syntax: FilterSyntax::RedisGlob,
     sql: None,
+    server_extra_fields: &[],
+    options_kind: EngineOptionsKind::None,
     features: NON_SQL_SERVER_FEATURES,
 };
 
@@ -978,5 +1122,69 @@ mod tests {
         assert!(EngineKind::Redis.spec().sql.is_none());
         assert!(!EngineKind::MongoDb.spec().features.supports_explain);
         assert!(!EngineKind::Redis.spec().features.supports_transfer);
+
+        // ClickHouse native_port extra field and SQLite file encryption flag
+        assert_eq!(ch.options_kind, crate::engine_spec::EngineOptionsKind::ClickHouse);
+        assert_eq!(ch.server_extra_fields.len(), 1);
+        assert_eq!(ch.server_extra_fields[0].id, "native_port");
+        assert_eq!(
+            ch.server_extra_fields[0].kind,
+            crate::engine_spec::CloudFieldKind::Port
+        );
+        assert!(!ch.server_extra_fields[0].required);
+        assert!(sq.features.supports_file_encryption);
+        assert!(!dk.features.supports_file_encryption);
+    }
+
+    #[test]
+    fn cloud_form_spec_helpers_report_modes_and_secrets() {
+        use crate::engine_spec::{
+            CloudAuthModeSpec, CloudFieldKind, CloudFieldSpec, CloudFormSpec,
+        };
+
+        assert!(CloudFieldKind::Secret.is_secret());
+        assert!(CloudFieldKind::MultilineSecret.is_secret());
+        assert!(!CloudFieldKind::Text.is_secret());
+        assert!(!CloudFieldKind::FilePath.is_secret());
+        assert!(!CloudFieldKind::Port.is_secret());
+        assert!(!CloudFieldKind::Integer.is_secret());
+
+        static FIELDS: &[CloudFieldSpec] = &[CloudFieldSpec {
+            id: "token",
+            label: "Token",
+            placeholder: "",
+            help: None,
+            kind: CloudFieldKind::Secret,
+            required: true,
+            default_value: None,
+            file_picker: false,
+        }];
+        static MODES: &[CloudAuthModeSpec] = &[
+            CloudAuthModeSpec {
+                id: "pat",
+                label: "PAT",
+                visible_fields: &["token"],
+                required_fields: &["token"],
+                uses_interactive_oauth: false,
+                description: None,
+            },
+            CloudAuthModeSpec {
+                id: "oauth_pkce",
+                label: "OAuth",
+                visible_fields: &[],
+                required_fields: &[],
+                uses_interactive_oauth: true,
+                description: None,
+            },
+        ];
+        static CLOUD: CloudFormSpec = CloudFormSpec {
+            fields: FIELDS,
+            auth_modes: MODES,
+            supports_tunnel: false,
+        };
+        assert!(FIELDS[0].is_secret());
+        assert_eq!(CLOUD.default_auth_mode().map(|m| m.id), Some("pat"));
+        assert_eq!(CLOUD.auth_mode("oauth_pkce").map(|m| m.label), Some("OAuth"));
+        assert!(CLOUD.supports_interactive_oauth());
     }
 }

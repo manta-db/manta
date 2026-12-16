@@ -547,7 +547,9 @@ fn starts_with_db_scheme(val: &str) -> bool {
         spec.url_schemes.iter().any(|&scheme| {
             rest.strip_prefix(scheme).is_some_and(|after| match spec.form_kind {
                 ConnectionFormKind::File => after.starts_with(':'),
-                ConnectionFormKind::Server => after.starts_with("://"),
+                ConnectionFormKind::Server | ConnectionFormKind::Cloud(_) => {
+                    after.starts_with("://")
+                }
             })
         })
     })
