@@ -11,7 +11,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::ui::theme_runtime::palette;
 use manta_app::ui::components::tooltip_sized;
-use manta_app::ui::tokens::contrast;
+use manta_app::ui::chrome::ui_rem;
+use manta_app::ui::tokens::{TAB_HEIGHT, TAB_ROW_HEIGHT, contrast};
 use manta_app::ui::window_chrome::{ChromeLayout, ChromeOs, chrome_layout};
 
 const IS_MACOS: bool = cfg!(target_os = "macos");
@@ -120,6 +121,8 @@ pub fn window_controls(chrome: ChromeLayout, window: &Window, cx: &App) -> Div {
             .flex_none()
             .w(px(40.))
             .h_full()
+            // Hover fills the row; the icon centres on the tabs, which sit in its lower TAB_HEIGHT.
+            .pt(ui_rem(TAB_ROW_HEIGHT - TAB_HEIGHT))
             .flex()
             .items_center()
             .justify_center()
