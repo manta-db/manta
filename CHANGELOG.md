@@ -71,4 +71,4 @@ The first release of Manta: a desktop database client where AI agents work besid
   - 14 built-in themes, your own themes, and import from VS Code themes. Pick one dark and one light theme, and edit a theme live.
   - Zoom the whole interface, and set the editor font size. Geist for the interface, with embedded mono fonts.
   - Settings in six pages: Appearance, Agents, Accounts, MCP, Data and Updates.
-- **Platforms.** Installers for macOS, Linux and Windows. Typing Vietnamese and other non-Latin text works with XIM input methods on Linux.
+- **Platforms.** Installers for macOS, Linux (x86_64 and ARM, glibc 2.35+) and Windows. Typing Vietnamese and other non-Latin text works with XIM input methods on Linux.
