@@ -62,6 +62,82 @@ fn duckdb_wal_lock_path(db_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn has_nonempty_wal(db_path: &Path) -> bool {
+    duckdb_wal_path(db_path)
+        .metadata()
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+}
+
+/// Removes a staging temporary file on drop unless disarmed after an atomic rename.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().unwrap_or_else(|| Path::new(""))
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn verify_staged_duckdb_magic(tmp: &Path, invalid_msg: &str) -> Result<(), BackupError> {
+    match has_duckdb_magic_file(tmp) {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            let _ = std::fs::remove_file(tmp);
+            Err(BackupError::UnsupportedFormat(invalid_msg.into()))
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(tmp);
+            Err(err)
+        }
+    }
+}
+
+async fn checkpoint_pending_wal(
+    cfg: &ConnectionConfig,
+    db_path: &Path,
+    progress: &BackupProgress,
+    log_message: &str,
+) -> Result<(), BackupError> {
+    if !db_path.is_file() || !has_nonempty_wal(db_path) {
+        return Ok(());
+    }
+    progress.push_log(log_message, &[]);
+    // `DuckDbDriver::connect` enforces `enable_external_access(false)` and
+    // `enable_autoload_extension(false)`.
+    let driver = DuckDbDriver::connect(cfg, &ResolvedSecrets::default())
+        .await
+        .map_err(|e| {
+            BackupError::Io(format!(
+                "cannot open DuckDB file to checkpoint pending WAL: {e}"
+            ))
+        })?;
+    let ckpt_res = driver.execute_write("main", "CHECKPOINT").await;
+    let close_res = driver.close().await;
+    ckpt_res.map_err(|e| BackupError::Io(format!("DuckDB WAL checkpoint failed: {e}")))?;
+    close_res.map_err(|e| {
+        BackupError::Io(format!("cannot close DuckDB after WAL checkpoint: {e}"))
+    })?;
+    Ok(())
+}
+
 fn has_duckdb_magic_file(path: &Path) -> Result<bool, BackupError> {
     let mut f =
         File::open(path).map_err(|e| BackupError::Io(format!("cannot open DuckDB file: {e}")))?;
@@ -93,19 +169,26 @@ fn create_pre_restore_snapshot(db_path: &Path, progress: &BackupProgress) -> Opt
         return None;
     }
     let bak_path = next_pre_restore_backup_path(db_path);
-    match std::fs::copy(db_path, &bak_path) {
-        Ok(_) => {
-            progress.push_log(
-                &format!("Saved pre-restore snapshot: {}", bak_path.display()),
-                &[],
-            );
-            Some(bak_path)
-        }
-        Err(_) => {
-            let _ = std::fs::remove_file(&bak_path);
-            None
+    if std::fs::copy(db_path, &bak_path).is_err() {
+        let _ = std::fs::remove_file(&bak_path);
+        return None;
+    }
+
+    // If a non-empty WAL still exists (e.g. checkpoint failed because the live DB is corrupt),
+    // preserve `<bak_path>.wal` alongside the snapshot so no uncheckpointed data is lost.
+    if has_nonempty_wal(db_path) {
+        let wal_path = duckdb_wal_path(db_path);
+        let bak_wal_path = duckdb_wal_path(&bak_path);
+        if std::fs::copy(&wal_path, &bak_wal_path).is_err() {
+            let _ = std::fs::remove_file(&bak_wal_path);
         }
     }
+
+    progress.push_log(
+        &format!("Saved pre-restore snapshot: {}", bak_path.display()),
+        &[],
+    );
+    Some(bak_path)
 }
 
 /// Stashes any stale `<target>.wal` / `<target>.wal.lck` sidecars beside `db_path` so they are
@@ -199,27 +282,13 @@ pub async fn run_duckdb_backup(
     // If an uncheckpointed WAL still remains on disk (e.g. from an earlier crash while no
     // connection was cached), replay and flush it safely through `DuckDbDriver` (preserving
     // `enable_external_access(false)`).
-    let wal_path = duckdb_wal_path(&db_path);
-    let has_nonempty_wal = wal_path
-        .metadata()
-        .map(|m| m.is_file() && m.len() > 0)
-        .unwrap_or(false);
-    if has_nonempty_wal {
-        progress.push_log("Replaying pending DuckDB WAL before backup…", &[]);
-        let driver = DuckDbDriver::connect(cfg, &ResolvedSecrets::default())
-            .await
-            .map_err(|e| {
-                BackupError::Io(format!(
-                    "cannot open DuckDB file to checkpoint pending WAL: {e}"
-                ))
-            })?;
-        let ckpt_res = driver.execute_write("main", "CHECKPOINT").await;
-        let close_res = driver.close().await;
-        ckpt_res.map_err(|e| BackupError::Io(format!("DuckDB WAL checkpoint failed: {e}")))?;
-        close_res.map_err(|e| {
-            BackupError::Io(format!("cannot close DuckDB after WAL checkpoint: {e}"))
-        })?;
-    }
+    checkpoint_pending_wal(
+        cfg,
+        &db_path,
+        progress,
+        "Replaying pending DuckDB WAL before backup…",
+    )
+    .await?;
 
     let out = output_path.to_path_buf();
     let progress = progress.clone();
@@ -237,25 +306,21 @@ pub async fn run_duckdb_backup(
         }
 
         progress.push_log("Copying DuckDB database file…", &[]);
-        let tmp = sibling_temp_path(&out, "backup");
-        let bytes_written = copy_file_with_cancel(&db_path, &tmp, &progress, &cancel)?;
-
-        if !has_duckdb_magic_file(&tmp)? {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(BackupError::UnsupportedFormat(
-                "Backup verification failed: output file does not have a valid DuckDB header (missing DUCK magic)".into(),
-            ));
-        }
+        let mut tmp_guard = TempFileGuard::new(sibling_temp_path(&out, "backup"));
+        let bytes_written = copy_file_with_cancel(&db_path, tmp_guard.path(), &progress, &cancel)?;
+        verify_staged_duckdb_magic(
+            tmp_guard.path(),
+            "Backup verification failed: output file does not have a valid DuckDB header (missing DUCK magic)",
+        )?;
 
         if cancel.load(Ordering::Relaxed) {
-            let _ = std::fs::remove_file(&tmp);
             return Err(BackupError::Cancelled);
         }
 
-        std::fs::rename(&tmp, &out).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
+        std::fs::rename(tmp_guard.path(), &out).map_err(|e| {
             BackupError::Io(format!("cannot finalize DuckDB backup file: {e}"))
         })?;
+        tmp_guard.disarm();
 
         progress.push_log("DuckDB file backup completed.", &[]);
         Ok(BackupSummary {
@@ -269,8 +334,8 @@ pub async fn run_duckdb_backup(
 }
 
 /// Runs a native single-file DuckDB restore (validates `DUCK` magic before touching the live DB,
-/// acquires exclusive maintenance mode, stages via temp file, cleans stale `.wal`/`.wal.lck`,
-/// and atomically replaces the target database file).
+/// acquires exclusive maintenance mode, stages via temp file, checkpoints pending WAL before
+/// snapshotting, cleans stale `.wal`/`.wal.lck`, and atomically replaces the target database file).
 pub async fn run_duckdb_restore(
     cfg: &ConnectionConfig,
     manager: &ConnectionManager,
@@ -297,52 +362,93 @@ pub async fn run_duckdb_restore(
     // Validate magic header BEFORE entering maintenance or touching the live DB.
     validate_duckdb_backup_input(input_path)?;
 
-    let guard = manager
-        .begin_maintenance(&cfg.id)
-        .await
-        .map_err(|e| BackupError::Io(e.to_string()))?;
+    let guard = Arc::new(
+        manager
+            .begin_maintenance(&cfg.id)
+            .await
+            .map_err(|e| BackupError::Io(e.to_string()))?,
+    );
 
+    // Stage and validate the incoming backup file before mutating the live DB or its WAL.
     let input = input_path.to_path_buf();
-    let progress = progress.clone();
-    let cancel = cancel.clone();
-    tokio::task::spawn_blocking(move || {
-        let _guard_keepalive = guard;
-        if cancel.load(Ordering::Relaxed) {
+    let db_for_stage = db_path.clone();
+    let progress_stage = progress.clone();
+    let cancel_stage = cancel.clone();
+    let guard_stage = Arc::clone(&guard);
+    let (mut tmp_guard, bytes_read) = tokio::task::spawn_blocking(move || {
+        let _guard_keepalive = guard_stage;
+        if cancel_stage.load(Ordering::Relaxed) {
             return Err(BackupError::Cancelled);
         }
-        if let Some(parent) = db_path.parent()
+        if let Some(parent) = db_for_stage.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)
                 .map_err(|e| BackupError::Io(format!("cannot create database directory: {e}")))?;
         }
 
-        progress.push_log("Staging DuckDB backup file…", &[]);
-        let tmp = sibling_temp_path(&db_path, "restore");
-        let bytes_read = copy_file_with_cancel(&input, &tmp, &progress, &cancel)?;
+        progress_stage.push_log("Staging DuckDB backup file…", &[]);
+        let tmp_guard = TempFileGuard::new(sibling_temp_path(&db_for_stage, "restore"));
+        let bytes_read =
+            copy_file_with_cancel(&input, tmp_guard.path(), &progress_stage, &cancel_stage)?;
+        verify_staged_duckdb_magic(
+            tmp_guard.path(),
+            "Staged backup file does not have a valid DuckDB database header",
+        )?;
+        Ok((tmp_guard, bytes_read))
+    })
+    .await
+    .map_err(|e| BackupError::Io(format!("DuckDB restore staging task failed: {e}")))??;
 
-        if !has_duckdb_magic_file(&tmp)? {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(BackupError::UnsupportedFormat(
-                "Staged backup file does not have a valid DuckDB database header".into(),
-            ));
+    if cancel.load(Ordering::Relaxed) {
+        return Err(BackupError::Cancelled);
+    }
+
+    // Flush any uncheckpointed `.wal` before taking the pre-restore snapshot so WAL changes are
+    // preserved in `.bak`. If checkpointing fails (corrupt live DB), `create_pre_restore_snapshot`
+    // copies `<db_path>.wal` alongside `<bak_path>.wal`.
+    if let Err(err) = checkpoint_pending_wal(
+        cfg,
+        &db_path,
+        progress,
+        "Replaying pending DuckDB WAL before pre-restore snapshot…",
+    )
+    .await
+    {
+        progress.push_log(
+            &format!(
+                "Pre-restore DuckDB WAL checkpoint failed ({err}); preserving raw .wal alongside snapshot"
+            ),
+            &[],
+        );
+    }
+
+    let input_final = input_path.to_path_buf();
+    let progress_final = progress.clone();
+    let cancel_final = cancel.clone();
+    let guard_final = Arc::clone(&guard);
+    tokio::task::spawn_blocking(move || {
+        let _guard_keepalive = guard_final;
+        if cancel_final.load(Ordering::Relaxed) {
+            return Err(BackupError::Cancelled);
         }
 
-        let pre_restore_backup = create_pre_restore_snapshot(&db_path, &progress);
+        let pre_restore_backup = create_pre_restore_snapshot(&db_path, &progress_final);
         let sidecars = SidecarStash::stash(&db_path);
 
-        if let Err(err) = std::fs::rename(&tmp, &db_path) {
-            let _ = std::fs::remove_file(&tmp);
+        if let Err(err) = std::fs::rename(tmp_guard.path(), &db_path) {
+            drop(tmp_guard);
             sidecars.rollback();
             return Err(BackupError::Io(format!(
                 "cannot replace DuckDB database file: {err}"
             )));
         }
+        tmp_guard.disarm();
         sidecars.discard();
 
-        progress.push_log("DuckDB database file restored.", &[]);
+        progress_final.push_log("DuckDB database file restored.", &[]);
         Ok(RestoreSummary {
-            input_path: input,
+            input_path: input_final,
             bytes_read,
             elapsed_ms: started.elapsed().as_millis() as u64,
             pre_restore_backup,
@@ -816,5 +922,216 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, BackupError::UnsupportedFormat(_)), "{err:?}");
         assert!(!out.exists());
+    }
+
+    #[tokio::test]
+    async fn duckdb_restore_preserves_uncheckpointed_wal_in_pre_restore_snapshot_and_cleans_temps() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("wal_live.duckdb");
+        let (cfg, _store, manager, _ssh) = setup_duckdb_env(dir.path(), Some(&db_path));
+
+        // 1. Seed baseline data and create a clean backup.
+        {
+            let drv = DuckDbDriver::connect(&cfg, &ResolvedSecrets::default())
+                .await
+                .unwrap();
+            drv.execute_write(
+                "main",
+                "CREATE TABLE items (id INTEGER, label VARCHAR); \
+                 INSERT INTO items VALUES (1, 'baseline'); \
+                 CHECKPOINT;",
+            )
+            .await
+            .unwrap();
+            drv.close().await.unwrap();
+        }
+        let backup_path = dir.path().join("baseline.duckdb");
+        let cancel = Arc::new(AtomicBool::new(false));
+        run_duckdb_backup(
+            &cfg,
+            &manager,
+            &backup_path,
+            &BackupOptions::default_for(EngineKind::DuckDb),
+            &BackupProgress::new(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+        // 2. Write a new row without checkpointing on shutdown so the change resides only in `.wal`.
+        let wal_path = duckdb_wal_path(&db_path);
+        {
+            let drv = DuckDbDriver::connect(&cfg, &ResolvedSecrets::default())
+                .await
+                .unwrap();
+            drv.execute_write("main", "PRAGMA disable_checkpoint_on_shutdown")
+                .await
+                .unwrap();
+            drv.execute_write("main", "INSERT INTO items VALUES (2, 'uncheckpointed-wal')")
+                .await
+                .unwrap();
+            drv.close().await.unwrap();
+        }
+        assert!(
+            wal_path.metadata().is_ok_and(|m| m.len() > 0),
+            "expected non-empty uncheckpointed .wal at {}",
+            wal_path.display()
+        );
+
+        // Sanity check: a raw copy of `db_path` without replaying `.wal` does NOT have row 2.
+        let raw_probe = dir.path().join("raw_probe.duckdb");
+        std::fs::copy(&db_path, &raw_probe).unwrap();
+        {
+            let mut probe_cfg = ConnectionConfig::new("probe", EngineKind::DuckDb, EnvTag::Local);
+            probe_cfg.file_path = Some(raw_probe.clone());
+            let probe_drv = DuckDbDriver::connect(&probe_cfg, &ResolvedSecrets::default())
+                .await
+                .unwrap();
+            let qr = probe_drv
+                .execute_read("main", "SELECT count(*) FROM items WHERE id = 2", None)
+                .await
+                .unwrap();
+            probe_drv.close().await.unwrap();
+            assert_eq!(
+                qr.rows,
+                vec![vec![Value::Int(0)]],
+                "expected raw db_path copy to lack WAL-only row"
+            );
+        }
+        let _ = std::fs::remove_file(&raw_probe);
+
+        // 3. Restore from `baseline.duckdb`. The pre-restore `.bak` snapshot MUST preserve row 2!
+        let restore_sum = run_duckdb_restore(
+            &cfg,
+            &manager,
+            &backup_path,
+            RestoreFormat::DuckDbFile,
+            &BackupProgress::new(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+        let bak_path = restore_sum
+            .pre_restore_backup
+            .expect("expected pre-restore snapshot path");
+        assert!(bak_path.is_file());
+        assert!(!wal_path.exists());
+
+        // Verify the restored live DB contains only baseline row 1.
+        {
+            let drv = manager.driver(&cfg.id).await.unwrap();
+            let live_rows = drv
+                .execute_read("main", "SELECT id, label FROM items ORDER BY id", None)
+                .await
+                .unwrap();
+            assert_eq!(
+                live_rows.rows,
+                vec![vec![Value::Int(1), Value::Text("baseline".into())]]
+            );
+        }
+
+        // Verify the `.bak` snapshot contains BOTH baseline row 1 and uncheckpointed WAL row 2.
+        {
+            let mut bak_cfg = ConnectionConfig::new("bak", EngineKind::DuckDb, EnvTag::Local);
+            bak_cfg.file_path = Some(bak_path);
+            let bak_drv = DuckDbDriver::connect(&bak_cfg, &ResolvedSecrets::default())
+                .await
+                .unwrap();
+            let bak_rows = bak_drv
+                .execute_read("main", "SELECT id, label FROM items ORDER BY id", None)
+                .await
+                .unwrap();
+            bak_drv.close().await.unwrap();
+            assert_eq!(
+                bak_rows.rows,
+                vec![
+                    vec![Value::Int(1), Value::Text("baseline".into())],
+                    vec![Value::Int(2), Value::Text("uncheckpointed-wal".into())],
+                ]
+            );
+        }
+
+        // 4. Error-path cleanup: invalid magic or corrupt live DB + WAL fallback must not leak `.tmp`
+        // files, and corrupt live DB restore must preserve `<bak>.wal`.
+        let _ = manager.disconnect(&cfg.id).await;
+        std::fs::write(&db_path, b"corrupt-live-db-bytes").unwrap();
+        std::fs::write(&wal_path, b"corrupt-live-wal-bytes").unwrap();
+        let corrupt_restore_sum = run_duckdb_restore(
+            &cfg,
+            &manager,
+            &backup_path,
+            RestoreFormat::DuckDbFile,
+            &BackupProgress::new(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let corrupt_bak = corrupt_restore_sum
+            .pre_restore_backup
+            .expect("expected pre-restore snapshot for corrupt live DB");
+        let corrupt_bak_wal = duckdb_wal_path(&corrupt_bak);
+        assert_eq!(std::fs::read(&corrupt_bak).unwrap(), b"corrupt-live-db-bytes");
+        assert_eq!(
+            std::fs::read(&corrupt_bak_wal).unwrap(),
+            b"corrupt-live-wal-bytes",
+            "expected raw .wal sidecar to be preserved alongside .bak when checkpoint fails"
+        );
+
+        // Invalid restore input leaves zero `.tmp` files behind.
+        let bad_input = dir.path().join("bad_magic.duckdb");
+        std::fs::write(&bad_input, b"NOT A VALID DUCKDB HEADER").unwrap();
+        let bad_err = run_duckdb_restore(
+            &cfg,
+            &manager,
+            &bad_input,
+            RestoreFormat::DuckDbFile,
+            &BackupProgress::new(),
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(bad_err, BackupError::UnsupportedFormat(_)));
+
+        let leftover_tmps: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "found leaked .tmp files: {leftover_tmps:?}"
+        );
+
+        // Directly verify `verify_staged_duckdb_magic` removes `&tmp` on both `Ok(false)` and `Err`.
+        let bad_tmp = dir.path().join("staged_bad.tmp");
+        std::fs::write(&bad_tmp, b"NOT_DUCK").unwrap();
+        let bad_magic_err = verify_staged_duckdb_magic(&bad_tmp, "bad magic").unwrap_err();
+        assert!(matches!(bad_magic_err, BackupError::UnsupportedFormat(_)));
+        assert!(!bad_tmp.exists(), "expected staged bad temp file to be deleted");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let unreadable_tmp = dir.path().join("staged_unreadable.tmp");
+            std::fs::write(&unreadable_tmp, b"DUCKDATA").unwrap();
+            std::fs::set_permissions(&unreadable_tmp, std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            if std::fs::File::open(&unreadable_tmp).is_err() {
+                let io_err = verify_staged_duckdb_magic(&unreadable_tmp, "bad magic").unwrap_err();
+                assert!(matches!(io_err, BackupError::Io(_)), "{io_err:?}");
+                assert!(
+                    !unreadable_tmp.exists(),
+                    "expected staged unreadable temp file to be deleted on magic-check error"
+                );
+            } else {
+                let _ = std::fs::set_permissions(
+                    &unreadable_tmp,
+                    std::fs::Permissions::from_mode(0o600),
+                );
+                let _ = std::fs::remove_file(&unreadable_tmp);
+            }
+        }
     }
 }

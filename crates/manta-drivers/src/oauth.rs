@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use manta_core::connection::ResolvedSecrets;
@@ -19,7 +20,8 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 
 use crate::http::MantaHttpClient;
 
@@ -43,6 +45,9 @@ const MAX_CALLBACK_REQUEST_BYTES: usize = 16 * 1024;
 
 /// Per-connection socket read timeout on the loopback callback listener.
 const CALLBACK_SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum number of concurrent loopback callback connections processed simultaneously.
+const MAX_CONCURRENT_CALLBACK_CONNECTIONS: usize = 16;
 
 /// Maximum character length kept from provider error descriptions in surfaced errors.
 const MAX_ERROR_TEXT_CHARS: usize = 200;
@@ -1129,6 +1134,7 @@ fn snowflake_envelope_error(
     }
 }
 
+#[derive(Clone)]
 enum LoopbackMode {
     OAuthPkce { expected_state: String },
     SnowflakeExternalBrowser,
@@ -1177,34 +1183,74 @@ async fn await_loopback_callback(
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
 
-    loop {
+    let (outcome_tx, mut outcome_rx) =
+        mpsc::channel::<Result<String>>(MAX_CONCURRENT_CALLBACK_CONNECTIONS);
+    let mut tasks = JoinSet::new();
+    let expected_path: Arc<str> = Arc::from(expected_path);
+    let mode = Arc::new(mode);
+
+    let result = loop {
         tokio::select! {
+            biased;
+
             _ = handle.cancelled() => {
-                return Err(MantaError::Cancelled);
+                break Err(MantaError::Cancelled);
             }
             _ = &mut deadline => {
-                return Err(MantaError::Auth(format!(
+                break Err(MantaError::Auth(format!(
                     "Browser sign-in timed out after {}s",
                     timeout.as_secs()
                 )));
             }
-            accepted = listener.accept() => {
-                let (mut stream, _) = accepted.map_err(|e| {
-                    MantaError::Connection(format!("OAuth loopback listener failed: {e}"))
-                })?;
-                let disposition = handle_callback_connection(&mut stream, expected_path, &mode).await;
-                match disposition {
-                    LoopbackDisposition::RespondAndContinue { status, reason, body } => {
-                        let _ = write_http_html(&mut stream, status, reason, body).await;
+            Some(outcome) = outcome_rx.recv() => {
+                break outcome;
+            }
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            accepted = listener.accept(), if tasks.len() < MAX_CONCURRENT_CALLBACK_CONNECTIONS => {
+                match accepted {
+                    Ok((mut stream, _)) => {
+                        let expected_path = Arc::clone(&expected_path);
+                        let mode = Arc::clone(&mode);
+                        let outcome_tx = outcome_tx.clone();
+                        tasks.spawn(async move {
+                            let disposition =
+                                handle_callback_connection(&mut stream, &expected_path, &mode).await;
+                            match disposition {
+                                LoopbackDisposition::RespondAndContinue { status, reason, body } => {
+                                    let _ = tokio::time::timeout(
+                                        CALLBACK_SOCKET_READ_TIMEOUT,
+                                        write_http_html(&mut stream, status, reason, body),
+                                    )
+                                    .await;
+                                }
+                                LoopbackDisposition::Finish {
+                                    status,
+                                    reason,
+                                    body,
+                                    outcome,
+                                } => {
+                                    let _ = tokio::time::timeout(
+                                        CALLBACK_SOCKET_READ_TIMEOUT,
+                                        write_http_html(&mut stream, status, reason, body),
+                                    )
+                                    .await;
+                                    let _ = outcome_tx.send(outcome).await;
+                                }
+                            }
+                        });
                     }
-                    LoopbackDisposition::Finish { status, reason, body, outcome } => {
-                        let _ = write_http_html(&mut stream, status, reason, body).await;
-                        return outcome;
+                    Err(e) => {
+                        break Err(MantaError::Connection(format!(
+                            "OAuth loopback listener failed: {e}"
+                        )));
                     }
                 }
             }
         }
-    }
+    };
+
+    tasks.shutdown().await;
+    result
 }
 
 async fn handle_callback_connection(
@@ -2285,6 +2331,148 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(to_err, MantaError::Auth(_)), "{to_err:?}");
+    }
+
+    #[tokio::test]
+    async fn browser_pkce_loopback_succeeds_promptly_while_idle_socket_is_open() {
+        let token_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_port = token_listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = token_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (_head, _body) = read_raw_http_request(&mut sock).await;
+                    let json = r#"{"access_token":"tok-concurrent","refresh_token":"rt-concurrent","expires_in":3600}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let http = test_http_client("127.0.0.1", token_port);
+        let provider = OAuthProviderConfig::new(
+            "Concurrent Test",
+            "https://accounts.example.test/oauth/authorize",
+            format!("http://127.0.0.1:{token_port}/token"),
+            "cid-concurrent",
+        );
+
+        let handle = OAuthFlowHandle::new();
+        let idle_socket: Arc<tokio::sync::Mutex<Option<TcpStream>>> =
+            Arc::new(tokio::sync::Mutex::new(None));
+        let idle_for_hook = idle_socket.clone();
+        let client_for_hook = http.client().clone();
+
+        let started = std::time::Instant::now();
+        // Use a 3s flow timeout (< 5s CALLBACK_SOCKET_READ_TIMEOUT) so any head-of-line
+        // blocking on the idle socket fails deterministically.
+        let tokens = run_browser_pkce_flow_with_timeout(
+            &http,
+            &provider,
+            &handle,
+            Duration::from_secs(3),
+            move |auth_url| {
+                let params = parse_query_map(&auth_url);
+                let redirect_uri = params.get("redirect_uri").unwrap().clone();
+                let state = params.get("state").unwrap().clone();
+                let authority = redirect_uri
+                    .strip_prefix("http://")
+                    .unwrap()
+                    .split('/')
+                    .next()
+                    .unwrap()
+                    .to_string();
+
+                tokio::spawn(async move {
+                    // Connect an idle socket (simulating a browser speculative preconnect) and
+                    // keep it open without sending any bytes.
+                    let idle = TcpStream::connect(&authority).await.unwrap();
+                    *idle_for_hook.lock().await = Some(idle);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+
+                    let resp = client_for_hook
+                        .get(format!("{redirect_uri}?code=concurrent-code&state={state}"))
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status().as_u16(), 200);
+                });
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+
+        let elapsed = started.elapsed();
+        assert_eq!(tokens.access_token, "tok-concurrent");
+        assert_eq!(tokens.refresh_token.as_deref(), Some("rt-concurrent"));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "loopback callback stalled behind idle socket for {elapsed:?}"
+        );
+        assert!(idle_socket.lock().await.is_some());
+
+        drop(idle_socket);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn browser_pkce_loopback_cancels_promptly_with_idle_socket_connected() {
+        let http = test_http_client("127.0.0.1", 8080);
+        let provider = OAuthProviderConfig::new(
+            "Async Cancel Test",
+            "https://accounts.example.test/authorize",
+            "https://accounts.example.test/token",
+            "cid-cancel",
+        );
+
+        let handle = OAuthFlowHandle::new();
+        let handle_for_hook = handle.clone();
+        let idle_socket: Arc<tokio::sync::Mutex<Option<TcpStream>>> =
+            Arc::new(tokio::sync::Mutex::new(None));
+        let idle_for_hook = idle_socket.clone();
+
+        let started = std::time::Instant::now();
+        let err = run_browser_pkce_flow_with_timeout(
+            &http,
+            &provider,
+            &handle,
+            Duration::from_secs(10),
+            move |auth_url| {
+                let params = parse_query_map(&auth_url);
+                let redirect_uri = params.get("redirect_uri").unwrap().clone();
+                let authority = redirect_uri
+                    .strip_prefix("http://")
+                    .unwrap()
+                    .split('/')
+                    .next()
+                    .unwrap()
+                    .to_string();
+
+                tokio::spawn(async move {
+                    let idle = TcpStream::connect(&authority).await.unwrap();
+                    *idle_for_hook.lock().await = Some(idle);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    handle_for_hook.cancel();
+                });
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+
+        let elapsed = started.elapsed();
+        assert!(matches!(err, MantaError::Cancelled), "{err:?}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "cancellation stalled behind idle socket for {elapsed:?}"
+        );
+        drop(idle_socket);
     }
 
     #[tokio::test]

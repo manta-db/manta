@@ -275,11 +275,7 @@ impl DdlDialect for ClickHouseDdl {
             let old_type = format_clickhouse_type(&orig.data_type, orig.nullable);
             let new_def = trimmed_non_empty(col.default_value.as_deref());
             let old_def = trimmed_non_empty(orig.default_value.as_deref());
-            let def_changed = !col.is_generated
-                && (new_type != old_type
-                    || col.data_type.trim() != orig.data_type.trim()
-                    || col.nullable != orig.nullable
-                    || new_def != old_def);
+            let def_changed = !col.is_generated && (new_type != old_type || new_def != old_def);
 
             if name_changed {
                 let rename_clause = format!(
@@ -316,7 +312,18 @@ impl DdlDialect for ClickHouseDdl {
             }
         }
 
-        // 2. Added columns.
+        // 2. Dropped columns (emitted before ADD COLUMN so dropping and re-adding the same
+        // column name in one ALTER TABLE succeeds on ClickHouse).
+        for col in state.columns.iter().filter(|c| c.dropped) {
+            if let Some(orig) = &col.original {
+                clauses.push(format!(
+                    "DROP COLUMN {}",
+                    quote_ident(engine, orig.name.trim())
+                ));
+            }
+        }
+
+        // 3. Added columns.
         for col in state
             .columns
             .iter()
@@ -328,16 +335,6 @@ impl DdlDialect for ClickHouseDdl {
                 clauses.push(format!("ADD COLUMN {col_q}"));
             } else {
                 clauses.push(format!("ADD COLUMN {col_q} {def}"));
-            }
-        }
-
-        // 3. Dropped columns.
-        for col in state.columns.iter().filter(|c| c.dropped) {
-            if let Some(orig) = &col.original {
-                clauses.push(format!(
-                    "DROP COLUMN {}",
-                    quote_ident(engine, orig.name.trim())
-                ));
             }
         }
 
@@ -626,6 +623,112 @@ mod tests {
         assert_eq!(
             CLICKHOUSE_DDL.alter_fk_locked_reason(),
             Some("ClickHouse does not support foreign key constraints")
+        );
+    }
+
+    #[test]
+    fn clickhouse_drop_and_readd_same_column_emits_drop_before_add() {
+        let orig = ObjectSchema {
+            name: "events".into(),
+            schema: None,
+            kind: "table".into(),
+            columns: vec![
+                ColumnInfo {
+                    name: "id".into(),
+                    data_type: "UInt64".into(),
+                    nullable: false,
+                    is_primary_key: true,
+                    ..Default::default()
+                },
+                ColumnInfo {
+                    name: "x".into(),
+                    data_type: "String".into(),
+                    nullable: false,
+                    ..Default::default()
+                },
+            ],
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+        };
+
+        let mut alter = SchemaEditorState::new_alter(EngineKind::ClickHouse, orig);
+        let x_id = alter.columns[1].id;
+        alter.toggle_drop_column(x_id);
+        let new_x = alter.add_column();
+        alter.update_column_name(new_x, "x");
+        alter.update_column_type(new_x, "Int64");
+
+        let stmts = CLICKHOUSE_DDL.build_alter_table(&alter);
+        assert!(!stmts.is_empty());
+        let sql = stmts.join("\n");
+        let drop_pos = sql
+            .find("DROP COLUMN `x`")
+            .unwrap_or_else(|| panic!("missing DROP COLUMN `x` in:\n{sql}"));
+        let add_pos = sql
+            .find("ADD COLUMN `x`")
+            .unwrap_or_else(|| panic!("missing ADD COLUMN `x` in:\n{sql}"));
+        assert!(
+            drop_pos < add_pos,
+            "expected DROP COLUMN `x` before ADD COLUMN `x`, got:\n{sql}"
+        );
+    }
+
+    #[test]
+    fn clickhouse_toggling_nullable_on_composite_non_nullable_types_emits_no_alter() {
+        let orig = ObjectSchema {
+            name: "composite_events".into(),
+            schema: None,
+            kind: "table".into(),
+            columns: vec![
+                ColumnInfo {
+                    name: "tags".into(),
+                    data_type: "Array(String)".into(),
+                    nullable: false,
+                    ..Default::default()
+                },
+                ColumnInfo {
+                    name: "attrs".into(),
+                    data_type: "Map(String, String)".into(),
+                    nullable: false,
+                    ..Default::default()
+                },
+                ColumnInfo {
+                    name: "pair".into(),
+                    data_type: "Tuple(String, Int64)".into(),
+                    nullable: false,
+                    ..Default::default()
+                },
+                ColumnInfo {
+                    name: "doc".into(),
+                    data_type: "JSON".into(),
+                    nullable: false,
+                    ..Default::default()
+                },
+                ColumnInfo {
+                    name: "label".into(),
+                    data_type: "Nullable(String)".into(),
+                    nullable: true,
+                    ..Default::default()
+                },
+            ],
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+        };
+
+        let mut alter = SchemaEditorState::new_alter(EngineKind::ClickHouse, orig);
+        let ids: Vec<u64> = alter.columns.iter().map(|c| c.id).collect();
+        // Toggle `nullable` on inherently non-nullable composite/nested ClickHouse types.
+        alter.toggle_column_nullable(ids[0]);
+        alter.toggle_column_nullable(ids[1]);
+        alter.toggle_column_nullable(ids[2]);
+        alter.toggle_column_nullable(ids[3]);
+        // Normalize `Nullable(String)` -> `String` while keeping `nullable = true` (same SQL type).
+        alter.update_column_type(ids[4], "String");
+
+        let stmts = CLICKHOUSE_DDL.build_alter_table(&alter);
+        assert!(
+            stmts.is_empty(),
+            "expected zero ALTER TABLE statements when effective ClickHouse types are unchanged, got: {stmts:?}"
         );
     }
 }
