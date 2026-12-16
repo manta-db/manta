@@ -6,6 +6,7 @@ use std::path::Path;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::engine_spec::DialectSupport;
 
+use super::duckdb::is_duckdb_magic;
 use super::temp_secrets::TempSecretDir;
 use super::tools::{
     CommandSpec, MysqlFlavor, ToolInfo, ToolKind, append_mysql_connection, append_pg_connection,
@@ -21,6 +22,14 @@ const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 pub enum BackupStrategy {
     ExternalCli,
     BuiltInSqlite,
+    BuiltInDuckDb,
+}
+
+impl BackupStrategy {
+    /// True for built-in in-process backup/restore strategies (no external CLI required).
+    pub fn is_built_in(self) -> bool {
+        matches!(self, Self::BuiltInSqlite | Self::BuiltInDuckDb)
+    }
 }
 
 /// Parameters passed to [`InteractiveCliDialect::build_cli_command`].
@@ -102,7 +111,7 @@ pub trait BackupDialect: Send + Sync {
     }
 
     fn supports_restore_stop_on_error(&self, format: RestoreFormat) -> bool {
-        format != RestoreFormat::SqliteFile
+        !matches!(format, RestoreFormat::SqliteFile | RestoreFormat::DuckDbFile)
     }
 
     fn supports_restore_single_transaction(&self, _format: RestoreFormat) -> bool {
@@ -290,6 +299,7 @@ pub struct MysqlBackup {
     flavor: MysqlFlavor,
 }
 pub struct SqliteBackup;
+pub struct DuckDbBackup;
 
 pub static POSTGRES_BACKUP: PostgresBackup = PostgresBackup;
 pub static MYSQL_BACKUP: MysqlBackup = MysqlBackup {
@@ -299,6 +309,7 @@ pub static MARIADB_BACKUP: MysqlBackup = MysqlBackup {
     flavor: MysqlFlavor::MariaDb,
 };
 pub static SQLITE_BACKUP: SqliteBackup = SqliteBackup;
+pub static DUCKDB_BACKUP: DuckDbBackup = DuckDbBackup;
 
 const PG_BACKUP_FORMATS: &[BackupFormat] = &[
     BackupFormat::SqlPlain,
@@ -317,12 +328,47 @@ const SQLITE_BACKUP_FORMATS: &[BackupFormat] = &[
     BackupFormat::SqlPlain,
     BackupFormat::SqlGzip,
 ];
+const DUCKDB_BACKUP_FORMATS: &[BackupFormat] = &[BackupFormat::DuckDbFile];
+
+#[derive(Clone, Copy)]
+struct ProbeAccepts {
+    pg_archive: bool,
+    sqlite_file: bool,
+    duckdb_file: bool,
+    sql_scripts: bool,
+}
+
+impl ProbeAccepts {
+    const PG: Self = Self {
+        pg_archive: true,
+        sqlite_file: false,
+        duckdb_file: false,
+        sql_scripts: true,
+    };
+    const SQL: Self = Self {
+        pg_archive: false,
+        sqlite_file: false,
+        duckdb_file: false,
+        sql_scripts: true,
+    };
+    const SQLITE: Self = Self {
+        pg_archive: false,
+        sqlite_file: true,
+        duckdb_file: false,
+        sql_scripts: true,
+    };
+    const DUCKDB: Self = Self {
+        pg_archive: false,
+        sqlite_file: false,
+        duckdb_file: true,
+        sql_scripts: false,
+    };
+}
 
 fn probe_restore_header(
     header: &[u8],
     path: &Path,
-    accepts_pg_archive: bool,
-    accepts_sqlite_file: bool,
+    accepts: ProbeAccepts,
 ) -> Result<RestoreFormat, String> {
     let lower_name = path
         .file_name()
@@ -339,7 +385,7 @@ fn probe_restore_header(
     let is_pgdmp = header.len() >= 5 && &header[..5] == b"PGDMP";
     let is_tar = header.len() >= 262 && &header[257..262] == b"ustar";
     if is_pgdmp || is_tar {
-        if !accepts_pg_archive {
+        if !accepts.pg_archive {
             return Err("PostgreSQL archive files can only be restored into PostgreSQL".into());
         }
         return Ok(RestoreFormat::PgArchive);
@@ -347,23 +393,46 @@ fn probe_restore_header(
 
     // 2. SQLite binary database file (`SQLite format 3\0`).
     if header.len() >= 16 && &header[..16] == SQLITE_MAGIC {
-        if !accepts_sqlite_file {
+        if !accepts.sqlite_file {
             return Err("SQLite database files can only be restored into SQLite".into());
         }
         return Ok(RestoreFormat::SqliteFile);
     }
 
-    // 3. Gzip-compressed SQL script (`\x1f\x8b`).
+    // 3. DuckDB binary database file (`DUCK` magic at bytes 8..12).
+    // For non-DuckDB targets, only flag as DuckDB when the file looks binary or has a DuckDB
+    // extension so a plain SQL script mentioning "DUCK" at offset 8 isn't misclassified.
+    let is_duck_ext = lower_name.ends_with(".duckdb") || lower_name.ends_with(".ddb");
+    if is_duckdb_magic(header) {
+        if accepts.duckdb_file {
+            return Ok(RestoreFormat::DuckDbFile);
+        }
+        if header.contains(&0) || is_duck_ext {
+            return Err("DuckDB database files can only be restored into DuckDB".into());
+        }
+    }
+
+    if !accepts.sql_scripts {
+        return Err(
+            "File does not have a valid DuckDB database header (expected DUCK magic at bytes 8..12)"
+                .into(),
+        );
+    }
+
+    // 4. Gzip-compressed SQL script (`\x1f\x8b`).
     if header.len() >= 2 && header[0] == 0x1f && header[1] == 0x8b {
         return Ok(RestoreFormat::SqlGzip);
     }
 
-    // 4. Guard against incompatible extensions or binary files being treated as plain SQL.
+    // 5. Guard against incompatible extensions or binary files being treated as plain SQL.
     if lower_name.ends_with(".dump") || lower_name.ends_with(".backup") || lower_name.ends_with(".tar") {
         return Err("File does not have a valid PostgreSQL archive header".into());
     }
     if lower_name.ends_with(".db") || lower_name.ends_with(".sqlite") || lower_name.ends_with(".sqlite3") {
         return Err("File does not have a valid SQLite 3 database header".into());
+    }
+    if is_duck_ext {
+        return Err("File does not have a valid DuckDB database header".into());
     }
     if header.contains(&0) {
         return Err("File appears to be binary and is not a recognized backup archive".into());
@@ -398,7 +467,7 @@ impl BackupDialect for PostgresBackup {
     }
 
     fn probe_restore_file(&self, header: &[u8], path: &Path) -> Result<RestoreFormat, String> {
-        probe_restore_header(header, path, true, false)
+        probe_restore_header(header, path, ProbeAccepts::PG)
     }
 
     fn build_backup_command(&self, ctx: &mut BackupCommandContext<'_>) -> Result<CommandSpec, String> {
@@ -436,7 +505,7 @@ impl BackupDialect for PostgresBackup {
     }
 
     fn supports_restore_single_transaction(&self, format: RestoreFormat) -> bool {
-        format != RestoreFormat::SqliteFile
+        !matches!(format, RestoreFormat::SqliteFile | RestoreFormat::DuckDbFile)
     }
 }
 
@@ -462,7 +531,7 @@ impl BackupDialect for MysqlBackup {
     }
 
     fn probe_restore_file(&self, header: &[u8], path: &Path) -> Result<RestoreFormat, String> {
-        probe_restore_header(header, path, false, false)
+        probe_restore_header(header, path, ProbeAccepts::SQL)
     }
 
     fn build_backup_command(&self, ctx: &mut BackupCommandContext<'_>) -> Result<CommandSpec, String> {
@@ -530,7 +599,7 @@ impl BackupDialect for SqliteBackup {
     }
 
     fn probe_restore_file(&self, header: &[u8], path: &Path) -> Result<RestoreFormat, String> {
-        probe_restore_header(header, path, false, true)
+        probe_restore_header(header, path, ProbeAccepts::SQLITE)
     }
 
     fn build_backup_command(&self, _ctx: &mut BackupCommandContext<'_>) -> Result<CommandSpec, String> {
@@ -554,6 +623,51 @@ impl BackupDialect for SqliteBackup {
     }
 }
 
+impl BackupDialect for DuckDbBackup {
+    fn strategy(&self) -> BackupStrategy {
+        BackupStrategy::BuiltInDuckDb
+    }
+
+    fn backup_tool(&self) -> Option<ToolKind> {
+        None
+    }
+
+    fn restore_tools(&self, _probe: Option<&RestoreFileProbe>) -> &'static [ToolKind] {
+        &[]
+    }
+
+    fn supported_backup_formats(&self) -> &'static [BackupFormat] {
+        DUCKDB_BACKUP_FORMATS
+    }
+
+    fn default_backup_format(&self) -> BackupFormat {
+        BackupFormat::DuckDbFile
+    }
+
+    fn probe_restore_file(&self, header: &[u8], path: &Path) -> Result<RestoreFormat, String> {
+        probe_restore_header(header, path, ProbeAccepts::DUCKDB)
+    }
+
+    fn build_backup_command(&self, _ctx: &mut BackupCommandContext<'_>) -> Result<CommandSpec, String> {
+        Err("DuckDB uses built-in backup rather than external CLI commands".into())
+    }
+
+    fn build_restore_command(
+        &self,
+        _ctx: &mut RestoreCommandContext<'_>,
+    ) -> Result<CommandSpec, String> {
+        Err("DuckDB uses built-in restore rather than external CLI commands".into())
+    }
+
+    fn built_in_engine_label(&self) -> Option<&'static str> {
+        Some("DuckDB native engine (built-in — no external CLI required)")
+    }
+
+    fn supports_restore_stop_on_error(&self, _format: RestoreFormat) -> bool {
+        false
+    }
+}
+
 /// Resolves the [`BackupDialect`] implementation or explicit gap state for `engine`.
 pub fn backup_dialect(engine: EngineKind) -> DialectSupport<dyn BackupDialect> {
     match engine {
@@ -561,7 +675,7 @@ pub fn backup_dialect(engine: EngineKind) -> DialectSupport<dyn BackupDialect> {
         EngineKind::MySql => DialectSupport::Supported(&MYSQL_BACKUP),
         EngineKind::MariaDb => DialectSupport::Supported(&MARIADB_BACKUP),
         EngineKind::Sqlite => DialectSupport::Supported(&SQLITE_BACKUP),
-        EngineKind::DuckDb => DialectSupport::Todo("DuckDB EXPORT/IMPORT DATABASE backup"),
+        EngineKind::DuckDb => DialectSupport::Supported(&DUCKDB_BACKUP),
         EngineKind::MsSql => DialectSupport::Todo("SQL Server sqlcmd/bacpac backup & restore"),
         EngineKind::ClickHouse => DialectSupport::Todo("ClickHouse clickhouse-backup"),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB mongodump/mongorestore"),
@@ -642,8 +756,28 @@ mod tests {
         assert_eq!(sqlite.backup_tool(), None);
         assert!(sqlite.restore_tools(None).is_empty());
 
+        let duckdb = backup_dialect(EngineKind::DuckDb)
+            .as_supported()
+            .expect("DuckDb backup supported");
+        assert_eq!(duckdb.strategy(), BackupStrategy::BuiltInDuckDb);
+        assert_eq!(duckdb.backup_tool(), None);
+        assert!(duckdb.restore_tools(None).is_empty());
+        assert_eq!(duckdb.supported_backup_formats(), &[BackupFormat::DuckDbFile]);
+        assert_eq!(duckdb.default_backup_format(), BackupFormat::DuckDbFile);
+        assert!(duckdb.built_in_engine_label().is_some());
+        assert!(!duckdb.supports_restore_stop_on_error(RestoreFormat::DuckDbFile));
+        assert!(!duckdb.supports_restore_stop_on_error(RestoreFormat::SqlPlain));
+
+        let mut duck_header = [0u8; 24];
+        duck_header[8..12].copy_from_slice(b"DUCK");
+        assert_eq!(
+            duckdb.probe_restore_file(&duck_header, Path::new("snap.duckdb")),
+            Ok(RestoreFormat::DuckDbFile)
+        );
+        assert!(duckdb.probe_restore_file(b"SELECT 1;\n", Path::new("snap.sql")).is_err());
+        assert!(duckdb.probe_restore_file(b"NOT A DUCKDB FILE", Path::new("bad.duckdb")).is_err());
+
         for engine in [
-            EngineKind::DuckDb,
             EngineKind::MsSql,
             EngineKind::ClickHouse,
             EngineKind::MongoDb,

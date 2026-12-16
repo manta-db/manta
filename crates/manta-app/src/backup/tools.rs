@@ -438,8 +438,8 @@ pub fn build_pg_dump_command(
     match opts.format {
         BackupFormat::PgCustom => args.push("-Fc".to_string()),
         BackupFormat::SqlPlain | BackupFormat::SqlGzip => args.push("-Fp".to_string()),
-        BackupFormat::SqliteFile => {
-            return Err("SQLite file format is not valid for PostgreSQL".into());
+        BackupFormat::SqliteFile | BackupFormat::DuckDbFile => {
+            return Err("Single-file SQLite/DuckDB formats are not valid for PostgreSQL".into());
         }
     }
 
@@ -517,8 +517,8 @@ pub fn build_pg_restore_command(
                 args.push("--file=-".to_string());
             }
         }
-        RestoreFormat::SqliteFile => {
-            return Err("SQLite database files cannot be restored into PostgreSQL".into());
+        RestoreFormat::SqliteFile | RestoreFormat::DuckDbFile => {
+            return Err("SQLite/DuckDB database files cannot be restored into PostgreSQL".into());
         }
     }
 

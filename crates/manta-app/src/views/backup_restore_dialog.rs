@@ -1,4 +1,4 @@
-//! Unified Backup & Restore modal dialog for PostgreSQL, MySQL, MariaDB, and SQLite.
+//! Unified Backup & Restore modal dialog for PostgreSQL, MySQL, MariaDB, SQLite, and DuckDB.
 //! Reuses each connection's saved SSH tunnel, TLS configuration, and keyring credentials.
 
 use manta_app::ui::chrome::CornerExt as _;
@@ -21,7 +21,7 @@ use gpui_kit::*;
 use manta_app::backup::run::{BackupContext, run_backup, run_restore};
 use manta_app::backup::tools::{ToolInfo, ToolKind, detect_tool};
 use manta_app::backup::{
-    BackupFormat, BackupOptions, BackupProgress, BackupStrategy, BackupSummary, RestoreFileProbe,
+    BackupFormat, BackupOptions, BackupProgress, BackupSummary, RestoreFileProbe, RestoreFormat,
     RestoreOptions, RestoreSummary, backup_dialect, default_backup_filename, format_bytes,
     probe_restore_file, rewrite_extension,
 };
@@ -162,7 +162,8 @@ impl BackupRestoreDialog {
                 .default_value(default_file_str)
         });
         let input_file = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("/path/to/backup-file (.sql, .sql.gz, .dump, .db)")
+            InputState::new(window, cx)
+                .placeholder("/path/to/backup-file (.sql, .sql.gz, .dump, .db, .duckdb)")
         });
         let prod_confirm = cx.new(|cx| {
             InputState::new(window, cx).placeholder(format!("Type {} to confirm", worktree.database))
@@ -298,7 +299,7 @@ impl BackupRestoreDialog {
             };
             return;
         };
-        if dialect.strategy() == BackupStrategy::BuiltInSqlite {
+        if dialect.strategy().is_built_in() {
             self.tool_status = ToolStatus::BuiltIn(
                 dialect
                     .built_in_engine_label()
@@ -607,7 +608,7 @@ impl BackupRestoreDialog {
             cx.notify();
             return;
         }
-        if !matches!(self.backup_opts.format, BackupFormat::SqliteFile)
+        if !self.backup_opts.format.is_single_file_snapshot()
             && !self.backup_opts.include_schema
             && !self.backup_opts.include_data
         {
@@ -616,7 +617,7 @@ impl BackupRestoreDialog {
             cx.notify();
             return;
         }
-        if !matches!(self.backup_opts.format, BackupFormat::SqliteFile)
+        if !self.backup_opts.format.is_single_file_snapshot()
             && self.table_scope == TableScope::Selected
             && self.selected_tables.is_empty()
         {
@@ -626,7 +627,7 @@ impl BackupRestoreDialog {
         }
 
         let mut opts = self.backup_opts.clone();
-        opts.tables = if !matches!(self.backup_opts.format, BackupFormat::SqliteFile)
+        opts.tables = if !self.backup_opts.format.is_single_file_snapshot()
             && self.table_scope == TableScope::Selected
         {
             let mut list: Vec<String> = self.selected_tables.iter().cloned().collect();
@@ -787,13 +788,13 @@ impl BackupRestoreDialog {
         if self.output_input.read(cx).value().trim().is_empty() {
             return false;
         }
-        if !matches!(self.backup_opts.format, BackupFormat::SqliteFile)
+        if !self.backup_opts.format.is_single_file_snapshot()
             && !self.backup_opts.include_schema
             && !self.backup_opts.include_data
         {
             return false;
         }
-        if !matches!(self.backup_opts.format, BackupFormat::SqliteFile)
+        if !self.backup_opts.format.is_single_file_snapshot()
             && self.table_scope == TableScope::Selected
             && self.selected_tables.is_empty()
         {
@@ -1046,7 +1047,7 @@ impl Render for BackupRestoreDialog {
             match self.tab {
                 BackupRestoreTab::Backup => {
                     let formats = BackupFormat::formats_for(self.conn.engine);
-                    let is_sqlite_binary = self.backup_opts.format == BackupFormat::SqliteFile;
+                    let is_single_file_snapshot = self.backup_opts.format.is_single_file_snapshot();
                     let show_single_tx =
                         dialect.is_some_and(|d| d.supports_backup_single_transaction());
                     let show_routines = dialect.is_some_and(|d| d.supports_backup_routines());
@@ -1127,8 +1128,8 @@ impl Render for BackupRestoreDialog {
                                         ),
                                 ),
                         )
-                        // SQL / archive options (hidden for full SQLite binary copy)
-                        .when(!is_sqlite_binary, |d| {
+                        // SQL / archive options (hidden for single-file binary database snapshots)
+                        .when(!is_single_file_snapshot, |d| {
                             d.child(
                                 div()
                                     .flex()
@@ -1373,8 +1374,11 @@ impl Render for BackupRestoreDialog {
                         .map(|p| p.format);
                     let clean_label =
                         probe_fmt.and_then(|f| dialect.and_then(|d| d.restore_clean_label(f)));
-                    let show_stop = probe_fmt
-                        .is_none_or(|f| dialect.is_none_or(|d| d.supports_restore_stop_on_error(f)));
+                    let show_stop = match probe_fmt {
+                        Some(f) => dialect.is_none_or(|d| d.supports_restore_stop_on_error(f)),
+                        None => dialect
+                            .is_none_or(|d| d.supports_restore_stop_on_error(RestoreFormat::SqlPlain)),
+                    };
                     let show_single = probe_fmt.is_some_and(|f| {
                         dialect.is_some_and(|d| d.supports_restore_single_transaction(f))
                     });

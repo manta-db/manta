@@ -22,6 +22,7 @@ use manta_drivers::store::ConnectionStore;
 use super::dialect::{
     BackupCommandContext, BackupStrategy, RestoreCommandContext, backup_dialect,
 };
+use super::duckdb::{run_duckdb_backup, run_duckdb_restore};
 use super::sqlite::{backup_sqlite, restore_sqlite};
 use super::temp_secrets::TempSecretDir;
 use super::tools::{CommandSpec, detect_tool};
@@ -121,8 +122,7 @@ pub async fn run_backup(
     output_path: PathBuf,
     opts: BackupOptions,
 ) -> Result<BackupSummary, BackupError> {
-    if !matches!(opts.format, BackupFormat::SqliteFile) && !opts.include_schema && !opts.include_data
-    {
+    if !opts.format.is_single_file_snapshot() && !opts.include_schema && !opts.include_data {
         return Err(BackupError::InvalidOptions(
             "Select at least one of 'Include schema' or 'Include data'".into(),
         ));
@@ -137,14 +137,28 @@ pub async fn run_backup(
             BackupError::UnsupportedFormat(format!("Backup is not supported for {:?}", cfg.engine))
         })?;
 
-    if dialect.strategy() == BackupStrategy::BuiltInSqlite {
-        let progress = ctx.progress.clone();
-        let cancel = ctx.cancel.clone();
-        return tokio::task::spawn_blocking(move || {
-            backup_sqlite(&cfg, &secrets, &output_path, &opts, &progress, &cancel)
-        })
-        .await
-        .map_err(|e| BackupError::Io(format!("SQLite backup task failed: {e}")))?;
+    match dialect.strategy() {
+        BackupStrategy::BuiltInSqlite => {
+            let progress = ctx.progress.clone();
+            let cancel = ctx.cancel.clone();
+            return tokio::task::spawn_blocking(move || {
+                backup_sqlite(&cfg, &secrets, &output_path, &opts, &progress, &cancel)
+            })
+            .await
+            .map_err(|e| BackupError::Io(format!("SQLite backup task failed: {e}")))?;
+        }
+        BackupStrategy::BuiltInDuckDb => {
+            return run_duckdb_backup(
+                &cfg,
+                &ctx.manager,
+                &output_path,
+                &opts,
+                &ctx.progress,
+                &ctx.cancel,
+            )
+            .await;
+        }
+        BackupStrategy::ExternalCli => {}
     }
 
     if ctx.worktree.database.trim().is_empty() {
@@ -229,21 +243,35 @@ pub async fn run_restore(
     let probe = probe_restore_file(&input_path, cfg.engine)
         .map_err(BackupError::UnsupportedFormat)?;
 
-    if dialect.strategy() == BackupStrategy::BuiltInSqlite {
-        let guard = ctx
-            .manager
-            .begin_maintenance(&cfg.id)
+    match dialect.strategy() {
+        BackupStrategy::BuiltInSqlite => {
+            let guard = ctx
+                .manager
+                .begin_maintenance(&cfg.id)
+                .await
+                .map_err(|e| BackupError::SshOrAuth(e.to_string()))?;
+            let progress = ctx.progress.clone();
+            let cancel = ctx.cancel.clone();
+            let format = probe.format;
+            return tokio::task::spawn_blocking(move || {
+                let _guard_keepalive = guard;
+                restore_sqlite(&cfg, &secrets, &input_path, format, &opts, &progress, &cancel)
+            })
             .await
-            .map_err(|e| BackupError::SshOrAuth(e.to_string()))?;
-        let progress = ctx.progress.clone();
-        let cancel = ctx.cancel.clone();
-        let format = probe.format;
-        return tokio::task::spawn_blocking(move || {
-            let _guard_keepalive = guard;
-            restore_sqlite(&cfg, &secrets, &input_path, format, &opts, &progress, &cancel)
-        })
-        .await
-        .map_err(|e| BackupError::Io(format!("SQLite restore task failed: {e}")))?;
+            .map_err(|e| BackupError::Io(format!("SQLite restore task failed: {e}")))?;
+        }
+        BackupStrategy::BuiltInDuckDb => {
+            return run_duckdb_restore(
+                &cfg,
+                &ctx.manager,
+                &input_path,
+                probe.format,
+                &ctx.progress,
+                &ctx.cancel,
+            )
+            .await;
+        }
+        BackupStrategy::ExternalCli => {}
     }
 
     if ctx.worktree.database.trim().is_empty() {

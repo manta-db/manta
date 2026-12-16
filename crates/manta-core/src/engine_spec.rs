@@ -650,7 +650,7 @@ pub(crate) const MSSQL_SPEC: EngineSpec = EngineSpec {
 
 pub(crate) const DUCKDB_SPEC: EngineSpec = EngineSpec {
     kind: EngineKind::DuckDb,
-    release_status: ReleaseStatus::InProgress,
+    release_status: ReleaseStatus::ReleaseComplete,
     label: "DuckDB",
     short_badge: "DK",
     category: EngineCategory::Analytics,
@@ -697,7 +697,7 @@ pub(crate) const DUCKDB_SPEC: EngineSpec = EngineSpec {
         supports_sessions: false,
         supports_users_roles: false,
         supports_maintenance: true,
-        supports_backup_restore: false,
+        supports_backup_restore: true,
         supports_interactive_cli: true,
         supports_sql_import: true,
         supports_transfer: true,
@@ -980,13 +980,13 @@ mod tests {
             EngineKind::MySql,
             EngineKind::MariaDb,
             EngineKind::Sqlite,
+            EngineKind::DuckDb,
         ] {
             assert_eq!(e.spec().release_status, ReleaseStatus::ReleaseComplete);
         }
         for e in [
             EngineKind::MsSql,
             EngineKind::ClickHouse,
-            EngineKind::DuckDb,
             EngineKind::MongoDb,
             EngineKind::Redis,
         ] {
@@ -1082,7 +1082,7 @@ mod tests {
         assert!(dk.features.supports_ddl_editor);
         assert!(!dk.features.supports_schema_sync);
         assert!(dk.features.supports_maintenance);
-        assert!(!dk.features.supports_backup_restore);
+        assert!(dk.features.supports_backup_restore);
         assert!(dk.features.supports_interactive_cli);
         assert!(dk.sql.unwrap().supports_ilike);
 
