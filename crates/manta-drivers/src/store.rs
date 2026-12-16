@@ -6,8 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use manta_core::connection::{
-    ConnectionConfig, EngineKind, ResolvedSecrets, SshAuthMethod, normalize_group,
+    AwsAuthMode, BigQueryAuthMode, ConnectionConfig, DatabricksAuthMode, EngineOptions,
+    HttpAuthMode, RedshiftAuthMode, ResolvedSecrets, SnowflakeAuthMode, SshAuthMethod,
+    normalize_group,
 };
+use manta_core::driver::OAuthTokenSet;
+use manta_core::engine_spec::ConnectionFormKind;
 use manta_core::{MantaError, Result};
 use serde::{Deserialize, Serialize};
 
@@ -100,6 +104,28 @@ struct SecretBlob {
     jump_ssh_passphrase: Option<String>,
     tls_client_key_pem: Option<String>,
     sqlcipher_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    access_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    private_key_pem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    private_key_passphrase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    service_account_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    aws_access_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    aws_secret_access_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    aws_session_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oauth_refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oauth_access_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oauth_expires_at: Option<i64>,
 }
 
 impl From<ResolvedSecrets> for SecretBlob {
@@ -112,6 +138,17 @@ impl From<ResolvedSecrets> for SecretBlob {
             jump_ssh_passphrase: s.jump_ssh_passphrase,
             tls_client_key_pem: s.tls_client_key_pem,
             sqlcipher_key: s.sqlcipher_key,
+            access_token: s.access_token,
+            private_key_pem: s.private_key_pem,
+            private_key_passphrase: s.private_key_passphrase,
+            service_account_json: s.service_account_json,
+            client_secret: s.client_secret,
+            aws_access_key_id: s.aws_access_key_id,
+            aws_secret_access_key: s.aws_secret_access_key,
+            aws_session_token: s.aws_session_token,
+            oauth_refresh_token: s.oauth_refresh_token,
+            oauth_access_token: s.oauth_access_token,
+            oauth_expires_at: s.oauth_expires_at,
         }
     }
 }
@@ -126,7 +163,17 @@ impl From<SecretBlob> for ResolvedSecrets {
             jump_ssh_passphrase: b.jump_ssh_passphrase,
             tls_client_key_pem: b.tls_client_key_pem,
             sqlcipher_key: b.sqlcipher_key,
-            ..Default::default()
+            access_token: b.access_token,
+            private_key_pem: b.private_key_pem,
+            private_key_passphrase: b.private_key_passphrase,
+            service_account_json: b.service_account_json,
+            client_secret: b.client_secret,
+            aws_access_key_id: b.aws_access_key_id,
+            aws_secret_access_key: b.aws_secret_access_key,
+            aws_session_token: b.aws_session_token,
+            oauth_refresh_token: b.oauth_refresh_token,
+            oauth_access_token: b.oauth_access_token,
+            oauth_expires_at: b.oauth_expires_at,
         }
     }
 }
@@ -139,6 +186,17 @@ fn is_empty(s: &ResolvedSecrets) -> bool {
         && s.jump_ssh_passphrase.is_none()
         && s.tls_client_key_pem.is_none()
         && s.sqlcipher_key.is_none()
+        && s.access_token.is_none()
+        && s.private_key_pem.is_none()
+        && s.private_key_passphrase.is_none()
+        && s.service_account_json.is_none()
+        && s.client_secret.is_none()
+        && s.aws_access_key_id.is_none()
+        && s.aws_secret_access_key.is_none()
+        && s.aws_session_token.is_none()
+        && s.oauth_refresh_token.is_none()
+        && s.oauth_access_token.is_none()
+        && s.oauth_expires_at.is_none()
 }
 
 /// What an edit does to one stored secret.
@@ -174,7 +232,7 @@ impl SecretEdit {
 }
 
 /// Per-secret edits applied over the stored secrets of a connection.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct SecretEdits {
     pub password: SecretEdit,
     pub sqlcipher_key: SecretEdit,
@@ -183,6 +241,48 @@ pub struct SecretEdits {
     pub jump_ssh_password: SecretEdit,
     pub jump_ssh_passphrase: SecretEdit,
     pub tls_client_key_pem: SecretEdit,
+    pub access_token: SecretEdit,
+    pub private_key_pem: SecretEdit,
+    pub private_key_passphrase: SecretEdit,
+    pub service_account_json: SecretEdit,
+    pub client_secret: SecretEdit,
+    pub aws_access_key_id: SecretEdit,
+    pub aws_secret_access_key: SecretEdit,
+    pub aws_session_token: SecretEdit,
+    pub oauth_refresh_token: SecretEdit,
+    pub oauth_access_token: SecretEdit,
+    /// `None` keeps the stored expiry, `Some(None)` clears it, `Some(Some(ts))` replaces it.
+    pub oauth_expires_at: Option<Option<i64>>,
+}
+
+impl std::fmt::Debug for SecretEdits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let expires_debug = match self.oauth_expires_at {
+            None => "Keep",
+            Some(None) => "Clear",
+            Some(Some(_)) => "Set(<redacted>)",
+        };
+        f.debug_struct("SecretEdits")
+            .field("password", &self.password)
+            .field("sqlcipher_key", &self.sqlcipher_key)
+            .field("ssh_password", &self.ssh_password)
+            .field("ssh_passphrase", &self.ssh_passphrase)
+            .field("jump_ssh_password", &self.jump_ssh_password)
+            .field("jump_ssh_passphrase", &self.jump_ssh_passphrase)
+            .field("tls_client_key_pem", &self.tls_client_key_pem)
+            .field("access_token", &self.access_token)
+            .field("private_key_pem", &self.private_key_pem)
+            .field("private_key_passphrase", &self.private_key_passphrase)
+            .field("service_account_json", &self.service_account_json)
+            .field("client_secret", &self.client_secret)
+            .field("aws_access_key_id", &self.aws_access_key_id)
+            .field("aws_secret_access_key", &self.aws_secret_access_key)
+            .field("aws_session_token", &self.aws_session_token)
+            .field("oauth_refresh_token", &self.oauth_refresh_token)
+            .field("oauth_access_token", &self.oauth_access_token)
+            .field("oauth_expires_at", &expires_debug)
+            .finish()
+    }
 }
 
 impl SecretEdits {
@@ -196,21 +296,104 @@ impl SecretEdits {
             &self.jump_ssh_password,
             &self.jump_ssh_passphrase,
             &self.tls_client_key_pem,
+            &self.access_token,
+            &self.private_key_pem,
+            &self.private_key_passphrase,
+            &self.service_account_json,
+            &self.client_secret,
+            &self.aws_access_key_id,
+            &self.aws_secret_access_key,
+            &self.aws_session_token,
+            &self.oauth_refresh_token,
+            &self.oauth_access_token,
         ]
         .into_iter()
         .any(|e| *e != SecretEdit::Keep)
+            || self.oauth_expires_at.is_some()
     }
 }
 
 /// Drops the secrets that do not apply to `cfg` (inactive SSH/TLS sections, a TLS client key
-/// without a client cert, engine-irrelevant ones).
+/// without a client cert, engine-irrelevant or inactive auth-mode ones).
 pub fn applicable_secrets(cfg: &ConnectionConfig, s: ResolvedSecrets) -> ResolvedSecrets {
     let mut out = ResolvedSecrets::default();
-    if matches!(cfg.engine, EngineKind::Sqlite | EngineKind::DuckDb) {
+    if cfg.engine.spec().form_kind == ConnectionFormKind::File {
         out.sqlcipher_key = s.sqlcipher_key;
         return out;
     }
-    out.password = s.password;
+
+    let retain_oauth = |out: &mut ResolvedSecrets, s: &ResolvedSecrets| {
+        out.oauth_refresh_token = s.oauth_refresh_token.clone();
+        out.oauth_access_token = s.oauth_access_token.clone();
+        out.oauth_expires_at = s.oauth_expires_at;
+    };
+    let retain_aws_keys = |out: &mut ResolvedSecrets, s: &ResolvedSecrets| {
+        out.aws_access_key_id = s.aws_access_key_id.clone();
+        out.aws_secret_access_key = s.aws_secret_access_key.clone();
+        out.aws_session_token = s.aws_session_token.clone();
+    };
+
+    match cfg.engine_options.as_ref() {
+        None | Some(EngineOptions::ClickHouse { .. }) => {
+            out.password = s.password;
+        }
+        Some(EngineOptions::Redshift { auth_mode, .. }) => match auth_mode {
+            RedshiftAuthMode::Password => out.password = s.password,
+            RedshiftAuthMode::AwsIam => retain_aws_keys(&mut out, &s),
+        },
+        Some(
+            EngineOptions::TrinoPresto { auth_mode, .. }
+            | EngineOptions::Druid { auth_mode }
+            | EngineOptions::Pinot { auth_mode, .. },
+        ) => match auth_mode {
+            HttpAuthMode::None => {}
+            HttpAuthMode::Basic => out.password = s.password,
+            HttpAuthMode::BearerToken => out.access_token = s.access_token,
+        },
+        Some(EngineOptions::Snowflake { auth_mode, .. }) => match auth_mode {
+            SnowflakeAuthMode::KeyPair => {
+                out.private_key_pem = s.private_key_pem;
+                out.private_key_passphrase = s.private_key_passphrase;
+            }
+            SnowflakeAuthMode::Pat => {
+                out.access_token = s.access_token;
+            }
+            SnowflakeAuthMode::BrowserSso => {
+                retain_oauth(&mut out, &s);
+            }
+            SnowflakeAuthMode::OAuthPkce => {
+                out.client_secret = s.client_secret.clone();
+                retain_oauth(&mut out, &s);
+            }
+            SnowflakeAuthMode::Password => {
+                out.password = s.password;
+            }
+        },
+        Some(EngineOptions::BigQuery { auth_mode, .. }) => match auth_mode {
+            BigQueryAuthMode::ServiceAccountJson => {
+                out.service_account_json = s.service_account_json;
+            }
+            BigQueryAuthMode::GoogleAdc => {}
+            BigQueryAuthMode::OAuthPkce => {
+                out.client_secret = s.client_secret.clone();
+                retain_oauth(&mut out, &s);
+            }
+        },
+        Some(EngineOptions::Databricks { auth_mode, .. }) => match auth_mode {
+            DatabricksAuthMode::Pat => {
+                out.access_token = s.access_token;
+            }
+            DatabricksAuthMode::OAuthM2m | DatabricksAuthMode::OAuthU2mPkce => {
+                out.client_secret = s.client_secret.clone();
+                retain_oauth(&mut out, &s);
+            }
+        },
+        Some(EngineOptions::Athena { auth_mode, .. }) => match auth_mode {
+            AwsAuthMode::StaticKeys => retain_aws_keys(&mut out, &s),
+            AwsAuthMode::Profile | AwsAuthMode::Env | AwsAuthMode::CliSso => {}
+        },
+    }
+
     if let Some(ssh) = &cfg.ssh {
         match ssh.auth_method() {
             SshAuthMethod::Password => out.ssh_password = s.ssh_password,
@@ -426,7 +609,28 @@ impl ConnectionStore {
             jump_ssh_password: edits.jump_ssh_password.apply(stored.jump_ssh_password),
             jump_ssh_passphrase: edits.jump_ssh_passphrase.apply(stored.jump_ssh_passphrase),
             tls_client_key_pem: edits.tls_client_key_pem.apply(stored.tls_client_key_pem),
-            ..Default::default()
+            access_token: edits.access_token.apply(stored.access_token),
+            private_key_pem: edits.private_key_pem.apply(stored.private_key_pem),
+            private_key_passphrase: edits
+                .private_key_passphrase
+                .apply(stored.private_key_passphrase),
+            service_account_json: edits
+                .service_account_json
+                .apply(stored.service_account_json),
+            client_secret: edits.client_secret.apply(stored.client_secret),
+            aws_access_key_id: edits.aws_access_key_id.apply(stored.aws_access_key_id),
+            aws_secret_access_key: edits
+                .aws_secret_access_key
+                .apply(stored.aws_secret_access_key),
+            aws_session_token: edits.aws_session_token.apply(stored.aws_session_token),
+            oauth_refresh_token: edits
+                .oauth_refresh_token
+                .apply(stored.oauth_refresh_token),
+            oauth_access_token: edits.oauth_access_token.apply(stored.oauth_access_token),
+            oauth_expires_at: match edits.oauth_expires_at {
+                None => stored.oauth_expires_at,
+                Some(v) => v,
+            },
         };
         Ok(applicable_secrets(cfg, merged))
     }
@@ -435,6 +639,47 @@ impl ConnectionStore {
     pub fn update(&self, cfg: ConnectionConfig, edits: SecretEdits) -> Result<ConnectionConfig> {
         let secrets = self.merged_secrets(&cfg, &edits)?;
         self.save(cfg, secrets)
+    }
+
+    /// Atomically updates persisted OAuth2 tokens for connection `id` without modifying any other
+    /// stored secret fields. Preserves the existing refresh token if `tokens.refresh_token` is `None`.
+    pub fn update_oauth_tokens(&self, id: &str, tokens: OAuthTokenSet) -> Result<()> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = self.list()?;
+        let Some(slot) = all.iter_mut().find(|c| c.id == id) else {
+            return Err(MantaError::Connection(format!("unknown connection: {id}")));
+        };
+
+        let (key, created_ref, mut blob) = match &slot.secret_ref {
+            Some(existing) => {
+                let blob = match self.secrets.get(existing)? {
+                    Some(json) => serde_json::from_str::<SecretBlob>(&json)
+                        .map_err(|e| MantaError::Auth(format!("decode secrets: {e}")))?,
+                    None => SecretBlob::default(),
+                };
+                (existing.clone(), false, blob)
+            }
+            None => (uuid::Uuid::new_v4().to_string(), true, SecretBlob::default()),
+        };
+
+        blob.oauth_access_token = Some(tokens.access_token);
+        if let Some(rt) = tokens.refresh_token {
+            blob.oauth_refresh_token = Some(rt);
+        }
+        blob.oauth_expires_at = Some(tokens.expires_at);
+
+        let encoded = serde_json::to_string(&blob)
+            .map_err(|e| MantaError::Auth(format!("encode secrets: {e}")))?;
+        self.secrets.set(&key, &encoded)?;
+
+        if created_ref {
+            slot.secret_ref = Some(key.clone());
+            if let Err(e) = self.write_all(&all) {
+                let _ = self.secrets.delete(&key);
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     /// Updates connection metadata in place without touching the [`SecretStore`].
@@ -595,4 +840,276 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use manta_core::connection::{
+        AwsAuthMode, BigQueryAuthMode, DatabricksAuthMode, EngineKind, EngineOptions, EnvTag,
+        HttpAuthMode, RedshiftAuthMode, SnowflakeAuthMode,
+    };
+    use manta_core::driver::OAuthTokenSet;
+
+    use super::*;
+
+    #[test]
+    fn legacy_secret_blob_deserializes_and_update_oauth_tokens_persists_without_clobbering_other_secrets()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let secret_store = Arc::new(InMemorySecretStore::default());
+        let store = ConnectionStore::new(dir.path().join("connections.json"), secret_store.clone());
+
+        let mut cfg = ConnectionConfig::new("snow", EngineKind::Postgres, EnvTag::Prod);
+        let secret_key = "legacy-secret-ref".to_string();
+        cfg.secret_ref = Some(secret_key.clone());
+        cfg.engine_options = Some(EngineOptions::Snowflake {
+            account: "xy123".into(),
+            warehouse: None,
+            role: None,
+            schema: None,
+            auth_mode: SnowflakeAuthMode::OAuthPkce,
+            oauth_client_id: Some("cid".into()),
+            oauth_redirect_port: None,
+            oauth_scope: None,
+        });
+
+        // Save config without touching secrets, then plant a legacy SecretBlob missing all new keys.
+        let saved = store.save(cfg, ResolvedSecrets::default()).unwrap();
+        let mut cfg_with_ref = saved.clone();
+        cfg_with_ref.secret_ref = Some(secret_key.clone());
+        // Write connections.json with the secret_ref pointing at the legacy blob.
+        secret_store
+            .set(
+                &secret_key,
+                r#"{"password":"legacy-pw","ssh_password":null,"ssh_passphrase":null,"tls_client_key_pem":null,"sqlcipher_key":null}"#,
+            )
+            .unwrap();
+        // Re-save metadata via save_batch or direct write_all: use save with password? No, we want to test exact legacy JSON!
+        store.write_all(&[cfg_with_ref.clone()]).unwrap();
+
+        let loaded = store.resolve_secrets(&cfg_with_ref.id).unwrap();
+        assert_eq!(loaded.password.as_deref(), Some("legacy-pw"));
+        assert_eq!(loaded.access_token, None);
+        assert_eq!(loaded.oauth_refresh_token, None);
+        assert_eq!(loaded.oauth_access_token, None);
+        assert_eq!(loaded.oauth_expires_at, None);
+
+        store
+            .update_oauth_tokens(
+                &cfg_with_ref.id,
+                OAuthTokenSet {
+                    access_token: "acc-1".into(),
+                    refresh_token: Some("ref-1".into()),
+                    expires_at: 1_800_000_000,
+                },
+            )
+            .unwrap();
+
+        let after_first = store.resolve_secrets(&cfg_with_ref.id).unwrap();
+        assert_eq!(after_first.password.as_deref(), Some("legacy-pw"));
+        assert_eq!(after_first.oauth_access_token.as_deref(), Some("acc-1"));
+        assert_eq!(after_first.oauth_refresh_token.as_deref(), Some("ref-1"));
+        assert_eq!(after_first.oauth_expires_at, Some(1_800_000_000));
+
+        // Refresh without a rotated refresh token must preserve the existing refresh token.
+        store
+            .update_oauth_tokens(
+                &cfg_with_ref.id,
+                OAuthTokenSet {
+                    access_token: "acc-2".into(),
+                    refresh_token: None,
+                    expires_at: 1_800_003_600,
+                },
+            )
+            .unwrap();
+
+        let after_second = store.resolve_secrets(&cfg_with_ref.id).unwrap();
+        assert_eq!(after_second.password.as_deref(), Some("legacy-pw"));
+        assert_eq!(after_second.oauth_access_token.as_deref(), Some("acc-2"));
+        assert_eq!(after_second.oauth_refresh_token.as_deref(), Some("ref-1"));
+        assert_eq!(after_second.oauth_expires_at, Some(1_800_003_600));
+    }
+
+    #[test]
+    fn applicable_secrets_retains_cloud_and_oauth_secrets_from_engine_options() {
+        let full = ResolvedSecrets {
+            password: Some("pw".into()),
+            access_token: Some("tok".into()),
+            private_key_pem: Some("pem".into()),
+            private_key_passphrase: Some("pp".into()),
+            service_account_json: Some("sa".into()),
+            client_secret: Some("cs".into()),
+            aws_access_key_id: Some("akid".into()),
+            aws_secret_access_key: Some("asec".into()),
+            aws_session_token: Some("atok".into()),
+            oauth_refresh_token: Some("ort".into()),
+            oauth_access_token: Some("oat".into()),
+            oauth_expires_at: Some(1_800_000_000),
+            ..Default::default()
+        };
+
+        // Snowflake KeyPair keeps only private_key_pem + private_key_passphrase.
+        let mut cfg = ConnectionConfig::new("snow", EngineKind::Postgres, EnvTag::Prod);
+        cfg.engine_options = Some(EngineOptions::Snowflake {
+            account: "a".into(),
+            warehouse: None,
+            role: None,
+            schema: None,
+            auth_mode: SnowflakeAuthMode::KeyPair,
+            oauth_client_id: None,
+            oauth_redirect_port: None,
+            oauth_scope: None,
+        });
+        let got = applicable_secrets(&cfg, full.clone());
+        assert_eq!(got.private_key_pem.as_deref(), Some("pem"));
+        assert_eq!(got.private_key_passphrase.as_deref(), Some("pp"));
+        assert_eq!(got.password, None);
+        assert_eq!(got.oauth_access_token, None);
+
+        // BigQuery OAuthPkce keeps client_secret + oauth_* fields.
+        cfg.engine_options = Some(EngineOptions::BigQuery {
+            project_id: "p".into(),
+            location: None,
+            auth_mode: BigQueryAuthMode::OAuthPkce,
+            service_account_path: None,
+            oauth_client_id: Some("cid".into()),
+            max_bytes_billed: None,
+        });
+        let got = applicable_secrets(&cfg, full.clone());
+        assert_eq!(got.client_secret.as_deref(), Some("cs"));
+        assert_eq!(got.oauth_refresh_token.as_deref(), Some("ort"));
+        assert_eq!(got.oauth_access_token.as_deref(), Some("oat"));
+        assert_eq!(got.oauth_expires_at, Some(1_800_000_000));
+        assert_eq!(got.service_account_json, None);
+
+        // Athena StaticKeys keeps AWS keys only.
+        cfg.engine_options = Some(EngineOptions::Athena {
+            region: "us-east-1".into(),
+            workgroup: "primary".into(),
+            s3_output_location: "s3://bucket/".into(),
+            catalog: None,
+            auth_mode: AwsAuthMode::StaticKeys,
+            aws_profile: None,
+        });
+        let got = applicable_secrets(&cfg, full.clone());
+        assert_eq!(got.aws_access_key_id.as_deref(), Some("akid"));
+        assert_eq!(got.aws_secret_access_key.as_deref(), Some("asec"));
+        assert_eq!(got.aws_session_token.as_deref(), Some("atok"));
+        assert_eq!(got.password, None);
+
+        // TrinoPresto BearerToken keeps access_token only.
+        cfg.engine_options = Some(EngineOptions::TrinoPresto {
+            catalog: None,
+            schema: None,
+            auth_mode: HttpAuthMode::BearerToken,
+        });
+        let got = applicable_secrets(&cfg, full.clone());
+        assert_eq!(got.access_token.as_deref(), Some("tok"));
+        assert_eq!(got.password, None);
+
+        // Databricks OAuthM2m keeps client_secret + oauth_*; Redshift AwsIam keeps AWS keys.
+        cfg.engine_options = Some(EngineOptions::Databricks {
+            workspace_host: "ws".into(),
+            http_path: "/sql".into(),
+            catalog: None,
+            schema: None,
+            auth_mode: DatabricksAuthMode::OAuthM2m,
+            oauth_client_id: Some("cid".into()),
+            oauth_redirect_port: None,
+        });
+        let got = applicable_secrets(&cfg, full.clone());
+        assert_eq!(got.client_secret.as_deref(), Some("cs"));
+        assert_eq!(got.access_token, None);
+
+        cfg.engine_options = Some(EngineOptions::Redshift {
+            auth_mode: RedshiftAuthMode::AwsIam,
+            aws_region: Some("us-east-1".into()),
+            aws_profile: None,
+            cluster_id: None,
+            workgroup: None,
+        });
+        let got = applicable_secrets(&cfg, full);
+        assert_eq!(got.aws_access_key_id.as_deref(), Some("akid"));
+        assert_eq!(got.password, None);
+    }
+
+    #[test]
+    fn secret_edits_handles_new_fields_redacts_expiry_and_is_empty_recognizes_oauth() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConnectionStore::new(
+            dir.path().join("connections.json"),
+            Arc::new(InMemorySecretStore::default()),
+        );
+
+        let mut cfg = ConnectionConfig::new("bq", EngineKind::Postgres, EnvTag::Prod);
+        cfg.engine_options = Some(EngineOptions::BigQuery {
+            project_id: "p".into(),
+            location: None,
+            auth_mode: BigQueryAuthMode::OAuthPkce,
+            service_account_path: None,
+            oauth_client_id: Some("cid".into()),
+            max_bytes_billed: None,
+        });
+
+        // Save with no secrets yet (secret_ref == None), then update_oauth_tokens assigns secret_ref.
+        let saved = store.save(cfg, ResolvedSecrets::default()).unwrap();
+        assert_eq!(saved.secret_ref, None);
+
+        store
+            .update_oauth_tokens(
+                &saved.id,
+                OAuthTokenSet {
+                    access_token: "oat-1".into(),
+                    refresh_token: Some("ort-1".into()),
+                    expires_at: 1_850_000_000,
+                },
+            )
+            .unwrap();
+        let reloaded_cfg = store.get(&saved.id).unwrap().unwrap();
+        assert!(reloaded_cfg.secret_ref.is_some());
+        let loaded = store.resolve_secrets(&saved.id).unwrap();
+        assert_eq!(loaded.oauth_access_token.as_deref(), Some("oat-1"));
+        assert_eq!(loaded.oauth_refresh_token.as_deref(), Some("ort-1"));
+        assert_eq!(loaded.oauth_expires_at, Some(1_850_000_000));
+
+        // Unknown id returns an error.
+        assert!(
+            store
+                .update_oauth_tokens(
+                    "does-not-exist",
+                    OAuthTokenSet {
+                        access_token: "x".into(),
+                        refresh_token: None,
+                        expires_at: 1,
+                    },
+                )
+                .is_err()
+        );
+
+        // SecretEdits Debug redacts oauth_expires_at, and any_change detects it + clear works.
+        let edits = SecretEdits {
+            client_secret: SecretEdit::Set("cs-secret".into()),
+            oauth_expires_at: Some(Some(1_999_888_777)),
+            ..Default::default()
+        };
+        assert!(edits.any_change());
+        let dbg = format!("{edits:?}");
+        assert!(!dbg.contains("cs-secret"));
+        assert!(!dbg.contains("1999888777"));
+
+        store.update(reloaded_cfg.clone(), edits).unwrap();
+        let after = store.resolve_secrets(&saved.id).unwrap();
+        assert_eq!(after.client_secret.as_deref(), Some("cs-secret"));
+        assert_eq!(after.oauth_expires_at, Some(1_999_888_777));
+
+        let clear_expiry = SecretEdits {
+            oauth_expires_at: Some(None),
+            ..Default::default()
+        };
+        assert!(clear_expiry.any_change());
+        store.update(reloaded_cfg, clear_expiry).unwrap();
+        let after_clear = store.resolve_secrets(&saved.id).unwrap();
+        assert_eq!(after_clear.oauth_expires_at, None);
+        assert_eq!(after_clear.oauth_access_token.as_deref(), Some("oat-1"));
+    }
 }

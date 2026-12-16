@@ -6,8 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
-use manta_core::driver::{DriverAdapter, DriverProvider, DriverRegistry};
+use manta_core::connection::{ConnectionConfig, ResolvedSecrets};
+use manta_core::driver::{
+    ConnectContext, DriverAdapter, DriverProvider, DriverRegistry, TokenPersistFn,
+};
+use manta_core::engine_spec::ConnectionFormKind;
 use manta_core::{MantaError, Result};
 use tokio::sync::{Notify, OnceCell};
 
@@ -148,7 +151,7 @@ impl ConnectionManager {
         cfg: ConnectionConfig,
         secrets: ResolvedSecrets,
     ) -> Result<TestOutcome> {
-        if matches!(cfg.engine, EngineKind::Sqlite | EngineKind::DuckDb)
+        if cfg.engine.spec().form_kind == ConnectionFormKind::File
             && let Some(path) = &cfg.file_path
             && path.as_os_str() != ":memory:"
             && !path.exists()
@@ -165,11 +168,15 @@ impl ConnectionManager {
         .await
         .map_err(|e| MantaError::Connection(format!("profile resolution failed: {e}")))??;
         let started = Instant::now();
-        let driver = tokio::time::timeout(TEST_TIMEOUT, self.registry.connect(cfg, secrets))
-            .await
-            .map_err(|_| {
-                MantaError::Connection(format!("timed out after {} s", TEST_TIMEOUT.as_secs()))
-            })??;
+        let driver = tokio::time::timeout(
+            TEST_TIMEOUT,
+            self.registry
+                .connect_with_context(cfg, secrets, ConnectContext::default()),
+        )
+        .await
+        .map_err(|_| {
+            MantaError::Connection(format!("timed out after {} s", TEST_TIMEOUT.as_secs()))
+        })??;
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let _ = driver.close().await;
         Ok(TestOutcome::Connected { elapsed_ms })
@@ -281,7 +288,15 @@ impl DriverProvider for ConnectionManager {
                         "Connection is temporarily unavailable during restore".into(),
                     ));
                 }
-                self.registry.connect(cfg, secrets).await
+                let persist_store = Arc::clone(&self.store);
+                let persist_id = connection_id.to_string();
+                let token_persist: TokenPersistFn = Arc::new(move |tokens| {
+                    persist_store.update_oauth_tokens(&persist_id, tokens)
+                });
+                let ctx = ConnectContext {
+                    token_persist: Some(token_persist),
+                };
+                self.registry.connect_with_context(cfg, secrets, ctx).await
             })
             .await;
         match init {
@@ -317,5 +332,126 @@ impl DriverProvider for ConnectionManager {
                 Err(e)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+    use manta_core::connection::{EngineKind, EngineOptions, EnvTag, SnowflakeAuthMode};
+    use manta_core::driver::{
+        CellEdit, ConnectContext, DriverCapabilities, OAuthTokenSet, PageRequest, QueryResult,
+        SchemaSummary,
+    };
+
+    use super::*;
+    use crate::store::InMemorySecretStore;
+
+    struct DummyDriver;
+
+    #[async_trait]
+    impl DriverAdapter for DummyDriver {
+        fn engine(&self) -> EngineKind {
+            EngineKind::Postgres
+        }
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities::default()
+        }
+        async fn list_databases(&self) -> Result<Vec<String>> {
+            Ok(vec![])
+        }
+        async fn get_schema(&self, _: &str, _: Option<&str>) -> Result<SchemaSummary> {
+            Ok(SchemaSummary::default())
+        }
+        async fn fetch_page(&self, _: &str, _: PageRequest) -> Result<QueryResult> {
+            Ok(QueryResult::default())
+        }
+        async fn execute_read(&self, _: &str, _: &str, _: Option<usize>) -> Result<QueryResult> {
+            Ok(QueryResult::default())
+        }
+        async fn execute_write(&self, _: &str, _: &str) -> Result<QueryResult> {
+            Ok(QueryResult::default())
+        }
+        async fn apply_edits(&self, _: &str, _: &str, _: &[CellEdit]) -> Result<u64> {
+            Ok(0)
+        }
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_manager_driver_wires_token_persist_and_test_passes_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ConnectionStore::new(
+            dir.path().join("connections.json"),
+            Arc::new(InMemorySecretStore::default()),
+        ));
+
+        let mut cfg = ConnectionConfig::new("snow", EngineKind::Postgres, EnvTag::Prod);
+        cfg.engine_options = Some(EngineOptions::Snowflake {
+            account: "xy123".into(),
+            warehouse: None,
+            role: None,
+            schema: None,
+            auth_mode: SnowflakeAuthMode::OAuthPkce,
+            oauth_client_id: Some("cid".into()),
+            oauth_redirect_port: None,
+            oauth_scope: None,
+        });
+        let saved = store
+            .save(
+                cfg,
+                ResolvedSecrets {
+                    client_secret: Some("keep-secret".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let saw_persist = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let saw_flag = saw_persist.clone();
+        let mut reg = DriverRegistry::new();
+        reg.register_with_context(
+            EngineKind::Postgres,
+            Arc::new(move |(_cfg, _secrets, ctx): (_, _, ConnectContext)| {
+                let saw_flag = saw_flag.clone();
+                Box::pin(async move {
+                    saw_flag
+                        .lock()
+                        .unwrap()
+                        .push(ctx.token_persist.is_some());
+                    if let Some(persist) = ctx.token_persist {
+                        persist(OAuthTokenSet {
+                            access_token: "fresh-access".into(),
+                            refresh_token: Some("fresh-refresh".into()),
+                            expires_at: 1_900_000_000,
+                        })?;
+                    }
+                    Ok(Arc::new(DummyDriver) as Arc<dyn DriverAdapter>)
+                })
+            }),
+        );
+
+        let mgr = ConnectionManager::new(reg, store.clone());
+
+        // `test` must pass `token_persist: None`.
+        mgr.test(saved.clone(), ResolvedSecrets::default())
+            .await
+            .unwrap();
+        assert_eq!(*saw_persist.lock().unwrap(), vec![false]);
+
+        // `driver` must pass `token_persist: Some(...)` wired to `store.update_oauth_tokens`.
+        mgr.driver(&saved.id).await.unwrap();
+        assert_eq!(*saw_persist.lock().unwrap(), vec![false, true]);
+
+        let updated = store.resolve_secrets(&saved.id).unwrap();
+        assert_eq!(updated.client_secret.as_deref(), Some("keep-secret"));
+        assert_eq!(updated.oauth_access_token.as_deref(), Some("fresh-access"));
+        assert_eq!(
+            updated.oauth_refresh_token.as_deref(),
+            Some("fresh-refresh")
+        );
+        assert_eq!(updated.oauth_expires_at, Some(1_900_000_000));
     }
 }

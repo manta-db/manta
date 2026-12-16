@@ -95,6 +95,7 @@ fn secret_edits_from_resolved(sec: &ResolvedSecrets) -> SecretEdits {
         jump_ssh_password: opt(&sec.jump_ssh_password),
         jump_ssh_passphrase: opt(&sec.jump_ssh_passphrase),
         tls_client_key_pem: opt(&sec.tls_client_key_pem),
+        ..Default::default()
     }
 }
 

@@ -539,6 +539,7 @@ impl ConnectionForm {
             jump_ssh_password: edit(typed.jump_ssh_password, cleared.jump_ssh_password),
             jump_ssh_passphrase: edit(typed.jump_ssh_passphrase, cleared.jump_ssh_passphrase),
             tls_client_key_pem: edit(typed.tls_client_key_pem, cleared.tls_client_key),
+            ..Default::default()
         };
         Ok((cfg, edits))
     }
