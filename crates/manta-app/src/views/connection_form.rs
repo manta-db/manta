@@ -1313,6 +1313,24 @@ impl ConnectionFormView {
         self.input_changed(cx);
     }
 
+    /// Switches the active cloud auth mode, cancels any active OAuth flow, and discards stale tokens.
+    fn switch_cloud_auth_mode(&mut self, mode_id: &str, cx: &mut Context<Self>) {
+        let changed = match &mut self.editing {
+            Some(editing) => self.model.switch_cloud_auth_mode(
+                mode_id,
+                Some(&editing.stored),
+                Some(&mut editing.cleared),
+            ),
+            None => self.model.switch_cloud_auth_mode(mode_id, None, None),
+        };
+        if !changed {
+            return;
+        }
+        self.cancel_oauth_flow(cx);
+        self.oauth_error = None;
+        self.input_changed(cx);
+    }
+
     /// Starts an interactive browser OAuth / ExternalBrowser SSO flow off the UI thread.
     fn start_oauth_flow(&mut self, cx: &mut Context<Self>) {
         if self.oauth_flow.is_some() || self.saving {
@@ -2001,12 +2019,7 @@ impl ConnectionFormView {
                                 .selected(mode_id == active_mode_id)
                                 .on_click(cx.listener(
                                     move |this, _: &ClickEvent, _, cx| {
-                                        if this.model.cloud_auth_mode != mode_id {
-                                            this.cancel_oauth_flow(cx);
-                                            this.model.cloud_auth_mode = mode_id.to_string();
-                                            this.oauth_error = None;
-                                            this.input_changed(cx);
-                                        }
+                                        this.switch_cloud_auth_mode(mode_id, cx);
                                     },
                                 ))
                             })),

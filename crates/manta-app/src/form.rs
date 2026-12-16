@@ -504,11 +504,14 @@ fn uint_u64(s: &str) -> Option<u64> {
     s.trim().parse::<u64>().ok()
 }
 
-fn set_non_empty(map: &mut BTreeMap<String, String>, key: &str, value: Option<&str>) {
-    if let Some(v) = value
-        && !v.is_empty()
-    {
-        map.insert(key.to_string(), v.to_string());
+fn set_opt_field(map: &mut BTreeMap<String, String>, key: &str, value: Option<&str>) {
+    match value {
+        Some(v) if !v.is_empty() => {
+            map.insert(key.to_string(), v.to_string());
+        }
+        _ => {
+            map.remove(key);
+        }
     }
 }
 
@@ -829,6 +832,33 @@ impl ConnectionForm {
             .or_else(|| cloud.default_auth_mode())
     }
 
+    /// Switches `cloud_auth_mode` to `mode_id` and drops any pending OAuth tokens.
+    ///
+    /// When edit flags are provided and the store currently holds OAuth tokens, those flags are
+    /// marked cleared so `oauth_status` drops to `NotSignedIn` and Save removes stale tokens
+    /// unless the user signs in again under the new mode.
+    pub fn switch_cloud_auth_mode(
+        &mut self,
+        mode_id: &str,
+        stored: Option<&StoredSecrets>,
+        cleared: Option<&mut StoredSecrets>,
+    ) -> bool {
+        if self.cloud_auth_mode == mode_id {
+            return false;
+        }
+        self.cloud_auth_mode = mode_id.to_string();
+        self.oauth_tokens = None;
+        if let (Some(stored), Some(cleared)) = (stored, cleared)
+            && (stored.oauth_access_token
+                || stored.oauth_refresh_token
+                || stored.oauth_expires_at.is_some())
+        {
+            cleared.oauth_access_token = true;
+            cleared.oauth_refresh_token = true;
+        }
+        true
+    }
+
     /// Returns `true` when `field_id` is visible under the active authentication mode.
     pub fn is_cloud_field_visible(&self, cloud: &CloudFormSpec, field_id: &str) -> bool {
         match self.active_cloud_auth_mode(cloud) {
@@ -1147,157 +1177,190 @@ impl ConnectionForm {
         f.database = cfg.default_database.clone().unwrap_or_default();
         f.file_path = path_text(cfg.file_path.as_deref());
         if matches!(spec.form_kind, ConnectionFormKind::Cloud(_)) {
-            set_non_empty(&mut f.cloud_fields, "username", cfg.username.as_deref());
-            set_non_empty(
+            set_opt_field(&mut f.cloud_fields, "username", cfg.username.as_deref());
+            set_opt_field(
                 &mut f.cloud_fields,
                 "database",
                 cfg.default_database.as_deref(),
             );
         }
-        match &cfg.engine_options {
-            None | Some(EngineOptions::ClickHouse { native_port: None }) => {}
-            Some(EngineOptions::ClickHouse {
-                native_port: Some(p),
-            }) => {
-                f.extra_fields.insert("native_port".into(), p.to_string());
+        match (&cfg.engine_options, spec.options_kind) {
+            (None, EngineOptionsKind::ClickHouse) => {
+                set_opt_field(&mut f.extra_fields, "native_port", None);
             }
-            Some(EngineOptions::Redshift {
-                auth_mode,
-                aws_region,
-                aws_profile,
-                cluster_id,
-                workgroup,
-            }) => {
+            (None, _) => {}
+            (Some(EngineOptions::ClickHouse { native_port }), _) => {
+                set_opt_field(
+                    &mut f.extra_fields,
+                    "native_port",
+                    native_port.map(|p| p.to_string()).as_deref(),
+                );
+            }
+            (
+                Some(EngineOptions::Redshift {
+                    auth_mode,
+                    aws_region,
+                    aws_profile,
+                    cluster_id,
+                    workgroup,
+                }),
+                _,
+            ) => {
                 f.extra_fields
                     .insert("auth_mode".into(), redshift_auth_id(*auth_mode).into());
-                set_non_empty(&mut f.extra_fields, "aws_region", aws_region.as_deref());
-                set_non_empty(&mut f.extra_fields, "aws_profile", aws_profile.as_deref());
-                set_non_empty(&mut f.extra_fields, "cluster_id", cluster_id.as_deref());
-                set_non_empty(&mut f.extra_fields, "workgroup", workgroup.as_deref());
+                set_opt_field(&mut f.extra_fields, "aws_region", aws_region.as_deref());
+                set_opt_field(&mut f.extra_fields, "aws_profile", aws_profile.as_deref());
+                set_opt_field(&mut f.extra_fields, "cluster_id", cluster_id.as_deref());
+                set_opt_field(&mut f.extra_fields, "workgroup", workgroup.as_deref());
             }
-            Some(EngineOptions::TrinoPresto {
-                catalog,
-                schema,
-                auth_mode,
-            }) => {
+            (
+                Some(EngineOptions::TrinoPresto {
+                    catalog,
+                    schema,
+                    auth_mode,
+                }),
+                _,
+            ) => {
                 f.extra_fields
                     .insert("auth_mode".into(), http_auth_id(*auth_mode).into());
-                set_non_empty(&mut f.extra_fields, "catalog", catalog.as_deref());
-                set_non_empty(&mut f.extra_fields, "schema", schema.as_deref());
+                set_opt_field(&mut f.extra_fields, "catalog", catalog.as_deref());
+                set_opt_field(&mut f.extra_fields, "schema", schema.as_deref());
             }
-            Some(EngineOptions::Druid { auth_mode }) => {
+            (Some(EngineOptions::Druid { auth_mode }), _) => {
                 f.extra_fields
                     .insert("auth_mode".into(), http_auth_id(*auth_mode).into());
             }
-            Some(EngineOptions::Pinot {
-                controller_url,
-                auth_mode,
-            }) => {
+            (
+                Some(EngineOptions::Pinot {
+                    controller_url,
+                    auth_mode,
+                }),
+                _,
+            ) => {
                 f.extra_fields
                     .insert("auth_mode".into(), http_auth_id(*auth_mode).into());
-                set_non_empty(
+                set_opt_field(
                     &mut f.extra_fields,
                     "controller_url",
                     controller_url.as_deref(),
                 );
             }
-            Some(EngineOptions::Snowflake {
-                account,
-                warehouse,
-                role,
-                schema,
-                auth_mode,
-                oauth_client_id,
-                oauth_redirect_port,
-                oauth_scope,
-            }) => {
+            (
+                Some(EngineOptions::Snowflake {
+                    account,
+                    warehouse,
+                    role,
+                    schema,
+                    auth_mode,
+                    oauth_client_id,
+                    oauth_redirect_port,
+                    oauth_scope,
+                }),
+                _,
+            ) => {
                 f.cloud_auth_mode = snowflake_auth_id(*auth_mode).into();
-                set_non_empty(&mut f.cloud_fields, "account", Some(account.as_str()));
-                set_non_empty(&mut f.cloud_fields, "warehouse", warehouse.as_deref());
-                set_non_empty(&mut f.cloud_fields, "role", role.as_deref());
-                set_non_empty(&mut f.cloud_fields, "schema", schema.as_deref());
-                set_non_empty(
+                set_opt_field(&mut f.cloud_fields, "account", Some(account.as_str()));
+                set_opt_field(&mut f.cloud_fields, "warehouse", warehouse.as_deref());
+                set_opt_field(&mut f.cloud_fields, "role", role.as_deref());
+                set_opt_field(&mut f.cloud_fields, "schema", schema.as_deref());
+                set_opt_field(
                     &mut f.cloud_fields,
                     "oauth_client_id",
                     oauth_client_id.as_deref(),
                 );
-                if let Some(p) = oauth_redirect_port {
-                    f.cloud_fields
-                        .insert("oauth_redirect_port".into(), p.to_string());
-                }
-                set_non_empty(&mut f.cloud_fields, "oauth_scope", oauth_scope.as_deref());
+                set_opt_field(
+                    &mut f.cloud_fields,
+                    "oauth_redirect_port",
+                    oauth_redirect_port.map(|p| p.to_string()).as_deref(),
+                );
+                set_opt_field(&mut f.cloud_fields, "oauth_scope", oauth_scope.as_deref());
             }
-            Some(EngineOptions::BigQuery {
-                project_id,
-                location,
-                auth_mode,
-                service_account_path,
-                oauth_client_id,
-                max_bytes_billed,
-            }) => {
+            (
+                Some(EngineOptions::BigQuery {
+                    project_id,
+                    location,
+                    auth_mode,
+                    service_account_path,
+                    oauth_client_id,
+                    max_bytes_billed,
+                }),
+                _,
+            ) => {
                 f.cloud_auth_mode = bigquery_auth_id(*auth_mode).into();
-                set_non_empty(&mut f.cloud_fields, "project_id", Some(project_id.as_str()));
-                set_non_empty(&mut f.cloud_fields, "location", location.as_deref());
-                if let Some(path) = service_account_path {
-                    f.cloud_fields
-                        .insert("service_account_path".into(), path.display().to_string());
-                }
-                set_non_empty(
+                set_opt_field(&mut f.cloud_fields, "project_id", Some(project_id.as_str()));
+                set_opt_field(&mut f.cloud_fields, "location", location.as_deref());
+                set_opt_field(
+                    &mut f.cloud_fields,
+                    "service_account_path",
+                    service_account_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .as_deref(),
+                );
+                set_opt_field(
                     &mut f.cloud_fields,
                     "oauth_client_id",
                     oauth_client_id.as_deref(),
                 );
-                if let Some(bytes) = max_bytes_billed {
-                    f.cloud_fields
-                        .insert("max_bytes_billed".into(), bytes.to_string());
-                }
+                set_opt_field(
+                    &mut f.cloud_fields,
+                    "max_bytes_billed",
+                    max_bytes_billed.map(|b| b.to_string()).as_deref(),
+                );
             }
-            Some(EngineOptions::Databricks {
-                workspace_host,
-                http_path,
-                catalog,
-                schema,
-                auth_mode,
-                oauth_client_id,
-                oauth_redirect_port,
-            }) => {
+            (
+                Some(EngineOptions::Databricks {
+                    workspace_host,
+                    http_path,
+                    catalog,
+                    schema,
+                    auth_mode,
+                    oauth_client_id,
+                    oauth_redirect_port,
+                }),
+                _,
+            ) => {
                 f.cloud_auth_mode = databricks_auth_id(*auth_mode).into();
-                set_non_empty(
+                set_opt_field(
                     &mut f.cloud_fields,
                     "workspace_host",
                     Some(workspace_host.as_str()),
                 );
-                set_non_empty(&mut f.cloud_fields, "http_path", Some(http_path.as_str()));
-                set_non_empty(&mut f.cloud_fields, "catalog", catalog.as_deref());
-                set_non_empty(&mut f.cloud_fields, "schema", schema.as_deref());
-                set_non_empty(
+                set_opt_field(&mut f.cloud_fields, "http_path", Some(http_path.as_str()));
+                set_opt_field(&mut f.cloud_fields, "catalog", catalog.as_deref());
+                set_opt_field(&mut f.cloud_fields, "schema", schema.as_deref());
+                set_opt_field(
                     &mut f.cloud_fields,
                     "oauth_client_id",
                     oauth_client_id.as_deref(),
                 );
-                if let Some(p) = oauth_redirect_port {
-                    f.cloud_fields
-                        .insert("oauth_redirect_port".into(), p.to_string());
-                }
+                set_opt_field(
+                    &mut f.cloud_fields,
+                    "oauth_redirect_port",
+                    oauth_redirect_port.map(|p| p.to_string()).as_deref(),
+                );
             }
-            Some(EngineOptions::Athena {
-                region,
-                workgroup,
-                s3_output_location,
-                catalog,
-                auth_mode,
-                aws_profile,
-            }) => {
+            (
+                Some(EngineOptions::Athena {
+                    region,
+                    workgroup,
+                    s3_output_location,
+                    catalog,
+                    auth_mode,
+                    aws_profile,
+                }),
+                _,
+            ) => {
                 f.cloud_auth_mode = aws_auth_id(*auth_mode).into();
-                set_non_empty(&mut f.cloud_fields, "region", Some(region.as_str()));
-                set_non_empty(&mut f.cloud_fields, "workgroup", Some(workgroup.as_str()));
-                set_non_empty(
+                set_opt_field(&mut f.cloud_fields, "region", Some(region.as_str()));
+                set_opt_field(&mut f.cloud_fields, "workgroup", Some(workgroup.as_str()));
+                set_opt_field(
                     &mut f.cloud_fields,
                     "s3_output_location",
                     Some(s3_output_location.as_str()),
                 );
-                set_non_empty(&mut f.cloud_fields, "catalog", catalog.as_deref());
-                set_non_empty(&mut f.cloud_fields, "aws_profile", aws_profile.as_deref());
+                set_opt_field(&mut f.cloud_fields, "catalog", catalog.as_deref());
+                set_opt_field(&mut f.cloud_fields, "aws_profile", aws_profile.as_deref());
             }
         }
         if let Some(ssh) = &cfg.ssh {
@@ -1397,6 +1460,7 @@ impl ConnectionForm {
             None => SecretEdit::Keep,
         };
         let oauth_cleared = cleared.oauth_access_token || cleared.oauth_refresh_token;
+        let has_oauth_token = typed.oauth_access_token.is_some();
         let edits = SecretEdits {
             password: edit(typed.password, cleared.password),
             sqlcipher_key: edit(typed.sqlcipher_key, cleared.sqlcipher_key),
@@ -1426,7 +1490,7 @@ impl ConnectionForm {
             } else {
                 SecretEdit::Keep
             },
-            oauth_refresh_token: if form.oauth_tokens.is_some() {
+            oauth_refresh_token: if has_oauth_token {
                 match typed.oauth_refresh_token {
                     Some(rt) => SecretEdit::Set(rt),
                     None => SecretEdit::Clear,
@@ -1436,7 +1500,7 @@ impl ConnectionForm {
             } else {
                 SecretEdit::Keep
             },
-            oauth_expires_at: if form.oauth_tokens.is_some() {
+            oauth_expires_at: if has_oauth_token {
                 Some(typed.oauth_expires_at)
             } else if oauth_cleared {
                 Some(None)
@@ -1824,7 +1888,7 @@ mod tests {
     use manta_core::engine_spec::{
         ClassifierKind, CloudAuthModeSpec, CloudFieldKind, CloudFieldSpec, CloudFormSpec,
         ConnectionFormKind, EngineCategory, EngineFeatures, EngineOptionsKind, EngineSpec,
-        FilterSyntax, ReleaseStatus,
+        ExtraFieldSpec, FilterSyntax, ReleaseStatus,
     };
 
     static SYNTH_SNOWFLAKE_FIELDS: &[CloudFieldSpec] = &[
@@ -2508,6 +2572,154 @@ mod tests {
                 oauth_client_id: None,
                 oauth_redirect_port: None,
             })
+        );
+    }
+
+    #[test]
+    fn cloud_auth_mode_switch_clears_oauth_tokens_and_non_oauth_edits_stay_consistent() {
+        let spec = synth_cloud_spec(&SYNTH_SNOWFLAKE_CLOUD, EngineOptionsKind::Snowflake);
+        let mut base = ConnectionForm::new_for_spec(&spec);
+        base.name = "sf-edit".into();
+        base.cloud_auth_mode = "browser_sso".into();
+        base.cloud_fields
+            .insert("account".into(), "xy123.us-east-1".into());
+        base.oauth_tokens = Some(OAuthTokenSet {
+            access_token: "sso-at".into(),
+            refresh_token: Some("sso-rt".into()),
+            expires_at: 1_900_000_000,
+        });
+        let (cfg, _) = base.to_config_and_secrets_for_spec(&spec).unwrap();
+
+        let stored = StoredSecrets {
+            oauth_access_token: true,
+            oauth_refresh_token: true,
+            oauth_expires_at: Some(1_900_000_000),
+            ..Default::default()
+        };
+
+        // Switching auth modes clears pending tokens and marks stored OAuth tokens cleared.
+        let mut cleared = StoredSecrets::default();
+        let mut switched = ConnectionForm::from_config_with_spec(&cfg, &spec);
+        switched.oauth_tokens = Some(OAuthTokenSet {
+            access_token: "pending-at".into(),
+            refresh_token: Some("pending-rt".into()),
+            expires_at: 1_950_000_000,
+        });
+        assert!(!switched.switch_cloud_auth_mode("browser_sso", Some(&stored), Some(&mut cleared)));
+        assert!(switched.oauth_tokens.is_some());
+
+        assert!(switched.switch_cloud_auth_mode("oauth_pkce", Some(&stored), Some(&mut cleared)));
+        assert!(switched.oauth_tokens.is_none());
+        assert!(cleared.oauth_access_token);
+        assert!(cleared.oauth_refresh_token);
+        assert_eq!(
+            switched.oauth_status(&stored, &cleared),
+            OAuthUiStatus::NotSignedIn
+        );
+
+        // Even if oauth_tokens is still Some on a non-OAuth mode (e.g. direct model mutation),
+        // to_config_and_edits_for_spec must keep all three oauth_* SecretEdits consistent.
+        let mut pat_form = ConnectionForm::from_config_with_spec(&cfg, &spec);
+        pat_form.cloud_auth_mode = "pat".into();
+        pat_form
+            .cloud_fields
+            .insert("access_token".into(), "pat-tok".into());
+        pat_form.oauth_tokens = Some(OAuthTokenSet {
+            access_token: "stale-at".into(),
+            refresh_token: Some("stale-rt".into()),
+            expires_at: 1_900_000_000,
+        });
+        let (_, keep_edits) = pat_form
+            .to_config_and_edits_for_spec(&spec, &cfg, &stored, &StoredSecrets::default())
+            .expect("non-OAuth mode edit succeeds");
+        assert_eq!(keep_edits.oauth_access_token, SecretEdit::Keep);
+        assert_eq!(keep_edits.oauth_refresh_token, SecretEdit::Keep);
+        assert_eq!(keep_edits.oauth_expires_at, None);
+
+        let clear_flags = StoredSecrets {
+            oauth_access_token: true,
+            oauth_refresh_token: true,
+            ..Default::default()
+        };
+        let (_, clear_edits) = pat_form
+            .to_config_and_edits_for_spec(&spec, &cfg, &stored, &clear_flags)
+            .expect("non-OAuth mode edit with cleared flags succeeds");
+        assert_eq!(clear_edits.oauth_access_token, SecretEdit::Clear);
+        assert_eq!(clear_edits.oauth_refresh_token, SecretEdit::Clear);
+        assert_eq!(clear_edits.oauth_expires_at, Some(None));
+    }
+
+    #[test]
+    fn from_config_with_spec_keeps_saved_none_fields_blank_over_spec_defaults() {
+        let sf_spec = synth_cloud_spec(&SYNTH_SNOWFLAKE_CLOUD, EngineOptionsKind::Snowflake);
+        let mut form = ConnectionForm::new_for_spec(&sf_spec);
+        // Spec default_value pre-populated "warehouse" with "COMPUTE_WH"; user explicitly clears it.
+        assert_eq!(
+            form.cloud_fields.get("warehouse").map(String::as_str),
+            Some("COMPUTE_WH")
+        );
+        form.name = "sf-no-wh".into();
+        form.cloud_auth_mode = "pat".into();
+        form.cloud_fields
+            .insert("account".into(), "xy123.us-east-1".into());
+        form.cloud_fields
+            .insert("access_token".into(), "tok".into());
+        form.cloud_fields.remove("warehouse");
+
+        let (cfg, _) = form.to_config_and_secrets_for_spec(&sf_spec).unwrap();
+        let reloaded = ConnectionForm::from_config_with_spec(&cfg, &sf_spec);
+        assert_eq!(reloaded.cloud_fields.get("warehouse"), None);
+
+        // Server extra_fields with default_value must likewise remain blank when saved as None.
+        static TRINO_EXTRAS: &[ExtraFieldSpec] = &[
+            ExtraFieldSpec {
+                id: "auth_mode",
+                label: "Auth",
+                placeholder: "",
+                help: None,
+                kind: CloudFieldKind::Text,
+                required: false,
+                default_value: Some("none"),
+            },
+            ExtraFieldSpec {
+                id: "catalog",
+                label: "Catalog",
+                placeholder: "hive",
+                help: None,
+                kind: CloudFieldKind::Text,
+                required: false,
+                default_value: Some("memory"),
+            },
+            ExtraFieldSpec {
+                id: "schema",
+                label: "Schema",
+                placeholder: "default",
+                help: None,
+                kind: CloudFieldKind::Text,
+                required: false,
+                default_value: Some("default"),
+            },
+        ];
+        let mut trino_spec = *EngineKind::Postgres.spec();
+        trino_spec.server_extra_fields = TRINO_EXTRAS;
+        trino_spec.options_kind = EngineOptionsKind::TrinoPresto;
+
+        let mut trino_form = ConnectionForm::new_for_spec(&trino_spec);
+        trino_form.name = "trino".into();
+        trino_form.host = "localhost".into();
+        trino_form.port = "8080".into();
+        trino_form.extra_fields.remove("catalog");
+        trino_form
+            .extra_fields
+            .insert("schema".into(), "analytics".into());
+        let (trino_cfg, _) = trino_form
+            .to_config_and_secrets_for_spec(&trino_spec)
+            .unwrap();
+        let trino_reloaded = ConnectionForm::from_config_with_spec(&trino_cfg, &trino_spec);
+        assert_eq!(trino_reloaded.extra_fields.get("catalog"), None);
+        assert_eq!(
+            trino_reloaded.extra_fields.get("schema").map(String::as_str),
+            Some("analytics")
         );
     }
 }
