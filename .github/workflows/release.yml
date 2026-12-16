@@ -241,7 +241,7 @@ jobs:
       - name: Check binary architecture
         run: |
           for b in manta-app manta; do
-            lipo -verify_arch ${{ matrix.arch }} "target/${{ matrix.target }}/release/$b"
+            lipo "target/${{ matrix.target }}/release/$b" -verify_arch ${{ matrix.arch }}
           done
 
       # Tag builds sign with the Developer ID certificate when MACOS_CERT_P12 is set; every other
