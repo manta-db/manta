@@ -48,7 +48,7 @@ pub fn default_sub_tab(engine: EngineKind) -> DashboardSubTab {
 /// One live backend session reported by the database server.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServerSession {
-    pub id: i64,
+    pub id: String,
     pub user: String,
     pub database: String,
     pub state: String,
@@ -96,14 +96,15 @@ impl SessionAction {
     }
 }
 
-/// Builds the SQL statement to cancel a running query or terminate a session by numeric ID.
-/// Returns `None` for engines without session controls or non-positive IDs.
+/// Builds the SQL statement to cancel a running query or terminate a session by ID.
+/// Returns `None` for engines without session controls or empty/invalid IDs.
 pub fn build_session_action_sql(
     engine: EngineKind,
     action: SessionAction,
-    id: i64,
+    id: &str,
 ) -> Option<String> {
-    if id <= 0 {
+    let id = id.trim();
+    if id.is_empty() {
         return None;
     }
     dashboard_dialect(engine)
@@ -224,7 +225,7 @@ pub fn filter_sessions<'a>(
             if needle.is_empty() {
                 return true;
             }
-            s.id.to_string().contains(&needle)
+            s.id.to_ascii_lowercase().contains(&needle)
                 || s.user.to_ascii_lowercase().contains(&needle)
                 || s.database.to_ascii_lowercase().contains(&needle)
                 || s.state.to_ascii_lowercase().contains(&needle)
@@ -774,27 +775,27 @@ mod tests {
     #[test]
     fn session_action_sql_and_safety_guards() {
         assert_eq!(
-            build_session_action_sql(EngineKind::Postgres, SessionAction::CancelQuery, 42),
+            build_session_action_sql(EngineKind::Postgres, SessionAction::CancelQuery, "42"),
             Some("SELECT pg_cancel_backend(42);".into())
         );
         assert_eq!(
-            build_session_action_sql(EngineKind::Postgres, SessionAction::TerminateSession, 42),
+            build_session_action_sql(EngineKind::Postgres, SessionAction::TerminateSession, "42"),
             Some("SELECT pg_terminate_backend(42);".into())
         );
         assert_eq!(
-            build_session_action_sql(EngineKind::MySql, SessionAction::CancelQuery, 99),
+            build_session_action_sql(EngineKind::MySql, SessionAction::CancelQuery, "99"),
             Some("KILL QUERY 99;".into())
         );
         assert_eq!(
-            build_session_action_sql(EngineKind::MariaDb, SessionAction::TerminateSession, 99),
+            build_session_action_sql(EngineKind::MariaDb, SessionAction::TerminateSession, "99"),
             Some("KILL 99;".into())
         );
         assert_eq!(
-            build_session_action_sql(EngineKind::Postgres, SessionAction::CancelQuery, 0),
+            build_session_action_sql(EngineKind::Postgres, SessionAction::CancelQuery, "0"),
             None
         );
         assert_eq!(
-            build_session_action_sql(EngineKind::Sqlite, SessionAction::CancelQuery, 1),
+            build_session_action_sql(EngineKind::Sqlite, SessionAction::CancelQuery, "1"),
             None
         );
 
@@ -1091,6 +1092,61 @@ mod tests {
         );
         assert!(check_grant_access(AccessMode::ReadOnly).is_err());
         assert!(check_grant_access(AccessMode::AutoApprove).is_ok());
+    }
+
+    #[test]
+    fn build_session_action_sql_accepts_numeric_and_string_ids_and_rejects_empty() {
+        assert_eq!(
+            build_session_action_sql(EngineKind::Postgres, SessionAction::CancelQuery, "42"),
+            Some("SELECT pg_cancel_backend(42);".into())
+        );
+        assert_eq!(
+            build_session_action_sql(
+                EngineKind::Postgres,
+                SessionAction::TerminateSession,
+                " 42 "
+            ),
+            Some("SELECT pg_terminate_backend(42);".into())
+        );
+        assert_eq!(
+            build_session_action_sql(EngineKind::MySql, SessionAction::CancelQuery, "99"),
+            Some("KILL QUERY 99;".into())
+        );
+        assert_eq!(
+            build_session_action_sql(EngineKind::MariaDb, SessionAction::TerminateSession, "99"),
+            Some("KILL 99;".into())
+        );
+        for bad in ["", "   ", "0", "-1", "job_123", "42; DROP TABLE t"] {
+            assert_eq!(
+                build_session_action_sql(EngineKind::Postgres, SessionAction::CancelQuery, bad),
+                None,
+                "expected None for Postgres id {bad:?}"
+            );
+            assert_eq!(
+                build_session_action_sql(EngineKind::MySql, SessionAction::CancelQuery, bad),
+                None,
+                "expected None for MySql id {bad:?}"
+            );
+        }
+        assert_eq!(
+            build_session_action_sql(EngineKind::Sqlite, SessionAction::CancelQuery, "1"),
+            None
+        );
+
+        let session = ServerSession {
+            id: "job-abc-123".into(),
+            user: "analyst".into(),
+            database: "analytics".into(),
+            state: "RUNNING".into(),
+            command: "QUERY".into(),
+            duration_secs: Some(1.5),
+            wait_event: None,
+            client_addr: None,
+            query: "SELECT 1".into(),
+            is_self: false,
+            is_active: true,
+        };
+        assert_eq!(filter_sessions(&[session], false, "JOB-ABC").len(), 1);
     }
 
     #[test]

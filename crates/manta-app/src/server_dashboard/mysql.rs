@@ -7,7 +7,7 @@ use super::{
     COLUMN_PRIVILEGES, GrantAction, GrantScopeKind, MaintenanceOp, MaintenanceScope, OpScopeKind,
     Privilege, ServerMetrics, ServerRole, ServerSession, SessionAction, TABLE_PRIVILEGES,
     build_grant_sql_with, parse_roles_with_default_login, quote_sql_string, resolve_table_ref,
-    val_bool, val_f64, val_i64, val_non_empty_str, val_str, val_u64,
+    val_bool, val_f64, val_non_empty_str, val_str, val_u64,
 };
 use crate::grid::split_object_ref;
 
@@ -88,7 +88,7 @@ impl DashboardDialect for MySqlDashboard {
             .rows
             .iter()
             .filter_map(|row| {
-                let id = val_i64(row, 0)?;
+                let id = val_non_empty_str(row, 0)?;
                 let command = val_str(row, 4);
                 let is_active = !command.eq_ignore_ascii_case("sleep")
                     && !command.eq_ignore_ascii_case("daemon");
@@ -136,10 +136,11 @@ impl DashboardDialect for MySqlDashboard {
         metrics
     }
 
-    fn build_session_action_sql(&self, action: SessionAction, id: i64) -> Option<String> {
+    fn build_session_action_sql(&self, action: SessionAction, id: &str) -> Option<String> {
+        let conn_id = id.trim().parse::<i64>().ok().filter(|&n| n > 0)?;
         match action {
-            SessionAction::CancelQuery => Some(format!("KILL QUERY {id};")),
-            SessionAction::TerminateSession => Some(format!("KILL {id};")),
+            SessionAction::CancelQuery => Some(format!("KILL QUERY {conn_id};")),
+            SessionAction::TerminateSession => Some(format!("KILL {conn_id};")),
         }
     }
 

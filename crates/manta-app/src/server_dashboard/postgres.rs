@@ -7,7 +7,7 @@ use super::{
     COLUMN_PRIVILEGES, GrantAction, GrantScopeKind, MaintenanceOp, MaintenanceScope, OpScopeKind,
     Privilege, ServerMetrics, ServerRole, ServerSession, SessionAction, TABLE_PRIVILEGES,
     build_grant_sql_with, format_bytes, parse_roles_with_default_login, quote_sql_string,
-    resolve_table_ref, val_bool, val_f64, val_i64, val_non_empty_str, val_str, val_u64,
+    resolve_table_ref, val_bool, val_f64, val_non_empty_str, val_str, val_u64,
 };
 use crate::grid::split_object_ref;
 
@@ -70,7 +70,7 @@ impl DashboardDialect for PostgresDashboard {
             .rows
             .iter()
             .filter_map(|row| {
-                let id = val_i64(row, 0)?;
+                let id = val_non_empty_str(row, 0)?;
                 let state = val_str(row, 3);
                 let is_active = state.eq_ignore_ascii_case("active");
                 Some(ServerSession {
@@ -114,10 +114,11 @@ impl DashboardDialect for PostgresDashboard {
         metrics
     }
 
-    fn build_session_action_sql(&self, action: SessionAction, id: i64) -> Option<String> {
+    fn build_session_action_sql(&self, action: SessionAction, id: &str) -> Option<String> {
+        let pid = id.trim().parse::<i64>().ok().filter(|&n| n > 0)?;
         match action {
-            SessionAction::CancelQuery => Some(format!("SELECT pg_cancel_backend({id});")),
-            SessionAction::TerminateSession => Some(format!("SELECT pg_terminate_backend({id});")),
+            SessionAction::CancelQuery => Some(format!("SELECT pg_cancel_backend({pid});")),
+            SessionAction::TerminateSession => Some(format!("SELECT pg_terminate_backend({pid});")),
         }
     }
 

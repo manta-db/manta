@@ -60,7 +60,7 @@ pub trait DashboardDialect: Send + Sync {
         base_metrics(sessions)
     }
 
-    fn build_session_action_sql(&self, _action: SessionAction, _id: i64) -> Option<String> {
+    fn build_session_action_sql(&self, _action: SessionAction, _id: &str) -> Option<String> {
         None
     }
 
