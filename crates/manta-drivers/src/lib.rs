@@ -10,6 +10,8 @@ pub mod clickhouse;
 pub mod cloud_auth;
 #[cfg(feature = "duckdb")]
 pub mod duckdb;
+#[cfg(feature = "http-driver")]
+pub mod http;
 pub mod manager;
 #[cfg(feature = "mongodb")]
 pub mod mongodb;
