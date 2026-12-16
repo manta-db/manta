@@ -16,6 +16,8 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
+  # Keep in step with ci.yml.
+  RUST_TOOLCHAIN: "1.100.1"
   # Updates are compiled in only for tag builds; main/dispatch builds are dev builds.
   MANTA_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '' }}
   CARGO_TERM_COLOR: always
@@ -31,7 +33,7 @@ jobs:
     outputs:
       version: ${{ steps.ver.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: license guard
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
@@ -90,7 +92,7 @@ jobs:
       VERSION: ${{ needs.meta.outputs.version }}
       TARGET: x86_64-unknown-linux-gnu
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Free disk space (Linux)
         run: |
@@ -106,12 +108,13 @@ jobs:
             libfontconfig-dev libfreetype-dev
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ env.TARGET }}
 
       - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-${{ env.TARGET }}
 
@@ -191,7 +194,7 @@ jobs:
           tar -C build -czf "dist/manta-${VERSION}-linux-x86_64.tar.gz" "manta-${VERSION}-linux-x86_64"
 
       - name: Upload Linux packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: linux-x86_64
           path: |
@@ -205,7 +208,7 @@ jobs:
   build-macos:
     name: build (macos ${{ matrix.arch }})
     needs: meta
-    runs-on: macos-latest
+    runs-on: macos-26
     timeout-minutes: 75
     strategy:
       fail-fast: false
@@ -218,20 +221,28 @@ jobs:
     env:
       VERSION: ${{ needs.meta.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ matrix.target }}
 
       - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-${{ matrix.target }}
 
       - name: Build release binaries
         run: cargo build --release --locked --target ${{ matrix.target }} -p manta-app -p manta-cli
+
+      # The x86_64 build is cross-compiled on an Apple Silicon runner.
+      - name: Check binary architecture
+        run: |
+          for b in manta-app manta; do
+            lipo -verify_arch ${{ matrix.arch }} "target/${{ matrix.target }}/release/$b"
+          done
 
       # Tag builds sign with the Developer ID certificate when MACOS_CERT_P12 is set; every other
       # build, and a tag build without it, is ad-hoc signed and not notarized.
@@ -349,7 +360,7 @@ jobs:
           spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
 
       - name: Upload macOS DMG
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: macos-${{ matrix.arch }}
           path: dist/Manta-*.dmg
@@ -358,21 +369,22 @@ jobs:
   build-windows:
     name: build (windows x86_64)
     needs: meta
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 45
     env:
       VERSION: ${{ needs.meta.outputs.version }}
       TARGET: x86_64-pc-windows-msvc
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ env.TARGET }}
 
       - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-${{ env.TARGET }}
 
@@ -422,7 +434,7 @@ jobs:
             packaging\windows\manta.iss
 
       - name: Upload Windows packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows-x86_64
           path: |
@@ -430,18 +442,23 @@ jobs:
             dist/manta-*-portable.zip
           if-no-files-found: error
 
+  # Tests on the tagged commit; publish waits for them.
+  ci:
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/ci.yml
+
   publish:
     name: publish release
-    needs: [build-linux, build-macos, build-windows]
+    needs: [ci, build-linux, build-macos, build-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Download artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: release-assets
           merge-multiple: true
