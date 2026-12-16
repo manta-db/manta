@@ -577,6 +577,18 @@ pub trait DriverAdapter: Send + Sync {
         limit: Option<usize>,
     ) -> Result<QueryResult>;
 
+    /// Executes an engine-native explain (e.g. BigQuery `dryRun` or `queryPlan`), returning
+    /// `Ok(None)` when the engine uses SQL-wrapped `EXPLAIN` via `execute_read` instead.
+    async fn explain_query(
+        &self,
+        database: &str,
+        sql: &str,
+        analyze: bool,
+    ) -> Result<Option<QueryResult>> {
+        let _ = (database, sql, analyze);
+        Ok(None)
+    }
+
     /// Streams a read to `tx`: `Columns` exactly once (even for zero rows), then `Rows`
     /// batches of 1..=`batch` rows, all inside one read-only transaction. Returns the
     /// number of rows sent. When `tx`'s receiver is gone it stops reading and returns
@@ -682,6 +694,34 @@ pub trait DriverAdapter: Send + Sync {
     /// Closes the underlying connection/pool cleanly.
     async fn close(&self) -> Result<()>;
 }
+
+/// Refreshed OAuth2 token bundle persisted back to the connection's secret store.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OAuthTokenSet {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_at: i64,
+}
+
+impl fmt::Debug for OAuthTokenSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthTokenSet")
+            .field("access_token", &"<redacted>")
+            .field(
+                "refresh_token",
+                &if self.refresh_token.is_some() {
+                    "<redacted>"
+                } else {
+                    "<none>"
+                },
+            )
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// Callback invoked by OAuth-backed drivers to persist refreshed tokens to keyring storage.
+pub type TokenPersistFn = Arc<dyn Fn(OAuthTokenSet) -> Result<()> + Send + Sync>;
 
 /// Boxed future returned by a `DriverFactory`.
 pub type DriverFuture = Pin<Box<dyn Future<Output = Result<Arc<dyn DriverAdapter>>> + Send>>;
@@ -1060,5 +1100,25 @@ mod tests {
         let r = routine(RoutineKind::Function, "calc");
         let err = Mock(0).routine_definition("db", &r).await.unwrap_err();
         assert!(matches!(err, MantaError::Unsupported(_)));
+    }
+
+    #[tokio::test]
+    async fn default_explain_query_returns_none() {
+        let res = Mock(0).explain_query("main", "SELECT 1", false).await.unwrap();
+        assert_eq!(res, None);
+    }
+
+    #[test]
+    fn oauth_token_set_debug_redacts_tokens() {
+        let tokens = OAuthTokenSet {
+            access_token: "secret-access-token".into(),
+            refresh_token: Some("secret-refresh-token".into()),
+            expires_at: 1_750_000_000,
+        };
+        let debug = format!("{tokens:?}");
+        assert!(!debug.contains("secret-access-token"));
+        assert!(!debug.contains("secret-refresh-token"));
+        assert!(debug.contains("<redacted>"));
+        assert!(debug.contains("1750000000"));
     }
 }
