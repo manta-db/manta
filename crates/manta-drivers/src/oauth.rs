@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -464,11 +465,11 @@ fn spawn_system_browser_command(url: &str) -> Result<()> {
     #[cfg(target_os = "windows")]
     let mut child = {
         use std::os::windows::process::CommandExt;
-        // `validate_endpoint_url` rejects `"`, whitespace, control chars, `|`, `<`, `>`, `` ` ``.
-        // Double-quoting via `raw_arg` prevents `cmd.exe` from splitting on `&` in query params.
+        let (empty_title, quoted_url) = windows_cmd_start_raw_args(url);
         Command::new("cmd")
-            .args(["/C", "start", "\"\""])
-            .raw_arg(format!("\"{url}\""))
+            .args(["/C", "start"])
+            .raw_arg(empty_title)
+            .raw_arg(quoted_url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -492,6 +493,14 @@ fn spawn_system_browser_command(url: &str) -> Result<()> {
     });
 
     Ok(())
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_cmd_start_raw_args(url: &str) -> (&'static str, String) {
+    // Pass literal `""` (empty window title) and `"<url>"` via `raw_arg` so Rust's MSVCRT
+    // escaping never turns `""` into `\"\"` on `cmd.exe`'s command line, while `"` around
+    // `url` keeps `&` query separators intact.
+    ("\"\"", format!("\"{url}\""))
 }
 
 /// Runs an interactive OAuth2 Authorization Code + PKCE loopback flow using the OS browser.
@@ -532,7 +541,7 @@ where
     validate_provider_config(provider)?;
 
     let pkce = generate_pkce()?;
-    let listener = bind_loopback_listener(provider.redirect_port).await?;
+    let listener = bind_loopback_listener(&provider.redirect_host, provider.redirect_port).await?;
     let bound_port = listener
         .local_addr()
         .map_err(|e| MantaError::Connection(format!("failed to read OAuth callback port: {e}")))?
@@ -686,7 +695,7 @@ where
 
     let (base_url, account_name) =
         normalize_snowflake_target(&cfg.account, cfg.base_url_override.as_deref())?;
-    let listener = bind_loopback_listener(cfg.redirect_port).await?;
+    let listener = bind_loopback_listener("127.0.0.1", cfg.redirect_port).await?;
     let callback_port = listener
         .local_addr()
         .map_err(|e| MantaError::Connection(format!("failed to read SSO callback port: {e}")))?
@@ -1139,15 +1148,23 @@ enum LoopbackDisposition {
     },
 }
 
-async fn bind_loopback_listener(port: Option<u16>) -> Result<TcpListener> {
-    TcpListener::bind(("127.0.0.1", port.unwrap_or(0)))
-        .await
-        .map_err(|e| {
-            MantaError::Connection(format!(
-                "failed to bind local OAuth callback listener on 127.0.0.1:{}: {e}",
-                port.unwrap_or(0)
-            ))
-        })
+async fn bind_loopback_listener(redirect_host: &str, port: Option<u16>) -> Result<TcpListener> {
+    let port = port.unwrap_or(0);
+    let addr: SocketAddr = match redirect_host.trim() {
+        "127.0.0.1" | "localhost" => SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        "[::1]" => SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+        _ => {
+            return Err(MantaError::Auth(
+                "OAuth redirect_host must be loopback (`127.0.0.1`, `localhost`, or `[::1]`)"
+                    .into(),
+            ));
+        }
+    };
+    TcpListener::bind(addr).await.map_err(|e| {
+        MantaError::Connection(format!(
+            "failed to bind local OAuth callback listener on {addr}: {e}"
+        ))
+    })
 }
 
 async fn await_loopback_callback(
@@ -2454,6 +2471,97 @@ mod tests {
         assert!(err2.to_string().contains("Incorrect username"));
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn browser_pkce_loopback_binds_and_exchanges_on_ipv6_loopback_when_supported() {
+        let ipv6_available = TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0))
+            .await
+            .is_ok();
+
+        let token_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_port = token_listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = token_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let _ = read_raw_http_request(&mut sock).await;
+                    let json = r#"{"access_token":"tok-v6","refresh_token":"rt-v6","expires_in":3600}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let http = test_http_client("127.0.0.1", token_port);
+        let provider = OAuthProviderConfig::new(
+            "IPv6 Loopback Provider",
+            "https://accounts.example.test/oauth/authorize",
+            format!("http://127.0.0.1:{token_port}/token"),
+            "cid-v6",
+        )
+        .with_redirect_host("[::1]");
+
+        let handle = OAuthFlowHandle::new();
+        if ipv6_available {
+            let client_for_hook = http.client().clone();
+            let tokens = run_browser_pkce_flow_with_timeout(
+                &http,
+                &provider,
+                &handle,
+                Duration::from_secs(2),
+                move |auth_url| {
+                    let params = parse_query_map(&auth_url);
+                    let redirect_uri = params.get("redirect_uri").unwrap().clone();
+                    let state = params.get("state").unwrap().clone();
+                    assert!(
+                        redirect_uri.starts_with("http://[::1]:"),
+                        "expected IPv6 loopback redirect_uri, got {redirect_uri}"
+                    );
+                    tokio::spawn(async move {
+                        let resp = client_for_hook
+                            .get(format!("{redirect_uri}?code=v6-code&state={state}"))
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(resp.status().as_u16(), 200);
+                    });
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(tokens.access_token, "tok-v6");
+            assert_eq!(tokens.refresh_token.as_deref(), Some("rt-v6"));
+        } else {
+            let err = run_browser_pkce_flow_with_timeout(
+                &http,
+                &provider,
+                &handle,
+                Duration::from_millis(50),
+                |_url| Ok(()),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, MantaError::Connection(_)), "{err:?}");
+            assert!(err.to_string().contains("::1"), "{err}");
+        }
+
+        srv.abort();
+    }
+
+    #[test]
+    fn windows_cmd_start_raw_args_avoids_escaped_empty_title_quotes() {
+        let (title, target) =
+            windows_cmd_start_raw_args("https://accounts.example.com/auth?a=1&b=2");
+        assert_eq!(title, "\"\"");
+        assert!(!title.contains('\\'));
+        assert_eq!(target, "\"https://accounts.example.com/auth?a=1&b=2\"");
     }
 
     #[test]
