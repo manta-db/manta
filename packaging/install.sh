@@ -33,9 +33,9 @@ if [ "$os" = macos ] && [ "$arch" = x86_64 ] &&
    [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = 1 ]; then
   arch=arm64
 fi
-if [ "$os" = linux ] && [ "$arch" != x86_64 ]; then
-  fail "no Linux build for $arch yet (x86_64 only); build from source: https://github.com/manta-db/manta#build"
-fi
+# Linux files use the kernel's name for the CPU.
+linux_arch=x86_64
+[ "$arch" = arm64 ] && linux_arch=aarch64
 
 # The latest release is where /releases/latest redirects: .../releases/tag/v<version>.
 version=${MANTA_VERSION:-}
@@ -50,7 +50,7 @@ version=${version#v}
 
 if [ "$os" = linux ]; then
   need tar
-  asset="manta-$version-linux-x86_64.tar.gz"
+  asset="manta-$version-linux-$linux_arch.tar.gz"
 else
   asset="Manta-$version-macos-$arch.dmg"
 fi
@@ -75,7 +75,7 @@ if [ "$os" = linux ]; then
   data=${XDG_DATA_HOME:-$HOME/.local/share}
   home="$data/manta"
   tar -xzf "$tmp/$asset" -C "$tmp"
-  src="$tmp/manta-$version-linux-x86_64"
+  src="$tmp/manta-$version-linux-$linux_arch"
   [ -x "$src/manta-app" ] && [ -x "$src/manta" ] || fail "the download holds no complete app"
   mkdir -p "$data"
   rm -rf "$home.new"

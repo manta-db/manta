@@ -148,12 +148,20 @@ pub fn asset_key(os: &str, arch: &str, kind: &InstallKind) -> Option<&'static st
         ("windows", WindowsPortable { .. }) => "windows-x86_64-portable",
         ("macos", MacBundle { .. }) if arch == "aarch64" => "macos-arm64",
         ("macos", MacBundle { .. }) => "macos-x86_64",
-        ("linux", LinuxTarball { .. }) => "linux-x86_64-tar",
-        ("linux", AppImage { .. }) => "linux-x86_64-appimage",
-        ("linux", LinuxPackage { manager: Some(m) }) => match m {
+        // Linux ships x86_64 and aarch64 only; any other CPU gets no update, never a wrong binary.
+        ("linux", LinuxTarball { .. }) if arch == "x86_64" => "linux-x86_64-tar",
+        ("linux", LinuxTarball { .. }) if arch == "aarch64" => "linux-aarch64-tar",
+        ("linux", AppImage { .. }) if arch == "x86_64" => "linux-x86_64-appimage",
+        ("linux", AppImage { .. }) if arch == "aarch64" => "linux-aarch64-appimage",
+        ("linux", LinuxPackage { manager: Some(m) }) if arch == "x86_64" => match m {
             PackageManager::Apt => "linux-amd64-deb",
             PackageManager::Dnf | PackageManager::Zypper => "linux-x86_64-rpm",
             PackageManager::Pacman => "linux-x86_64-arch",
+        },
+        ("linux", LinuxPackage { manager: Some(m) }) if arch == "aarch64" => match m {
+            PackageManager::Apt => "linux-arm64-deb",
+            PackageManager::Dnf | PackageManager::Zypper => "linux-aarch64-rpm",
+            PackageManager::Pacman => "linux-aarch64-arch",
         },
         _ => return None,
     })
@@ -360,6 +368,38 @@ mod tests {
             ),
             ("linux", "x86_64", pkg(None), None),
             ("linux", "x86_64", Source, None),
+            (
+                "linux",
+                "aarch64",
+                LinuxTarball { dir: d.clone() },
+                Some("linux-aarch64-tar"),
+            ),
+            (
+                "linux",
+                "aarch64",
+                AppImage { file: d.clone() },
+                Some("linux-aarch64-appimage"),
+            ),
+            (
+                "linux",
+                "aarch64",
+                pkg(Some(PackageManager::Apt)),
+                Some("linux-arm64-deb"),
+            ),
+            (
+                "linux",
+                "aarch64",
+                pkg(Some(PackageManager::Dnf)),
+                Some("linux-aarch64-rpm"),
+            ),
+            (
+                "linux",
+                "aarch64",
+                pkg(Some(PackageManager::Pacman)),
+                Some("linux-aarch64-arch"),
+            ),
+            // No build for other Linux CPUs: never hand them an x86_64 file.
+            ("linux", "riscv64", LinuxTarball { dir: d.clone() }, None),
         ];
         for (os, arch, kind, want) in cases {
             assert_eq!(asset_key(os, arch, &kind), want, "{os} {arch} {kind:?}");

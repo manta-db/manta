@@ -57,7 +57,7 @@ Claude Code · Codex · Gemini CLI · OpenCode · Antigravity · Cursor Agent ·
 curl -fsSL https://github.com/manta-db/manta/releases/latest/download/install.sh | sh
 ```
 
-linux builds target `x86_64` and require a desktop session with a working Vulkan driver. macOS builds ship for Apple Silicon (`arm64`) and Intel (`x86_64`) on macOS 13.0+.
+linux builds target `x86_64` and `aarch64`, need glibc 2.35+ (Ubuntu 22.04, Debian 12, Fedora 36, RHEL 10 or newer) and require a desktop session with a working Vulkan driver. macOS builds ship for Apple Silicon (`arm64`) and Intel (`x86_64`) on macOS 13.0+.
 
 the installer places `manta-app` and the `manta` cli in `~/.local/bin` (add it to your `PATH` if prompted). on Linux the app installs to `~/.local/share/manta` with a desktop launcher; on macOS to `~/Applications/Manta.app`. run the script again to update.
 
@@ -79,10 +79,10 @@ download installers and portable archives from [GitHub Releases](https://github.
 
 | platform | package | install |
 |---|---|---|
-| Debian / Ubuntu | `.deb` | `sudo apt install ./manta-*-linux-amd64.deb` |
-| Fedora / RHEL / openSUSE | `.rpm` | `sudo dnf install ./manta-*-linux-x86_64.rpm` |
-| Arch Linux / Manjaro | `.pkg.tar.zst` | `sudo pacman -U manta-*-linux-x86_64.pkg.tar.zst` |
-| Linux (universal) | `.AppImage` · `.tar.gz` | `chmod +x manta-*-linux-x86_64.AppImage && ./manta-*-linux-x86_64.AppImage` |
+| Debian / Ubuntu | `.deb` | `sudo apt install ./manta-*-linux-amd64.deb` (ARM: `arm64`) |
+| Fedora / RHEL / openSUSE | `.rpm` | `sudo dnf install ./manta-*-linux-x86_64.rpm` (ARM: `aarch64`) |
+| Arch Linux / Manjaro | `.pkg.tar.zst` | `sudo pacman -U manta-*-linux-x86_64.pkg.tar.zst` (ARM: `aarch64`) |
+| Linux (universal) | `.AppImage` · `.tar.gz` | `chmod +x manta-*-linux-x86_64.AppImage && ./manta-*-linux-x86_64.AppImage` (ARM: `aarch64`) |
 | macOS (Apple Silicon / Intel) | `.dmg` | open `Manta-*-macos-*.dmg` and drag `Manta.app` to `Applications` |
 | Windows (x86_64) | `setup.exe` · `portable.zip` | run `manta-*-setup.exe`, or unzip `manta-*-portable.zip` |
 

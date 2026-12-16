@@ -86,7 +86,7 @@ In-app self-update for release builds. The app fetches an Ed25519-signed `manife
 - Downloads: `dirs::cache_dir()/manta/updates/<asset.name>`. Linux packages go to the Downloads dir instead.
 - Compile-time env: `MANTA_RELEASE=1` (set by `release.yml` on `refs/tags/v*`), `MANTA_UPDATE_REPO`.
 - Runtime env: `MANTA_UPDATE_EXPECTED` (set by the relaunch waiter and the installer, removed at startup), `MANTA_UPDATE_FAKE=1` (debug builds only: offers v9.9.9 offline, and the download fails with "fake update"), `APPIMAGE`, `XDG_DATA_HOME`, `SystemRoot`.
-- Manifest asset keys (`scripts/update-manifest.sh` must match `install::asset_key`): `windows-x86_64-setup`, `windows-x86_64-portable`, `macos-arm64`, `macos-x86_64`, `linux-x86_64-tar`, `linux-x86_64-appimage`, `linux-amd64-deb`, `linux-x86_64-rpm`, `linux-x86_64-arch`.
+- Manifest asset keys (`scripts/update-manifest.sh` must match `install::asset_key`): `windows-x86_64-setup`, `windows-x86_64-portable`, `macos-arm64`, `macos-x86_64`, `linux-x86_64-tar`, `linux-x86_64-appimage`, `linux-amd64-deb`, `linux-x86_64-rpm`, `linux-x86_64-arch`, and the aarch64 set `linux-aarch64-tar`, `linux-aarch64-appimage`, `linux-arm64-deb`, `linux-aarch64-rpm`, `linux-aarch64-arch`.
 - Signing (`release.yml`, step "Sign update manifest"): secret `UPDATE_SIGNING_KEY` (PEM private key) is used with `openssl pkeyutl -sign -rawin` and produces `manifest.json.sig` (raw 64-byte Ed25519). The workflow extracts `k1` bytes from `manifest.rs` with a regex and verifies the signature, failing the release on a mismatch. A tag containing `-` gives `prerelease: true` and a GitHub prerelease. The "update key guard" step fails if `UPDATE_KEY_PLACEHOLDER` appears in `manifest.rs`.
 
 ## Invariants & gotchas

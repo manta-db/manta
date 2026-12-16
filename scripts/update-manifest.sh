@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Usage: update-manifest.sh <version> <assets-dir> <prerelease:true|false>
-# Writes <assets-dir>/manifest.json mapping the nine package files to their
+# Writes <assets-dir>/manifest.json mapping the fourteen package files to their
 # update keys. Output is stable (sorted keys); the bytes get signed afterwards.
 set -euo pipefail
 [ $# -eq 3 ] || { echo "usage: $0 <version> <assets-dir> <prerelease:true|false>" >&2; exit 2; }
@@ -20,6 +20,11 @@ patterns = {
     "linux-amd64-deb": "*-linux-amd64.deb",
     "linux-x86_64-rpm": "*-linux-x86_64.rpm",
     "linux-x86_64-arch": "*-linux-x86_64.pkg.tar.zst",
+    "linux-aarch64-tar": "*-linux-aarch64.tar.gz",
+    "linux-aarch64-appimage": "*-linux-aarch64.AppImage",
+    "linux-arm64-deb": "*-linux-arm64.deb",
+    "linux-aarch64-rpm": "*-linux-aarch64.rpm",
+    "linux-aarch64-arch": "*-linux-aarch64.pkg.tar.zst",
 }
 files = sorted(os.listdir(d))
 assets, missing = {}, []

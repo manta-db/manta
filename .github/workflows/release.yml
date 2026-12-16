@@ -82,15 +82,20 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   build-linux:
-    name: build (linux x86_64)
+    name: build (linux ${{ matrix.arch }})
     needs: meta
     # Oldest Ubuntu runner: binaries run only on glibc >= the build host's (22.04: 2.35).
     # ubuntu-latest (26.04, glibc 2.43) broke Ubuntu 24.04 / Mint 22.
-    runs-on: ubuntu-22.04
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, deb_arch: amd64, runner: ubuntu-22.04 }
+          - { arch: aarch64, deb_arch: arm64, runner: ubuntu-22.04-arm }
     timeout-minutes: 45
     env:
       VERSION: ${{ needs.meta.outputs.version }}
-      TARGET: x86_64-unknown-linux-gnu
+      TARGET: ${{ matrix.arch }}-unknown-linux-gnu
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -135,16 +140,16 @@ jobs:
       - name: Install nFPM and appimagetool
         run: |
           set -euo pipefail
-          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_amd64.deb" -o /tmp/nfpm.deb
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_${{ matrix.deb_arch }}.deb" -o /tmp/nfpm.deb
           sudo dpkg -i /tmp/nfpm.deb
-          curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage" -o /tmp/appimagetool
+          curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-${{ matrix.arch }}.AppImage" -o /tmp/appimagetool
           chmod +x /tmp/appimagetool
 
       - name: Package .deb, .rpm, .pkg.tar.zst (Arch), .AppImage, .tar.gz
         run: |
           set -euo pipefail
           mkdir -p dist
-          export ARCH=amd64
+          export ARCH=${{ matrix.deb_arch }}
           export BIN_DIR="target/${TARGET}/release"
           # nfpm does not expand env vars in contents.src: give it a fixed path.
           mkdir -p build/linux-bin
@@ -152,15 +157,15 @@ jobs:
 
           # Debian / Ubuntu
           nfpm pkg -f packaging/linux/nfpm.yaml --packager deb \
-            --target "dist/manta-${VERSION}-linux-amd64.deb"
+            --target "dist/manta-${VERSION}-linux-${{ matrix.deb_arch }}.deb"
 
           # Fedora / RHEL / openSUSE
           nfpm pkg -f packaging/linux/nfpm.yaml --packager rpm \
-            --target "dist/manta-${VERSION}-linux-x86_64.rpm"
+            --target "dist/manta-${VERSION}-linux-${{ matrix.arch }}.rpm"
 
           # Arch Linux / Manjaro
           nfpm pkg -f packaging/linux/nfpm.yaml --packager archlinux \
-            --target "dist/manta-${VERSION}-linux-x86_64.pkg.tar.zst"
+            --target "dist/manta-${VERSION}-linux-${{ matrix.arch }}.pkg.tar.zst"
 
           # Universal Linux AppImage
           appdir="build/AppDir"
@@ -181,22 +186,22 @@ jobs:
           exec "$HERE/usr/bin/manta-app" "$@"
           EOF
           chmod +x "$appdir/AppRun"
-          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 /tmp/appimagetool \
-            "$appdir" "dist/manta-${VERSION}-linux-x86_64.AppImage"
+          ARCH=${{ matrix.arch }} APPIMAGE_EXTRACT_AND_RUN=1 /tmp/appimagetool \
+            "$appdir" "dist/manta-${VERSION}-linux-${{ matrix.arch }}.AppImage"
 
           # Portable tarball
-          stage="build/manta-${VERSION}-linux-x86_64"
+          stage="build/manta-${VERSION}-linux-${{ matrix.arch }}"
           rm -rf "$stage"
           mkdir -p "$stage/icons"
           cp "${BIN_DIR}/manta-app" "${BIN_DIR}/manta" LICENSE TRADEMARKS.md "$stage/"
           cp crates/manta-app/assets/logo/manta.desktop "$stage/"
           cp crates/manta-app/assets/logo/desktop/manta-*.png "$stage/icons/"
-          tar -C build -czf "dist/manta-${VERSION}-linux-x86_64.tar.gz" "manta-${VERSION}-linux-x86_64"
+          tar -C build -czf "dist/manta-${VERSION}-linux-${{ matrix.arch }}.tar.gz" "manta-${VERSION}-linux-${{ matrix.arch }}"
 
       - name: Upload Linux packages
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: linux-x86_64
+          name: linux-${{ matrix.arch }}
           path: |
             dist/manta-*.deb
             dist/manta-*.rpm
