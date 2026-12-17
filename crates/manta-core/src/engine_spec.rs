@@ -229,6 +229,7 @@ pub enum EmptyInsertSyntax {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SqlParserDialectKind {
     Postgres,
+    Redshift,
     MySql,
     Sqlite,
     MsSql,
@@ -401,6 +402,47 @@ const CLICKHOUSE_EXTRA_FIELDS: &[ExtraFieldSpec] = &[ExtraFieldSpec {
     required: false,
     default_value: None,
 }];
+
+const REDSHIFT_EXTRA_FIELDS: &[ExtraFieldSpec] = &[
+    ExtraFieldSpec {
+        id: "aws_region",
+        label: "AWS Region (optional)",
+        placeholder: "us-east-1",
+        help: Some(
+            "AWS region for Redshift IAM GetClusterCredentials / Serverless GetCredentials.",
+        ),
+        kind: CloudFieldKind::Text,
+        required: false,
+        default_value: None,
+    },
+    ExtraFieldSpec {
+        id: "aws_profile",
+        label: "AWS Profile (optional)",
+        placeholder: "default",
+        help: Some("Named AWS CLI profile used for Redshift IAM credential lookup."),
+        kind: CloudFieldKind::Text,
+        required: false,
+        default_value: None,
+    },
+    ExtraFieldSpec {
+        id: "cluster_id",
+        label: "Cluster identifier (optional)",
+        placeholder: "my-redshift-cluster",
+        help: Some("Provisioned Redshift cluster identifier for IAM GetClusterCredentials."),
+        kind: CloudFieldKind::Text,
+        required: false,
+        default_value: None,
+    },
+    ExtraFieldSpec {
+        id: "workgroup",
+        label: "Serverless workgroup (optional)",
+        placeholder: "default-workgroup",
+        help: Some("Redshift Serverless workgroup name for IAM GetCredentials."),
+        kind: CloudFieldKind::Text,
+        required: false,
+        default_value: None,
+    },
+];
 
 pub(crate) const SQLITE_SPEC: EngineSpec = EngineSpec {
     kind: EngineKind::Sqlite,
@@ -768,6 +810,172 @@ pub(crate) const CLICKHOUSE_SPEC: EngineSpec = EngineSpec {
     },
 };
 
+const WAVE1_UNWIRED_SERVER_FEATURES: EngineFeatures = EngineFeatures {
+    supports_ddl_editor: false,
+    supports_schema_sync: false,
+    supports_row_sync: false,
+    supports_explain: false,
+    supports_explain_analyze: false,
+    supports_sessions: false,
+    supports_users_roles: false,
+    supports_maintenance: false,
+    supports_backup_restore: false,
+    supports_interactive_cli: false,
+    supports_sql_import: false,
+    supports_transfer: false,
+    supports_tls: true,
+    supports_ssh_tunnel: true,
+    supports_aws_iam: false,
+    supports_file_encryption: false,
+};
+
+pub(crate) const REDSHIFT_SPEC: EngineSpec = EngineSpec {
+    kind: EngineKind::Redshift,
+    release_status: ReleaseStatus::InProgress,
+    label: "Redshift",
+    short_badge: "RS",
+    category: EngineCategory::Analytics,
+    aliases: &["redshift", "amazon redshift", "rs", "aws"],
+    data_model: DataModel::Tabular,
+    classifier: ClassifierKind::Sql,
+    form_kind: ConnectionFormKind::Server,
+    default_port: Some(5439),
+    default_host: None,
+    implicit_default_database: Some("dev"),
+    uses_schema_namespace: true,
+    default_schema: Some("public"),
+    url_schemes: &["redshift", "redshifts"],
+    filter_syntax: FilterSyntax::SqlWhere,
+    sql: Some(SqlSyntaxSpec {
+        quote_style: IdentQuoteStyle::DoubleQuote,
+        pagination: PaginationStyle::LimitOffset,
+        hidden_row_id: HiddenRowId::None,
+        param_style: BindParamStyle::DollarNumbered,
+        supports_dml_limit_one: false,
+        empty_insert_syntax: EmptyInsertSyntax::DefaultValues,
+        max_bind_params: 60_000,
+        parser_dialect: SqlParserDialectKind::Redshift,
+        ddl_transactional: true,
+        ddl_sync_group: None,
+        type_family_group: None,
+        case_insensitive_unquoted_idents: true,
+        json_stored_as_text: false,
+        supports_ilike: true,
+        supports_dollar_quoting: true,
+        supports_delimiter_directive: false,
+        supports_hash_comments: false,
+        supports_truncate: true,
+        extra_dangerous_functions: &[],
+    }),
+    server_extra_fields: REDSHIFT_EXTRA_FIELDS,
+    options_kind: EngineOptionsKind::Redshift,
+    features: EngineFeatures {
+        supports_aws_iam: true,
+        ..WAVE1_UNWIRED_SERVER_FEATURES
+    },
+};
+
+pub(crate) const DORIS_SPEC: EngineSpec = EngineSpec {
+    kind: EngineKind::Doris,
+    release_status: ReleaseStatus::InProgress,
+    label: "Doris",
+    short_badge: "DR",
+    category: EngineCategory::Analytics,
+    aliases: &["doris", "dr"],
+    data_model: DataModel::Tabular,
+    classifier: ClassifierKind::Sql,
+    form_kind: ConnectionFormKind::Server,
+    default_port: Some(9030),
+    default_host: Some("127.0.0.1"),
+    implicit_default_database: None,
+    uses_schema_namespace: false,
+    default_schema: None,
+    url_schemes: &["doris"],
+    filter_syntax: FilterSyntax::SqlWhere,
+    sql: Some(SqlSyntaxSpec {
+        supports_dml_limit_one: false,
+        ddl_sync_group: None,
+        type_family_group: None,
+        extra_dangerous_functions: &["export", "outfile", "s3", "hdfs", "broker_load"],
+        ..MYSQL_FAMILY_SQL
+    }),
+    server_extra_fields: &[],
+    options_kind: EngineOptionsKind::None,
+    features: WAVE1_UNWIRED_SERVER_FEATURES,
+};
+
+pub(crate) const STARROCKS_SPEC: EngineSpec = EngineSpec {
+    kind: EngineKind::StarRocks,
+    release_status: ReleaseStatus::InProgress,
+    label: "StarRocks",
+    short_badge: "SR",
+    category: EngineCategory::Analytics,
+    aliases: &["starrocks", "sr"],
+    data_model: DataModel::Tabular,
+    classifier: ClassifierKind::Sql,
+    form_kind: ConnectionFormKind::Server,
+    default_port: Some(9030),
+    default_host: Some("127.0.0.1"),
+    implicit_default_database: None,
+    uses_schema_namespace: false,
+    default_schema: None,
+    url_schemes: &["starrocks"],
+    filter_syntax: FilterSyntax::SqlWhere,
+    sql: Some(SqlSyntaxSpec {
+        supports_dml_limit_one: false,
+        ddl_sync_group: None,
+        type_family_group: None,
+        extra_dangerous_functions: &["export", "outfile", "s3", "hdfs", "broker_load"],
+        ..MYSQL_FAMILY_SQL
+    }),
+    server_extra_fields: &[],
+    options_kind: EngineOptionsKind::None,
+    features: WAVE1_UNWIRED_SERVER_FEATURES,
+};
+
+pub(crate) const QUESTDB_SPEC: EngineSpec = EngineSpec {
+    kind: EngineKind::QuestDb,
+    release_status: ReleaseStatus::InProgress,
+    label: "QuestDB",
+    short_badge: "QD",
+    category: EngineCategory::Analytics,
+    aliases: &["questdb", "quest", "qd"],
+    data_model: DataModel::Tabular,
+    classifier: ClassifierKind::Sql,
+    form_kind: ConnectionFormKind::Server,
+    default_port: Some(8812),
+    default_host: Some("127.0.0.1"),
+    implicit_default_database: Some("qdb"),
+    uses_schema_namespace: false,
+    default_schema: None,
+    url_schemes: &["questdb"],
+    filter_syntax: FilterSyntax::SqlWhere,
+    sql: Some(SqlSyntaxSpec {
+        quote_style: IdentQuoteStyle::DoubleQuote,
+        pagination: PaginationStyle::LimitOffset,
+        hidden_row_id: HiddenRowId::None,
+        param_style: BindParamStyle::DollarNumbered,
+        supports_dml_limit_one: false,
+        empty_insert_syntax: EmptyInsertSyntax::DefaultValues,
+        max_bind_params: 60_000,
+        parser_dialect: SqlParserDialectKind::Postgres,
+        ddl_transactional: false,
+        ddl_sync_group: None,
+        type_family_group: None,
+        case_insensitive_unquoted_idents: true,
+        json_stored_as_text: false,
+        supports_ilike: true,
+        supports_dollar_quoting: false,
+        supports_delimiter_directive: false,
+        supports_hash_comments: false,
+        supports_truncate: true,
+        extra_dangerous_functions: &["backup", "copy"],
+    }),
+    server_extra_fields: &[],
+    options_kind: EngineOptionsKind::None,
+    features: WAVE1_UNWIRED_SERVER_FEATURES,
+};
+
 pub(crate) const MONGODB_SPEC: EngineSpec = EngineSpec {
     kind: EngineKind::MongoDb,
     release_status: ReleaseStatus::InProgress,
@@ -838,6 +1046,10 @@ mod tests {
                 EngineKind::MsSql,
                 EngineKind::DuckDb,
                 EngineKind::ClickHouse,
+                EngineKind::Redshift,
+                EngineKind::Doris,
+                EngineKind::StarRocks,
+                EngineKind::QuestDb,
                 EngineKind::MongoDb,
                 EngineKind::Redis,
             ]
@@ -855,6 +1067,10 @@ mod tests {
                 | EngineKind::MsSql
                 | EngineKind::ClickHouse
                 | EngineKind::DuckDb
+                | EngineKind::Redshift
+                | EngineKind::Doris
+                | EngineKind::StarRocks
+                | EngineKind::QuestDb
                 | EngineKind::MongoDb
                 | EngineKind::Redis => covered += 1,
             }
@@ -886,7 +1102,7 @@ mod tests {
             );
         }
 
-        assert_eq!(covered, 9);
+        assert_eq!(covered, 13);
     }
 
     #[test]
@@ -899,6 +1115,10 @@ mod tests {
             (EngineKind::MsSql, "\"MsSql\""),
             (EngineKind::ClickHouse, "\"ClickHouse\""),
             (EngineKind::DuckDb, "\"DuckDb\""),
+            (EngineKind::Redshift, "\"Redshift\""),
+            (EngineKind::Doris, "\"Doris\""),
+            (EngineKind::StarRocks, "\"StarRocks\""),
+            (EngineKind::QuestDb, "\"QuestDb\""),
             (EngineKind::MongoDb, "\"MongoDb\""),
             (EngineKind::Redis, "\"Redis\""),
         ];
@@ -916,6 +1136,10 @@ mod tests {
         assert!(pg.uses_schema_namespace);
         assert_eq!(pg.default_schema, Some("public"));
 
+        let rs = EngineKind::Redshift.spec();
+        assert!(rs.uses_schema_namespace);
+        assert_eq!(rs.default_schema, Some("public"));
+
         let mssql = EngineKind::MsSql.spec();
         assert!(mssql.uses_schema_namespace);
         assert_eq!(mssql.default_schema, Some("dbo"));
@@ -926,6 +1150,9 @@ mod tests {
             EngineKind::Sqlite,
             EngineKind::DuckDb,
             EngineKind::ClickHouse,
+            EngineKind::Doris,
+            EngineKind::StarRocks,
+            EngineKind::QuestDb,
             EngineKind::MongoDb,
             EngineKind::Redis,
         ] {
@@ -987,6 +1214,10 @@ mod tests {
         }
         for e in [
             EngineKind::MsSql,
+            EngineKind::Redshift,
+            EngineKind::Doris,
+            EngineKind::StarRocks,
+            EngineKind::QuestDb,
             EngineKind::MongoDb,
             EngineKind::Redis,
         ] {
@@ -1192,5 +1423,85 @@ mod tests {
         assert_eq!(CLOUD.default_auth_mode().map(|m| m.id), Some("pat"));
         assert_eq!(CLOUD.auth_mode("oauth_pkce").map(|m| m.label), Some("OAuth"));
         assert!(CLOUD.supports_interactive_oauth());
+    }
+
+    #[test]
+    fn wave1_engine_specs_have_unique_url_schemes_and_correct_namespaces() {
+        let rs = EngineKind::Redshift.spec();
+        assert_eq!(rs.category, EngineCategory::Analytics);
+        assert_eq!(rs.short_badge, "RS");
+        assert_eq!(rs.form_kind, ConnectionFormKind::Server);
+        assert_eq!(rs.default_port, Some(5439));
+        assert!(rs.uses_schema_namespace);
+        assert_eq!(rs.default_schema, Some("public"));
+        assert_eq!(rs.url_schemes, &["redshift", "redshifts"]);
+        assert_eq!(
+            rs.options_kind,
+            crate::engine_spec::EngineOptionsKind::Redshift
+        );
+        let rs_extra_ids: Vec<&str> = rs.server_extra_fields.iter().map(|f| f.id).collect();
+        assert_eq!(
+            rs_extra_ids,
+            ["aws_region", "aws_profile", "cluster_id", "workgroup"]
+        );
+        assert!(rs.features.supports_tls);
+        assert!(rs.features.supports_ssh_tunnel);
+        assert!(rs.features.supports_aws_iam);
+        let rs_sql = rs.sql.unwrap();
+        assert_eq!(rs_sql.parser_dialect, SqlParserDialectKind::Redshift);
+        assert_eq!(rs_sql.quote_style, IdentQuoteStyle::DoubleQuote);
+        assert_eq!(rs_sql.param_style, BindParamStyle::DollarNumbered);
+
+        for (engine, badge, scheme) in [
+            (EngineKind::Doris, "DR", "doris"),
+            (EngineKind::StarRocks, "SR", "starrocks"),
+        ] {
+            let spec = engine.spec();
+            assert_eq!(spec.category, EngineCategory::Analytics);
+            assert_eq!(spec.short_badge, badge);
+            assert_eq!(spec.form_kind, ConnectionFormKind::Server);
+            assert_eq!(spec.default_port, Some(9030));
+            assert!(!spec.uses_schema_namespace);
+            assert_eq!(spec.default_schema, None);
+            assert_eq!(spec.url_schemes, &[scheme]);
+            assert!(spec.features.supports_tls);
+            assert!(spec.features.supports_ssh_tunnel);
+            assert!(!spec.features.supports_aws_iam);
+            let sql = spec.sql.unwrap();
+            assert_eq!(sql.parser_dialect, SqlParserDialectKind::MySql);
+            assert_eq!(sql.quote_style, IdentQuoteStyle::Backtick);
+            assert_eq!(sql.param_style, BindParamStyle::QuestionMark);
+            assert_eq!(
+                sql.extra_dangerous_functions,
+                &["export", "outfile", "s3", "hdfs", "broker_load"]
+            );
+        }
+
+        let qd = EngineKind::QuestDb.spec();
+        assert_eq!(qd.category, EngineCategory::Analytics);
+        assert_eq!(qd.short_badge, "QD");
+        assert_eq!(qd.form_kind, ConnectionFormKind::Server);
+        assert_eq!(qd.default_port, Some(8812));
+        assert!(!qd.uses_schema_namespace);
+        assert_eq!(qd.default_schema, None);
+        assert_eq!(qd.url_schemes, &["questdb"]);
+        assert!(qd.features.supports_tls);
+        assert!(qd.features.supports_ssh_tunnel);
+        assert!(!qd.features.supports_aws_iam);
+        let qd_sql = qd.sql.unwrap();
+        assert_eq!(qd_sql.parser_dialect, SqlParserDialectKind::Postgres);
+        assert_eq!(qd_sql.quote_style, IdentQuoteStyle::DoubleQuote);
+        assert_eq!(qd_sql.param_style, BindParamStyle::DollarNumbered);
+        assert_eq!(qd_sql.extra_dangerous_functions, &["backup", "copy"]);
+
+        let mut seen = HashSet::new();
+        for &engine in EngineKind::ALL {
+            for &scheme in engine.spec().url_schemes {
+                assert!(
+                    seen.insert(scheme),
+                    "duplicate url scheme {scheme} on {engine:?}"
+                );
+            }
+        }
     }
 }

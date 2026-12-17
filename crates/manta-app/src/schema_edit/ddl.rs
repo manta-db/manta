@@ -85,6 +85,7 @@ pub fn build_rename_table_sql(engine: EngineKind, object: &str, new_name: &str) 
         }
         Some(
             SqlParserDialectKind::Postgres
+            | SqlParserDialectKind::Redshift
             | SqlParserDialectKind::Sqlite
             | SqlParserDialectKind::MsSql
             | SqlParserDialectKind::ClickHouse

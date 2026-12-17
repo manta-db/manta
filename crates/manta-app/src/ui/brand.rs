@@ -71,7 +71,11 @@ pub fn engine_icon(e: EngineKind) -> BrandIcon {
         EngineKind::DuckDb => ("brand/duckdb.svg", INK, 0xfff000),
         EngineKind::MongoDb => ("brand/mongodb.svg", WHITE, 0x47a248),
         EngineKind::Redis => ("brand/redis.svg", WHITE, 0xff4438),
-        EngineKind::MsSql => return brand_fallback(e),
+        EngineKind::MsSql
+        | EngineKind::Redshift
+        | EngineKind::Doris
+        | EngineKind::StarRocks
+        | EngineKind::QuestDb => return brand_fallback(e),
     };
     BrandIcon::Mono { path, fg, bg }
 }
@@ -88,6 +92,10 @@ pub fn brand_fallback(e: EngineKind) -> BrandIcon {
         EngineKind::MsSql => ("MS", WHITE, 0xcc2927),
         EngineKind::ClickHouse => ("CH", INK, 0xfaff69),
         EngineKind::DuckDb => ("DD", INK, 0xfff000),
+        EngineKind::Redshift => ("RS", WHITE, 0x6d28d9),
+        EngineKind::Doris => ("DR", WHITE, 0x0f766e),
+        EngineKind::StarRocks => ("SR", WHITE, 0x1d4ed8),
+        EngineKind::QuestDb => ("QD", WHITE, 0xbe185d),
         EngineKind::MongoDb => ("MG", WHITE, 0x00684a),
         EngineKind::Redis => ("RD", WHITE, 0xa41e11),
     };

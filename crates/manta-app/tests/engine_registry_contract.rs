@@ -17,7 +17,7 @@ use manta_drivers::sql_util::quote_ident;
 #[test]
 fn engine_kind_all_covers_every_variant() {
     let mut seen = HashSet::new();
-    let mut counts = [0usize; 9];
+    let mut counts = [0usize; 13];
 
     for &engine in EngineKind::ALL {
         let slot = match engine {
@@ -28,8 +28,12 @@ fn engine_kind_all_covers_every_variant() {
             EngineKind::MsSql => 4,
             EngineKind::DuckDb => 5,
             EngineKind::ClickHouse => 6,
-            EngineKind::MongoDb => 7,
-            EngineKind::Redis => 8,
+            EngineKind::Redshift => 7,
+            EngineKind::Doris => 8,
+            EngineKind::StarRocks => 9,
+            EngineKind::QuestDb => 10,
+            EngineKind::MongoDb => 11,
+            EngineKind::Redis => 12,
         };
         counts[slot] += 1;
         assert!(
@@ -57,6 +61,10 @@ fn spec_features_match_domain_dialect_resolvers() {
             | EngineKind::MsSql
             | EngineKind::DuckDb
             | EngineKind::ClickHouse
+            | EngineKind::Redshift
+            | EngineKind::Doris
+            | EngineKind::StarRocks
+            | EngineKind::QuestDb
             | EngineKind::MongoDb
             | EngineKind::Redis => {}
         }
@@ -170,6 +178,10 @@ fn release_complete_engines_have_zero_todo_dialects() {
             | EngineKind::MsSql
             | EngineKind::DuckDb
             | EngineKind::ClickHouse
+            | EngineKind::Redshift
+            | EngineKind::Doris
+            | EngineKind::StarRocks
+            | EngineKind::QuestDb
             | EngineKind::MongoDb
             | EngineKind::Redis => {}
         }
@@ -224,6 +236,10 @@ fn every_engine_has_brand_form_skill_url_and_safe_classifier() {
             | EngineKind::MsSql
             | EngineKind::DuckDb
             | EngineKind::ClickHouse
+            | EngineKind::Redshift
+            | EngineKind::Doris
+            | EngineKind::StarRocks
+            | EngineKind::QuestDb
             | EngineKind::MongoDb
             | EngineKind::Redis => {}
         }

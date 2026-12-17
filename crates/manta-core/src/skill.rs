@@ -63,6 +63,18 @@ pub fn render_skill(engine: EngineKind, database: &str, access_mode: AccessMode)
             "- Columnar analytics engine: always filter on partition/`ORDER BY` keys and include `LIMIT N`.\n\
              - Mutations (`ALTER TABLE ... UPDATE/DELETE`) are heavy async operations; avoid `SELECT *` without `LIMIT`."
         }
+        EngineKind::Redshift => {
+            "- PostgreSQL-wire MPP data warehouse: quote identifiers with double quotes (`\"schema\".\"table\"`, default schema `public`), use `ILIKE` for case-insensitive matching, and always include `LIMIT N` on exploratory reads.\n\
+             - Pass literal values inline in `manta query` (no `$1` placeholders); `UNLOAD` and `COPY` are write operations requiring `manta mutate`."
+        }
+        EngineKind::Doris | EngineKind::StarRocks => {
+            "- MySQL-wire columnar MPP OLAP engine: quote identifiers with backticks (`` `table` ``) and always include `LIMIT N`.\n\
+             - Filter on partition and distribution/key columns. `SHOW CREATE TABLE` and `SHOW PARTITIONS FROM <table>` inspect table layout; `EXPORT` / `INTO OUTFILE` / `s3()` / `hdfs()` require `manta mutate`."
+        }
+        EngineKind::QuestDb => {
+            "- Time-series SQL over PostgreSQL wire: quote identifiers with double quotes (`\"table\"`) and use `LIMIT N` (negative limits return tail rows).\n\
+             - Use `SHOW TABLES` and `SELECT * FROM table_columns('<table>')` for schema inspection; `manta query` enforces single read-only statements (avoid transaction blocks like `BEGIN`/`COMMIT`)."
+        }
         EngineKind::MsSql => {
             "- T-SQL dialect: use `SELECT TOP (N) ...` (not `LIMIT`), bracket quoting `[schema].[table]` (`dbo` default schema), and `OFFSET ... ROWS FETCH NEXT ... ROWS ONLY` for paging."
         }
@@ -116,5 +128,27 @@ mod tests {
             assert!(rendered.contains(db), "{engine:?}: {rendered}");
             assert!(rendered.contains("ApprovalRequired"), "{engine:?}: {rendered}");
         }
+    }
+
+    #[test]
+    fn wave1_render_skill_covers_redshift_doris_starrocks_and_questdb() {
+        let rs = render_skill(EngineKind::Redshift, "dev", AccessMode::ApprovalRequired);
+        assert!(rs.contains("Redshift"), "{rs}");
+        assert!(rs.contains("dev"), "{rs}");
+        assert!(rs.contains("## Engine dialect notes"), "{rs}");
+        assert!(rs.contains("LIMIT"), "{rs}");
+
+        for engine in [EngineKind::Doris, EngineKind::StarRocks] {
+            let rendered = render_skill(engine, "analytics", AccessMode::ReadOnly);
+            assert!(rendered.contains(&format!("{engine:?}")), "{rendered}");
+            assert!(rendered.contains("analytics"), "{rendered}");
+            assert!(rendered.contains("backtick"), "{rendered}");
+            assert!(rendered.contains("LIMIT"), "{rendered}");
+        }
+
+        let qd = render_skill(EngineKind::QuestDb, "qdb", AccessMode::ApprovalRequired);
+        assert!(qd.contains("QuestDb"), "{qd}");
+        assert!(qd.contains("qdb"), "{qd}");
+        assert!(qd.contains("table_columns"), "{qd}");
     }
 }

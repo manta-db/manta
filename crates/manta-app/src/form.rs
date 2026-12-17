@@ -2722,4 +2722,51 @@ mod tests {
             Some("analytics")
         );
     }
+
+    #[test]
+    fn redshift_server_extra_fields_round_trip_engine_options() {
+        let mut form = ConnectionForm::new(EngineKind::Redshift);
+        assert_eq!(form.port, "5439");
+        form.name = "rs-prod".into();
+        form.host = "example.abc.us-east-1.redshift.amazonaws.com".into();
+        form.database = "dev".into();
+        form.extra_fields
+            .insert("aws_region".into(), "us-east-1".into());
+        form.extra_fields
+            .insert("aws_profile".into(), "analytics-ro".into());
+        form.extra_fields
+            .insert("cluster_id".into(), "prod-cluster".into());
+        form.extra_fields
+            .insert("workgroup".into(), "wg-main".into());
+
+        let (cfg, _) = form.to_config_and_secrets().unwrap();
+        assert_eq!(
+            cfg.engine_options,
+            Some(EngineOptions::Redshift {
+                auth_mode: RedshiftAuthMode::Password,
+                aws_region: Some("us-east-1".into()),
+                aws_profile: Some("analytics-ro".into()),
+                cluster_id: Some("prod-cluster".into()),
+                workgroup: Some("wg-main".into()),
+            })
+        );
+
+        let reloaded = ConnectionForm::from_config(&cfg);
+        assert_eq!(
+            reloaded.extra_fields.get("aws_region").map(String::as_str),
+            Some("us-east-1")
+        );
+        assert_eq!(
+            reloaded.extra_fields.get("aws_profile").map(String::as_str),
+            Some("analytics-ro")
+        );
+        assert_eq!(
+            reloaded.extra_fields.get("cluster_id").map(String::as_str),
+            Some("prod-cluster")
+        );
+        assert_eq!(
+            reloaded.extra_fields.get("workgroup").map(String::as_str),
+            Some("wg-main")
+        );
+    }
 }

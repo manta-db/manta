@@ -8,8 +8,9 @@ use uuid::Uuid;
 
 use crate::driver::DataModel;
 use crate::engine_spec::{
-    CLICKHOUSE_SPEC, DUCKDB_SPEC, EngineSpec, MARIADB_SPEC, MONGODB_SPEC, MSSQL_SPEC, MYSQL_SPEC,
-    POSTGRES_SPEC, REDIS_SPEC, SQLITE_SPEC,
+    CLICKHOUSE_SPEC, DORIS_SPEC, DUCKDB_SPEC, EngineSpec, MARIADB_SPEC, MONGODB_SPEC, MSSQL_SPEC,
+    MYSQL_SPEC, POSTGRES_SPEC, QUESTDB_SPEC, REDIS_SPEC, REDSHIFT_SPEC, SQLITE_SPEC,
+    STARROCKS_SPEC,
 };
 
 /// Supported database engines across tabular, document, and key-value models.
@@ -22,6 +23,10 @@ pub enum EngineKind {
     MsSql,
     ClickHouse,
     DuckDb,
+    Redshift,
+    Doris,
+    StarRocks,
+    QuestDb,
     MongoDb,
     Redis,
 }
@@ -36,6 +41,10 @@ impl EngineKind {
         Self::MsSql,
         Self::DuckDb,
         Self::ClickHouse,
+        Self::Redshift,
+        Self::Doris,
+        Self::StarRocks,
+        Self::QuestDb,
         Self::MongoDb,
         Self::Redis,
     ];
@@ -50,6 +59,10 @@ impl EngineKind {
             Self::MsSql => &MSSQL_SPEC,
             Self::ClickHouse => &CLICKHOUSE_SPEC,
             Self::DuckDb => &DUCKDB_SPEC,
+            Self::Redshift => &REDSHIFT_SPEC,
+            Self::Doris => &DORIS_SPEC,
+            Self::StarRocks => &STARROCKS_SPEC,
+            Self::QuestDb => &QUESTDB_SPEC,
             Self::MongoDb => &MONGODB_SPEC,
             Self::Redis => &REDIS_SPEC,
         }
@@ -685,19 +698,8 @@ mod tests {
 
     #[test]
     fn engine_kind_short_badges_are_non_empty() {
-        let engines = [
-            EngineKind::Postgres,
-            EngineKind::MySql,
-            EngineKind::MariaDb,
-            EngineKind::Sqlite,
-            EngineKind::MsSql,
-            EngineKind::ClickHouse,
-            EngineKind::DuckDb,
-            EngineKind::MongoDb,
-            EngineKind::Redis,
-        ];
-        for engine in engines {
-            assert!(!engine.short_badge().is_empty());
+        for &engine in EngineKind::ALL {
+            assert!(!engine.short_badge().is_empty(), "{engine:?}");
         }
     }
 

@@ -156,6 +156,10 @@ pub fn explain_dialect(engine: EngineKind) -> DialectSupport<dyn ExplainDialect>
         EngineKind::DuckDb | EngineKind::ClickHouse | EngineKind::MsSql => {
             DialectSupport::Supported(&TABULAR_EXPLAIN)
         }
+        EngineKind::Redshift
+        | EngineKind::Doris
+        | EngineKind::StarRocks
+        | EngineKind::QuestDb => DialectSupport::Todo("Wave 1 Task 5"),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB .explain() plan parser"),
         EngineKind::Redis => DialectSupport::NotApplicable("Redis has no query execution plan"),
     }

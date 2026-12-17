@@ -192,6 +192,7 @@ fn supports_driver_execute_script(engine: EngineKind) -> bool {
     match engine.spec().sql.map(|s| s.parser_dialect) {
         Some(
             SqlParserDialectKind::Postgres
+            | SqlParserDialectKind::Redshift
             | SqlParserDialectKind::MySql
             | SqlParserDialectKind::Sqlite
             | SqlParserDialectKind::DuckDb,

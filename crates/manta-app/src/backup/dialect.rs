@@ -725,6 +725,10 @@ pub fn backup_dialect(engine: EngineKind) -> DialectSupport<dyn BackupDialect> {
         EngineKind::ClickHouse => DialectSupport::NotApplicable(
             "Distributed ClickHouse uses server-side BACKUP ... TO S3/Disk or host-side clickhouse-backup rather than client-side local dumps",
         ),
+        EngineKind::Redshift
+        | EngineKind::Doris
+        | EngineKind::StarRocks
+        | EngineKind::QuestDb => DialectSupport::Todo("Wave 1 Task 5"),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB mongodump/mongorestore"),
         EngineKind::Redis => DialectSupport::Todo("Redis RDB/AOF backup & restore"),
     }
@@ -740,6 +744,10 @@ pub fn interactive_cli_dialect(engine: EngineKind) -> DialectSupport<dyn Interac
         EngineKind::DuckDb => DialectSupport::Supported(&DUCKDB_CLI),
         EngineKind::MsSql => DialectSupport::Todo("SQL Server sqlcmd interactive CLI"),
         EngineKind::ClickHouse => DialectSupport::Supported(&CLICKHOUSE_CLI),
+        EngineKind::Redshift
+        | EngineKind::Doris
+        | EngineKind::StarRocks
+        | EngineKind::QuestDb => DialectSupport::Todo("Wave 1 Task 5"),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB mongosh interactive CLI"),
         EngineKind::Redis => DialectSupport::Todo("Redis redis-cli interactive CLI"),
     }

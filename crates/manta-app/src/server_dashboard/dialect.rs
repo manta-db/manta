@@ -117,6 +117,10 @@ pub fn dashboard_dialect(engine: EngineKind) -> DialectSupport<dyn DashboardDial
         EngineKind::DuckDb => DialectSupport::Supported(&DUCKDB_DASHBOARD),
         EngineKind::MsSql => DialectSupport::Todo("MSSQL server dashboard and maintenance"),
         EngineKind::ClickHouse => DialectSupport::Supported(&CLICKHOUSE_DASHBOARD),
+        EngineKind::Redshift
+        | EngineKind::Doris
+        | EngineKind::StarRocks
+        | EngineKind::QuestDb => DialectSupport::Todo("Wave 1 Task 5"),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB server dashboard and maintenance"),
         EngineKind::Redis => DialectSupport::Todo("Redis server dashboard and maintenance"),
     }

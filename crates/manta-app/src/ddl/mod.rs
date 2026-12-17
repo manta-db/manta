@@ -214,6 +214,10 @@ pub fn ddl_dialect(engine: EngineKind) -> DialectSupport<dyn DdlDialect> {
         EngineKind::DuckDb => DialectSupport::Supported(&duckdb::DUCKDB_DDL),
         EngineKind::MsSql => DialectSupport::Todo("MSSQL table DDL editor and schema sync"),
         EngineKind::ClickHouse => DialectSupport::Supported(&clickhouse::CLICKHOUSE_DDL),
+        EngineKind::Redshift
+        | EngineKind::Doris
+        | EngineKind::StarRocks
+        | EngineKind::QuestDb => DialectSupport::Todo("Wave 1 Task 5"),
         EngineKind::MongoDb | EngineKind::Redis => {
             DialectSupport::NotApplicable("Non-relational engine has no SQL table DDL")
         }
