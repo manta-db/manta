@@ -103,28 +103,39 @@ pub trait TypeMapper: Send + Sync {
 }
 
 pub struct PostgresTypeMapper;
+pub struct RedshiftTypeMapper;
 pub struct MySqlTypeMapper;
+pub struct OlapMySqlTypeMapper;
 pub struct SqliteTypeMapper;
 pub struct DuckDbTypeMapper;
 pub struct MsSqlTypeMapper;
 pub struct ClickHouseTypeMapper;
+pub struct QuestDbTypeMapper;
 
 static POSTGRES_TYPE_MAPPER: PostgresTypeMapper = PostgresTypeMapper;
+static REDSHIFT_TYPE_MAPPER: RedshiftTypeMapper = RedshiftTypeMapper;
 static MYSQL_TYPE_MAPPER: MySqlTypeMapper = MySqlTypeMapper;
+static OLAP_MYSQL_TYPE_MAPPER: OlapMySqlTypeMapper = OlapMySqlTypeMapper;
 static SQLITE_TYPE_MAPPER: SqliteTypeMapper = SqliteTypeMapper;
 static DUCKDB_TYPE_MAPPER: DuckDbTypeMapper = DuckDbTypeMapper;
 static MSSQL_TYPE_MAPPER: MsSqlTypeMapper = MsSqlTypeMapper;
 static CLICKHOUSE_TYPE_MAPPER: ClickHouseTypeMapper = ClickHouseTypeMapper;
+static QUESTDB_TYPE_MAPPER: QuestDbTypeMapper = QuestDbTypeMapper;
 
 /// Resolves the [`TypeMapper`] dialect implementation or explicit gap state for `engine`.
 pub fn type_mapper(engine: EngineKind) -> DialectSupport<dyn TypeMapper> {
     match engine {
         EngineKind::Postgres => DialectSupport::Supported(&POSTGRES_TYPE_MAPPER),
+        EngineKind::Redshift => DialectSupport::Supported(&REDSHIFT_TYPE_MAPPER),
         EngineKind::MySql | EngineKind::MariaDb => DialectSupport::Supported(&MYSQL_TYPE_MAPPER),
+        EngineKind::Doris | EngineKind::StarRocks => {
+            DialectSupport::Supported(&OLAP_MYSQL_TYPE_MAPPER)
+        }
         EngineKind::Sqlite => DialectSupport::Supported(&SQLITE_TYPE_MAPPER),
         EngineKind::DuckDb => DialectSupport::Supported(&DUCKDB_TYPE_MAPPER),
         EngineKind::MsSql => DialectSupport::Supported(&MSSQL_TYPE_MAPPER),
         EngineKind::ClickHouse => DialectSupport::Supported(&CLICKHOUSE_TYPE_MAPPER),
+        EngineKind::QuestDb => DialectSupport::Supported(&QUESTDB_TYPE_MAPPER),
         EngineKind::MongoDb => {
             DialectSupport::NotApplicable("MongoDB is schemaless and has no SQL DDL types")
         }
@@ -134,10 +145,14 @@ pub fn type_mapper(engine: EngineKind) -> DialectSupport<dyn TypeMapper> {
     }
 }
 
-fn unwrap_outer_parens(trimmed: &str) -> Option<&str> {
-    let open = trimmed.find('(')?;
-    let close = trimmed.rfind(')')?;
+fn unwrap_outer_delims(trimmed: &str, open_ch: char, close_ch: char) -> Option<&str> {
+    let open = trimmed.find(open_ch)?;
+    let close = trimmed.rfind(close_ch)?;
     (close > open).then(|| trimmed[open + 1..close].trim())
+}
+
+fn unwrap_outer_parens(trimmed: &str) -> Option<&str> {
+    unwrap_outer_delims(trimmed, '(', ')')
 }
 
 fn parse_first_paren_args(trimmed: &str) -> Option<&str> {
@@ -169,7 +184,7 @@ pub fn parse_canonical_type(src_engine: EngineKind, raw: &str) -> CanonicalType 
     }
 
     let lower = trimmed.to_ascii_lowercase();
-    let base = lower.split('(').next().unwrap_or("").trim();
+    let base = lower.split(['(', '<']).next().unwrap_or("").trim();
 
     // Unwrap ClickHouse type modifiers (`Nullable(Int32)`, `LowCardinality(String)`).
     if matches!(base, "nullable" | "lowcardinality")
@@ -178,7 +193,8 @@ pub fn parse_canonical_type(src_engine: EngineKind, raw: &str) -> CanonicalType 
         return parse_canonical_type(src_engine, inner);
     }
 
-    // Array types (PostgreSQL `text[]`/`_int4`, DuckDB `INTEGER[]`, ClickHouse `Array(String)`).
+    // Array types (PostgreSQL `text[]`/`_int4`, DuckDB `INTEGER[]`, ClickHouse `Array(String)`,
+    // Doris/StarRocks `ARRAY<STRING>`).
     if let Some(inner) = trimmed.strip_suffix("[]") {
         let element = if inner.trim().is_empty() {
             CanonicalType::Text
@@ -198,6 +214,7 @@ pub fn parse_canonical_type(src_engine: EngineKind, raw: &str) -> CanonicalType 
     }
     if base == "array" {
         let element = unwrap_outer_parens(trimmed)
+            .or_else(|| unwrap_outer_delims(trimmed, '<', '>'))
             .map(|inner| parse_canonical_type(src_engine, inner))
             .unwrap_or(CanonicalType::Text);
         return CanonicalType::Array {
@@ -234,7 +251,16 @@ pub fn parse_canonical_type(src_engine: EngineKind, raw: &str) -> CanonicalType 
     }
     if matches!(
         base,
-        "smallint" | "int2" | "smallserial" | "tinyint" | "int1" | "utinyint" | "int16" | "uint8"
+        "smallint"
+            | "int2"
+            | "smallserial"
+            | "tinyint"
+            | "int1"
+            | "utinyint"
+            | "int16"
+            | "uint8"
+            | "byte"
+            | "short"
     ) || base.starts_with("smallint ")
         || base.starts_with("tinyint ")
     {
@@ -252,15 +278,30 @@ pub fn parse_canonical_type(src_engine: EngineKind, raw: &str) -> CanonicalType 
     }
     if matches!(
         base,
-        "bigint" | "bigserial" | "hugeint" | "uhugeint" | "ubigint" | "int64" | "uint32" | "uint64"
-            | "int128" | "uint128" | "int256" | "uint256"
+        "bigint"
+            | "bigserial"
+            | "hugeint"
+            | "uhugeint"
+            | "ubigint"
+            | "int64"
+            | "uint32"
+            | "uint64"
+            | "int128"
+            | "uint128"
+            | "int256"
+            | "uint256"
+            | "largeint"
+            | "long"
     ) || base.starts_with("bigint ")
     {
         return CanonicalType::BigInt;
     }
 
     // Exact decimals / numerics.
-    if matches!(base, "numeric" | "decimal" | "newdecimal" | "money" | "smallmoney") {
+    if matches!(
+        base,
+        "numeric" | "decimal" | "decimalv3" | "newdecimal" | "money" | "smallmoney"
+    ) {
         let (precision, scale) = if matches!(base, "money" | "smallmoney") {
             (None, None)
         } else {
@@ -290,17 +331,25 @@ pub fn parse_canonical_type(src_engine: EngineKind, raw: &str) -> CanonicalType 
         return CanonicalType::Double;
     }
 
-    // JSON / JSONB.
-    if matches!(base, "json" | "jsonb") {
+    // JSON / JSONB / Redshift SUPER.
+    if matches!(base, "json" | "jsonb" | "super") {
         return CanonicalType::Json {
-            binary: base == "jsonb",
+            binary: matches!(base, "jsonb" | "super"),
         };
     }
 
     // Binary / BLOB.
     if matches!(
         base,
-        "bytea" | "blob" | "tinyblob" | "mediumblob" | "longblob" | "binary" | "varbinary"
+        "bytea"
+            | "blob"
+            | "tinyblob"
+            | "mediumblob"
+            | "longblob"
+            | "binary"
+            | "varbinary"
+            | "varbyte"
+            | "binary varying"
             | "image"
     ) {
         return CanonicalType::Binary;
@@ -312,13 +361,18 @@ pub fn parse_canonical_type(src_engine: EngineKind, raw: &str) -> CanonicalType 
     }
 
     // Date / Timestamp / Time.
-    if matches!(base, "date" | "date32") {
+    if matches!(base, "date" | "date32" | "datev2") {
         return CanonicalType::Date;
     }
     if base.starts_with("timestamp")
         || matches!(
             base,
-            "datetime" | "datetime2" | "smalldatetime" | "datetimeoffset" | "datetime64"
+            "datetime"
+                | "datetimev2"
+                | "datetime2"
+                | "smalldatetime"
+                | "datetimeoffset"
+                | "datetime64"
                 | "timestamptz"
         )
     {
@@ -339,6 +393,9 @@ pub fn parse_canonical_type(src_engine: EngineKind, raw: &str) -> CanonicalType 
     ) {
         let len = parse_single_u32_arg(trimmed).filter(|&n| n > 0);
         return CanonicalType::VarChar(len);
+    }
+    if base == "symbol" {
+        return CanonicalType::VarChar(None);
     }
     if matches!(base, "char" | "character" | "bpchar" | "nchar" | "fixedstring") {
         let len = parse_single_u32_arg(trimmed).filter(|&n| n > 0);
@@ -616,6 +673,120 @@ impl TypeMapper for ClickHouseTypeMapper {
             CanonicalType::Array { .. } => array_mapped(original_raw, "String"),
             CanonicalType::Enum => enum_mapped(original_raw, "String"),
             CanonicalType::Unknown(_) => unknown_mapped(original_raw, "String", "ClickHouse"),
+        }
+    }
+}
+
+impl TypeMapper for RedshiftTypeMapper {
+    fn render_type(&self, canonical: &CanonicalType, original_raw: &str) -> MappedType {
+        match canonical {
+            CanonicalType::Bool => ok_type("BOOLEAN"),
+            CanonicalType::SmallInt => ok_type("SMALLINT"),
+            CanonicalType::Int => ok_type("INTEGER"),
+            CanonicalType::BigInt => ok_type("BIGINT"),
+            CanonicalType::Float => ok_type("REAL"),
+            CanonicalType::Double => ok_type("DOUBLE PRECISION"),
+            CanonicalType::Decimal { precision, scale } => ok_type(render_decimal(
+                "DECIMAL",
+                *precision,
+                *scale,
+                "DECIMAL(38, 10)",
+                38,
+            )),
+            CanonicalType::Text => ok_type("VARCHAR(65535)"),
+            CanonicalType::VarChar(Some(n)) if *n <= 65_535 => ok_type(format!("VARCHAR({n})")),
+            CanonicalType::VarChar(_) => ok_type("VARCHAR(65535)"),
+            CanonicalType::Char(Some(n)) if *n <= 4_096 => ok_type(format!("CHAR({n})")),
+            CanonicalType::Char(Some(n)) if *n <= 65_535 => ok_type(format!("VARCHAR({n})")),
+            CanonicalType::Char(_) => ok_type("VARCHAR(65535)"),
+            CanonicalType::Binary => ok_type("VARBYTE"),
+            CanonicalType::Date => ok_type("DATE"),
+            CanonicalType::Time => ok_type("TIME"),
+            CanonicalType::Timestamp { with_tz: true } => ok_type("TIMESTAMPTZ"),
+            CanonicalType::Timestamp { with_tz: false } => ok_type("TIMESTAMP"),
+            CanonicalType::Json { .. } => ok_type("SUPER"),
+            CanonicalType::Uuid => ok_type("CHAR(36)"),
+            CanonicalType::Array { .. } => array_mapped(original_raw, "SUPER"),
+            CanonicalType::Enum => enum_mapped(original_raw, "VARCHAR(255)"),
+            CanonicalType::Unknown(_) => unknown_mapped(original_raw, "VARCHAR(65535)", "Redshift"),
+        }
+    }
+}
+
+impl TypeMapper for OlapMySqlTypeMapper {
+    fn render_type(&self, canonical: &CanonicalType, original_raw: &str) -> MappedType {
+        match canonical {
+            CanonicalType::Bool => ok_type("BOOLEAN"),
+            CanonicalType::SmallInt => ok_type("SMALLINT"),
+            CanonicalType::Int => ok_type("INT"),
+            CanonicalType::BigInt => ok_type("BIGINT"),
+            CanonicalType::Float => ok_type("FLOAT"),
+            CanonicalType::Double => ok_type("DOUBLE"),
+            CanonicalType::Decimal { precision, scale } => ok_type(render_decimal(
+                "DECIMAL",
+                *precision,
+                *scale,
+                "DECIMAL(38, 10)",
+                38,
+            )),
+            CanonicalType::Text | CanonicalType::Binary | CanonicalType::Time => ok_type("STRING"),
+            CanonicalType::VarChar(Some(n)) if *n <= 65_533 => ok_type(format!("VARCHAR({n})")),
+            CanonicalType::VarChar(_) => ok_type("STRING"),
+            CanonicalType::Char(Some(n)) if *n <= 255 => ok_type(format!("CHAR({n})")),
+            CanonicalType::Char(Some(n)) if *n <= 65_533 => ok_type(format!("VARCHAR({n})")),
+            CanonicalType::Char(_) => ok_type("STRING"),
+            CanonicalType::Date => ok_type("DATE"),
+            CanonicalType::Timestamp { with_tz } => MappedType {
+                target_type: "DATETIME".into(),
+                warning: with_tz.then(|| {
+                    format!("`{original_raw}` mapped to `DATETIME` (timezone offset not stored)")
+                }),
+            },
+            CanonicalType::Json { .. } => ok_type("JSON"),
+            CanonicalType::Uuid => ok_type("CHAR(36)"),
+            CanonicalType::Array { .. } => array_mapped(original_raw, "JSON"),
+            CanonicalType::Enum => enum_mapped(original_raw, "VARCHAR(255)"),
+            CanonicalType::Unknown(_) => {
+                unknown_mapped(original_raw, "STRING", "Doris/StarRocks")
+            }
+        }
+    }
+}
+
+impl TypeMapper for QuestDbTypeMapper {
+    fn render_type(&self, canonical: &CanonicalType, original_raw: &str) -> MappedType {
+        match canonical {
+            CanonicalType::Bool => ok_type("BOOLEAN"),
+            CanonicalType::SmallInt => ok_type("SHORT"),
+            CanonicalType::Int => ok_type("INT"),
+            CanonicalType::BigInt => ok_type("LONG"),
+            CanonicalType::Float => ok_type("FLOAT"),
+            CanonicalType::Double => ok_type("DOUBLE"),
+            CanonicalType::Decimal { .. } => MappedType {
+                target_type: "DOUBLE".into(),
+                warning: Some(format!(
+                    "Exact decimal `{original_raw}` mapped to QuestDB `DOUBLE` (floating-point)"
+                )),
+            },
+            CanonicalType::Text
+            | CanonicalType::VarChar(_)
+            | CanonicalType::Char(_)
+            | CanonicalType::Time
+            | CanonicalType::Json { .. } => ok_type("VARCHAR"),
+            CanonicalType::Binary => ok_type("BINARY"),
+            CanonicalType::Date => ok_type("DATE"),
+            CanonicalType::Timestamp { with_tz } => MappedType {
+                target_type: "TIMESTAMP".into(),
+                warning: with_tz.then(|| {
+                    format!(
+                        "`{original_raw}` mapped to `TIMESTAMP` (QuestDB stores UTC timestamps without offset)"
+                    )
+                }),
+            },
+            CanonicalType::Uuid => ok_type("UUID"),
+            CanonicalType::Array { .. } => array_mapped(original_raw, "VARCHAR"),
+            CanonicalType::Enum => enum_mapped(original_raw, "SYMBOL"),
+            CanonicalType::Unknown(_) => unknown_mapped(original_raw, "VARCHAR", "QuestDB"),
         }
     }
 }
@@ -1505,7 +1676,11 @@ mod tests {
                 | EngineKind::Sqlite
                 | EngineKind::DuckDb
                 | EngineKind::MsSql
-                | EngineKind::ClickHouse => {
+                | EngineKind::ClickHouse
+                | EngineKind::Redshift
+                | EngineKind::Doris
+                | EngineKind::StarRocks
+                | EngineKind::QuestDb => {
                     assert!(matches!(support, DialectSupport::Supported(_)), "{engine:?}");
                 }
                 EngineKind::MongoDb | EngineKind::Redis => {
@@ -1528,6 +1703,10 @@ mod tests {
             EngineKind::MsSql,
             EngineKind::DuckDb,
             EngineKind::ClickHouse,
+            EngineKind::Redshift,
+            EngineKind::Doris,
+            EngineKind::StarRocks,
+            EngineKind::QuestDb,
         ];
 
         for dst in sql_targets {
@@ -1579,6 +1758,13 @@ mod tests {
         assert!(same_type_family(EngineKind::Postgres, EngineKind::Postgres));
         assert!(same_type_family(EngineKind::MsSql, EngineKind::MsSql));
         assert!(same_type_family(EngineKind::ClickHouse, EngineKind::ClickHouse));
+        assert!(same_type_family(EngineKind::Doris, EngineKind::StarRocks));
+        assert!(same_type_family(EngineKind::StarRocks, EngineKind::Doris));
+        assert!(same_type_family(EngineKind::Redshift, EngineKind::Redshift));
+        assert!(same_type_family(EngineKind::QuestDb, EngineKind::QuestDb));
+        assert!(!same_type_family(EngineKind::Doris, EngineKind::MySql));
+        assert!(!same_type_family(EngineKind::Redshift, EngineKind::Postgres));
+        assert!(!same_type_family(EngineKind::QuestDb, EngineKind::Postgres));
         assert!(!same_type_family(EngineKind::Postgres, EngineKind::MsSql));
         assert!(!same_type_family(EngineKind::MongoDb, EngineKind::MongoDb));
         assert!(!same_type_family(EngineKind::Redis, EngineKind::Redis));
@@ -1666,6 +1852,57 @@ mod tests {
         assert_eq!(
             map_column_type(EngineKind::Postgres, EngineKind::MariaDb, "timestamptz"),
             tz_my
+        );
+
+        // Wave 1 type mappers & source parsing.
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::Redshift, "jsonb").target_type,
+            "SUPER"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::Redshift, "bytea").target_type,
+            "VARBYTE"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::Redshift, "text").target_type,
+            "VARCHAR(65535)"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Redshift, EngineKind::Postgres, "super").target_type,
+            "JSONB"
+        );
+
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::Doris, "text").target_type,
+            "STRING"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::StarRocks, "bool").target_type,
+            "BOOLEAN"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Doris, EngineKind::StarRocks, "LARGEINT").target_type,
+            "LARGEINT"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Doris, EngineKind::Postgres, "ARRAY<STRING>").target_type,
+            "JSONB"
+        );
+
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::QuestDb, "int8").target_type,
+            "LONG"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::MySql, EngineKind::QuestDb, "enum('a','b')").target_type,
+            "SYMBOL"
+        );
+        let dec_qd = map_column_type(EngineKind::Postgres, EngineKind::QuestDb, "decimal(10,2)");
+        assert_eq!(dec_qd.target_type, "DOUBLE");
+        assert!(dec_qd.warning.is_some());
+        assert_eq!(
+            map_column_type(EngineKind::QuestDb, EngineKind::Postgres, "SYMBOL").target_type,
+            "TEXT"
         );
     }
 

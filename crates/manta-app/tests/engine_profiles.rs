@@ -24,6 +24,10 @@ fn profiles_list_only_engines_with_drivers() {
             EngineKind::MsSql,
             EngineKind::DuckDb,
             EngineKind::ClickHouse,
+            EngineKind::Redshift,
+            EngineKind::Doris,
+            EngineKind::StarRocks,
+            EngineKind::QuestDb,
             EngineKind::MongoDb,
             EngineKind::Redis,
         ]
@@ -55,9 +59,13 @@ fn filter_matches_label_and_alias() {
             EngineKind::MsSql,
         ]
     );
-    assert_eq!(filter_profiles("  ").len(), 9);
+    assert_eq!(filter_profiles("  ").len(), 13);
     assert_eq!(engines(filter_profiles("duck")), [EngineKind::DuckDb]);
     assert_eq!(engines(filter_profiles("ch")), [EngineKind::ClickHouse]);
+    assert_eq!(engines(filter_profiles("redshift")), [EngineKind::Redshift]);
+    assert_eq!(engines(filter_profiles("doris")), [EngineKind::Doris]);
+    assert_eq!(engines(filter_profiles("starrocks")), [EngineKind::StarRocks]);
+    assert_eq!(engines(filter_profiles("quest")), [EngineKind::QuestDb]);
     assert_eq!(engines(filter_profiles("redis")), [EngineKind::Redis]);
     assert_eq!(engines(filter_profiles("mongo")), [EngineKind::MongoDb]);
     assert!(filter_profiles("oracle").is_empty());

@@ -4,7 +4,10 @@
 pub mod clickhouse;
 pub mod duckdb;
 pub mod mysql;
+pub mod olap_mysql;
 pub mod postgres;
+pub mod questdb;
+pub mod redshift;
 pub mod sqlite;
 
 use manta_core::connection::EngineKind;
@@ -214,6 +217,11 @@ pub fn ddl_dialect(engine: EngineKind) -> DialectSupport<dyn DdlDialect> {
         EngineKind::DuckDb => DialectSupport::Supported(&duckdb::DUCKDB_DDL),
         EngineKind::MsSql => DialectSupport::Todo("MSSQL table DDL editor and schema sync"),
         EngineKind::ClickHouse => DialectSupport::Supported(&clickhouse::CLICKHOUSE_DDL),
+        EngineKind::Redshift => DialectSupport::Supported(&redshift::REDSHIFT_DDL),
+        EngineKind::Doris | EngineKind::StarRocks => {
+            DialectSupport::Supported(&olap_mysql::OLAP_MYSQL_DDL)
+        }
+        EngineKind::QuestDb => DialectSupport::Supported(&questdb::QUESTDB_DDL),
         EngineKind::MongoDb | EngineKind::Redis => {
             DialectSupport::NotApplicable("Non-relational engine has no SQL table DDL")
         }
@@ -640,6 +648,32 @@ mod tests {
             "TRUNCATE TABLE `events`;"
         );
 
+        // Wave 1 OLAP DDL dialects are Supported with sync_group() == None.
+        let redshift = ddl_dialect(EngineKind::Redshift)
+            .as_supported()
+            .expect("Redshift should be Supported");
+        assert_eq!(redshift.sync_group(), None);
+        assert!(redshift.transactional_ddl());
+        assert!(!redshift.schema_capabilities(true).can_alter_foreign_keys);
+        assert!(!redshift.schema_capabilities(true).can_alter_indexes);
+
+        let doris = ddl_dialect(EngineKind::Doris)
+            .as_supported()
+            .expect("Doris should be Supported");
+        let starrocks = ddl_dialect(EngineKind::StarRocks)
+            .as_supported()
+            .expect("StarRocks should be Supported");
+        assert!(std::ptr::addr_eq(doris, starrocks));
+        assert_eq!(doris.sync_group(), None);
+        assert!(!doris.transactional_ddl());
+
+        let questdb = ddl_dialect(EngineKind::QuestDb)
+            .as_supported()
+            .expect("QuestDb should be Supported");
+        assert_eq!(questdb.sync_group(), None);
+        assert!(!questdb.transactional_ddl());
+        assert!(!questdb.schema_capabilities(false).can_alter_column_def);
+
         assert!(
             matches!(ddl_dialect(EngineKind::MsSql), DialectSupport::Todo(_)),
             "MsSql should be Todo"
@@ -734,5 +768,22 @@ mod tests {
             EngineKind::Redis,
             EngineKind::Redis
         ));
+    }
+
+    #[test]
+    fn wave1_default_create_states_validate_and_compile_cleanly() {
+        for engine in [
+            EngineKind::Redshift,
+            EngineKind::Doris,
+            EngineKind::StarRocks,
+            EngineKind::QuestDb,
+        ] {
+            let mut state = SchemaEditorState::new_create(engine, None);
+            state.set_table_name("events");
+            let compiled = crate::schema_edit::ddl::build_ddl(&state)
+                .unwrap_or_else(|issues| panic!("{engine:?} validation failed: {issues:?}"));
+            assert_eq!(compiled.statements.len(), 1, "{engine:?}: {compiled:?}");
+            assert!(!compiled.sql.trim().is_empty(), "{engine:?}");
+        }
     }
 }

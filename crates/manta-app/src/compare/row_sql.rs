@@ -80,7 +80,9 @@ pub fn coerce_and_format_literal(
     if target_sql.is_some_and(|s| {
         matches!(
             s.parser_dialect,
-            SqlParserDialectKind::Postgres | SqlParserDialectKind::DuckDb
+            SqlParserDialectKind::Postgres
+                | SqlParserDialectKind::Redshift
+                | SqlParserDialectKind::DuckDb
         )
     }) && is_pg_bool_type(&target_col.data_type)
     {

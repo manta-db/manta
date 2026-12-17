@@ -7,7 +7,9 @@ use manta_core::engine_spec::DialectSupport;
 use super::clickhouse::CLICKHOUSE_DASHBOARD;
 use super::duckdb::DUCKDB_DASHBOARD;
 use super::mysql::{MARIADB_DASHBOARD, MYSQL_DASHBOARD};
+use super::olap_mysql::{DORIS_DASHBOARD, STARROCKS_DASHBOARD};
 use super::postgres::POSTGRES_DASHBOARD;
+use super::redshift::REDSHIFT_DASHBOARD;
 use super::sqlite::SQLITE_DASHBOARD;
 use super::{
     GrantAction, GrantScopeKind, MaintenanceOp, MaintenanceScope, OpScopeKind, Privilege,
@@ -117,6 +119,12 @@ pub fn dashboard_dialect(engine: EngineKind) -> DialectSupport<dyn DashboardDial
         EngineKind::DuckDb => DialectSupport::Supported(&DUCKDB_DASHBOARD),
         EngineKind::MsSql => DialectSupport::Todo("MSSQL server dashboard and maintenance"),
         EngineKind::ClickHouse => DialectSupport::Supported(&CLICKHOUSE_DASHBOARD),
+        EngineKind::Redshift => DialectSupport::Supported(&REDSHIFT_DASHBOARD),
+        EngineKind::Doris => DialectSupport::Supported(&DORIS_DASHBOARD),
+        EngineKind::StarRocks => DialectSupport::Supported(&STARROCKS_DASHBOARD),
+        EngineKind::QuestDb => DialectSupport::NotApplicable(
+            "QuestDB does not expose server session or workload dashboard system tables over PGWire",
+        ),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB server dashboard and maintenance"),
         EngineKind::Redis => DialectSupport::Todo("Redis server dashboard and maintenance"),
     }
@@ -201,6 +209,37 @@ mod tests {
         assert!(clickhouse.roles_query().is_some());
         assert_eq!(clickhouse.available_ops(), &[MaintenanceOp::OptimizeTable]);
 
+        let redshift = dashboard_dialect(EngineKind::Redshift)
+            .as_supported()
+            .expect("Redshift dashboard supported");
+        assert!(redshift.supports_sessions());
+        assert!(redshift.supports_users_roles());
+        assert!(redshift.sessions_query().is_some());
+        assert!(redshift.roles_query().is_some());
+        assert_eq!(
+            redshift.available_ops(),
+            &[MaintenanceOp::Vacuum, MaintenanceOp::Analyze]
+        );
+
+        for engine in [EngineKind::Doris, EngineKind::StarRocks] {
+            let olap = dashboard_dialect(engine)
+                .as_supported()
+                .unwrap_or_else(|| panic!("{engine:?} dashboard supported"));
+            assert!(olap.supports_sessions());
+            assert!(olap.supports_users_roles());
+            assert!(olap.sessions_query().is_some());
+            assert!(olap.roles_query().is_some());
+            assert_eq!(olap.available_ops(), &[MaintenanceOp::Analyze]);
+        }
+
+        assert!(
+            matches!(
+                dashboard_dialect(EngineKind::QuestDb),
+                DialectSupport::NotApplicable(_)
+            ),
+            "QuestDb dashboard should be NotApplicable"
+        );
+
         for engine in [
             EngineKind::MsSql,
             EngineKind::MongoDb,
@@ -246,6 +285,7 @@ mod tests {
     fn todo_engines_and_mariadb_shared_dashboard_behave_safely() {
         for engine in [
             EngineKind::MsSql,
+            EngineKind::QuestDb,
             EngineKind::MongoDb,
             EngineKind::Redis,
         ] {

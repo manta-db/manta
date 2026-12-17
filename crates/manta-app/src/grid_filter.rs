@@ -509,7 +509,11 @@ fn compile_rule(
             }
             let pat = quote_sql_string(engine, &rule.value);
             match parser_dialect(engine) {
-                Some(SqlParserDialectKind::Postgres | SqlParserDialectKind::DuckDb) => {
+                Some(
+                    SqlParserDialectKind::Postgres
+                    | SqlParserDialectKind::Redshift
+                    | SqlParserDialectKind::DuckDb,
+                ) => {
                     Ok(format!("{} ~* {pat}", cast_as_text(engine, &col)))
                 }
                 Some(SqlParserDialectKind::MySql) => {
@@ -623,6 +627,7 @@ fn format_bool_literal(engine: EngineKind, b: bool) -> String {
         ) => true,
         Some(
             SqlParserDialectKind::Postgres
+            | SqlParserDialectKind::Redshift
             | SqlParserDialectKind::DuckDb
             | SqlParserDialectKind::ClickHouse
             | SqlParserDialectKind::Generic,

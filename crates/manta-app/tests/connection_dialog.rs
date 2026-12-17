@@ -44,6 +44,14 @@ fn step_clamps_in_list_order() {
     p.step(1);
     assert_eq!(p.current(), Some(EngineKind::ClickHouse));
     p.step(1);
+    assert_eq!(p.current(), Some(EngineKind::Redshift));
+    p.step(1);
+    assert_eq!(p.current(), Some(EngineKind::Doris));
+    p.step(1);
+    assert_eq!(p.current(), Some(EngineKind::StarRocks));
+    p.step(1);
+    assert_eq!(p.current(), Some(EngineKind::QuestDb));
+    p.step(1);
     assert_eq!(p.current(), Some(EngineKind::MongoDb));
     p.step(1);
     assert_eq!(p.current(), Some(EngineKind::Redis));

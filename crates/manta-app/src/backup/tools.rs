@@ -546,9 +546,58 @@ pub(super) fn append_pg_connection(
     args: &mut Vec<String>,
     env: &mut Vec<(String, String)>,
 ) -> Result<(), String> {
-    let real_host = cfg.host.as_deref().unwrap_or("localhost");
-    let port = tunnel_port.unwrap_or_else(|| cfg.port.or_else(|| default_port(cfg.engine)).unwrap_or(5432));
-    let user = cfg.username.as_deref().unwrap_or("postgres");
+    append_pg_connection_with_user(
+        cfg,
+        secrets,
+        database,
+        tunnel_port,
+        "postgres",
+        temp_dir,
+        args,
+        env,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_pg_connection_with_user(
+    cfg: &ConnectionConfig,
+    secrets: &ResolvedSecrets,
+    database: &str,
+    tunnel_port: Option<u16>,
+    default_user: &str,
+    temp_dir: &mut TempSecretDir,
+    args: &mut Vec<String>,
+    env: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    let spec = cfg.engine.spec();
+    let real_host = cfg
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .or(spec.default_host)
+        .unwrap_or("localhost");
+    let port = tunnel_port.unwrap_or_else(|| {
+        cfg.port
+            .or_else(|| default_port(cfg.engine))
+            .unwrap_or(5432)
+    });
+    let user = cfg
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .unwrap_or(default_user);
+    let resolved_db = if database.trim().is_empty() {
+        cfg.default_database
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .or(spec.implicit_default_database)
+            .unwrap_or("")
+    } else {
+        database.trim()
+    };
 
     args.push("-h".to_string());
     args.push(real_host.to_string());
@@ -556,7 +605,9 @@ pub(super) fn append_pg_connection(
     args.push(port.to_string());
     args.push("-U".to_string());
     args.push(user.to_string());
-    args.push(format!("--dbname={database}"));
+    if !resolved_db.is_empty() {
+        args.push(format!("--dbname={resolved_db}"));
+    }
 
     if tunnel_port.is_some() {
         // Connect over loopback SSH tunnel while keeping `-h <real_host>` for TLS hostname verification.
@@ -962,14 +1013,27 @@ pub(super) fn append_mysql_connection(
         args.push("--no-defaults".to_string());
     }
 
+    let spec = cfg.engine.spec();
     let (host, port) = match tunnel_port {
         Some(lp) => ("127.0.0.1", lp),
         None => (
-            cfg.host.as_deref().unwrap_or("localhost"),
-            cfg.port.or_else(|| default_port(cfg.engine)).unwrap_or(3306),
+            cfg.host
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+                .or(spec.default_host)
+                .unwrap_or("localhost"),
+            cfg.port
+                .or_else(|| default_port(cfg.engine))
+                .unwrap_or(3306),
         ),
     };
-    let user = cfg.username.as_deref().unwrap_or("root");
+    let user = cfg
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .unwrap_or("root");
 
     args.push("--protocol=TCP".to_string());
     args.push("-h".to_string());

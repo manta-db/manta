@@ -407,9 +407,11 @@ pub fn resolve_effective_connection(
     // 2. Expand `$ENV_VAR` and `${ENV_VAR:-fallback}` placeholders.
     expand_connection_env(&mut cfg);
 
-    // 3. Resolve dynamic password: AWS IAM RDS token takes precedence when enabled,
+    // 3. Resolve dynamic password: AWS IAM RDS token takes precedence when supported & enabled,
     //    otherwise inline `credential_source` or referenced `credential_profile_id`.
-    if let Some(iam) = cfg.aws_iam.as_ref() {
+    if cfg.engine.spec().features.supports_aws_iam
+        && let Some(iam) = cfg.aws_iam.as_ref()
+    {
         let host = cfg.host.as_deref().unwrap_or("");
         let port = cfg.port.or(cfg.engine.spec().default_port).unwrap_or(5432);
         let user = cfg.username.as_deref().unwrap_or("");
@@ -673,5 +675,22 @@ mod tests {
                 auth_mode: HttpAuthMode::BearerToken,
             })
         );
+    }
+
+    #[test]
+    fn redshift_resolve_effective_connection_preserves_aws_iam_without_rds_token() {
+        use manta_core::connection::AwsIamAuthConfig;
+
+        let mut cfg = ConnectionConfig::new("rs", EngineKind::Redshift, EnvTag::Prod);
+        cfg.host = Some("cluster.abc.us-east-1.redshift.amazonaws.com".into());
+        cfg.username = Some("alice".into());
+        cfg.aws_iam = Some(AwsIamAuthConfig {
+            region: "us-east-1".into(),
+            profile: None,
+        });
+        let (eff_cfg, eff_sec) =
+            resolve_effective_connection(cfg, ResolvedSecrets::default(), None).unwrap();
+        assert!(eff_cfg.aws_iam.is_some());
+        assert!(eff_sec.password.is_none());
     }
 }

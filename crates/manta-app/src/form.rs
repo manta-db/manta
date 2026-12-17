@@ -1451,6 +1451,40 @@ impl ConnectionForm {
             return Err(errors);
         }
         let (mut cfg, typed) = form.build_for_spec(spec)?;
+        // Preserve Redshift Password auth when editing an existing Password connection that
+        // already carried cluster_id/workgroup metadata and keeps its stored password unchanged.
+        if let (
+            Some(EngineOptions::Redshift {
+                auth_mode: orig_auth,
+                cluster_id: orig_cluster,
+                workgroup: orig_wg,
+                ..
+            }),
+            Some(EngineOptions::Redshift {
+                auth_mode,
+                cluster_id,
+                workgroup,
+                ..
+            }),
+        ) = (&original.engine_options, &mut cfg.engine_options)
+            && !spec
+                .server_extra_fields
+                .iter()
+                .any(|ef| ef.id == "auth_mode")
+            && *orig_auth == RedshiftAuthMode::Password
+            && stored.password
+            && !cleared.password
+            && self.password.is_empty()
+        {
+            let orig_had_iam_target = orig_cluster
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || orig_wg.as_deref().is_some_and(|s| !s.trim().is_empty());
+            let now_has_iam_target = cluster_id.is_some() || workgroup.is_some();
+            if orig_had_iam_target && now_has_iam_target {
+                *auth_mode = RedshiftAuthMode::Password;
+            }
+        }
         cfg.id = original.id.clone();
         cfg.secret_ref = original.secret_ref.clone();
         cfg.credential_source = original.credential_source.clone();
@@ -1652,16 +1686,48 @@ impl ConnectionForm {
                 .map(|native_port| EngineOptions::ClickHouse {
                     native_port: Some(native_port),
                 }),
-            EngineOptionsKind::Redshift => Some(EngineOptions::Redshift {
-                auth_mode: get("auth_mode")
-                    .as_deref()
-                    .map(parse_redshift_auth_mode)
-                    .unwrap_or_default(),
-                aws_region: get("aws_region"),
-                aws_profile: get("aws_profile"),
-                cluster_id: get("cluster_id"),
-                workgroup: get("workgroup"),
-            }),
+            EngineOptionsKind::Redshift => {
+                let aws_region = get("aws_region");
+                let aws_profile = get("aws_profile");
+                let cluster_id = get("cluster_id");
+                let workgroup = get("workgroup");
+                let exposes_auth_mode = spec
+                    .server_extra_fields
+                    .iter()
+                    .any(|ef| ef.id == "auth_mode");
+                let auth_mode = if exposes_auth_mode {
+                    get("auth_mode")
+                        .as_deref()
+                        .map(parse_redshift_auth_mode)
+                        .unwrap_or_else(|| {
+                            if cluster_id.is_some() || workgroup.is_some() {
+                                RedshiftAuthMode::AwsIam
+                            } else {
+                                RedshiftAuthMode::Password
+                            }
+                        })
+                } else if secret(&self.password).is_some() {
+                    // Explicit password entry always overrides hidden edit-mode auth_mode.
+                    RedshiftAuthMode::Password
+                } else if cluster_id.is_some() || workgroup.is_some() {
+                    RedshiftAuthMode::AwsIam
+                } else if get("auth_mode").as_deref().map(parse_redshift_auth_mode)
+                    == Some(RedshiftAuthMode::AwsIam)
+                    && aws_region.is_some()
+                {
+                    // Preserve hostname-inferred IAM when aws_region remains set and password is blank.
+                    RedshiftAuthMode::AwsIam
+                } else {
+                    RedshiftAuthMode::Password
+                };
+                Some(EngineOptions::Redshift {
+                    auth_mode,
+                    aws_region,
+                    aws_profile,
+                    cluster_id,
+                    workgroup,
+                })
+            }
             EngineOptionsKind::TrinoPresto => Some(EngineOptions::TrinoPresto {
                 catalog: get("catalog"),
                 schema: get("schema"),
@@ -2721,5 +2787,287 @@ mod tests {
             trino_reloaded.extra_fields.get("schema").map(String::as_str),
             Some("analytics")
         );
+    }
+
+    #[test]
+    fn redshift_server_extra_fields_round_trip_engine_options() {
+        // Without cluster_id/workgroup, auth_mode defaults to Password.
+        let mut pw_form = ConnectionForm::new(EngineKind::Redshift);
+        assert_eq!(pw_form.port, "5439");
+        pw_form.name = "rs-pw".into();
+        pw_form.host = "example.abc.us-east-1.redshift.amazonaws.com".into();
+        pw_form.database = "dev".into();
+        pw_form
+            .extra_fields
+            .insert("aws_region".into(), "us-east-1".into());
+        let (pw_cfg, _) = pw_form.to_config_and_secrets().unwrap();
+        assert_eq!(
+            pw_cfg.engine_options,
+            Some(EngineOptions::Redshift {
+                auth_mode: RedshiftAuthMode::Password,
+                aws_region: Some("us-east-1".into()),
+                aws_profile: None,
+                cluster_id: None,
+                workgroup: None,
+            })
+        );
+
+        // With cluster_id or workgroup set (and no explicit auth_mode override), auth_mode infers AwsIam.
+        let mut form = ConnectionForm::new(EngineKind::Redshift);
+        form.name = "rs-prod".into();
+        form.host = "example.abc.us-east-1.redshift.amazonaws.com".into();
+        form.database = "dev".into();
+        form.extra_fields
+            .insert("aws_region".into(), "us-east-1".into());
+        form.extra_fields
+            .insert("aws_profile".into(), "analytics-ro".into());
+        form.extra_fields
+            .insert("cluster_id".into(), "prod-cluster".into());
+        form.extra_fields
+            .insert("workgroup".into(), "wg-main".into());
+
+        let (cfg, _) = form.to_config_and_secrets().unwrap();
+        assert_eq!(
+            cfg.engine_options,
+            Some(EngineOptions::Redshift {
+                auth_mode: RedshiftAuthMode::AwsIam,
+                aws_region: Some("us-east-1".into()),
+                aws_profile: Some("analytics-ro".into()),
+                cluster_id: Some("prod-cluster".into()),
+                workgroup: Some("wg-main".into()),
+            })
+        );
+
+        let reloaded = ConnectionForm::from_config(&cfg);
+        assert_eq!(
+            reloaded.extra_fields.get("aws_region").map(String::as_str),
+            Some("us-east-1")
+        );
+        assert_eq!(
+            reloaded.extra_fields.get("aws_profile").map(String::as_str),
+            Some("analytics-ro")
+        );
+        assert_eq!(
+            reloaded.extra_fields.get("cluster_id").map(String::as_str),
+            Some("prod-cluster")
+        );
+        assert_eq!(
+            reloaded.extra_fields.get("workgroup").map(String::as_str),
+            Some("wg-main")
+        );
+
+        // Workgroup-only Serverless connection also infers AwsIam.
+        let mut wg_form = ConnectionForm::new(EngineKind::Redshift);
+        wg_form.name = "rs-serverless".into();
+        wg_form.host = "wg.123.us-east-1.redshift-serverless.amazonaws.com".into();
+        wg_form
+            .extra_fields
+            .insert("workgroup".into(), "analytics-wg".into());
+        let (wg_cfg, _) = wg_form.to_config_and_secrets().unwrap();
+        assert!(matches!(
+            wg_cfg.engine_options,
+            Some(EngineOptions::Redshift {
+                auth_mode: RedshiftAuthMode::AwsIam,
+                cluster_id: None,
+                workgroup: Some(_),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn redshift_edit_mode_transitions_between_aws_iam_and_password_without_dropping_password() {
+        // 1. Existing AwsIam connection (cluster_id set) opened in edit mode -> user clears
+        // cluster_id/workgroup and types a password -> emits Password and keeps password across applicable_secrets.
+        let mut iam_cfg = ConnectionConfig::new("rs-iam", EngineKind::Redshift, EnvTag::Prod);
+        iam_cfg.host = Some("example.abc.us-east-1.redshift.amazonaws.com".into());
+        iam_cfg.port = Some(5439);
+        iam_cfg.username = Some("admin".into());
+        iam_cfg.default_database = Some("dev".into());
+        iam_cfg.engine_options = Some(EngineOptions::Redshift {
+            auth_mode: RedshiftAuthMode::AwsIam,
+            aws_region: Some("us-east-1".into()),
+            aws_profile: Some("prod".into()),
+            cluster_id: Some("c1".into()),
+            workgroup: None,
+        });
+
+        let mut edit_to_pw = ConnectionForm::from_config(&iam_cfg);
+        edit_to_pw.extra_fields.insert("cluster_id".into(), "".into());
+        edit_to_pw.extra_fields.insert("workgroup".into(), "".into());
+        edit_to_pw.password = "my-secret-pw".into();
+
+        let (pw_cfg, pw_edits) = edit_to_pw
+            .to_config_and_edits_with_stored(
+                &iam_cfg,
+                &StoredSecrets::default(),
+                &StoredSecrets::default(),
+            )
+            .expect("edit AwsIam -> Password succeeds");
+        assert!(matches!(
+            pw_cfg.engine_options,
+            Some(EngineOptions::Redshift {
+                auth_mode: RedshiftAuthMode::Password,
+                cluster_id: None,
+                workgroup: None,
+                ..
+            })
+        ));
+        assert_eq!(pw_edits.password, SecretEdit::Set("my-secret-pw".into()));
+        let kept = manta_drivers::store::applicable_secrets(
+            &pw_cfg,
+            ResolvedSecrets {
+                password: Some("my-secret-pw".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(kept.password.as_deref(), Some("my-secret-pw"));
+
+        // 1b. Even if user forgets to clear cluster_id when typing a password, password wins and is preserved.
+        let mut edit_pw_keep_cluster = ConnectionForm::from_config(&iam_cfg);
+        edit_pw_keep_cluster.password = "my-secret-pw".into();
+        let (pw_cfg2, pw_edits2) = edit_pw_keep_cluster
+            .to_config_and_edits_with_stored(
+                &iam_cfg,
+                &StoredSecrets::default(),
+                &StoredSecrets::default(),
+            )
+            .expect("edit AwsIam + typed password succeeds");
+        assert!(matches!(
+            pw_cfg2.engine_options,
+            Some(EngineOptions::Redshift {
+                auth_mode: RedshiftAuthMode::Password,
+                ..
+            })
+        ));
+        assert_eq!(pw_edits2.password, SecretEdit::Set("my-secret-pw".into()));
+        let kept2 = manta_drivers::store::applicable_secrets(
+            &pw_cfg2,
+            ResolvedSecrets {
+                password: Some("my-secret-pw".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(kept2.password.as_deref(), Some("my-secret-pw"));
+
+        // 2. Existing AwsIam connection (cluster_id set) opened in edit mode -> user leaves cluster_id
+        // set and password blank -> stays AwsIam.
+        let edit_keep_iam = ConnectionForm::from_config(&iam_cfg);
+        let (still_iam_cfg, still_iam_edits) = edit_keep_iam
+            .to_config_and_edits_with_stored(
+                &iam_cfg,
+                &StoredSecrets::default(),
+                &StoredSecrets::default(),
+            )
+            .expect("keep AwsIam succeeds");
+        assert!(matches!(
+            still_iam_cfg.engine_options,
+            Some(EngineOptions::Redshift {
+                auth_mode: RedshiftAuthMode::AwsIam,
+                cluster_id: Some(_),
+                ..
+            })
+        ));
+        assert_eq!(still_iam_edits.password, SecretEdit::Keep);
+
+        // 3. Existing hostname-inferred AwsIam (no cluster_id/workgroup, aws_region set):
+        let mut host_iam_cfg = iam_cfg.clone();
+        host_iam_cfg.engine_options = Some(EngineOptions::Redshift {
+            auth_mode: RedshiftAuthMode::AwsIam,
+            aws_region: Some("us-east-1".into()),
+            aws_profile: None,
+            cluster_id: None,
+            workgroup: None,
+        });
+        // 3a. Leave password blank and keep aws_region -> stays AwsIam.
+        let host_keep = ConnectionForm::from_config(&host_iam_cfg);
+        let (host_keep_cfg, _) = host_keep
+            .to_config_and_edits_with_stored(
+                &host_iam_cfg,
+                &StoredSecrets::default(),
+                &StoredSecrets::default(),
+            )
+            .unwrap();
+        assert!(matches!(
+            host_keep_cfg.engine_options,
+            Some(EngineOptions::Redshift {
+                auth_mode: RedshiftAuthMode::AwsIam,
+                ..
+            })
+        ));
+        // 3b. Type a password -> switches to Password.
+        let mut host_typed_pw = ConnectionForm::from_config(&host_iam_cfg);
+        host_typed_pw.password = "pw-override".into();
+        let (host_pw_cfg, _) = host_typed_pw
+            .to_config_and_edits_with_stored(
+                &host_iam_cfg,
+                &StoredSecrets::default(),
+                &StoredSecrets::default(),
+            )
+            .unwrap();
+        assert!(matches!(
+            host_pw_cfg.engine_options,
+            Some(EngineOptions::Redshift {
+                auth_mode: RedshiftAuthMode::Password,
+                ..
+            })
+        ));
+        // 3c. Clear aws_region and leave password blank -> switches to Password.
+        let mut host_cleared_region = ConnectionForm::from_config(&host_iam_cfg);
+        host_cleared_region
+            .extra_fields
+            .insert("aws_region".into(), "".into());
+        let (host_no_region_cfg, _) = host_cleared_region
+            .to_config_and_edits_with_stored(
+                &host_iam_cfg,
+                &StoredSecrets::default(),
+                &StoredSecrets::default(),
+            )
+            .unwrap();
+        assert!(matches!(
+            host_no_region_cfg.engine_options,
+            Some(EngineOptions::Redshift {
+                auth_mode: RedshiftAuthMode::Password,
+                aws_region: None,
+                ..
+            })
+        ));
+
+        // 4. Existing Password connection with stored password + cluster_id metadata -> editing name
+        // without changing password keeps Password and does not drop stored password.
+        let stored_pw = StoredSecrets {
+            password: true,
+            ..Default::default()
+        };
+        let mut edit_keep_pw = ConnectionForm::from_config(&pw_cfg2);
+        edit_keep_pw.name = "rs-renamed".into();
+        let (renamed_cfg, renamed_edits) = edit_keep_pw
+            .to_config_and_edits_with_stored(&pw_cfg2, &stored_pw, &StoredSecrets::default())
+            .unwrap();
+        assert!(matches!(
+            renamed_cfg.engine_options,
+            Some(EngineOptions::Redshift {
+                auth_mode: RedshiftAuthMode::Password,
+                ..
+            })
+        ));
+        assert_eq!(renamed_edits.password, SecretEdit::Keep);
+
+        // 5. Existing Password connection (no cluster_id/workgroup) -> adding cluster_id switches to AwsIam.
+        let mut edit_to_iam = ConnectionForm::from_config(&pw_cfg);
+        edit_to_iam
+            .extra_fields
+            .insert("cluster_id".into(), "new-c1".into());
+        let (to_iam_cfg, _) = edit_to_iam
+            .to_config_and_edits_with_stored(&pw_cfg, &stored_pw, &StoredSecrets::default())
+            .unwrap();
+        assert!(matches!(
+            to_iam_cfg.engine_options,
+            Some(EngineOptions::Redshift {
+                auth_mode: RedshiftAuthMode::AwsIam,
+                cluster_id: Some(_),
+                ..
+            })
+        ));
     }
 }

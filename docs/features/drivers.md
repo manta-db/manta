@@ -1,6 +1,6 @@
 # Drivers
 
-The driver layer turns a saved `ConnectionConfig` plus `ResolvedSecrets` into a live `Arc<dyn DriverAdapter>` for one of 9 engines (SQLite/SQLCipher, PostgreSQL, MySQL, MariaDB, MSSQL, ClickHouse, DuckDB, MongoDB, Redis). The trait and its result types are defined in `manta-core`. The implementations, the per-connection driver cache (`ConnectionManager`), cancel-by-drop helpers, and SQL builders are in `manta-drivers`. The UI and the agent bridge both get drivers through `DriverProvider::driver(connection_id)`.
+The driver layer turns a saved `ConnectionConfig` plus `ResolvedSecrets` into a live `Arc<dyn DriverAdapter>` for one of 13 engines (SQLite/SQLCipher, PostgreSQL, MySQL, MariaDB, MSSQL, ClickHouse, DuckDB, Amazon Redshift, Apache Doris, StarRocks, QuestDB, MongoDB, Redis). The trait and its result types are defined in `manta-core`. The implementations, the per-connection driver cache (`ConnectionManager`), cancel-by-drop helpers, and SQL builders are in `manta-drivers`. The UI and the agent bridge both get drivers through `DriverProvider::driver(connection_id)`.
 
 ## Key files
 - `crates/manta-core/src/driver.rs`: `DriverAdapter` trait, `DriverRegistry`, `DriverProvider`, the `Value` cell type, and the schema, result, mutation and import message types.
@@ -12,8 +12,8 @@ The driver layer turns a saved `ConnectionConfig` plus `ResolvedSecrets` into a 
 - `crates/manta-drivers/src/cancel.rs`: `Executions` / `ExecGuard`, server-side cancel when a future is dropped. Used by Postgres and MySQL only.
 - `crates/manta-drivers/src/sql_util.rs`: identifier quoting, page, select, edit, insert, delete and batch-insert SQL builders, and bind-order helpers, all driven by `EngineKind::spec().sql` (`SqlSyntaxSpec`).
 - `crates/manta-drivers/src/sqlite.rs`: rusqlite on `spawn_blocking` with one connection. Also covers remote SQLite over SSH (download, then upload after writes).
-- `crates/manta-drivers/src/postgres.rs`: `deadpool_postgres`, with one pool per database created lazily (`POOL_SIZE` = 8).
-- `crates/manta-drivers/src/mysql.rs`: `mysql_async` pool. Serves both `MySql` and `MariaDb`.
+- `crates/manta-drivers/src/postgres.rs`: `deadpool_postgres`, with one pool per database created lazily (`POOL_SIZE` = 8). Also serves `Redshift` (5439, `dev`, AWS IAM via `GetClusterCredentials`/`GetCredentials`) and `QuestDb` (8812, `qdb`, `admin`, simple-protocol reads) via `PostgresFlavor`.
+- `crates/manta-drivers/src/mysql.rs`: `mysql_async` pool. Serves `MySql`, `MariaDb`, `Doris` (9030), and `StarRocks` (9030) via `MySqlFlavor`.
 - `crates/manta-drivers/src/mssql.rs`: `tiberius` (TDS 7.3+) with a single `Mutex<Client>`.
 - `crates/manta-drivers/src/clickhouse.rs`: hand-written HTTP/1.1 client using `JSONCompact` output.
 - `crates/manta-drivers/src/duckdb.rs`: embedded duckdb on `spawn_blocking`. Also exports `query_tabular_with_duckdb` and `write_parquet_bytes`.
@@ -82,7 +82,10 @@ The driver layer turns a saved `ConnectionConfig` plus `ResolvedSecrets` into a 
 |---|---|---|---|
 | SQLite | `SqliteDriver::connect_with_ssh(cfg, secrets, Some(ssh))`; `file_path` required, `:memory:` allowed | `read_only()`: `PRAGMA query_only=ON`, plus an authorizer that denies ATTACH/DETACH/transaction/savepoint and every PRAGMA except an introspection allowlist; `SQLITE_LIMIT_ATTACHED=0`; all undone after the read | no / yes / yes / yes |
 | Postgres | `PostgresDriver::connect(cfg, secrets, ssh)`; pool per database, `RecyclingMethod::Clean`, 15 s connect, 30 s wait timeout | `BEGIN READ ONLY` -> `prepare` (rejects multi-statement) -> run -> `ROLLBACK` + `pg_advisory_unlock_all()`; the connection is discarded (`Conn.dirty`) unless the reset succeeded and the statement was plain | yes / yes / yes / yes |
+| Redshift | `PostgresDriver` (`PostgresFlavor::Redshift`), port `5439`, default db `dev`; optional `EngineOptions::Redshift` AWS IAM (`GetClusterCredentials` / Serverless `GetCredentials`) | `QueryClassifier` (`RedshiftSqlDialect`, blocks `unload`/`copy`/`pg_*_backend`) + `BEGIN READ ONLY` -> `prepare` -> `ROLLBACK` (skips `pg_advisory_unlock_all()`, `RecyclingMethod::Custom("SELECT 1")`) | yes / yes / yes / no |
+| QuestDB | `PostgresDriver` (`PostgresFlavor::QuestDb`), port `8812`, default db `qdb`, default user `admin`; `tables()`/`table_columns()` introspection, `LIMIT lo, hi` pagination | `QueryClassifier` (`PostgreSqlDialect` + `backup`/`copy` blocklist) single-statement read check + simple query protocol (no `BEGIN READ ONLY`) | no / no / no / no |
 | MySQL/MariaDB | `MySqlDriver::connect`; `PoolConstraints(0, 8)`, `reset_connection(true)`, `stmt_cache_size(0)`, `client_found_rows(true)` | `SET SESSION TRANSACTION READ ONLY` + `START TRANSACTION READ ONLY`, prepared statements only; `leave_read_only` disconnects on failure | no / yes / yes / yes |
+| Doris / StarRocks | `MySqlDriver` (`MySqlFlavor::{Doris, StarRocks}`), port `9030`, default user `root`; skips `COM_RESET_CONNECTION`, filters `__internal_schema`/`_statistics_` | `QueryClassifier` (`MySqlDialect` + `export`/`outfile`/`s3`/`hdfs`/`broker_load`) + text protocol (`COM_QUERY`) reads | no / no / yes / no |
 | MSSQL | `MsSqlDriver::connect`; one `Mutex<Client>`, `USE [db]` before each call | `execute_read` wraps the query in `BEGIN TRANSACTION` ... `IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION` (no read-only mode exists) | yes / yes / no / yes |
 | ClickHouse | `ClickHouseDriver::connect`; a new TCP/TLS connection per HTTP POST, `Connection: close`, 128 MiB response cap | `execute_read` sends the `readonly=1` URL parameter | no / no / no / no (`apply_edits` returns `Unsupported`; `apply_mutations` exists) |
 | DuckDB | `DuckDbDriver::connect`; `enable_external_access(false)`, `enable_autoload_extension(false)` | `BEGIN TRANSACTION READ ONLY` ... `ROLLBACK`; a DuckDB schema is reported as a "database" | no / yes / yes / yes |
@@ -98,8 +101,8 @@ Type mapping to `Value`:
 - DuckDB: `from_duck`. HugeInt and UBigInt become `Int` or, on overflow, `Text`. Decimal becomes `Text`. Nested types become `Json`.
 
 `sql_util` details (driven by `EngineKind::spec().sql` / `SqlSyntaxSpec`):
-- `quote_ident` quote characters (`IdentQuoteStyle`): backticks (`Backtick`) for MySQL/MariaDB/ClickHouse, `[...]` (`Bracket`) for MSSQL, `"..."` (`DoubleQuote`) for every other engine.
-- Placeholders (`BindParamStyle`): `$n` (`DollarNumbered`) for Postgres, `@Pn` (`AtPNumbered`) for MSSQL, `?` (`QuestionMark`) for every other engine.
+- `quote_ident` quote characters (`IdentQuoteStyle`): backticks (`Backtick`) for MySQL/MariaDB/ClickHouse/Doris/StarRocks, `[...]` (`Bracket`) for MSSQL, `"..."` (`DoubleQuote`) for every other engine (including Redshift and QuestDB).
+- Placeholders (`BindParamStyle`): `$n` (`DollarNumbered`) for Postgres/Redshift/QuestDB, `@Pn` (`AtPNumbered`) for MSSQL, `?` (`QuestionMark`) for every other engine (including Doris and StarRocks).
 - A `Value::Null` in a WHERE key emits `IS NULL` and is skipped in `*_bind_values`. Bind order must match `edit_bind_values` / `delete_bind_values`.
 - `build_page_sql_in` (`PaginationStyle`) returns `(page_sql, count_sql)`. MSSQL (`OffsetFetch`) uses `OFFSET .. FETCH NEXT`, with `ORDER BY (SELECT NULL)` when there is no sort.
 - `max_bind_params`: MSSQL 2 000, SQLite 32 000, all others 60 000. `batch_row_cap` clamps rows so `rows * cols` stays within that limit.
@@ -135,7 +138,7 @@ Type mapping to `Value`:
 - `PageRequest.filter` is raw SQL and cannot be bound. Run page queries only on read-only paths.
 - New serde fields on `ColumnInfo`, `IndexInfo`, `PageRequest`, `QueryResult`, `CellEdit` and similar types must use `#[serde(default, skip_serializing_if = ...)]`. The tests assert backward-compatible JSON.
 - `ResolvedSecrets` and `MantaError` debug output must stay redacted.
-- The `mysql` driver reports `cfg.engine`, so the same struct serves both MySQL and MariaDB.
+- The `mysql` driver reports `cfg.engine`, so the same struct serves MySQL, MariaDB, Doris, and StarRocks; the `postgres` driver likewise reports `cfg.engine` across PostgreSQL, Redshift, and QuestDB.
 
 ## Tests
 - Unit tests live inline (`#[cfg(test)]`) in each driver, plus in `manta-core` `driver.rs` and `connection.rs`.
@@ -145,6 +148,7 @@ Type mapping to `Value`:
   - `ssh_tls`: in-process SSH server and TLS on loopback; keys are generated at runtime.
   - `connection_groups`: store group persistence.
   - `pg_mysql`: unit tests always run. Live tests are `#[ignore]` and need `MANTA_TEST_PG_URL` / `MANTA_TEST_MYSQL_URL`. `MANTA_TEST_MYSQL_ENGINE=mariadb` switches the MySQL tests to MariaDB.
+  - `wave1_olap`: unit tests always run. Live tests are `#[ignore]` and read `MANTA_TEST_REDSHIFT_URL`, `MANTA_TEST_DORIS_PORT` (optional `MANTA_TEST_DORIS_PASSWORD`), `MANTA_TEST_STARROCKS_PORT` (optional `MANTA_TEST_STARROCKS_PASSWORD`), and `MANTA_TEST_QUESTDB_PORT` (optional `MANTA_TEST_QUESTDB_USER` / `MANTA_TEST_QUESTDB_PASSWORD`).
 - Commands:
   - `cargo test -p manta-app --test engine_registry_contract` (enforces `EngineKind::ALL` exhaustiveness, `EngineSpec.features` parity with all 6 domain dialect resolvers, and `ReleaseStatus::ReleaseComplete` zero-`Todo` gate)
   - `cargo test -p manta-drivers`
@@ -165,7 +169,28 @@ Type mapping to `Value`:
     cargo test -p manta-drivers --test pg_mysql -- --ignored
     ```
   - MariaDB: port 13307 with `MANTA_TEST_MYSQL_ENGINE=mariadb`.
-  - The same env vars run the `manta-app` live tests (`data_rewind`, `server_dashboard`): `cargo test -p manta-app -- --ignored live_`.
+  - Wave 1 OLAP Docker containers (Doris, StarRocks, QuestDB):
+    ```
+    docker run -d --name manta-test-doris -p 127.0.0.1:19030:9030 -p 127.0.0.1:18030:8030 -p 127.0.0.1:18040:8040 \
+      apache/doris:all-in-one-4.1.3
+    docker run -d --name manta-test-starrocks -p 127.0.0.1:29030:9030 -p 127.0.0.1:28030:8030 -p 127.0.0.1:28040:8040 \
+      starrocks/allin1-ubuntu
+    docker run -d --name manta-test-questdb -p 127.0.0.1:18812:8812 -p 127.0.0.1:19000:9000 \
+      questdb/questdb
+    ```
+    Wait ~30 s for FE/BE startup on Doris and StarRocks, then run:
+    ```
+    MANTA_TEST_DORIS_PORT=19030 \
+    MANTA_TEST_STARROCKS_PORT=29030 \
+    MANTA_TEST_QUESTDB_PORT=18812 \
+    cargo test -p manta-drivers --test wave1_olap -- --ignored
+    ```
+    For Amazon Redshift (no local container), run `live_redshift_smoke` with:
+    ```
+    MANTA_TEST_REDSHIFT_URL=redshift://user:pass@host:5439/dev \
+    cargo test -p manta-drivers --test wave1_olap live_redshift_smoke -- --ignored
+    ```
+  - The same PG/MySQL env vars run the `manta-app` live tests (`data_rewind`, `server_dashboard`): `cargo test -p manta-app -- --ignored live_`.
 - No live test targets ClickHouse, MSSQL, Redis or Mongo; their coverage is the inline unit tests.
 
 ## Common changes

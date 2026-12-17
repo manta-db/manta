@@ -13,17 +13,7 @@ use manta_app::ui::tokens::{DARK, LIGHT, contrast};
 use manta_core::agent::{AgentId, BuiltInAgent};
 use manta_core::connection::EngineKind;
 
-const ENGINES: [EngineKind; 9] = [
-    EngineKind::Postgres,
-    EngineKind::MySql,
-    EngineKind::MariaDb,
-    EngineKind::Sqlite,
-    EngineKind::MsSql,
-    EngineKind::ClickHouse,
-    EngineKind::DuckDb,
-    EngineKind::MongoDb,
-    EngineKind::Redis,
-];
+const ENGINES: &[EngineKind] = EngineKind::ALL;
 
 #[test]
 fn resolve_palette_follows_appearance() {
@@ -82,10 +72,15 @@ fn brand_icon_table() {
         }
     );
     assert!(matches!(engine_icon(EngineKind::MsSql), BrandIcon::Letters { .. }));
+    assert!(matches!(engine_icon(EngineKind::Redshift), BrandIcon::Letters { .. }));
+    assert!(matches!(engine_icon(EngineKind::Doris), BrandIcon::Letters { .. }));
+    assert!(matches!(engine_icon(EngineKind::StarRocks), BrandIcon::Letters { .. }));
+    assert!(matches!(engine_icon(EngineKind::QuestDb), BrandIcon::Letters { .. }));
     // Every logo the tables name is embedded, and a one-colour logo stays visible on
     // its tile (WCAG 1.4.11 non-text contrast, 3:1).
     let tiles = ENGINES
-        .into_iter()
+        .iter()
+        .copied()
         .map(engine_icon)
         .chain(BuiltInAgent::ALL.into_iter().filter_map(agent_brand));
     for icon in tiles {
@@ -139,7 +134,7 @@ fn brand_icon_falls_back() {
             .unwrap()
             .is_some()
     );
-    for e in ENGINES {
+    for &e in ENGINES {
         let fallback = brand_fallback(e);
         let BrandIcon::Letters { text, fg, bg } = fallback else {
             panic!("{e:?}: fallback must be letters");

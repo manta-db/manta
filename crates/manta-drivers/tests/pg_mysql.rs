@@ -206,6 +206,29 @@ fn registry_has_sqlite_postgres_mysql_mariadb() {
     }
 }
 
+#[test]
+fn redshift_registry_supports_redshift_engine() {
+    let mut reg = DriverRegistry::new();
+    register_builtin_drivers(&mut reg, ssh_manager());
+    assert!(reg.supports(EngineKind::Redshift));
+}
+
+#[test]
+fn doris_and_starrocks_registry_supports_engines() {
+    let mut reg = DriverRegistry::new();
+    register_builtin_drivers(&mut reg, ssh_manager());
+    assert!(reg.supports(EngineKind::Doris));
+    assert!(reg.supports(EngineKind::StarRocks));
+}
+
+#[cfg(feature = "questdb")]
+#[test]
+fn questdb_registry_supports_questdb_engine() {
+    let mut reg = DriverRegistry::new();
+    register_builtin_drivers(&mut reg, ssh_manager());
+    assert!(reg.supports(EngineKind::QuestDb));
+}
+
 // ---------------------------------------------------------------- live helpers
 
 fn config_from_url(url: &str, engine: EngineKind) -> (ConnectionConfig, ResolvedSecrets) {

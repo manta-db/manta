@@ -424,6 +424,16 @@ pub fn build_batch_insert_sql_in(
 
 /// Strips a synthetic leading row-identity column (`__manta_rowid__` / `__manta_ctid__`)
 /// out of `page.columns` / `page.rows` and stores its values in `page.row_ids`.
+#[cfg_attr(
+    not(any(
+        feature = "sqlite",
+        feature = "sqlcipher",
+        feature = "postgres",
+        feature = "redshift",
+        feature = "questdb"
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn strip_hidden_row_id(page: &mut QueryResult, hidden_col: &str) {
     if page.columns.first().is_some_and(|c| c.name == hidden_col) {
         page.columns.remove(0);

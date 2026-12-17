@@ -36,6 +36,11 @@ fn schemes_map_to_engines() {
     assert_eq!(ok("mssql://h").engine, EngineKind::MsSql);
     assert_eq!(ok("clickhouse://h").engine, EngineKind::ClickHouse);
     assert!(ok("clickhouses://h").tls);
+    assert_eq!(ok("redshift://h/dev").engine, EngineKind::Redshift);
+    assert!(ok("redshifts://h/dev").tls);
+    assert_eq!(ok("doris://h/db").engine, EngineKind::Doris);
+    assert_eq!(ok("starrocks://h/db").engine, EngineKind::StarRocks);
+    assert_eq!(ok("questdb://h/qdb").engine, EngineKind::QuestDb);
     assert_eq!(ok("redis://h/0").engine, EngineKind::Redis);
     assert!(ok("rediss://h/2").tls);
     assert_eq!(ok("mongodb://h/app").engine, EngineKind::MongoDb);

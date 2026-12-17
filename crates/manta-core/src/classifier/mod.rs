@@ -11,7 +11,7 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::{
     ClickHouseDialect, Dialect, DuckDbDialect, GenericDialect, MsSqlDialect, MySqlDialect,
-    PostgreSqlDialect, SQLiteDialect,
+    PostgreSqlDialect, RedshiftSqlDialect, SQLiteDialect,
 };
 use sqlparser::parser::Parser;
 
@@ -97,17 +97,16 @@ pub(crate) fn classify_with_spec(spec: &EngineSpec, input: &str) -> Classificati
 
 fn classify_sql(sql: &SqlSyntaxSpec, input: &str) -> Classification {
     let dialect = dialect_for_kind(sql.parser_dialect);
+    let check_into_outfile = blocks_into_outfile(sql);
 
     let statements = match Parser::parse_sql(dialect.as_ref(), input) {
         Ok(stmts) => stmts,
         Err(err) => {
-            if sql.parser_dialect == SqlParserDialectKind::ClickHouse
-                && contains_clickhouse_into_outfile(input)
-            {
+            if check_into_outfile && contains_into_outfile(input, sql.supports_hash_comments) {
                 return Classification {
                     kind: StatementKind::Write,
                     statement_count: 1,
-                    reason: "ClickHouse `INTO OUTFILE` writes to local filesystem".into(),
+                    reason: "`INTO OUTFILE` writes to local filesystem".into(),
                 };
             }
             if sql.parser_dialect == SqlParserDialectKind::DuckDb
@@ -135,12 +134,10 @@ fn classify_sql(sql: &SqlSyntaxSpec, input: &str) -> Classification {
     let mut visitor = AstClassifierVisitor::new(sql);
     let _ = statements.visit(&mut visitor);
 
-    if sql.parser_dialect == SqlParserDialectKind::ClickHouse
-        && contains_clickhouse_into_outfile(input)
-    {
+    if check_into_outfile && contains_into_outfile(input, sql.supports_hash_comments) {
         visitor.promote(
             StatementKind::Write,
-            "ClickHouse `INTO OUTFILE` writes to local filesystem",
+            "`INTO OUTFILE` writes to local filesystem",
         );
     }
 
@@ -190,8 +187,16 @@ fn classify_duckdb_summarize(
     }
 }
 
-/// Detects ClickHouse `INTO OUTFILE` outside SQL string literals and comments.
-fn contains_clickhouse_into_outfile(input: &str) -> bool {
+fn blocks_into_outfile(sql: &SqlSyntaxSpec) -> bool {
+    sql.parser_dialect == SqlParserDialectKind::ClickHouse
+        || sql
+            .extra_dangerous_functions
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case("outfile"))
+}
+
+/// Detects `INTO OUTFILE` outside SQL string literals and comments.
+fn contains_into_outfile(input: &str, hash_comments: bool) -> bool {
     let mut tokens: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut chars = input.chars().peekable();
@@ -202,7 +207,7 @@ fn contains_clickhouse_into_outfile(input: &str) -> bool {
                     tokens.push(std::mem::take(&mut cur));
                 }
                 while let Some(c) = chars.next() {
-                    if c == '\\' {
+                    if c == '\\' && ch != '`' {
                         let _ = chars.next();
                     } else if c == ch {
                         if chars.peek() == Some(&ch) {
@@ -214,6 +219,16 @@ fn contains_clickhouse_into_outfile(input: &str) -> bool {
                 }
             }
             '-' if chars.peek() == Some(&'-') => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+            }
+            '#' if hash_comments => {
                 if !cur.is_empty() {
                     tokens.push(std::mem::take(&mut cur));
                 }
@@ -254,6 +269,7 @@ fn contains_clickhouse_into_outfile(input: &str) -> bool {
 fn dialect_for_kind(kind: SqlParserDialectKind) -> Box<dyn Dialect> {
     match kind {
         SqlParserDialectKind::Postgres => Box::new(PostgreSqlDialect {}),
+        SqlParserDialectKind::Redshift => Box::new(RedshiftSqlDialect {}),
         SqlParserDialectKind::MySql => Box::new(MySqlDialect {}),
         SqlParserDialectKind::Sqlite => Box::new(SQLiteDialect {}),
         SqlParserDialectKind::MsSql => Box::new(MsSqlDialect {}),
@@ -333,8 +349,10 @@ impl Visitor for AstClassifierVisitor<'_> {
     }
 
     fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<Self::Break> {
-        if self.sql.parser_dialect == SqlParserDialectKind::Postgres
-            && let Statement::Set(set) = statement
+        if matches!(
+            self.sql.parser_dialect,
+            SqlParserDialectKind::Postgres | SqlParserDialectKind::Redshift
+        ) && let Statement::Set(set) = statement
             && is_transaction_scoped_set(set)
         {
             self.promote(StatementKind::Write, "transaction-scoped SET");
@@ -430,18 +448,22 @@ fn function_effect(sql: &SqlSyntaxSpec, name: &str) -> Option<StatementKind> {
         "sp_oamethod",
     ];
 
-    let (write, session): (&[&str], &[&str]) = match sql.parser_dialect {
-        SqlParserDialectKind::Postgres => (PG_WRITE, PG_SESSION),
-        SqlParserDialectKind::MySql => (MYSQL_WRITE, MYSQL_SESSION),
-        SqlParserDialectKind::Sqlite => (SQLITE_WRITE, &[]),
-        SqlParserDialectKind::DuckDb => (DUCKDB_WRITE, &[]),
-        SqlParserDialectKind::ClickHouse => (CLICKHOUSE_WRITE, &[]),
-        SqlParserDialectKind::MsSql => (MSSQL_WRITE, &[]),
-        SqlParserDialectKind::Generic => (&[], &[]),
+    const REDSHIFT_EXTRA_WRITE: &[&str] = &["unload", "copy"];
+
+    let (write, extra_write, session): (&[&str], &[&str], &[&str]) = match sql.parser_dialect {
+        SqlParserDialectKind::Postgres => (PG_WRITE, &[], PG_SESSION),
+        SqlParserDialectKind::Redshift => (PG_WRITE, REDSHIFT_EXTRA_WRITE, PG_SESSION),
+        SqlParserDialectKind::MySql => (MYSQL_WRITE, &[], MYSQL_SESSION),
+        SqlParserDialectKind::Sqlite => (SQLITE_WRITE, &[], &[]),
+        SqlParserDialectKind::DuckDb => (DUCKDB_WRITE, &[], &[]),
+        SqlParserDialectKind::ClickHouse => (CLICKHOUSE_WRITE, &[], &[]),
+        SqlParserDialectKind::MsSql => (MSSQL_WRITE, &[], &[]),
+        SqlParserDialectKind::Generic => (&[], &[], &[]),
     };
     if session.iter().any(|p| pattern_matches(p, name)) {
         Some(StatementKind::SessionSwitch)
     } else if write.iter().any(|p| pattern_matches(p, name))
+        || extra_write.iter().any(|p| pattern_matches(p, name))
         || sql
             .extra_dangerous_functions
             .iter()
@@ -857,6 +879,192 @@ mod tests {
         assert_eq!(
             QueryClassifier::classify(EngineKind::Postgres, "ALTER TABLE t ADD COLUMN x INT;").kind,
             StatementKind::Ddl
+        );
+    }
+
+    #[test]
+    fn wave1_classifiers_allow_reads_and_block_dangerous_analytics_constructs() {
+        // Redshift: SELECT/WITH/EXPLAIN/SHOW allowed; UNLOAD, COPY, PG_TERMINATE_BACKEND,
+        // PG_CANCEL_BACKEND, SET_CONFIG, and inherited PG dangerous functions rejected.
+        for read_sql in [
+            "SELECT 1",
+            "WITH c AS (SELECT id FROM sales) SELECT * FROM c LIMIT 10",
+            "SELECT \"id\" FROM \"public\".\"sales\" WHERE \"name\" ILIKE '%abc%' LIMIT 10",
+            "EXPLAIN SELECT * FROM sales",
+            "SHOW TABLES",
+        ] {
+            assert_eq!(
+                QueryClassifier::classify(EngineKind::Redshift, read_sql).kind,
+                StatementKind::Read,
+                "Redshift read should be allowed: {read_sql}"
+            );
+        }
+        for dangerous_sql in [
+            "UNLOAD ('select 1') TO 's3://b/k'",
+            "UNLOAD ('select 1') TO 's3://b/k' IAM_ROLE 'arn:aws:iam::123:role/r'",
+            "COPY t FROM 's3://b'",
+            "SELECT pg_terminate_backend(1)",
+            "SELECT /*c*/ PG_TERMINATE_BACKEND(1)",
+            "SELECT pg_cancel_backend(1)",
+            "SELECT set_config('search_path', 'evil', false)",
+            "SELECT unload('x')",
+            "SELECT copy('x')",
+            "SELECT dblink_exec('host=x', 'DELETE FROM users')",
+        ] {
+            let res = QueryClassifier::classify(EngineKind::Redshift, dangerous_sql);
+            assert!(
+                !res.is_read_only(),
+                "Redshift dangerous construct must NOT classify as Read: {dangerous_sql} => {res:?}"
+            );
+        }
+        assert_eq!(
+            QueryClassifier::classify(EngineKind::Redshift, "COPY t FROM 's3://b'").kind,
+            StatementKind::Write
+        );
+        assert_eq!(
+            QueryClassifier::classify(EngineKind::Redshift, "SELECT pg_terminate_backend(1)").kind,
+            StatementKind::Write
+        );
+        assert_eq!(
+            QueryClassifier::classify(
+                EngineKind::Redshift,
+                "SELECT /*c*/ PG_TERMINATE_BACKEND(1)"
+            )
+            .kind,
+            StatementKind::Write
+        );
+        assert_eq!(
+            QueryClassifier::classify(EngineKind::Redshift, "SELECT pg_cancel_backend(1)").kind,
+            StatementKind::Write
+        );
+        assert_eq!(
+            QueryClassifier::classify(
+                EngineKind::Redshift,
+                "SELECT set_config('search_path', 'evil', false)"
+            )
+            .kind,
+            StatementKind::SessionSwitch
+        );
+
+        // Doris & StarRocks: SELECT/SHOW/DESCRIBE allowed; s3/hdfs/broker_load/export/outfile rejected.
+        for engine in [EngineKind::Doris, EngineKind::StarRocks] {
+            for read_sql in [
+                "SELECT 1",
+                "SELECT * FROM `my_table` LIMIT 10",
+                "SHOW DATABASES",
+                "SHOW TABLES",
+                "SHOW CREATE TABLE `my_table`",
+                "DESCRIBE `my_table`",
+                "SELECT * FROM information_schema.partitions WHERE table_name = 'my_table' LIMIT 50",
+                "SELECT 'into outfile'",
+                "SELECT 1 # INTO OUTFILE '/tmp/x'",
+            ] {
+                assert_eq!(
+                    QueryClassifier::classify(engine, read_sql).kind,
+                    StatementKind::Read,
+                    "{engine:?} read should be allowed: {read_sql}"
+                );
+            }
+            for dangerous_sql in [
+                "SELECT * FROM s3('s3://bucket/file')",
+                "SELECT * FROM s3('uri' = 's3://bucket/file')",
+                "SELECT * FROM (SELECT * FROM s3('s3://b/k')) t",
+                "WITH x AS (SELECT * FROM hdfs('hdfs://nn/p')) SELECT * FROM x",
+                "SELECT * FROM hdfs('hdfs://nn/path')",
+                "SELECT broker_load('job')",
+                "EXPORT TABLE db.tbl TO 's3://b/k'",
+                "SELECT 1 INTO OUTFILE '/tmp/x'",
+                "SELECT 1 INTO /*c*/ OUTFILE '/tmp/x'",
+                "SELECT `a\\` INTO OUTFILE '/tmp/x'",
+                "SELECT * FROM t INTO OUTFILE '/tmp/x'",
+                "SELECT LOAD_FILE('/etc/passwd')",
+                "SELECT GET_LOCK('a', 10)",
+                "SELECT * FROM local('file_path' = '/etc/passwd')",
+                "SELECT * FROM local('/etc/passwd')",
+                "SELECT * FROM files('path' = 's3://b/k')",
+                "SELECT * FROM files('s3://b/k')",
+                "SELECT * FROM file('/etc/passwd')",
+                "SELECT file('/etc/passwd')",
+            ] {
+                let res = QueryClassifier::classify(engine, dangerous_sql);
+                assert!(
+                    !res.is_read_only(),
+                    "{engine:?} dangerous construct must NOT classify as Read: {dangerous_sql} => {res:?}"
+                );
+            }
+            assert_eq!(
+                QueryClassifier::classify(engine, "SELECT * FROM local('/etc/passwd')").kind,
+                StatementKind::Write
+            );
+            assert_eq!(
+                QueryClassifier::classify(engine, "SELECT * FROM files('s3://b/k')").kind,
+                StatementKind::Write
+            );
+            assert_eq!(
+                QueryClassifier::classify(engine, "SELECT * FROM file('/etc/passwd')").kind,
+                StatementKind::Write
+            );
+            assert_eq!(
+                QueryClassifier::classify(engine, "SELECT * FROM s3('s3://bucket/file')").kind,
+                StatementKind::Write
+            );
+            assert_eq!(
+                QueryClassifier::classify(engine, "SELECT * FROM (SELECT * FROM s3('s3://b/k')) t")
+                    .kind,
+                StatementKind::Write
+            );
+            assert_eq!(
+                QueryClassifier::classify(engine, "SELECT 1 INTO OUTFILE '/tmp/x'").kind,
+                StatementKind::Write
+            );
+            assert_eq!(
+                QueryClassifier::classify(engine, "SELECT 1 INTO /*c*/ OUTFILE '/tmp/x'").kind,
+                StatementKind::Write
+            );
+            assert_eq!(
+                QueryClassifier::classify(engine, "SELECT `a\\` INTO OUTFILE '/tmp/x'").kind,
+                StatementKind::Write
+            );
+        }
+
+        // QuestDB: safe SELECT/SHOW reads allowed; BACKUP DATABASE, COPY, and PG dangerous functions rejected.
+        for read_sql in [
+            "SELECT 1",
+            "SELECT * FROM \"trades\" LIMIT 10",
+            "SELECT * FROM \"trades\" LIMIT -10",
+            "SELECT * FROM trades WHERE symbol = 'BTC-USD' ORDER BY ts DESC LIMIT 10",
+            "SELECT * FROM table_columns('trades')",
+            "SHOW TABLES",
+        ] {
+            assert_eq!(
+                QueryClassifier::classify(EngineKind::QuestDb, read_sql).kind,
+                StatementKind::Read,
+                "QuestDb read should be allowed: {read_sql}"
+            );
+        }
+        for dangerous_sql in [
+            "BACKUP DATABASE",
+            "SELECT backup()",
+            "COPY t FROM '/tmp/x'",
+            "SELECT copy('t')",
+            "SELECT pg_terminate_backend(1)",
+            "SELECT /*c*/ PG_TERMINATE_BACKEND(1)",
+            "SELECT set_config('a', 'b', false)",
+        ] {
+            let res = QueryClassifier::classify(EngineKind::QuestDb, dangerous_sql);
+            assert!(
+                !res.is_read_only(),
+                "QuestDb dangerous construct must NOT classify as Read: {dangerous_sql} => {res:?}"
+            );
+        }
+        assert_eq!(
+            QueryClassifier::classify(EngineKind::QuestDb, "COPY t FROM '/tmp/x'").kind,
+            StatementKind::Write
+        );
+        assert_eq!(
+            QueryClassifier::classify(EngineKind::QuestDb, "SELECT /*c*/ PG_TERMINATE_BACKEND(1)")
+                .kind,
+            StatementKind::Write
         );
     }
 }
