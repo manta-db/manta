@@ -772,7 +772,7 @@ impl fmt::Debug for PinotDriver {
 
 impl PinotDriver {
     /// Connects to an Apache Pinot broker (and optional validated controller), opening any
-    /// configured tunnel and verifying reachability and credentials with `SELECT 1`.
+    /// configured tunnel and verifying reachability and credentials with `SHOW TABLES`.
     pub async fn connect(
         cfg: &ConnectionConfig,
         secrets: &ResolvedSecrets,
@@ -886,10 +886,10 @@ impl PinotDriver {
         })
     }
 
-    /// Executes a lightweight `SELECT 1` liveness check against the broker.
+    /// Executes a lightweight `SHOW TABLES` liveness check against the broker.
     pub async fn ping(&self) -> Result<()> {
         self.ensure_open()?;
-        self.execute_broker_sql("SELECT 1", Some(1)).await?;
+        self.execute_broker_sql("SHOW TABLES", Some(1)).await?;
         Ok(())
     }
 
@@ -1502,20 +1502,6 @@ mod tests {
             let body = req.body_json();
             let sql = body["sql"].as_str().unwrap_or("");
             match sql {
-                "SELECT 1" => MockHttpReply::json(
-                    "200 OK",
-                    serde_json::json!({
-                        "resultTable": {
-                            "dataSchema": {
-                                "columnNames": ["EXPR$0"],
-                                "columnDataTypes": ["INT"]
-                            },
-                            "rows": [[1]]
-                        },
-                        "exceptions": [],
-                        "numRowsResultSet": 1
-                    }),
-                ),
                 "SELECT * FROM \"all_types\"" => MockHttpReply::json(
                     "200 OK",
                     serde_json::json!({
@@ -1644,6 +1630,14 @@ mod tests {
         let drv = PinotDriver::connect(&cfg_with_ctrl, &ResolvedSecrets::default(), test_ssh())
             .await
             .unwrap();
+        assert_eq!(
+            broker_rec
+                .lock()
+                .unwrap()
+                .last()
+                .and_then(|r| r.body_json()["sql"].as_str().map(str::to_string)),
+            Some("SHOW TABLES".to_string())
+        );
 
         assert_eq!(drv.engine(), EngineKind::Pinot);
         let caps = drv.capabilities();
@@ -1940,6 +1934,7 @@ mod tests {
             .unwrap();
         let after_ping = recorded.lock().unwrap().len();
         assert_eq!(after_ping, 1);
+        assert_eq!(recorded.lock().unwrap()[0].body_json()["sql"], "SHOW TABLES");
 
         let blocked_queries = [
             "INSERT INTO events VALUES (1)",
@@ -2100,13 +2095,13 @@ mod tests {
     async fn pinot_fetch_page_and_stream_read_work_with_limit_offset_and_chunking() {
         let (broker_port, recorded, broker_srv) = spawn_mock_server(|req| async move {
             let sql = req.body_json()["sql"].as_str().unwrap_or("").to_string();
-            if sql == "SELECT 1" {
+            if sql == "SHOW TABLES" {
                 MockHttpReply::json(
                     "200 OK",
                     serde_json::json!({
                         "resultTable": {
-                            "dataSchema": { "columnNames": ["1"], "columnDataTypes": ["INT"] },
-                            "rows": [[1]]
+                            "dataSchema": { "columnNames": ["tableName"], "columnDataTypes": ["STRING"] },
+                            "rows": [["events"]]
                         },
                         "exceptions": []
                     }),
@@ -2189,6 +2184,7 @@ mod tests {
             .iter()
             .map(|r| r.body_json()["sql"].as_str().unwrap_or("").to_string())
             .collect();
+        assert_eq!(sqls.first().map(String::as_str), Some("SHOW TABLES"));
         assert!(
             sqls.iter().any(|s| {
                 s == r#"SELECT * FROM "events" WHERE (status = 'ok') ORDER BY "id" DESC LIMIT 2"#
@@ -2541,13 +2537,13 @@ mod tests {
     async fn pinot_handles_explicit_null_arrays_and_defaults_in_broker_and_controller_json() {
         let (broker_port, _, broker_srv) = spawn_mock_server(|req| async move {
             let sql = req.body_json()["sql"].as_str().unwrap_or("").to_string();
-            if sql == "SELECT 1" {
+            if sql == "SHOW TABLES" {
                 MockHttpReply::json(
                     "200 OK",
                     serde_json::json!({
                         "resultTable": {
-                            "dataSchema": { "columnNames": ["1"], "columnDataTypes": ["INT"] },
-                            "rows": [[1]]
+                            "dataSchema": { "columnNames": ["tableName"], "columnDataTypes": ["STRING"] },
+                            "rows": [["nullable_tbl"]]
                         },
                         "exceptions": null
                     }),
