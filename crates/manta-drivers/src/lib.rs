@@ -8,6 +8,8 @@ mod cancel;
 #[cfg(feature = "clickhouse")]
 pub mod clickhouse;
 pub mod cloud_auth;
+#[cfg(feature = "druid")]
+pub mod druid;
 #[cfg(feature = "duckdb")]
 pub mod duckdb;
 #[cfg(feature = "http-driver")]
@@ -42,11 +44,11 @@ use manta_core::driver::DriverRegistry;
 use crate::ssh::SshTunnelManager;
 
 /// Registers every driver whose cargo feature is enabled. Drivers that can tunnel
-/// (PostgreSQL, Redshift, QuestDB, MySQL, MariaDB, Doris, StarRocks, ClickHouse, Trino, Presto, MSSQL, Redis, MongoDB)
+/// (PostgreSQL, Redshift, QuestDB, MySQL, MariaDB, Doris, StarRocks, ClickHouse, Trino, Presto, Druid, MSSQL, Redis, MongoDB)
 /// share `ssh`; each driver owns its tunnel for its lifetime.
 // Without a tunnelling driver `ssh` (and, with no driver at all, `reg`) goes unused.
 #[cfg_attr(
-    not(any(feature = "postgres", feature = "redshift", feature = "questdb", feature = "mysql", feature = "doris", feature = "starrocks", feature = "clickhouse", feature = "trino", feature = "presto", feature = "mssql", feature = "redis", feature = "mongodb")),
+    not(any(feature = "postgres", feature = "redshift", feature = "questdb", feature = "mysql", feature = "doris", feature = "starrocks", feature = "clickhouse", feature = "trino", feature = "presto", feature = "druid", feature = "mssql", feature = "redis", feature = "mongodb")),
     allow(unused_variables)
 )]
 pub fn register_builtin_drivers(reg: &mut DriverRegistry, ssh: Arc<SshTunnelManager>) {
@@ -165,6 +167,20 @@ pub fn register_builtin_drivers(reg: &mut DriverRegistry, ssh: Arc<SshTunnelMana
                 }),
             );
         }
+    }
+    #[cfg(feature = "druid")]
+    {
+        let ssh = ssh.clone();
+        reg.register(
+            manta_core::connection::EngineKind::Druid,
+            Arc::new(move |(cfg, secrets)| {
+                let ssh = ssh.clone();
+                Box::pin(async move {
+                    let drv = druid::DruidDriver::connect(&cfg, &secrets, ssh).await?;
+                    Ok(Arc::new(drv) as Arc<dyn manta_core::driver::DriverAdapter>)
+                })
+            }),
+        );
     }
     #[cfg(feature = "mssql")]
     {
