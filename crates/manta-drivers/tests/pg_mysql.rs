@@ -213,6 +213,14 @@ fn redshift_registry_supports_redshift_engine() {
     assert!(reg.supports(EngineKind::Redshift));
 }
 
+#[test]
+fn doris_and_starrocks_registry_supports_engines() {
+    let mut reg = DriverRegistry::new();
+    register_builtin_drivers(&mut reg, ssh_manager());
+    assert!(reg.supports(EngineKind::Doris));
+    assert!(reg.supports(EngineKind::StarRocks));
+}
+
 // ---------------------------------------------------------------- live helpers
 
 fn config_from_url(url: &str, engine: EngineKind) -> (ConnectionConfig, ResolvedSecrets) {

@@ -1,14 +1,22 @@
-//! MySQL / MariaDB driver on a `mysql_async` pool (`reset_connection(true)`), with optional
+//! MySQL / MariaDB / Apache Doris / StarRocks driver on a `mysql_async` pool, with optional
 //! SSH tunnel and rustls TLS (ring provider; see [`build_ssl_opts`]).
 //!
-//! Read layer (layer 2): every read runs as `START TRANSACTION READ ONLY` -> statement ->
-//! `ROLLBACK`. The statement is *prepared*, never sent as text: the server rejects
-//! multi-statement text in `PREPARE`, so user SQL cannot `COMMIT` out of the transaction.
+//! Read layer (layer 2):
+//! - MySQL / MariaDB (`supports_transactions`): every read runs as
+//!   `SET SESSION TRANSACTION READ ONLY` + `START TRANSACTION READ ONLY` -> prepared statement
+//!   (`COM_STMT_PREPARE`) -> `ROLLBACK` + `SET SESSION TRANSACTION READ WRITE`. Preparing stops
+//!   multi-statement `COMMIT` escapes.
+//! - Apache Doris / StarRocks (`!supports_transactions`, `enforces_classifier_on_read`):
+//!   `COM_RESET_CONNECTION` is disabled, read-only session/transaction SQL is omitted, reads use
+//!   text protocol (`COM_QUERY`) because FEs reject `COM_STMT_PREPARE` for `SHOW`/`DESCRIBE`/
+//!   `EXPLAIN`/catalog queries, and `QueryClassifier` enforces single-statement `StatementKind::Read`
+//!   before any read query reaches the wire.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use manta_core::classifier::{QueryClassifier, StatementKind};
 use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::driver::{
     CellEdit, ColumnInfo, ColumnOrigin, DataModel, DriverAdapter, DriverCapabilities, FailedRow,
@@ -23,7 +31,7 @@ use mysql_async::consts::{ColumnFlags, ColumnType};
 use mysql_async::prelude::{Protocol, Queryable};
 use mysql_async::{
     ClientIdentity, Column, Conn, Opts, OptsBuilder, Params, Pool, PoolConstraints, PoolOpts, Row,
-    SslOpts, TxOpts, Value as MyValue,
+    SslOpts, TextProtocol, TxOpts, Value as MyValue,
 };
 
 use crate::cancel::{ExecGuard, Executions};
@@ -37,8 +45,234 @@ use crate::ssh::{ActiveTunnel, SshTunnelManager};
 /// MySQL error `ER_CANT_CHANGE_TX_CHARACTERISTICS` (same code on MariaDB).
 const ER_CANT_CHANGE_TX_CHARACTERISTICS: u16 = 1568;
 const ER_ACCESS_DENIED: u16 = 1045;
+const ER_BAD_FIELD_ERROR: u16 = 1054;
+const ER_UNKNOWN_TABLE: u16 = 1109;
+const ER_NO_SUCH_TABLE: u16 = 1146;
 const BINARY_CHARSET: u16 = 63;
 const POOL_SIZE: usize = 8;
+
+/// Wire/catalog dialect flavor parameterized within [`MySqlDriver`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(all(feature = "doris", feature = "starrocks")), allow(dead_code))]
+pub(crate) enum MySqlFlavor {
+    MySql,
+    MariaDb,
+    Doris,
+    StarRocks,
+}
+
+impl MySqlFlavor {
+    pub(crate) fn from_engine(engine: EngineKind) -> Result<Self> {
+        match engine {
+            EngineKind::MySql => Ok(Self::MySql),
+            EngineKind::MariaDb => Ok(Self::MariaDb),
+            #[cfg(feature = "doris")]
+            EngineKind::Doris => Ok(Self::Doris),
+            #[cfg(not(feature = "doris"))]
+            EngineKind::Doris => Err(MantaError::Unsupported(
+                "Doris driver support is not enabled in this build".into(),
+            )),
+            #[cfg(feature = "starrocks")]
+            EngineKind::StarRocks => Ok(Self::StarRocks),
+            #[cfg(not(feature = "starrocks"))]
+            EngineKind::StarRocks => Err(MantaError::Unsupported(
+                "StarRocks driver support is not enabled in this build".into(),
+            )),
+            other => Err(MantaError::Unsupported(format!(
+                "MySqlDriver does not handle engine {other:?}"
+            ))),
+        }
+    }
+
+    pub(crate) fn capabilities(self) -> DriverCapabilities {
+        match self {
+            Self::MySql | Self::MariaDb => DriverCapabilities {
+                data_model: DataModel::Tabular,
+                supports_schemas: false,
+                supports_transactions: true,
+                supports_explain: true,
+                supports_cancel: true,
+                supports_inline_edit: true,
+                supports_pagination: true,
+            },
+            Self::Doris | Self::StarRocks => DriverCapabilities {
+                data_model: DataModel::Tabular,
+                supports_schemas: false,
+                supports_transactions: false,
+                supports_explain: true,
+                supports_cancel: true,
+                supports_inline_edit: false,
+                supports_pagination: true,
+            },
+        }
+    }
+
+    pub(crate) fn resets_connection(self) -> bool {
+        match self {
+            Self::MySql | Self::MariaDb => true,
+            // Apache Doris and StarRocks FEs do not support COM_RESET_CONNECTION (opcode 0x1f).
+            Self::Doris | Self::StarRocks => false,
+        }
+    }
+
+    pub(crate) fn supports_transactions(self) -> bool {
+        match self {
+            Self::MySql | Self::MariaDb => true,
+            // Doris and StarRocks FEs do not support MySQL read-only session/tx statements reliably.
+            Self::Doris | Self::StarRocks => false,
+        }
+    }
+
+    pub(crate) fn uses_prepared_read(self) -> bool {
+        match self {
+            Self::MySql | Self::MariaDb => true,
+            // Doris and StarRocks FEs reject COM_STMT_PREPARE on SHOW/DESCRIBE/EXPLAIN and
+            // many analytical/catalog queries; read safety is enforced via QueryClassifier.
+            Self::Doris | Self::StarRocks => false,
+        }
+    }
+
+    pub(crate) fn enforces_classifier_on_read(self) -> bool {
+        match self {
+            Self::MySql | Self::MariaDb => false,
+            Self::Doris | Self::StarRocks => true,
+        }
+    }
+
+    pub(crate) fn supports_routines(self) -> bool {
+        match self {
+            Self::MySql | Self::MariaDb => true,
+            Self::Doris | Self::StarRocks => false,
+        }
+    }
+
+    pub(crate) fn supports_sequences(self) -> bool {
+        match self {
+            Self::MariaDb => true,
+            Self::MySql | Self::Doris | Self::StarRocks => false,
+        }
+    }
+
+    pub(crate) fn supports_foreign_keys(self) -> bool {
+        match self {
+            Self::MySql | Self::MariaDb => true,
+            Self::Doris | Self::StarRocks => false,
+        }
+    }
+}
+
+pub(crate) fn pool_opts_for_flavor(flavor: MySqlFlavor) -> PoolOpts {
+    PoolOpts::default()
+        .with_constraints(PoolConstraints::new(0, POOL_SIZE).expect("0 <= max"))
+        .with_reset_connection(flavor.resets_connection())
+}
+
+pub(crate) fn default_host_for_cfg(cfg: &ConnectionConfig) -> String {
+    cfg.host
+        .clone()
+        .or_else(|| cfg.engine.spec().default_host.map(str::to_string))
+        .unwrap_or_else(|| "localhost".into())
+}
+
+pub(crate) fn default_port_for_cfg(cfg: &ConnectionConfig) -> u16 {
+    cfg.port.or(cfg.engine.spec().default_port).unwrap_or(3306)
+}
+
+pub(crate) fn is_internal_database(flavor: MySqlFlavor, name: &str) -> bool {
+    match flavor {
+        MySqlFlavor::MySql | MySqlFlavor::MariaDb => false,
+        MySqlFlavor::Doris | MySqlFlavor::StarRocks => matches!(
+            name.to_ascii_lowercase().as_str(),
+            "__internal_schema"
+                | "_statistics_"
+                | "information_schema"
+                | "mysql"
+                | "performance_schema"
+                | "sys"
+        ),
+    }
+}
+
+pub(crate) fn filter_databases(flavor: MySqlFlavor, dbs: Vec<String>) -> Vec<String> {
+    dbs.into_iter()
+        .filter(|db| !is_internal_database(flavor, db))
+        .collect()
+}
+
+pub(crate) fn validate_read_query(
+    flavor: MySqlFlavor,
+    engine: EngineKind,
+    query: &str,
+) -> Result<()> {
+    if flavor.enforces_classifier_on_read() {
+        let classification = QueryClassifier::classify(engine, query);
+        if classification.kind != StatementKind::Read || classification.statement_count != 1 {
+            return Err(MantaError::QueryRejected(
+                "read-only execution rejected a non-read or multi-statement query".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn quote_mysql_literal(s: &str) -> String {
+    let escaped = s
+        .replace('\\', "\\\\")
+        .replace('\'', "''")
+        .replace('\0', "\\0");
+    format!("'{escaped}'")
+}
+
+fn schema_object_predicate(db: &str, object: Option<&str>) -> String {
+    match object {
+        Some(name) => format!(
+            "TABLE_SCHEMA = {} AND TABLE_NAME = {}",
+            quote_mysql_literal(db),
+            quote_mysql_literal(name)
+        ),
+        None => format!("TABLE_SCHEMA = {}", quote_mysql_literal(db)),
+    }
+}
+
+pub(crate) fn tables_schema_sql(db: &str, object: Option<&str>) -> String {
+    format!(
+        "SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES \
+         WHERE {} ORDER BY TABLE_NAME",
+        schema_object_predicate(db, object)
+    )
+}
+
+pub(crate) fn columns_schema_sql(db: &str, object: Option<&str>) -> String {
+    format!(
+        "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, EXTRA, DATA_TYPE \
+         FROM information_schema.COLUMNS \
+         WHERE {} ORDER BY TABLE_NAME, ORDINAL_POSITION",
+        schema_object_predicate(db, object)
+    )
+}
+
+pub(crate) fn indexes_schema_sql(db: &str, object: Option<&str>) -> String {
+    format!(
+        "SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME \
+         FROM information_schema.STATISTICS \
+         WHERE {} ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX",
+        schema_object_predicate(db, object)
+    )
+}
+
+pub(crate) fn view_exists_sql(db: &str, name: &str) -> String {
+    format!(
+        "SELECT 1 FROM information_schema.VIEWS WHERE {}",
+        schema_object_predicate(db, Some(name))
+    )
+}
+
+fn is_missing_metadata_error(e: &mysql_async::Error) -> bool {
+    matches!(
+        server_code(e),
+        Some(ER_UNKNOWN_TABLE | ER_NO_SUCH_TABLE | ER_BAD_FIELD_ERROR)
+    )
+}
 
 fn my_err(e: mysql_async::Error) -> MantaError {
     match e {
@@ -83,7 +317,15 @@ fn fmt_micros(us: u32) -> String {
 }
 
 fn from_my(v: &MyValue, col: &Column) -> Value {
-    let ty = col.column_type();
+    from_my_with_meta(v, col.column_type(), col.character_set(), col.flags())
+}
+
+fn from_my_with_meta(
+    v: &MyValue,
+    ty: ColumnType,
+    character_set: u16,
+    flags: ColumnFlags,
+) -> Value {
     match v {
         MyValue::NULL => Value::Null,
         MyValue::Int(i) => Value::Int(*i),
@@ -120,9 +362,8 @@ fn from_my(v: &MyValue, col: &Column) -> Value {
                     | ColumnType::MYSQL_TYPE_STRING
                     | ColumnType::MYSQL_TYPE_VAR_STRING
                     | ColumnType::MYSQL_TYPE_VARCHAR
-            ) && (col.character_set() == BINARY_CHARSET
-                || col.flags().contains(ColumnFlags::BINARY_FLAG)
-                    && col.character_set() == BINARY_CHARSET)
+            ) && (character_set == BINARY_CHARSET
+                || flags.contains(ColumnFlags::BINARY_FLAG) && character_set == BINARY_CHARSET)
                 || matches!(
                     ty,
                     ColumnType::MYSQL_TYPE_GEOMETRY | ColumnType::MYSQL_TYPE_BIT
@@ -133,6 +374,30 @@ fn from_my(v: &MyValue, col: &Column) -> Value {
                 serde_json::from_slice(b)
                     .map(Value::Json)
                     .unwrap_or_else(|_| Value::Text(String::from_utf8_lossy(b).into_owned()))
+            } else if matches!(
+                ty,
+                ColumnType::MYSQL_TYPE_TINY
+                    | ColumnType::MYSQL_TYPE_SHORT
+                    | ColumnType::MYSQL_TYPE_INT24
+                    | ColumnType::MYSQL_TYPE_LONG
+                    | ColumnType::MYSQL_TYPE_LONGLONG
+                    | ColumnType::MYSQL_TYPE_YEAR
+            ) {
+                std::str::from_utf8(b)
+                    .ok()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .map(Value::Int)
+                    .unwrap_or_else(|| Value::Text(String::from_utf8_lossy(b).into_owned()))
+            } else if matches!(
+                ty,
+                ColumnType::MYSQL_TYPE_FLOAT | ColumnType::MYSQL_TYPE_DOUBLE
+            ) {
+                std::str::from_utf8(b)
+                    .ok()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|f| f.is_finite())
+                    .map(Value::Float)
+                    .unwrap_or_else(|| Value::Text(String::from_utf8_lossy(b).into_owned()))
             } else {
                 Value::Text(String::from_utf8_lossy(b).into_owned())
             }
@@ -165,6 +430,7 @@ fn column_info(col: &Column) -> ColumnInfo {
 
 pub struct MySqlDriver {
     engine: EngineKind,
+    flavor: MySqlFlavor,
     pool: Pool,
     opts: Opts,
     default_db: Option<String>,
@@ -243,14 +509,15 @@ pub fn build_ssl_opts(
 
 impl MySqlDriver {
     /// Opens the SSH tunnel (when configured), builds the pool and verifies it with a checkout.
-    /// `cfg.engine` (MySql or MariaDb) is reported by [`DriverAdapter::engine`].
+    /// `cfg.engine` (`MySql`, `MariaDb`, `Doris`, or `StarRocks`) is reported by [`DriverAdapter::engine`].
     pub async fn connect(
         cfg: &ConnectionConfig,
         secrets: &ResolvedSecrets,
         ssh: Arc<SshTunnelManager>,
     ) -> Result<Self> {
-        let host = cfg.host.clone().unwrap_or_else(|| "localhost".into());
-        let port = cfg.port.unwrap_or(3306);
+        let flavor = MySqlFlavor::from_engine(cfg.engine)?;
+        let host = default_host_for_cfg(cfg);
+        let port = default_port_for_cfg(cfg);
         let (tunnel, connect_host, connect_port) =
             match ssh.open_for_connection(cfg, secrets, &host, port).await? {
                 Some(t) => {
@@ -268,11 +535,7 @@ impl MySqlDriver {
             .prefer_socket(false)
             .client_found_rows(true)
             .stmt_cache_size(0)
-            .pool_opts(
-                PoolOpts::default()
-                    .with_constraints(PoolConstraints::new(0, POOL_SIZE).expect("0 <= max"))
-                    .with_reset_connection(true),
-            );
+            .pool_opts(pool_opts_for_flavor(flavor));
         if cfg.tls.enabled {
             let tunnel_host = tunnel.is_some().then_some(host.as_str());
             builder = builder.ssl_opts(build_ssl_opts(cfg, secrets, tunnel_host)?);
@@ -280,6 +543,7 @@ impl MySqlDriver {
         let opts = Opts::from(builder);
         let driver = Self {
             engine: cfg.engine,
+            flavor,
             pool: Pool::new(opts.clone()),
             opts,
             default_db: cfg.default_database.clone(),
@@ -341,19 +605,22 @@ impl MySqlDriver {
         Ok((conn, guard))
     }
 
-    /// Runs `queries` (each with an optional row limit) inside one read-only transaction.
+    /// Runs `queries` (each with an optional row limit) inside one read-only session.
     async fn read_only(
         &self,
         database: &str,
         queries: &[(String, Option<usize>)],
     ) -> Result<Vec<QueryResult>> {
+        for (sql, _) in queries {
+            validate_read_query(self.flavor, self.engine, sql)?;
+        }
         let (mut conn, mut exec) = self.acquire(database).await?;
         // The guard is disarmed however the body ends: only a dropped future may cancel.
         let body: Result<Vec<QueryResult>> = async {
-            enter_read_only(&mut conn).await?;
+            enter_read_only(self.flavor, &mut conn).await?;
             let mut out = Vec::new();
             for (sql, limit) in queries {
-                out.push(run_prepared(&mut conn, &self.opts, sql, *limit).await?);
+                out.push(run_read_query(self.flavor, &mut conn, &self.opts, sql, *limit).await?);
             }
             Ok(out)
         }
@@ -363,7 +630,7 @@ impl MySqlDriver {
             Ok(out) => (out, None),
             Err(e) => (Vec::new(), Some(e)),
         };
-        let restored = leave_read_only(conn).await;
+        let restored = leave_read_only(self.flavor, conn, failure.is_none()).await;
         if let Err(e) = restored
             && failure.is_none()
         {
@@ -376,10 +643,13 @@ impl MySqlDriver {
     }
 }
 
-/// Makes the session read-only and opens a read-only transaction. Session-level read-only is
-/// what makes MySQL refuse DDL too: DDL implicitly commits and would otherwise run outside the
-/// READ ONLY transaction.
-async fn enter_read_only(conn: &mut Conn) -> Result<()> {
+/// Makes the session read-only and opens a read-only transaction on engines that support it.
+/// Session-level read-only is what makes MySQL/MariaDB refuse DDL too: DDL implicitly commits
+/// and would otherwise run outside the READ ONLY transaction.
+async fn enter_read_only(flavor: MySqlFlavor, conn: &mut Conn) -> Result<()> {
+    if !flavor.supports_transactions() {
+        return Ok(());
+    }
     conn.query_drop("SET SESSION TRANSACTION READ ONLY")
         .await
         .map_err(my_err)?;
@@ -389,8 +659,18 @@ async fn enter_read_only(conn: &mut Conn) -> Result<()> {
 }
 
 /// Undoes `enter_read_only`. On failure the connection is disconnected: never hand one with
-/// unknown tx/session state back to the pool.
-async fn leave_read_only(mut conn: Conn) -> std::result::Result<(), mysql_async::Error> {
+/// unknown tx/session state or unread packets back to the pool.
+async fn leave_read_only(
+    flavor: MySqlFlavor,
+    mut conn: Conn,
+    clean: bool,
+) -> std::result::Result<(), mysql_async::Error> {
+    if !flavor.supports_transactions() {
+        if !clean {
+            let _ = conn.disconnect().await;
+        }
+        return Ok(());
+    }
     let restored = match conn.query_drop("ROLLBACK").await {
         Ok(()) => conn.query_drop("SET SESSION TRANSACTION READ WRITE").await,
         Err(e) => Err(e),
@@ -416,10 +696,55 @@ async fn kill_and_drain<P: Protocol>(
     let _ = result.drop_result().await;
 }
 
-/// Streams one statement on a connection already inside a read-only transaction: the columns
-/// first, then the rows in chunks of `batch`. Returns the rows sent; a vanished receiver ends
-/// the stream early (the server-side query is killed) with `Ok`.
-async fn run_stream(
+async fn collect_stream_result<P: Protocol>(
+    opts: &Opts,
+    conn_id: u32,
+    mut result: mysql_async::QueryResult<'_, '_, P>,
+    batch: usize,
+    tx: &tokio::sync::mpsc::Sender<ReadBatch>,
+) -> Result<u64> {
+    let columns: Vec<ColumnInfo> = result
+        .columns()
+        .as_deref()
+        .map(|c| c.iter().map(column_info).collect())
+        .unwrap_or_default();
+    let mut sent = 0u64;
+    let mut rows = Vec::with_capacity(batch);
+    let mut receiver_gone = tx.send(ReadBatch::Columns(columns)).await.is_err();
+    while !receiver_gone {
+        let Some(row) = result.next().await.map_err(my_err)? else {
+            break;
+        };
+        rows.push(convert_row(&row));
+        if rows.len() == batch {
+            let n = rows.len() as u64;
+            let full = std::mem::replace(&mut rows, Vec::with_capacity(batch));
+            receiver_gone = tx.send(ReadBatch::Rows(full)).await.is_err();
+            if !receiver_gone {
+                sent += n;
+            }
+        }
+    }
+    if !receiver_gone && !rows.is_empty() {
+        let n = rows.len() as u64;
+        receiver_gone = tx.send(ReadBatch::Rows(rows)).await.is_err();
+        if !receiver_gone {
+            sent += n;
+        }
+    }
+    if receiver_gone {
+        kill_and_drain(opts, conn_id, result).await;
+    } else {
+        result.drop_result().await.map_err(my_err)?;
+    }
+    Ok(sent)
+}
+
+/// Streams one statement on a connection inside the read path: the columns first, then the rows
+/// in chunks of `batch`. Returns the rows sent; a vanished receiver ends the stream early (the
+/// server-side query is killed) with `Ok`.
+async fn run_stream_query(
+    flavor: MySqlFlavor,
     conn: &mut Conn,
     opts: &Opts,
     sql: &str,
@@ -427,97 +752,50 @@ async fn run_stream(
     tx: &tokio::sync::mpsc::Sender<ReadBatch>,
 ) -> Result<u64> {
     let sql = sql.trim().trim_end_matches(';').trim_end();
-    let stmt = conn.prep(sql).await.map_err(my_err)?;
     let conn_id = conn.id();
-    let run = async {
-        let mut result = conn.exec_iter(&stmt, ()).await.map_err(my_err)?;
-        let columns: Vec<ColumnInfo> = result
-            .columns()
-            .as_deref()
-            .map(|c| c.iter().map(column_info).collect())
-            .unwrap_or_default();
-        let mut sent = 0u64;
-        let mut rows = Vec::with_capacity(batch);
-        let mut receiver_gone = tx.send(ReadBatch::Columns(columns)).await.is_err();
-        while !receiver_gone {
-            let Some(row) = result.next().await.map_err(my_err)? else {
-                break;
-            };
-            rows.push(convert_row(&row));
-            if rows.len() == batch {
-                let n = rows.len() as u64;
-                let full = std::mem::replace(&mut rows, Vec::with_capacity(batch));
-                receiver_gone = tx.send(ReadBatch::Rows(full)).await.is_err();
-                if !receiver_gone {
-                    sent += n;
-                }
-            }
+    if flavor.uses_prepared_read() {
+        let stmt = conn.prep(sql).await.map_err(my_err)?;
+        let out = async {
+            let result = conn.exec_iter(&stmt, ()).await.map_err(my_err)?;
+            collect_stream_result(opts, conn_id, result, batch, tx).await
         }
-        if !receiver_gone && !rows.is_empty() {
-            let n = rows.len() as u64;
-            receiver_gone = tx.send(ReadBatch::Rows(rows)).await.is_err();
-            if !receiver_gone {
-                sent += n;
-            }
-        }
-        if receiver_gone {
-            kill_and_drain(opts, conn_id, result).await;
-        } else {
-            result.drop_result().await.map_err(my_err)?;
-        }
-        Ok::<_, MantaError>(sent)
-    };
-    let out = run.await;
-    let closed = conn.close(stmt).await;
-    let sent = out?;
-    closed.map_err(my_err)?;
-    Ok(sent)
+        .await;
+        let closed = conn.close(stmt).await;
+        let sent = out?;
+        closed.map_err(my_err)?;
+        Ok(sent)
+    } else {
+        let result = conn.query_iter(sql).await.map_err(my_err)?;
+        collect_stream_result::<TextProtocol>(opts, conn_id, result, batch, tx).await
+    }
 }
 
-/// Prepares and runs one statement. When `limit` cuts the result short, the server-side query
-/// is killed (from a second connection) instead of draining the unread rows.
-async fn run_prepared(
-    conn: &mut Conn,
+async fn collect_query_result<P: Protocol>(
     opts: &Opts,
-    sql: &str,
+    conn_id: u32,
+    mut result: mysql_async::QueryResult<'_, '_, P>,
     limit: Option<usize>,
+    start: Instant,
 ) -> Result<QueryResult> {
-    let start = Instant::now();
-    let sql = sql.trim().trim_end_matches(';').trim_end();
-    let stmt = conn.prep(sql).await.map_err(my_err)?;
-    let conn_id = conn.id();
-    let run = async {
-        let mut result = conn.exec_iter(&stmt, ()).await.map_err(my_err)?;
-        let cols = result.columns();
-        let columns: Vec<ColumnInfo> = cols
-            .as_deref()
-            .map(|c| c.iter().map(column_info).collect())
-            .unwrap_or_default();
-        let mut rows = Vec::new();
-        let mut truncated = false;
-        while let Some(row) = result.next().await.map_err(my_err)? {
-            if limit.is_some_and(|l| rows.len() >= l) {
-                truncated = true;
-                break;
-            }
-            rows.push(convert_row(&row));
+    let cols = result.columns();
+    let columns: Vec<ColumnInfo> = cols
+        .as_deref()
+        .map(|c| c.iter().map(column_info).collect())
+        .unwrap_or_default();
+    let mut rows = Vec::new();
+    let mut truncated = false;
+    while let Some(row) = result.next().await.map_err(my_err)? {
+        if limit.is_some_and(|l| rows.len() >= l) {
+            truncated = true;
+            break;
         }
-        if truncated {
-            kill_and_drain(opts, conn_id, result).await;
-        } else {
-            result.drop_result().await.map_err(my_err)?;
-        }
-        Ok::<_, MantaError>((columns, rows, truncated))
-    };
-    let out = run.await;
-    let (columns, rows, truncated) = match out {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = conn.close(stmt).await;
-            return Err(e);
-        }
-    };
-    conn.close(stmt).await.map_err(my_err)?;
+        rows.push(convert_row(&row));
+    }
+    if truncated {
+        kill_and_drain(opts, conn_id, result).await;
+    } else {
+        result.drop_result().await.map_err(my_err)?;
+    }
     Ok(QueryResult {
         columns,
         rows,
@@ -527,6 +805,42 @@ async fn run_prepared(
         total_count: None,
         row_ids: Vec::new(),
     })
+}
+
+/// Runs one read statement (prepared for MySQL/MariaDB, text protocol for Doris/StarRocks).
+/// When `limit` cuts the result short, the server-side query is killed (from a second
+/// connection) instead of draining the unread rows.
+async fn run_read_query(
+    flavor: MySqlFlavor,
+    conn: &mut Conn,
+    opts: &Opts,
+    sql: &str,
+    limit: Option<usize>,
+) -> Result<QueryResult> {
+    let start = Instant::now();
+    let sql = sql.trim().trim_end_matches(';').trim_end();
+    let conn_id = conn.id();
+    if flavor.uses_prepared_read() {
+        let stmt = conn.prep(sql).await.map_err(my_err)?;
+        let out = async {
+            let result = conn.exec_iter(&stmt, ()).await.map_err(my_err)?;
+            collect_query_result(opts, conn_id, result, limit, start).await
+        }
+        .await;
+        match out {
+            Ok(qr) => {
+                conn.close(stmt).await.map_err(my_err)?;
+                Ok(qr)
+            }
+            Err(e) => {
+                let _ = conn.close(stmt).await;
+                Err(e)
+            }
+        }
+    } else {
+        let result = conn.query_iter(sql).await.map_err(my_err)?;
+        collect_query_result::<TextProtocol>(opts, conn_id, result, limit, start).await
+    }
 }
 
 fn convert_row(row: &Row) -> Vec<Value> {
@@ -584,6 +898,7 @@ fn is_mysql_numeric_type(data_type: &str) -> bool {
             | "int"
             | "integer"
             | "bigint"
+            | "largeint"
             | "decimal"
             | "dec"
             | "numeric"
@@ -600,18 +915,21 @@ fn is_mysql_numeric_type(data_type: &str) -> bool {
 
 /// Normalizes `information_schema.COLUMNS.COLUMN_DEFAULT` into a valid SQL default expression.
 pub(crate) fn normalize_mysql_default(
-    engine: EngineKind,
+    flavor: MySqlFlavor,
     raw: Option<&str>,
     data_type: &str,
     extra: &str,
 ) -> Option<String> {
     let raw = raw?;
-    if engine == EngineKind::MariaDb {
-        return if raw.eq_ignore_ascii_case("NULL") {
-            None
-        } else {
-            Some(raw.to_string())
-        };
+    match flavor {
+        MySqlFlavor::MariaDb => {
+            return if raw.eq_ignore_ascii_case("NULL") {
+                None
+            } else {
+                Some(raw.to_string())
+            };
+        }
+        MySqlFlavor::MySql | MySqlFlavor::Doris | MySqlFlavor::StarRocks => {}
     }
 
     let has_default_generated = extra
@@ -713,15 +1031,7 @@ impl DriverAdapter for MySqlDriver {
     }
 
     fn capabilities(&self) -> DriverCapabilities {
-        DriverCapabilities {
-            data_model: DataModel::Tabular,
-            supports_schemas: false,
-            supports_transactions: true,
-            supports_explain: true,
-            supports_cancel: true,
-            supports_inline_edit: true,
-            supports_pagination: true,
-        }
+        self.flavor.capabilities()
     }
 
     async fn list_databases(&self) -> Result<Vec<String>> {
@@ -730,10 +1040,16 @@ impl DriverAdapter for MySqlDriver {
             .query("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA ORDER BY SCHEMA_NAME")
             .await
             .map_err(my_err)?;
-        Ok(rows.iter().map(|r| text(r, 0)).collect())
+        Ok(filter_databases(
+            self.flavor,
+            rows.iter().map(|r| text(r, 0)).collect(),
+        ))
     }
 
     async fn list_routines(&self, database: &str) -> Result<Vec<RoutineInfo>> {
+        if !self.flavor.supports_routines() {
+            return Ok(Vec::new());
+        }
         let db = self
             .effective_db(database)
             .ok_or_else(|| MantaError::Driver("no database selected".into()))?
@@ -756,7 +1072,7 @@ impl DriverAdapter for MySqlDriver {
                 Some(RoutineKind::Event),
             ),
         ];
-        if self.engine == EngineKind::MariaDb {
+        if self.flavor.supports_sequences() {
             queries.push((
                 "SELECT 'SEQUENCE', TABLE_NAME, NULL FROM information_schema.TABLES \
                  WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'SEQUENCE'",
@@ -797,35 +1113,45 @@ impl DriverAdapter for MySqlDriver {
             .effective_db(database)
             .ok_or_else(|| MantaError::Driver("no database selected".into()))?
             .to_string();
-        let (mut conn, _guard) = self.acquire(database).await?;
-        let exists: Option<Row> = conn
-            .exec_first(
-                "SELECT 1 FROM information_schema.VIEWS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
-                (&db, name),
-            )
-            .await
-            .map_err(my_err)?;
-        if exists.is_none() {
-            return Ok(None);
+        let (mut conn, mut guard) = self.acquire(database).await?;
+        let out: Result<Option<String>> = async {
+            let exists: Option<Row> = if self.flavor.uses_prepared_read() {
+                conn.exec_first(
+                    "SELECT 1 FROM information_schema.VIEWS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+                    (&db, name),
+                )
+                .await
+                .map_err(my_err)?
+            } else {
+                conn.query_first(view_exists_sql(&db, name))
+                    .await
+                    .map_err(my_err)?
+            };
+            if exists.is_none() {
+                return Ok(None);
+            }
+            let shown: Option<Row> = conn
+                .query_first(format!(
+                    "SHOW CREATE VIEW {}",
+                    quote_qualified(self.engine, Some(&db), name)
+                ))
+                .await
+                .map_err(my_err)?;
+            Ok(shown.and_then(|r| {
+                let cols: Vec<String> = r
+                    .columns_ref()
+                    .iter()
+                    .map(|c| c.name_str().into_owned())
+                    .collect();
+                let vals: Vec<Option<String>> = (0..cols.len())
+                    .map(|i| r.get::<Option<String>, _>(i).flatten())
+                    .collect();
+                show_create_ddl(&cols, &vals, "Create View")
+            }))
         }
-        let shown: Option<Row> = conn
-            .query_first(format!(
-                "SHOW CREATE VIEW {}",
-                quote_qualified(self.engine, Some(&db), name)
-            ))
-            .await
-            .map_err(my_err)?;
-        Ok(shown.and_then(|r| {
-            let cols: Vec<String> = r
-                .columns_ref()
-                .iter()
-                .map(|c| c.name_str().into_owned())
-                .collect();
-            let vals: Vec<Option<String>> = (0..cols.len())
-                .map(|i| r.get::<Option<String>, _>(i).flatten())
-                .collect();
-            show_create_ddl(&cols, &vals, "Create View")
-        }))
+        .await;
+        guard.finish();
+        out
     }
 
     async fn routine_definition(
@@ -833,6 +1159,9 @@ impl DriverAdapter for MySqlDriver {
         database: &str,
         routine: &RoutineInfo,
     ) -> Result<Option<RoutineDefinition>> {
+        if !self.flavor.supports_routines() {
+            return Ok(None);
+        }
         let db = self
             .effective_db(database)
             .ok_or_else(|| MantaError::Driver("no database selected".into()))?
@@ -869,7 +1198,7 @@ impl DriverAdapter for MySqlDriver {
                 "Create Event",
                 None,
             ),
-            RoutineKind::Sequence if self.engine == EngineKind::MariaDb => (
+            RoutineKind::Sequence if self.flavor.supports_sequences() => (
                 "SELECT 1 FROM information_schema.TABLES \
                  WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND TABLE_TYPE = 'SEQUENCE'",
                 "SEQUENCE",
@@ -878,77 +1207,82 @@ impl DriverAdapter for MySqlDriver {
             ),
             _ => return Ok(None),
         };
-        let (mut conn, _guard) = self.acquire(database).await?;
-        let meta: Option<Row> = conn
-            .exec_first(
-                meta_sql,
-                [Some(db.as_str()), Some(name), kind_arg]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>(),
-            )
-            .await
-            .map_err(my_err)?;
-        let Some(meta) = meta else {
-            return Ok(None);
-        };
-        let get = |i: usize| text(&meta, i);
-        let props: Vec<(&str, String)> = match routine.kind {
-            RoutineKind::Function | RoutineKind::Procedure => {
-                let mut p = Vec::new();
-                if routine.kind == RoutineKind::Function {
-                    p.push(("returns", get(0)));
+        let (mut conn, mut guard) = self.acquire(database).await?;
+        let out: Result<Option<RoutineDefinition>> = async {
+            let meta: Option<Row> = conn
+                .exec_first(
+                    meta_sql,
+                    [Some(db.as_str()), Some(name), kind_arg]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>(),
+                )
+                .await
+                .map_err(my_err)?;
+            let Some(meta) = meta else {
+                return Ok(None);
+            };
+            let get = |i: usize| text(&meta, i);
+            let props: Vec<(&str, String)> = match routine.kind {
+                RoutineKind::Function | RoutineKind::Procedure => {
+                    let mut p = Vec::new();
+                    if routine.kind == RoutineKind::Function {
+                        p.push(("returns", get(0)));
+                    }
+                    p.extend([
+                        ("security", get(1)),
+                        ("definer", get(2)),
+                        ("deterministic", get(3)),
+                    ]);
+                    p
                 }
-                p.extend([
-                    ("security", get(1)),
-                    ("definer", get(2)),
-                    ("deterministic", get(3)),
-                ]);
-                p
-            }
-            RoutineKind::Trigger => vec![
-                ("table", get(0)),
-                ("timing", get(1)),
-                ("events", get(2)),
-                ("level", get(3)),
-                ("definer", get(4)),
-            ],
-            RoutineKind::Event => {
-                let schedule = if get(1) == "RECURRING" {
-                    format!("RECURRING EVERY {} {}", get(2), get(3))
-                } else {
-                    format!("{} AT {}", get(1), get(4))
-                };
-                vec![
-                    ("status", get(0)),
-                    ("schedule", schedule),
-                    ("definer", get(5)),
-                ]
-            }
-            _ => Vec::new(),
-        };
-        let shown: Option<Row> = conn
-            .query_first(format!(
-                "SHOW CREATE {show} {}",
-                quote_qualified(self.engine, Some(&db), name)
-            ))
-            .await
-            .map_err(my_err)?;
-        let ddl = shown.and_then(|r| {
-            let cols: Vec<String> = r
-                .columns_ref()
-                .iter()
-                .map(|c| c.name_str().into_owned())
-                .collect();
-            let vals: Vec<Option<String>> = (0..cols.len())
-                .map(|i| r.get::<Option<String>, _>(i).flatten())
-                .collect();
-            show_create_ddl(&cols, &vals, column)
-        });
-        Ok(Some(RoutineDefinition {
-            ddl,
-            properties: props.into_iter().map(|(k, v)| (k.into(), v)).collect(),
-        }))
+                RoutineKind::Trigger => vec![
+                    ("table", get(0)),
+                    ("timing", get(1)),
+                    ("events", get(2)),
+                    ("level", get(3)),
+                    ("definer", get(4)),
+                ],
+                RoutineKind::Event => {
+                    let schedule = if get(1) == "RECURRING" {
+                        format!("RECURRING EVERY {} {}", get(2), get(3))
+                    } else {
+                        format!("{} AT {}", get(1), get(4))
+                    };
+                    vec![
+                        ("status", get(0)),
+                        ("schedule", schedule),
+                        ("definer", get(5)),
+                    ]
+                }
+                _ => Vec::new(),
+            };
+            let shown: Option<Row> = conn
+                .query_first(format!(
+                    "SHOW CREATE {show} {}",
+                    quote_qualified(self.engine, Some(&db), name)
+                ))
+                .await
+                .map_err(my_err)?;
+            let ddl = shown.and_then(|r| {
+                let cols: Vec<String> = r
+                    .columns_ref()
+                    .iter()
+                    .map(|c| c.name_str().into_owned())
+                    .collect();
+                let vals: Vec<Option<String>> = (0..cols.len())
+                    .map(|i| r.get::<Option<String>, _>(i).flatten())
+                    .collect();
+                show_create_ddl(&cols, &vals, column)
+            });
+            Ok(Some(RoutineDefinition {
+                ddl,
+                properties: props.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+            }))
+        }
+        .await;
+        guard.finish();
+        out
     }
 
     async fn get_schema(&self, database: &str, object: Option<&str>) -> Result<SchemaSummary> {
@@ -957,14 +1291,19 @@ impl DriverAdapter for MySqlDriver {
             .ok_or_else(|| MantaError::Driver("no database selected".into()))?
             .to_string();
         let mut conn = self.pool.get_conn().await.map_err(my_err)?;
-        let tables: Vec<Row> = conn
-            .exec(
+        let tables: Vec<Row> = if self.flavor.uses_prepared_read() {
+            conn.exec(
                 "SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES \
                  WHERE TABLE_SCHEMA = ? AND (? IS NULL OR TABLE_NAME = ?) ORDER BY TABLE_NAME",
                 (db.as_str(), object, object),
             )
             .await
-            .map_err(my_err)?;
+            .map_err(my_err)?
+        } else {
+            conn.query(tables_schema_sql(&db, object))
+                .await
+                .map_err(my_err)?
+        };
         if let Some(o) = object
             && tables.is_empty()
         {
@@ -1003,8 +1342,8 @@ impl DriverAdapter for MySqlDriver {
                     .map(|(_, &i)| i)
             })
         };
-        let cols: Vec<Row> = conn
-            .exec(
+        let cols: Vec<Row> = if self.flavor.uses_prepared_read() {
+            conn.exec(
                 "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, EXTRA, DATA_TYPE \
                  FROM information_schema.COLUMNS \
                  WHERE TABLE_SCHEMA = ? AND (? IS NULL OR TABLE_NAME = ?) \
@@ -1012,7 +1351,12 @@ impl DriverAdapter for MySqlDriver {
                 (db.as_str(), object, object),
             )
             .await
-            .map_err(my_err)?;
+            .map_err(my_err)?
+        } else {
+            conn.query(columns_schema_sql(&db, object))
+                .await
+                .map_err(my_err)?
+        };
         for r in &cols {
             let Some(i) = slot(&text(r, 0)) else {
                 continue;
@@ -1021,7 +1365,10 @@ impl DriverAdapter for MySqlDriver {
             let extra = text(r, 6);
             let extra_lower = extra.to_ascii_lowercase();
             let bare_type = text(r, 7);
-            let column_type = text(r, 2);
+            let column_type = {
+                let ct = text(r, 2);
+                if ct.is_empty() { bare_type.clone() } else { ct }
+            };
             let enum_values = parse_mysql_enum_values(&column_type);
             objects[i].columns.push(ColumnInfo {
                 name: text(r, 1),
@@ -1029,7 +1376,7 @@ impl DriverAdapter for MySqlDriver {
                 nullable: text(r, 3) == "YES",
                 is_primary_key: text(r, 4) == "PRI",
                 default_value: normalize_mysql_default(
-                    self.engine,
+                    self.flavor,
                     raw_default.as_deref(),
                     &bare_type,
                     &extra,
@@ -1043,21 +1390,32 @@ impl DriverAdapter for MySqlDriver {
                 enum_values,
             });
         }
-        let idx: Vec<Row> = conn
-            .exec(
+        let idx: Vec<Row> = if self.flavor.uses_prepared_read() {
+            conn.exec(
                 "SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME FROM information_schema.STATISTICS \
                  WHERE TABLE_SCHEMA = ? AND (? IS NULL OR TABLE_NAME = ?) \
                  ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX",
                 (db.as_str(), object, object),
             )
             .await
-            .map_err(my_err)?;
+            .map_err(my_err)?
+        } else {
+            match conn.query(indexes_schema_sql(&db, object)).await {
+                Ok(rows) => rows,
+                Err(e) if is_missing_metadata_error(&e) => Vec::new(),
+                Err(e) => return Err(my_err(e)),
+            }
+        };
         for r in &idx {
             let Some(i) = slot(&text(r, 0)) else {
                 continue;
             };
-            let indexes = &mut objects[i].indexes;
             let iname = text(r, 1);
+            let col_name = text(r, 3);
+            if iname.is_empty() || col_name.is_empty() {
+                continue;
+            }
+            let indexes = &mut objects[i].indexes;
             if indexes.last().is_none_or(|i| i.name != iname) {
                 indexes.push(IndexInfo {
                     is_unique: r.get::<i64, _>(2).unwrap_or(1) == 0,
@@ -1068,53 +1426,55 @@ impl DriverAdapter for MySqlDriver {
                     is_immutable: false,
                 });
             }
-            indexes.last_mut().expect("pushed").columns.push(text(r, 3));
+            indexes.last_mut().expect("pushed").columns.push(col_name);
         }
-        let fks: Vec<Row> = conn
-            .exec(
-                "SELECT kcu.TABLE_NAME, kcu.CONSTRAINT_NAME, kcu.COLUMN_NAME, kcu.REFERENCED_TABLE_NAME, \
-                        kcu.REFERENCED_COLUMN_NAME, kcu.REFERENCED_TABLE_SCHEMA, \
-                        rc.DELETE_RULE, rc.UPDATE_RULE \
-                 FROM information_schema.KEY_COLUMN_USAGE kcu \
-                 LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS rc \
-                   ON rc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA \
-                  AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME \
-                 WHERE kcu.TABLE_SCHEMA = ? AND (? IS NULL OR kcu.TABLE_NAME = ?) \
-                   AND kcu.REFERENCED_TABLE_NAME IS NOT NULL \
-                 ORDER BY kcu.TABLE_NAME, kcu.CONSTRAINT_NAME, kcu.ORDINAL_POSITION",
-                (db.as_str(), object, object),
-            )
-            .await
-            .map_err(my_err)?;
-        for r in &fks {
-            let Some(i) = slot(&text(r, 0)) else {
-                continue;
-            };
-            let foreign_keys = &mut objects[i].foreign_keys;
-            let fname = text(r, 1);
-            if foreign_keys
-                .last()
-                .is_none_or(|f| f.name.as_deref() != Some(&fname))
-            {
-                foreign_keys.push(ForeignKeyInfo {
-                    name: Some(fname),
-                    columns: Vec::new(),
-                    referenced_table: text(r, 3),
-                    referenced_columns: Vec::new(),
-                    referenced_database: Some(text(r, 5)),
-                    on_delete: r
-                        .get::<Option<String>, _>(6)
-                        .flatten()
-                        .filter(|s| !s.is_empty()),
-                    on_update: r
-                        .get::<Option<String>, _>(7)
-                        .flatten()
-                        .filter(|s| !s.is_empty()),
-                });
+        if self.flavor.supports_foreign_keys() {
+            let fks: Vec<Row> = conn
+                .exec(
+                    "SELECT kcu.TABLE_NAME, kcu.CONSTRAINT_NAME, kcu.COLUMN_NAME, kcu.REFERENCED_TABLE_NAME, \
+                            kcu.REFERENCED_COLUMN_NAME, kcu.REFERENCED_TABLE_SCHEMA, \
+                            rc.DELETE_RULE, rc.UPDATE_RULE \
+                     FROM information_schema.KEY_COLUMN_USAGE kcu \
+                     LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS rc \
+                       ON rc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA \
+                      AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME \
+                     WHERE kcu.TABLE_SCHEMA = ? AND (? IS NULL OR kcu.TABLE_NAME = ?) \
+                       AND kcu.REFERENCED_TABLE_NAME IS NOT NULL \
+                     ORDER BY kcu.TABLE_NAME, kcu.CONSTRAINT_NAME, kcu.ORDINAL_POSITION",
+                    (db.as_str(), object, object),
+                )
+                .await
+                .map_err(my_err)?;
+            for r in &fks {
+                let Some(i) = slot(&text(r, 0)) else {
+                    continue;
+                };
+                let foreign_keys = &mut objects[i].foreign_keys;
+                let fname = text(r, 1);
+                if foreign_keys
+                    .last()
+                    .is_none_or(|f| f.name.as_deref() != Some(&fname))
+                {
+                    foreign_keys.push(ForeignKeyInfo {
+                        name: Some(fname),
+                        columns: Vec::new(),
+                        referenced_table: text(r, 3),
+                        referenced_columns: Vec::new(),
+                        referenced_database: Some(text(r, 5)),
+                        on_delete: r
+                            .get::<Option<String>, _>(6)
+                            .flatten()
+                            .filter(|s| !s.is_empty()),
+                        on_update: r
+                            .get::<Option<String>, _>(7)
+                            .flatten()
+                            .filter(|s| !s.is_empty()),
+                    });
+                }
+                let fk = foreign_keys.last_mut().expect("pushed");
+                fk.columns.push(text(r, 2));
+                fk.referenced_columns.push(text(r, 4));
             }
-            let fk = foreign_keys.last_mut().expect("pushed");
-            fk.columns.push(text(r, 2));
-            fk.referenced_columns.push(text(r, 4));
         }
         Ok(SchemaSummary {
             database: db,
@@ -1123,6 +1483,9 @@ impl DriverAdapter for MySqlDriver {
     }
 
     async fn referencing_keys(&self, database: &str, object: &str) -> Result<Vec<ReferencingKey>> {
+        if !self.flavor.supports_foreign_keys() {
+            return Ok(Vec::new());
+        }
         let db = self
             .effective_db(database)
             .ok_or_else(|| MantaError::Driver("no database selected".into()))?
@@ -1174,7 +1537,8 @@ impl DriverAdapter for MySqlDriver {
         let count = results.pop().expect("two results");
         let mut page = results.pop().expect("two results");
         page.total_count = match count.rows.first().and_then(|r| r.first()) {
-            Some(Value::Int(n)) => Some(*n as u64),
+            Some(Value::Int(n)) if *n >= 0 => Some(*n as u64),
+            Some(Value::Text(s)) => s.parse::<u64>().ok(),
             _ => None,
         };
         Ok(page)
@@ -1202,14 +1566,15 @@ impl DriverAdapter for MySqlDriver {
                 &sort,
             ),
         };
+        validate_read_query(self.flavor, self.engine, &sql)?;
         let (mut conn, mut exec) = self.acquire(database).await?;
         // Same lifecycle as `read_only`; the guard is disarmed however the body ends.
-        let streamed = match enter_read_only(&mut conn).await {
-            Ok(()) => run_stream(&mut conn, &self.opts, &sql, batch, &tx).await,
+        let streamed = match enter_read_only(self.flavor, &mut conn).await {
+            Ok(()) => run_stream_query(self.flavor, &mut conn, &self.opts, &sql, batch, &tx).await,
             Err(e) => Err(e),
         };
         exec.finish();
-        let restored = leave_read_only(conn).await;
+        let restored = leave_read_only(self.flavor, conn, streamed.is_ok()).await;
         let sent = streamed?;
         restored.map_err(my_err)?;
         Ok(sent)
@@ -1221,6 +1586,7 @@ impl DriverAdapter for MySqlDriver {
         query: &str,
         limit: Option<usize>,
     ) -> Result<QueryResult> {
+        validate_read_query(self.flavor, self.engine, query)?;
         let mut r = self
             .read_only(database, &[(query.to_string(), limit)])
             .await?;
@@ -1251,10 +1617,21 @@ impl DriverAdapter for MySqlDriver {
         let rows_affected = match ran {
             Ok(n) => n,
             Err(e) => {
-                let _ = conn.query_drop("ROLLBACK").await;
+                if self.flavor.supports_transactions() {
+                    let _ = conn.query_drop("ROLLBACK").await;
+                } else {
+                    let _ = conn.disconnect().await;
+                }
                 return Err(e);
             }
         };
+        if !self.flavor.supports_transactions() {
+            return Ok(QueryResult {
+                rows_affected,
+                execution_time_ms: start.elapsed().as_millis() as u64,
+                ..Default::default()
+            });
+        }
         // Changing transaction characteristics is an error exactly while a transaction is open
         // (MySQL and MariaDB alike); READ WRITE is the default, so the idle case is a no-op.
         match conn.query_drop("SET TRANSACTION READ WRITE").await {
@@ -1286,11 +1663,13 @@ impl DriverAdapter for MySqlDriver {
         if statements.is_empty() {
             return Ok(ScriptRunResult::default());
         }
+        let supports_tx = self.flavor.supports_transactions();
+        let use_tx = wrap_tx && supports_tx;
         let (mut conn, mut exec) = self.acquire(database).await?;
         let start = Instant::now();
 
         let out: Result<ScriptRunResult> = async {
-            if wrap_tx {
+            if use_tx {
                 conn.query_drop("START TRANSACTION").await.map_err(my_err)?;
             }
             let mut executed = 0u64;
@@ -1309,7 +1688,9 @@ impl DriverAdapter for MySqlDriver {
                 let mut result = match conn.query_iter(sql).await {
                     Ok(r) => r,
                     Err(e) => {
-                        let _ = conn.query_drop("ROLLBACK").await;
+                        if supports_tx {
+                            let _ = conn.query_drop("ROLLBACK").await;
+                        }
                         return Err(MantaError::Driver(format!(
                             "Statement #{stmt_num} failed: {}",
                             my_err(e)
@@ -1336,7 +1717,9 @@ impl DriverAdapter for MySqlDriver {
                             Ok(None) => break,
                             Err(e) => {
                                 let _ = result.drop_result().await;
-                                let _ = conn.query_drop("ROLLBACK").await;
+                                if supports_tx {
+                                    let _ = conn.query_drop("ROLLBACK").await;
+                                }
                                 return Err(MantaError::Driver(format!(
                                     "Statement #{stmt_num} failed: {}",
                                     my_err(e)
@@ -1347,7 +1730,9 @@ impl DriverAdapter for MySqlDriver {
                     if truncated {
                         kill_and_drain(&self.opts, conn_id, result).await;
                     } else if let Err(e) = result.drop_result().await {
-                        let _ = conn.query_drop("ROLLBACK").await;
+                        if supports_tx {
+                            let _ = conn.query_drop("ROLLBACK").await;
+                        }
                         return Err(MantaError::Driver(format!(
                             "Statement #{stmt_num} failed: {}",
                             my_err(e)
@@ -1379,7 +1764,9 @@ impl DriverAdapter for MySqlDriver {
                             break;
                         }
                         if let Err(e) = result.collect::<Row>().await {
-                            let _ = conn.query_drop("ROLLBACK").await;
+                            if supports_tx {
+                                let _ = conn.query_drop("ROLLBACK").await;
+                            }
                             return Err(MantaError::Driver(format!(
                                 "Statement #{stmt_num} failed: {}",
                                 my_err(e)
@@ -1398,12 +1785,12 @@ impl DriverAdapter for MySqlDriver {
                 executed += 1;
             }
 
-            if wrap_tx {
+            if use_tx {
                 if let Err(e) = conn.query_drop("COMMIT").await {
                     let _ = conn.query_drop("ROLLBACK").await;
                     return Err(my_err(e));
                 }
-            } else {
+            } else if supports_tx {
                 match conn.query_drop("SET TRANSACTION READ WRITE").await {
                     Ok(()) => {}
                     Err(e) if server_code(&e) == Some(ER_CANT_CHANGE_TX_CHARACTERISTICS) => {
@@ -1436,6 +1823,12 @@ impl DriverAdapter for MySqlDriver {
     }
 
     async fn apply_edits(&self, database: &str, table: &str, edits: &[CellEdit]) -> Result<u64> {
+        if !self.flavor.capabilities().supports_inline_edit {
+            return Err(MantaError::Unsupported(format!(
+                "{} does not support inline cell editing; use the Query editor instead",
+                self.engine.spec().label
+            )));
+        }
         let mutations: Vec<RowMutation> = edits.iter().cloned().map(RowMutation::Update).collect();
         self.apply_mutations(database, table, &mutations).await
     }
@@ -1446,6 +1839,12 @@ impl DriverAdapter for MySqlDriver {
         table: &str,
         mutations: &[RowMutation],
     ) -> Result<u64> {
+        if !self.flavor.supports_transactions() {
+            return Err(MantaError::Unsupported(format!(
+                "{} does not support transactional row mutations; use the Query editor instead",
+                self.engine.spec().label
+            )));
+        }
         let (mut conn, mut exec) = self.acquire(database).await?;
         let schema = self.effective_db(database).map(str::to_string);
         // Dropping `tx` on error rolls everything back.
@@ -1513,6 +1912,12 @@ impl DriverAdapter for MySqlDriver {
         mut rx: tokio::sync::mpsc::Receiver<ImportBatchMsg>,
         progress_tx: tokio::sync::mpsc::Sender<RowImportProgress>,
     ) -> Result<RowImportOutcome> {
+        if plan.single_transaction && !self.flavor.supports_transactions() {
+            return Err(MantaError::Unsupported(format!(
+                "{} does not support single-transaction row import",
+                self.engine.spec().label
+            )));
+        }
         if plan.columns.is_empty() {
             return Err(MantaError::QueryRejected(
                 "import requires at least one column".into(),
@@ -1630,10 +2035,11 @@ impl DriverAdapter for MySqlDriver {
                                                 row_number: slice[0].row_number,
                                                 error: my_err(batch_err).to_string(),
                                             };
-                                            if conn
-                                                .query_drop("SAVEPOINT manta_imp_probe")
-                                                .await
-                                                .is_ok()
+                                            if self.flavor.supports_transactions()
+                                                && conn
+                                                    .query_drop("SAVEPOINT manta_imp_probe")
+                                                    .await
+                                                    .is_ok()
                                             {
                                                 for row in slice {
                                                     let p: Vec<MyValue> =
@@ -1815,6 +2221,13 @@ impl DriverAdapter for MySqlDriver {
         mut rx: tokio::sync::mpsc::Receiver<SqlStreamMsg>,
         progress_tx: tokio::sync::mpsc::Sender<SqlImportProgress>,
     ) -> Result<SqlImportOutcome> {
+        let supports_tx = self.flavor.supports_transactions();
+        if single_transaction && !supports_tx {
+            return Err(MantaError::Unsupported(format!(
+                "{} does not support single-transaction SQL import",
+                self.engine.spec().label
+            )));
+        }
         let (mut conn, mut exec) = self.acquire(database).await?;
 
         let out: Result<SqlImportOutcome> = async {
@@ -1827,7 +2240,9 @@ impl DriverAdapter for MySqlDriver {
             loop {
                 match rx.recv().await {
                     None => {
-                        let _ = conn.query_drop("ROLLBACK").await;
+                        if supports_tx {
+                            let _ = conn.query_drop("ROLLBACK").await;
+                        }
                         return Err(MantaError::Cancelled);
                     }
                     Some(SqlStreamMsg::Finish) => {
@@ -1861,7 +2276,9 @@ impl DriverAdapter for MySqlDriver {
                                     .await
                                     .is_err()
                                 {
-                                    let _ = conn.query_drop("ROLLBACK").await;
+                                    if supports_tx {
+                                        let _ = conn.query_drop("ROLLBACK").await;
+                                    }
                                     return Err(MantaError::Cancelled);
                                 }
                             }
@@ -1882,11 +2299,15 @@ impl DriverAdapter for MySqlDriver {
                                         .await
                                         .is_err()
                                     {
-                                        let _ = conn.query_drop("ROLLBACK").await;
+                                        if supports_tx {
+                                            let _ = conn.query_drop("ROLLBACK").await;
+                                        }
                                         return Err(MantaError::Cancelled);
                                     }
                                 } else {
-                                    let _ = conn.query_drop("ROLLBACK").await;
+                                    if supports_tx {
+                                        let _ = conn.query_drop("ROLLBACK").await;
+                                    }
                                     return Ok(SqlImportOutcome {
                                         executed: if single_transaction { 0 } else { executed },
                                         failed_count: failed_count + 1,
@@ -1973,20 +2394,24 @@ mod tests {
     #[test]
     fn normalize_mysql_default_handles_mysql8_and_mariadb_cases() {
         assert_eq!(
-            normalize_mysql_default(EngineKind::MySql, Some("O'Brien"), "varchar(64)", ""),
+            normalize_mysql_default(MySqlFlavor::MySql, Some("O'Brien"), "varchar(64)", ""),
             Some("'O''Brien'".to_string())
         );
         assert_eq!(
-            normalize_mysql_default(EngineKind::MySql, Some(""), "varchar(64)", ""),
+            normalize_mysql_default(MySqlFlavor::MySql, Some(""), "varchar(64)", ""),
             Some("''".to_string())
         );
         assert_eq!(
-            normalize_mysql_default(EngineKind::MySql, Some("42"), "int", ""),
+            normalize_mysql_default(MySqlFlavor::MySql, Some("42"), "int", ""),
             Some("42".to_string())
         );
         assert_eq!(
+            normalize_mysql_default(MySqlFlavor::Doris, Some("123"), "largeint", ""),
+            Some("123".to_string())
+        );
+        assert_eq!(
             normalize_mysql_default(
-                EngineKind::MySql,
+                MySqlFlavor::MySql,
                 Some("uuid()"),
                 "varchar(36)",
                 "DEFAULT_GENERATED"
@@ -1995,7 +2420,7 @@ mod tests {
         );
         assert_eq!(
             normalize_mysql_default(
-                EngineKind::MySql,
+                MySqlFlavor::MySql,
                 Some("CURRENT_TIMESTAMP"),
                 "timestamp",
                 "DEFAULT_GENERATED"
@@ -2003,11 +2428,11 @@ mod tests {
             Some("CURRENT_TIMESTAMP".to_string())
         );
         assert_eq!(
-            normalize_mysql_default(EngineKind::MariaDb, Some("'anon'"), "varchar(64)", ""),
+            normalize_mysql_default(MySqlFlavor::MariaDb, Some("'anon'"), "varchar(64)", ""),
             Some("'anon'".to_string())
         );
         assert_eq!(
-            normalize_mysql_default(EngineKind::MariaDb, Some("NULL"), "varchar(64)", ""),
+            normalize_mysql_default(MySqlFlavor::MariaDb, Some("NULL"), "varchar(64)", ""),
             None
         );
     }
@@ -2036,5 +2461,837 @@ mod tests {
             vec!["read", "write"]
         );
         assert!(parse_mysql_enum_values("varchar(255)").is_empty());
+    }
+
+    #[test]
+    fn olap_mysql_flavor_filters_internal_databases_and_reports_honest_capabilities() {
+        let raw_dbs = vec![
+            "__internal_schema".to_string(),
+            "_statistics_".to_string(),
+            "analytics".to_string(),
+            "information_schema".to_string(),
+            "INFORMATION_SCHEMA".to_string(),
+            "mysql".to_string(),
+            "performance_schema".to_string(),
+            "prod_olap".to_string(),
+            "sys".to_string(),
+        ];
+        for flavor in [MySqlFlavor::Doris, MySqlFlavor::StarRocks] {
+            assert_eq!(
+                filter_databases(flavor, raw_dbs.clone()),
+                vec!["analytics".to_string(), "prod_olap".to_string()],
+                "flavor={flavor:?}"
+            );
+            let caps = flavor.capabilities();
+            assert_eq!(caps.data_model, DataModel::Tabular);
+            assert!(!caps.supports_schemas);
+            assert!(!caps.supports_transactions);
+            assert!(caps.supports_explain);
+            assert!(caps.supports_cancel);
+            assert!(!caps.supports_inline_edit);
+            assert!(caps.supports_pagination);
+        }
+
+        for flavor in [MySqlFlavor::MySql, MySqlFlavor::MariaDb] {
+            assert_eq!(filter_databases(flavor, raw_dbs.clone()), raw_dbs);
+            let caps = flavor.capabilities();
+            assert!(caps.supports_transactions);
+            assert!(caps.supports_inline_edit);
+            assert!(caps.supports_cancel);
+        }
+    }
+
+    #[test]
+    fn olap_mysql_flavor_pool_opts_and_connection_defaults() {
+        use manta_core::connection::EnvTag;
+
+        assert_eq!(
+            MySqlFlavor::from_engine(EngineKind::MySql).unwrap(),
+            MySqlFlavor::MySql
+        );
+        assert_eq!(
+            MySqlFlavor::from_engine(EngineKind::MariaDb).unwrap(),
+            MySqlFlavor::MariaDb
+        );
+        #[cfg(feature = "doris")]
+        assert_eq!(
+            MySqlFlavor::from_engine(EngineKind::Doris).unwrap(),
+            MySqlFlavor::Doris
+        );
+        #[cfg(not(feature = "doris"))]
+        assert!(matches!(
+            MySqlFlavor::from_engine(EngineKind::Doris),
+            Err(MantaError::Unsupported(_))
+        ));
+        #[cfg(feature = "starrocks")]
+        assert_eq!(
+            MySqlFlavor::from_engine(EngineKind::StarRocks).unwrap(),
+            MySqlFlavor::StarRocks
+        );
+        #[cfg(not(feature = "starrocks"))]
+        assert!(matches!(
+            MySqlFlavor::from_engine(EngineKind::StarRocks),
+            Err(MantaError::Unsupported(_))
+        ));
+        assert!(matches!(
+            MySqlFlavor::from_engine(EngineKind::Postgres),
+            Err(MantaError::Unsupported(_))
+        ));
+
+        assert!(!pool_opts_for_flavor(MySqlFlavor::Doris).reset_connection());
+        assert!(!pool_opts_for_flavor(MySqlFlavor::StarRocks).reset_connection());
+        assert!(pool_opts_for_flavor(MySqlFlavor::MySql).reset_connection());
+        assert!(pool_opts_for_flavor(MySqlFlavor::MariaDb).reset_connection());
+
+        let doris_cfg = ConnectionConfig::new("doris", EngineKind::Doris, EnvTag::Local);
+        assert_eq!(default_port_for_cfg(&doris_cfg), 9030);
+        assert_eq!(default_host_for_cfg(&doris_cfg), "127.0.0.1");
+
+        let mut sr_cfg = ConnectionConfig::new("sr", EngineKind::StarRocks, EnvTag::Local);
+        assert_eq!(default_port_for_cfg(&sr_cfg), 9030);
+        sr_cfg.port = Some(9130);
+        assert_eq!(default_port_for_cfg(&sr_cfg), 9130);
+
+        let my_cfg = ConnectionConfig::new("my", EngineKind::MySql, EnvTag::Local);
+        assert_eq!(default_port_for_cfg(&my_cfg), 3306);
+        assert_eq!(default_host_for_cfg(&my_cfg), "localhost");
+    }
+
+    #[test]
+    fn olap_mysql_flavor_schema_introspection_sql_builders() {
+        let tables_all = tables_schema_sql("analytics", None);
+        assert!(tables_all.contains("information_schema.TABLES"));
+        assert!(tables_all.contains("TABLE_SCHEMA = 'analytics'"));
+        assert!(!tables_all.contains("TABLE_NAME ="));
+
+        let tables_one = tables_schema_sql("app'db", Some("ev\\ents"));
+        assert!(tables_one.contains("TABLE_SCHEMA = 'app''db'"));
+        assert!(tables_one.contains("TABLE_NAME = 'ev\\\\ents'"));
+
+        let cols = columns_schema_sql("analytics", Some("orders"));
+        assert!(cols.contains("information_schema.COLUMNS"));
+        assert!(!cols.contains("GENERATION_EXPRESSION"));
+        assert!(!cols.contains("SRS_ID"));
+        assert!(!cols.contains("CHECK_CONSTRAINTS"));
+        assert!(!cols.contains("KEY_COLUMN_USAGE"));
+
+        let idx = indexes_schema_sql("analytics", None);
+        assert!(idx.contains("information_schema.STATISTICS"));
+        assert!(!idx.contains("KEY_COLUMN_USAGE"));
+
+        for flavor in [MySqlFlavor::Doris, MySqlFlavor::StarRocks] {
+            assert!(!flavor.supports_foreign_keys());
+            assert!(!flavor.supports_routines());
+            assert!(!flavor.supports_sequences());
+            assert!(!flavor.uses_prepared_read());
+            assert!(flavor.enforces_classifier_on_read());
+        }
+        assert!(MySqlFlavor::MariaDb.supports_sequences());
+        assert!(!MySqlFlavor::MySql.supports_sequences());
+    }
+
+    #[tokio::test]
+    async fn olap_mysql_flavor_read_query_validation_and_write_guards() {
+        for (engine, flavor) in [
+            (EngineKind::Doris, MySqlFlavor::Doris),
+            (EngineKind::StarRocks, MySqlFlavor::StarRocks),
+        ] {
+            for ok_sql in [
+                "SELECT 1",
+                "WITH cte AS (SELECT 1 AS x) SELECT * FROM cte",
+                "SHOW DATABASES",
+                "SHOW TABLES",
+                "DESCRIBE `events`",
+                "EXPLAIN SELECT * FROM `events`",
+            ] {
+                assert!(
+                    validate_read_query(flavor, engine, ok_sql).is_ok(),
+                    "{engine:?} should allow {ok_sql}"
+                );
+            }
+
+            for bad_sql in [
+                "INSERT INTO t VALUES (1)",
+                "DROP TABLE t",
+                "SELECT 1; SELECT 2",
+                "SELECT 1; DROP TABLE t",
+                "SELECT 1 INTO OUTFILE '/tmp/leak.csv'",
+                "SELECT * FROM s3('s3://bucket/key')",
+                "SELECT * FROM hdfs('hdfs://nn/path')",
+                "SELECT broker_load('job')",
+                "EXPORT TABLE db.tbl TO 's3://b/k'",
+                "SET SESSION foo = 1",
+                "",
+                "-- comment only",
+            ] {
+                assert!(
+                    matches!(
+                        validate_read_query(flavor, engine, bad_sql),
+                        Err(MantaError::QueryRejected(_))
+                    ),
+                    "{engine:?} should reject {bad_sql}"
+                );
+            }
+
+            let opts = Opts::default();
+            let driver = MySqlDriver {
+                engine,
+                flavor,
+                pool: Pool::new(opts.clone()),
+                opts,
+                default_db: Some("analytics".into()),
+                execs: Arc::default(),
+                tunnel: Mutex::new(None),
+            };
+
+            assert!(matches!(
+                driver
+                    .execute_read("analytics", "SELECT 1; SELECT 2", None)
+                    .await,
+                Err(MantaError::QueryRejected(_))
+            ));
+            assert!(matches!(
+                driver
+                    .execute_read("analytics", "SELECT * FROM s3('s3://b/k')", None)
+                    .await,
+                Err(MantaError::QueryRejected(_))
+            ));
+
+            let (tx, _rx) = tokio::sync::mpsc::channel(4);
+            assert!(matches!(
+                driver
+                    .stream_read(
+                        "analytics",
+                        ReadSource::Query("SELECT 1 INTO OUTFILE '/tmp/x'".into()),
+                        10,
+                        tx.clone(),
+                    )
+                    .await,
+                Err(MantaError::QueryRejected(_))
+            ));
+            assert!(matches!(
+                driver
+                    .stream_read(
+                        "analytics",
+                        ReadSource::Object {
+                            object: "events".into(),
+                            filter: Some("1=1); DROP TABLE events; --".into()),
+                            sort: vec![],
+                        },
+                        10,
+                        tx,
+                    )
+                    .await,
+                Err(MantaError::QueryRejected(_))
+            ));
+
+            assert!(matches!(
+                driver.apply_edits("analytics", "events", &[]).await,
+                Err(MantaError::Unsupported(_))
+            ));
+            assert!(matches!(
+                driver.apply_mutations("analytics", "events", &[]).await,
+                Err(MantaError::Unsupported(_))
+            ));
+            assert!(
+                driver
+                    .list_routines("analytics")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                driver
+                    .referencing_keys("analytics", "events")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let routine = RoutineInfo {
+                kind: RoutineKind::Function,
+                schema: Some("analytics".into()),
+                name: "my_udf".into(),
+                signature: None,
+                table: None,
+            };
+            assert!(
+                driver
+                    .routine_definition("analytics", &routine)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn olap_mysql_text_protocol_from_my_value_mapping() {
+        let empty = ColumnFlags::empty();
+        assert_eq!(
+            from_my_with_meta(
+                &MyValue::Bytes(b"42".to_vec()),
+                ColumnType::MYSQL_TYPE_LONGLONG,
+                33,
+                empty
+            ),
+            Value::Int(42)
+        );
+        // Doris LARGEINT (> i64::MAX) falls back cleanly to Text without precision loss.
+        assert_eq!(
+            from_my_with_meta(
+                &MyValue::Bytes(b"170141183460469231731687303715884105727".to_vec()),
+                ColumnType::MYSQL_TYPE_LONGLONG,
+                33,
+                empty
+            ),
+            Value::Text("170141183460469231731687303715884105727".into())
+        );
+        assert_eq!(
+            from_my_with_meta(
+                &MyValue::Bytes(b"3.25".to_vec()),
+                ColumnType::MYSQL_TYPE_DOUBLE,
+                33,
+                empty
+            ),
+            Value::Float(3.25)
+        );
+        assert_eq!(
+            from_my_with_meta(
+                &MyValue::Bytes(b"1.50".to_vec()),
+                ColumnType::MYSQL_TYPE_NEWDECIMAL,
+                33,
+                empty
+            ),
+            Value::Text("1.50".into())
+        );
+        assert_eq!(
+            from_my_with_meta(
+                &MyValue::Bytes(br#"{"k":1}"#.to_vec()),
+                ColumnType::MYSQL_TYPE_JSON,
+                33,
+                empty
+            ),
+            Value::Json(serde_json::json!({"k": 1}))
+        );
+        assert_eq!(
+            from_my_with_meta(
+                &MyValue::Bytes(b"\x01\x02".to_vec()),
+                ColumnType::MYSQL_TYPE_BLOB,
+                BINARY_CHARSET,
+                empty
+            ),
+            Value::Bytes(vec![1, 2])
+        );
+    }
+
+    #[cfg(any(feature = "doris", feature = "starrocks"))]
+    mod mock_olap_fe {
+        use super::*;
+
+        fn write_lenenc_int(out: &mut Vec<u8>, v: u64) {
+            if v < 251 {
+                out.push(v as u8);
+            } else if v < 1 << 16 {
+                out.push(0xfc);
+                out.extend_from_slice(&(v as u16).to_le_bytes());
+            } else {
+                out.push(0xfd);
+                out.extend_from_slice(&(v as u32).to_le_bytes()[..3]);
+            }
+        }
+
+        fn write_lenenc_str(out: &mut Vec<u8>, s: &[u8]) {
+            write_lenenc_int(out, s.len() as u64);
+            out.extend_from_slice(s);
+        }
+
+        async fn send_mysql_packet<S: tokio::io::AsyncWrite + Unpin>(
+            stream: &mut S,
+            seq: u8,
+            payload: &[u8],
+        ) -> std::io::Result<()> {
+            use tokio::io::AsyncWriteExt;
+            let len = payload.len() as u32;
+            let hdr = [
+                (len & 0xff) as u8,
+                ((len >> 8) & 0xff) as u8,
+                ((len >> 16) & 0xff) as u8,
+                seq,
+            ];
+            stream.write_all(&hdr).await?;
+            stream.write_all(payload).await?;
+            stream.flush().await
+        }
+
+        async fn read_mysql_packet<S: tokio::io::AsyncRead + Unpin>(
+            stream: &mut S,
+        ) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+            use tokio::io::AsyncReadExt;
+            let mut hdr = [0u8; 4];
+            if let Err(e) = stream.read_exact(&mut hdr).await {
+                if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                    return Ok(None);
+                }
+                return Err(e);
+            }
+            let len = (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
+            let mut payload = vec![0u8; len];
+            stream.read_exact(&mut payload).await?;
+            Ok(Some((hdr[3], payload)))
+        }
+
+        fn ok_packet(affected: u64) -> Vec<u8> {
+            let mut p = vec![0x00];
+            write_lenenc_int(&mut p, affected);
+            write_lenenc_int(&mut p, 0);
+            p.extend_from_slice(&0x0002u16.to_le_bytes()); // SERVER_STATUS_AUTOCOMMIT
+            p.extend_from_slice(&0u16.to_le_bytes()); // warnings
+            p
+        }
+
+        fn eof_ok_packet() -> Vec<u8> {
+            let mut p = vec![0xfe];
+            write_lenenc_int(&mut p, 0);
+            write_lenenc_int(&mut p, 0);
+            p.extend_from_slice(&0x0002u16.to_le_bytes());
+            p.extend_from_slice(&0u16.to_le_bytes());
+            p
+        }
+
+        fn err_packet(code: u16, msg: &str) -> Vec<u8> {
+            let mut p = vec![0xff];
+            p.extend_from_slice(&code.to_le_bytes());
+            p.push(b'#');
+            p.extend_from_slice(b"42S02");
+            p.extend_from_slice(msg.as_bytes());
+            p
+        }
+
+        fn column_def_packet(name: &str, col_type: ColumnType) -> Vec<u8> {
+            let mut p = Vec::new();
+            write_lenenc_str(&mut p, b"def");
+            write_lenenc_str(&mut p, b"");
+            write_lenenc_str(&mut p, b"");
+            write_lenenc_str(&mut p, b"");
+            write_lenenc_str(&mut p, name.as_bytes());
+            write_lenenc_str(&mut p, b"");
+            p.push(0x0c); // length of fixed-length fields
+            p.extend_from_slice(&33u16.to_le_bytes()); // utf8
+            p.extend_from_slice(&255u32.to_le_bytes());
+            p.push(col_type as u8);
+            p.extend_from_slice(&0u16.to_le_bytes());
+            p.push(0u8);
+            p.extend_from_slice(&[0, 0]);
+            p
+        }
+
+        async fn send_text_resultset<S: tokio::io::AsyncWrite + Unpin>(
+            stream: &mut S,
+            cols: &[(&str, ColumnType)],
+            rows: &[Vec<Option<&[u8]>>],
+        ) -> std::io::Result<()> {
+            let mut seq = 1u8;
+            let mut count_pkt = Vec::new();
+            write_lenenc_int(&mut count_pkt, cols.len() as u64);
+            send_mysql_packet(stream, seq, &count_pkt).await?;
+            seq = seq.wrapping_add(1);
+            for (name, ty) in cols {
+                send_mysql_packet(stream, seq, &column_def_packet(name, *ty)).await?;
+                seq = seq.wrapping_add(1);
+            }
+            for row in rows {
+                let mut r = Vec::new();
+                for cell in row {
+                    match cell {
+                        None => r.push(0xfb),
+                        Some(bytes) => write_lenenc_str(&mut r, bytes),
+                    }
+                }
+                send_mysql_packet(stream, seq, &r).await?;
+                seq = seq.wrapping_add(1);
+            }
+            send_mysql_packet(stream, seq, &eof_ok_packet()).await
+        }
+
+        async fn spawn_mock_olap_fe() -> (
+            u16,
+            Arc<Mutex<Vec<u8>>>,
+            Arc<Mutex<Vec<String>>>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let opcodes: Arc<Mutex<Vec<u8>>> = Arc::default();
+            let queries: Arc<Mutex<Vec<String>>> = Arc::default();
+            let opcodes_bg = opcodes.clone();
+            let queries_bg = queries.clone();
+
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let opcodes = opcodes_bg.clone();
+                    let queries = queries_bg.clone();
+                    tokio::spawn(async move {
+                        let caps: u32 = 0x010b_a20f;
+                        let mut greeting = Vec::new();
+                        greeting.push(0x0a);
+                        greeting.extend_from_slice(b"8.0.32-doris-2.1\0");
+                        greeting.extend_from_slice(&42u32.to_le_bytes());
+                        greeting.extend_from_slice(b"12345678");
+                        greeting.push(0x00);
+                        greeting.extend_from_slice(&((caps & 0xffff) as u16).to_le_bytes());
+                        greeting.push(33); // utf8
+                        greeting.extend_from_slice(&0x0002u16.to_le_bytes());
+                        greeting.extend_from_slice(&(((caps >> 16) & 0xffff) as u16).to_le_bytes());
+                        greeting.push(21);
+                        greeting.extend_from_slice(&[0u8; 10]);
+                        greeting.extend_from_slice(b"123456789012\0");
+                        greeting.extend_from_slice(b"mysql_native_password\0");
+
+                        if send_mysql_packet(&mut sock, 0, &greeting).await.is_err() {
+                            return;
+                        }
+                        let Ok(Some(_auth)) = read_mysql_packet(&mut sock).await else {
+                            return;
+                        };
+                        if send_mysql_packet(&mut sock, 2, &ok_packet(0)).await.is_err() {
+                            return;
+                        }
+
+                        while let Ok(Some((_seq, pkt))) = read_mysql_packet(&mut sock).await {
+                            let Some(&cmd) = pkt.first() else {
+                                break;
+                            };
+                            opcodes.lock().unwrap().push(cmd);
+                            match cmd {
+                                0x01 => break, // COM_QUIT
+                                0x0e => {
+                                    let _ = send_mysql_packet(&mut sock, 1, &ok_packet(0)).await;
+                                }
+                                0x03 => {
+                                    let sql = String::from_utf8_lossy(&pkt[1..]).to_string();
+                                    queries.lock().unwrap().push(sql.clone());
+                                    let res = if sql.contains("@@max_allowed_packet")
+                                        || sql.contains("@@wait_timeout")
+                                    {
+                                        send_text_resultset(
+                                            &mut sock,
+                                            &[
+                                                (
+                                                    "@@max_allowed_packet",
+                                                    ColumnType::MYSQL_TYPE_LONGLONG,
+                                                ),
+                                                ("@@wait_timeout", ColumnType::MYSQL_TYPE_LONGLONG),
+                                            ],
+                                            &[vec![Some(b"16777216"), Some(b"28800")]],
+                                        )
+                                        .await
+                                    } else if sql == "SELECT 1" {
+                                        send_text_resultset(
+                                            &mut sock,
+                                            &[("1", ColumnType::MYSQL_TYPE_LONGLONG)],
+                                            &[vec![Some(b"1")]],
+                                        )
+                                        .await
+                                    } else if sql.starts_with("USE ")
+                                        || sql.starts_with("INSERT ")
+                                        || sql.starts_with("KILL QUERY ")
+                                    {
+                                        send_mysql_packet(&mut sock, 1, &ok_packet(3)).await
+                                    } else if sql.contains("information_schema.SCHEMATA") {
+                                        send_text_resultset(
+                                            &mut sock,
+                                            &[("SCHEMA_NAME", ColumnType::MYSQL_TYPE_VAR_STRING)],
+                                            &[
+                                                vec![Some(b"__internal_schema")],
+                                                vec![Some(b"_statistics_")],
+                                                vec![Some(b"analytics")],
+                                                vec![Some(b"information_schema")],
+                                                vec![Some(b"mysql")],
+                                                vec![Some(b"performance_schema")],
+                                                vec![Some(b"sys")],
+                                            ],
+                                        )
+                                        .await
+                                    } else if sql.contains("information_schema.TABLES") {
+                                        send_text_resultset(
+                                            &mut sock,
+                                            &[
+                                                ("TABLE_NAME", ColumnType::MYSQL_TYPE_VAR_STRING),
+                                                ("TABLE_TYPE", ColumnType::MYSQL_TYPE_VAR_STRING),
+                                            ],
+                                            &[vec![Some(b"events"), Some(b"BASE TABLE")]],
+                                        )
+                                        .await
+                                    } else if sql.contains("information_schema.COLUMNS") {
+                                        send_text_resultset(
+                                            &mut sock,
+                                            &[
+                                                ("TABLE_NAME", ColumnType::MYSQL_TYPE_VAR_STRING),
+                                                ("COLUMN_NAME", ColumnType::MYSQL_TYPE_VAR_STRING),
+                                                ("COLUMN_TYPE", ColumnType::MYSQL_TYPE_VAR_STRING),
+                                                ("IS_NULLABLE", ColumnType::MYSQL_TYPE_VAR_STRING),
+                                                ("COLUMN_KEY", ColumnType::MYSQL_TYPE_VAR_STRING),
+                                                (
+                                                    "COLUMN_DEFAULT",
+                                                    ColumnType::MYSQL_TYPE_VAR_STRING,
+                                                ),
+                                                ("EXTRA", ColumnType::MYSQL_TYPE_VAR_STRING),
+                                                ("DATA_TYPE", ColumnType::MYSQL_TYPE_VAR_STRING),
+                                            ],
+                                            &[
+                                                vec![
+                                                    Some(b"events"),
+                                                    Some(b"id"),
+                                                    Some(b"bigint(20)"),
+                                                    Some(b"NO"),
+                                                    Some(b"PRI"),
+                                                    None,
+                                                    Some(b""),
+                                                    Some(b"bigint"),
+                                                ],
+                                                vec![
+                                                    Some(b"events"),
+                                                    Some(b"score"),
+                                                    Some(b"double"),
+                                                    Some(b"YES"),
+                                                    Some(b""),
+                                                    Some(b"0"),
+                                                    Some(b""),
+                                                    Some(b"double"),
+                                                ],
+                                            ],
+                                        )
+                                        .await
+                                    } else if sql.contains("information_schema.VIEWS") {
+                                        send_text_resultset(
+                                            &mut sock,
+                                            &[("1", ColumnType::MYSQL_TYPE_LONGLONG)],
+                                            &[vec![Some(b"1")]],
+                                        )
+                                        .await
+                                    } else if sql.starts_with("SHOW CREATE VIEW ") {
+                                        send_text_resultset(
+                                            &mut sock,
+                                            &[
+                                                ("View", ColumnType::MYSQL_TYPE_VAR_STRING),
+                                                ("Create View", ColumnType::MYSQL_TYPE_VAR_STRING),
+                                            ],
+                                            &[vec![
+                                                Some(b"events_v"),
+                                                Some(
+                                                    b"CREATE VIEW `events_v` AS SELECT * FROM `events`",
+                                                ),
+                                            ]],
+                                        )
+                                        .await
+                                    } else if sql.contains("information_schema.STATISTICS") {
+                                        send_mysql_packet(
+                                            &mut sock,
+                                            1,
+                                            &err_packet(
+                                                ER_NO_SUCH_TABLE,
+                                                "Unknown table STATISTICS",
+                                            ),
+                                        )
+                                        .await
+                                    } else if sql.starts_with("SELECT COUNT(*)") {
+                                        send_text_resultset(
+                                            &mut sock,
+                                            &[("COUNT(*)", ColumnType::MYSQL_TYPE_LONGLONG)],
+                                            &[vec![Some(b"2")]],
+                                        )
+                                        .await
+                                    } else {
+                                        send_text_resultset(
+                                            &mut sock,
+                                            &[
+                                                ("id", ColumnType::MYSQL_TYPE_LONGLONG),
+                                                ("score", ColumnType::MYSQL_TYPE_DOUBLE),
+                                                ("note", ColumnType::MYSQL_TYPE_VAR_STRING),
+                                            ],
+                                            &[
+                                                vec![Some(b"10"), Some(b"3.5"), None],
+                                                vec![Some(b"11"), Some(b"7.25"), Some(b"ok")],
+                                            ],
+                                        )
+                                        .await
+                                    };
+                                    if res.is_err() {
+                                        break;
+                                    }
+                                }
+                                other => {
+                                    let _ = send_mysql_packet(
+                                        &mut sock,
+                                        1,
+                                        &err_packet(
+                                            1295,
+                                            &format!("unsupported opcode {other:#x}"),
+                                        ),
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            (port, opcodes, queries, handle)
+        }
+
+        #[tokio::test]
+        async fn olap_mysql_wire_protocol_avoids_reset_prep_and_tx_statements() {
+            use manta_core::connection::EnvTag;
+
+            let engines: &[EngineKind] = &[
+                #[cfg(feature = "doris")]
+                EngineKind::Doris,
+                #[cfg(feature = "starrocks")]
+                EngineKind::StarRocks,
+            ];
+            for &engine in engines {
+                let (port, opcodes, queries, handle) = spawn_mock_olap_fe().await;
+                let mut cfg = ConnectionConfig::new("olap-mock", engine, EnvTag::Local);
+                cfg.host = Some("127.0.0.1".into());
+                cfg.port = Some(port);
+                cfg.username = Some("root".into());
+                cfg.default_database = Some("analytics".into());
+                let ssh = Arc::new(SshTunnelManager::new(
+                    Vec::new(),
+                    std::env::temp_dir().join("manta-olap-mysql-test-kh"),
+                ));
+
+                let drv = MySqlDriver::connect(&cfg, &ResolvedSecrets::default(), ssh)
+                    .await
+                    .unwrap();
+                assert_eq!(drv.engine(), engine);
+
+                let dbs = drv.list_databases().await.unwrap();
+                assert_eq!(dbs, vec!["analytics"]);
+
+                let schema = drv.get_schema("analytics", None).await.unwrap();
+                assert_eq!(schema.objects.len(), 1);
+                assert_eq!(schema.objects[0].name, "events");
+                assert_eq!(schema.objects[0].columns.len(), 2);
+                assert!(schema.objects[0].columns[0].is_primary_key);
+                assert_eq!(
+                    schema.objects[0].columns[1].default_value.as_deref(),
+                    Some("0")
+                );
+                assert!(schema.objects[0].foreign_keys.is_empty());
+
+                let res = drv
+                    .execute_read("analytics", "SELECT id, score, note FROM `events`", None)
+                    .await
+                    .unwrap();
+                assert_eq!(res.rows.len(), 2);
+                assert_eq!(
+                    res.rows[0],
+                    vec![Value::Int(10), Value::Float(3.5), Value::Null]
+                );
+                assert_eq!(
+                    res.rows[1],
+                    vec![Value::Int(11), Value::Float(7.25), Value::Text("ok".into())]
+                );
+
+                let page = drv
+                    .fetch_page(
+                        "analytics",
+                        PageRequest {
+                            object: "events".into(),
+                            limit: 50,
+                            offset: 0,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(page.total_count, Some(2));
+                assert_eq!(page.rows.len(), 2);
+
+                let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+                let sent = drv
+                    .stream_read(
+                        "analytics",
+                        ReadSource::Query("SELECT id, score, note FROM `events`".into()),
+                        1,
+                        tx,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(sent, 2);
+                assert!(matches!(rx.recv().await, Some(ReadBatch::Columns(_))));
+                assert!(matches!(rx.recv().await, Some(ReadBatch::Rows(_))));
+                assert!(matches!(rx.recv().await, Some(ReadBatch::Rows(_))));
+                assert!(rx.recv().await.is_none());
+
+                let wr = drv
+                    .execute_write("analytics", "INSERT INTO `events` VALUES (12, 1.0, 'x')")
+                    .await
+                    .unwrap();
+                assert_eq!(wr.rows_affected, 3);
+
+                let view_ddl = drv
+                    .view_definition("analytics", None, "events_v")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    view_ddl.as_deref(),
+                    Some("CREATE VIEW `events_v` AS SELECT * FROM `events`")
+                );
+
+                let scr = drv
+                    .execute_script(
+                        "analytics",
+                        &[
+                            "INSERT INTO `events` VALUES (13, 2.0, 'y')".into(),
+                            "SELECT id, score, note FROM `events`".into(),
+                        ],
+                        true,
+                        Some(1),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(scr.statements_executed, 2);
+                assert_eq!(scr.total_rows_affected, 3);
+                assert!(scr.last_result.as_ref().unwrap().truncated);
+                assert_eq!(scr.last_result.as_ref().unwrap().rows.len(), 1);
+                assert_eq!(drv.cancels_fired(), 0);
+
+                drv.close().await.unwrap();
+                handle.abort();
+
+                let ops = opcodes.lock().unwrap().clone();
+                assert!(
+                    !ops.contains(&0x1f),
+                    "{engine:?} must never send COM_RESET_CONNECTION: {ops:?}"
+                );
+                assert!(
+                    !ops.contains(&0x16),
+                    "{engine:?} must never send COM_STMT_PREPARE: {ops:?}"
+                );
+
+                let seen_sql = queries.lock().unwrap().clone();
+                for bad_kw in [
+                    "TRANSACTION READ ONLY",
+                    "TRANSACTION READ WRITE",
+                    "START TRANSACTION",
+                    "ROLLBACK",
+                    "KEY_COLUMN_USAGE",
+                    "GENERATION_EXPRESSION",
+                    "SRS_ID",
+                ] {
+                    assert!(
+                        !seen_sql
+                            .iter()
+                            .any(|q| q.to_ascii_uppercase().contains(bad_kw)),
+                        "{engine:?} emitted forbidden SQL `{bad_kw}`: {seen_sql:?}"
+                    );
+                }
+            }
+        }
     }
 }
