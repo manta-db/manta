@@ -652,6 +652,35 @@ impl StatementClient {
         })
     }
 
+    fn arm_cancel_slot(
+        &self,
+        next_uri: &Option<String>,
+        query_id: Option<&str>,
+    ) -> (CancelUriSlot, AsyncCancelGuard) {
+        let cancel_uri: CancelUriSlot = Arc::new(Mutex::new(next_uri.clone()));
+        let guard = if next_uri.is_some() {
+            self.register_active(query_id, &cancel_uri);
+            self.make_cancel_guard(cancel_uri.clone(), query_id.map(str::to_string))
+        } else {
+            AsyncCancelGuard::disarmed()
+        };
+        (cancel_uri, guard)
+    }
+
+    async fn cancel_slot(
+        &self,
+        cancel_uri: &CancelUriSlot,
+        query_id: Option<&str>,
+        guard: &mut AsyncCancelGuard,
+    ) {
+        let uri = cancel_uri.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.untrack_active(query_id);
+        if let Some(uri) = uri {
+            self.send_delete(&uri).await;
+        }
+        guard.finish();
+    }
+
     async fn execute_buffered(
         &self,
         catalog: Option<&str>,
@@ -678,6 +707,14 @@ impl StatementClient {
         let page1 = decoded1.results;
         let query_id = page1.id.clone();
 
+        let next_uri = match page1.next_uri.as_deref() {
+            Some(raw) => Some(self.origin.validate_and_rewrite(raw, &self.http)?),
+            None => None,
+        };
+
+        // Arm cancel slot + guard immediately once next_uri exists so any cancellation works early.
+        let (cancel_uri, mut guard) = self.arm_cancel_slot(&next_uri, query_id.as_deref());
+
         let mut columns: Vec<ColumnInfo> = Vec::new();
         let mut rows: Vec<Vec<Value>> = Vec::new();
         let mut truncated = false;
@@ -688,16 +725,9 @@ impl StatementClient {
             append_rows(&columns, data, limit, &mut rows, &mut truncated);
         }
 
-        let next_uri = match page1.next_uri.as_deref() {
-            Some(raw) => Some(self.origin.validate_and_rewrite(raw, &self.http)?),
-            None => None,
-        };
-
         if truncated {
-            if let Some(uri) = next_uri.as_deref() {
-                self.send_delete(uri).await;
-            }
-            self.untrack_active(query_id.as_deref());
+            self.cancel_slot(&cancel_uri, query_id.as_deref(), &mut guard)
+                .await;
             return Ok(StatementOutput {
                 result: QueryResult {
                     columns,
@@ -714,6 +744,7 @@ impl StatementClient {
         }
 
         let Some(first_next) = next_uri else {
+            guard.finish();
             self.untrack_active(query_id.as_deref());
             return Ok(StatementOutput {
                 result: QueryResult {
@@ -729,10 +760,6 @@ impl StatementClient {
                 set_schema,
             });
         };
-
-        let cancel_uri = Arc::new(Mutex::new(Some(first_next.clone())));
-        self.register_active(query_id.as_deref(), &cancel_uri);
-        let guard = self.make_cancel_guard(cancel_uri.clone(), query_id.clone());
 
         #[derive(Default)]
         struct PollState {
@@ -870,6 +897,10 @@ impl StatementClient {
             None => None,
         };
 
+        // Arm cancel_uri, active query tracking, and AsyncCancelGuard BEFORE any tx.send await
+        // so aborting a stream parked on a full bounded channel on page 1 still fires DELETE.
+        let (cancel_uri, mut guard) = self.arm_cancel_slot(&next_uri, query_id.as_deref());
+
         let mut columns: Vec<ColumnInfo> = Vec::new();
         let mut sent_columns = false;
         let mut sent_rows = 0u64;
@@ -879,10 +910,8 @@ impl StatementClient {
         if !columns.is_empty() {
             sent_columns = true;
             if tx.send(ReadBatch::Columns(columns.clone())).await.is_err() {
-                if let Some(uri) = next_uri.as_deref() {
-                    self.send_delete(uri).await;
-                }
-                self.untrack_active(query_id.as_deref());
+                self.cancel_slot(&cancel_uri, query_id.as_deref(), &mut guard)
+                    .await;
                 return Ok(0);
             }
         }
@@ -899,14 +928,13 @@ impl StatementClient {
             )
             .await
         {
-            if let Some(uri) = next_uri.as_deref() {
-                self.send_delete(uri).await;
-            }
-            self.untrack_active(query_id.as_deref());
+            self.cancel_slot(&cancel_uri, query_id.as_deref(), &mut guard)
+                .await;
             return Ok(sent_rows);
         }
 
         let Some(first_next) = next_uri else {
+            guard.finish();
             if !sent_columns {
                 let _ = tx.send(ReadBatch::Columns(columns)).await;
             }
@@ -919,10 +947,6 @@ impl StatementClient {
             self.untrack_active(query_id.as_deref());
             return Ok(sent_rows);
         };
-
-        let cancel_uri = Arc::new(Mutex::new(Some(first_next.clone())));
-        self.register_active(query_id.as_deref(), &cancel_uri);
-        let guard = self.make_cancel_guard(cancel_uri.clone(), query_id.clone());
 
         struct StreamState {
             next_uri: String,
@@ -1274,7 +1298,7 @@ fn decode_base64(input: &str) -> std::result::Result<Vec<u8>, ()> {
         return Err(());
     }
     let pad = clean.iter().rev().take_while(|&&b| b == b'=').count();
-    if pad > 2 {
+    if pad > 2 || (pad > 0 && !clean.len().is_multiple_of(4)) {
         return Err(());
     }
     let unpadded_len = clean.len() - pad;
@@ -3227,10 +3251,17 @@ mod tests {
 
         let bad_next_uri = Arc::new(Mutex::new(String::new()));
         let bad_srv = bad_next_uri.clone();
+        let port_cell = Arc::new(Mutex::new(0u16));
+        let port_srv = port_cell.clone();
 
         let (port, _recorded, srv) = spawn_mock_server(move |req| {
             let bad = bad_srv.lock().unwrap().clone();
+            let port = *port_srv.lock().unwrap();
             async move {
+                if req.method == "GET" && req.target == "/v1/statement/executing/redirect/1" {
+                    return MockHttpReply::empty("302 Found")
+                        .with_header("Location", format!("http://127.0.0.1:{evil_port}/steal"));
+                }
                 if req.body.trim() == "SELECT 1" {
                     return MockHttpReply::json(
                         "200 OK",
@@ -3238,6 +3269,16 @@ mod tests {
                             "id": "q-ping",
                             "columns": [{"name": "_col0", "type": "integer"}],
                             "data": [[1]]
+                        }),
+                    );
+                }
+                if req.body.trim() == "SELECT 302" {
+                    return MockHttpReply::json(
+                        "200 OK",
+                        serde_json::json!({
+                            "id": "q-redir",
+                            "nextUri": format!("http://127.0.0.1:{port}/v1/statement/executing/redirect/1"),
+                            "columns": [{"name": "x", "type": "bigint"}]
                         }),
                     );
                 }
@@ -3252,6 +3293,7 @@ mod tests {
             }
         })
         .await;
+        *port_cell.lock().unwrap() = port;
 
         let (test_engine, _, _) = default_test_flavor();
         let mut cfg = base_cfg(test_engine, port);
@@ -3283,9 +3325,14 @@ mod tests {
             );
         }
 
+        // HTTP 302 redirect on nextUri must NOT be followed to evil_port.
+        let redir_err = drv.execute_read("hive", "SELECT 302", None).await.unwrap_err();
+        assert!(matches!(redir_err, MantaError::Driver(_)), "{redir_err:?}");
+        assert!(redir_err.to_string().contains("302"), "{redir_err}");
+
         assert!(
             evil_recorded.lock().unwrap().is_empty(),
-            "evil server must never receive any GET/DELETE or auth headers"
+            "evil server must never receive any GET/DELETE/redirect or auth headers"
         );
 
         evil_srv.abort();
@@ -3850,11 +3897,16 @@ mod tests {
     fn base64_and_error_classification_handle_edge_cases() {
         assert_eq!(decode_base64("").unwrap(), b"");
         assert_eq!(decode_base64("Zg==").unwrap(), b"f");
+        assert_eq!(decode_base64("Zg").unwrap(), b"f");
         assert_eq!(decode_base64("Zm8=").unwrap(), b"fo");
         assert_eq!(decode_base64("Zm9v").unwrap(), b"foo");
         assert_eq!(decode_base64("AQID").unwrap(), &[1, 2, 3]);
         assert!(decode_base64("a").is_err());
         assert!(decode_base64("a===").is_err());
+        assert!(decode_base64("Zg=").is_err());
+        assert!(decode_base64("Zm8==").is_err());
+        assert!(decode_base64("A==").is_err());
+        assert!(decode_base64("==").is_err());
         assert!(decode_base64("****").is_err());
 
         assert_eq!(map_table_kind("BASE TABLE"), "table");
@@ -4235,6 +4287,161 @@ mod tests {
             .unwrap();
         assert_eq!(del_close.target, "/v1/statement/executing/q-close/1");
         c_handle.abort();
+
+        srv.abort();
+    }
+
+    #[test]
+    fn origin_validator_supports_ipv6_loopback_and_rejects_mismatches() {
+        let (test_engine, _, _) = default_test_flavor();
+        let mut cfg = base_cfg(test_engine, 8080);
+        cfg.host = Some("::1".into());
+        cfg.port = Some(8080);
+        let http = MantaHttpClient::from_config_with_tunnel_port(
+            &cfg,
+            &ResolvedSecrets::default(),
+            "::1",
+            8080,
+            None,
+        )
+        .unwrap();
+
+        let direct = OriginValidator::new(false, "[::1]", 8080, None);
+        assert_eq!(
+            direct
+                .validate_and_rewrite("http://[::1]:8080/v1/statement/executing/q6/1?a=1", &http)
+                .unwrap(),
+            "http://[::1]:8080/v1/statement/executing/q6/1?a=1"
+        );
+        // Full-form IPv6 loopback compares equal via IpAddr equality.
+        assert!(
+            direct
+                .validate_and_rewrite("http://[0:0:0:0:0:0:0:1]:8080/v1/statement/1", &http)
+                .is_ok()
+        );
+        assert!(
+            direct
+                .validate_and_rewrite("http://[::1]:9090/v1/statement/1", &http)
+                .is_err()
+        );
+        assert!(
+            direct
+                .validate_and_rewrite("http://[fe80::1]:8080/v1/statement/1", &http)
+                .is_err()
+        );
+        assert!(
+            direct
+                .validate_and_rewrite("http://127.0.0.1:8080/v1/statement/1", &http)
+                .is_err()
+        );
+
+        let tunneled = OriginValidator::new(true, "trino.example.test", 8443, Some(54321));
+        assert!(
+            tunneled
+                .validate_and_rewrite("https://[::1]:54321/v1/statement/executing/q/1", &http)
+                .is_ok()
+        );
+        assert!(
+            tunneled
+                .validate_and_rewrite("https://[::1]:9999/v1/statement/executing/q/1", &http)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn trino_stream_drop_while_blocked_on_page1_channel_fires_delete() {
+        let (test_engine, _, _) = default_test_flavor();
+        let port_cell = Arc::new(Mutex::new(0u16));
+        let port_srv = port_cell.clone();
+        let (delete_tx, delete_rx) = tokio::sync::oneshot::channel::<RecordedRequest>();
+        let delete_tx = Arc::new(Mutex::new(Some(delete_tx)));
+
+        let (port, _recorded, srv) = spawn_mock_server(move |req| {
+            let port = *port_srv.lock().unwrap();
+            let delete_tx = delete_tx.clone();
+            async move {
+                if req.method == "POST" && req.body.trim() == "SELECT 1" {
+                    return MockHttpReply::json(
+                        "200 OK",
+                        serde_json::json!({
+                            "id": "q-ping",
+                            "columns": [{"name": "_col0", "type": "integer"}],
+                            "data": [[1]]
+                        }),
+                    );
+                }
+                if req.method == "POST" && req.body.contains("blocked_page1") {
+                    return MockHttpReply::json(
+                        "200 OK",
+                        serde_json::json!({
+                            "id": "q-blocked",
+                            "nextUri": format!("http://127.0.0.1:{port}/v1/statement/executing/q-blocked/1"),
+                            "columns": [{"name": "id", "type": "bigint"}],
+                            "data": [[1], [2]]
+                        }),
+                    );
+                }
+                if req.method == "DELETE" {
+                    if let Some(tx) = delete_tx.lock().unwrap().take() {
+                        let _ = tx.send(req);
+                    }
+                    return MockHttpReply::empty("204 No Content");
+                }
+                MockHttpReply::json(
+                    "500 Internal Server Error",
+                    serde_json::json!({"error": "unexpected"}),
+                )
+            }
+        })
+        .await;
+        *port_cell.lock().unwrap() = port;
+
+        let drv = Arc::new(
+            TrinoPrestoDriver::connect(
+                &base_cfg(test_engine, port),
+                &ResolvedSecrets::default(),
+                test_ssh(),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let tx_obs = tx.clone();
+        let drv_s = drv.clone();
+        let handle = tokio::spawn(async move {
+            drv_s
+                .stream_read(
+                    "hive",
+                    ReadSource::Query("SELECT id FROM blocked_page1".into()),
+                    1,
+                    tx,
+                )
+                .await
+        });
+
+        // Wait until page 1 sends ReadBatch::Columns into the capacity-1 channel, then yields into
+        // blocking on tx.send(ReadBatch::Rows).await while still on page 1.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while tx_obs.capacity() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("page 1 Columns send must fill channel(1)");
+        drop(tx_obs);
+        tokio::task::yield_now().await;
+
+        handle.abort();
+        let _ = handle.await;
+
+        let del = tokio::time::timeout(Duration::from_secs(2), delete_rx)
+            .await
+            .expect("aborting stream_read blocked on page 1 tx.send must send DELETE")
+            .unwrap();
+        assert_eq!(del.target, "/v1/statement/executing/q-blocked/1");
+        assert!(matches!(rx.recv().await, Some(ReadBatch::Columns(_))));
+        assert!(rx.recv().await.is_none());
 
         srv.abort();
     }
