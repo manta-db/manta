@@ -296,12 +296,31 @@ struct PinotSqlRequest<'a> {
     sql: &'a str,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn deserialize_null_default_true<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<bool>::deserialize(deserializer).map(|opt| opt.unwrap_or(true))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PinotSqlResponse {
     #[serde(default)]
     result_table: Option<PinotResultTable>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     exceptions: Vec<PinotException>,
     #[serde(default)]
     #[allow(dead_code)]
@@ -312,16 +331,16 @@ struct PinotSqlResponse {
 #[serde(rename_all = "camelCase")]
 struct PinotResultTable {
     data_schema: PinotDataSchema,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     rows: Vec<Vec<serde_json::Value>>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PinotDataSchema {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     column_names: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     column_data_types: Vec<String>,
 }
 
@@ -344,34 +363,33 @@ struct PinotHttpErrorBody {
 
 #[derive(Debug, Deserialize)]
 struct PinotTablesResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     tables: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PinotTableSchema {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     dimension_field_specs: Vec<PinotFieldSpec>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     metric_field_specs: Vec<PinotFieldSpec>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     date_time_field_specs: Vec<PinotFieldSpec>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     primary_key_columns: Vec<String>,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PinotFieldSpec {
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     data_type: String,
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_null_default_true"
+    )]
     single_value_field: bool,
     #[serde(default)]
     default_null_value: Option<serde_json::Value>,
@@ -657,6 +675,11 @@ fn json_fallback_text(cell: serde_json::Value) -> Value {
 }
 
 fn encode_path_segment(segment: &str) -> String {
+    match segment {
+        "." => return "%2E".to_string(),
+        ".." => return "%2E%2E".to_string(),
+        _ => {}
+    }
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(segment.len());
     for b in segment.bytes() {
@@ -716,7 +739,7 @@ fn sanitize_snippet(raw: &str) -> String {
         out.push(if ch.is_control() { ' ' } else { ch });
     }
     let trimmed = out.trim().to_string();
-    if raw.chars().count() > MAX_ERROR_SNIPPET_CHARS {
+    if raw.chars().nth(MAX_ERROR_SNIPPET_CHARS).is_some() {
         format!("{trimmed}…")
     } else {
         trimmed
@@ -982,17 +1005,16 @@ impl PinotDriver {
                 .apply(ctrl.http.client().get(schema_url))
                 .header(ACCEPT, HeaderValue::from_static("application/json"));
 
-            let columns = match ctrl.http.send_bounded(schema_req, true).await {
-                Ok(resp)
-                    if matches!(resp.status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) =>
-                {
-                    return Err(format_auth_error("Pinot controller", &resp));
-                }
-                Ok(resp) if resp.is_success() => resp
-                    .json::<PinotTableSchema>()
+            let resp = ctrl.http.send_bounded(schema_req, true).await?;
+            if matches!(resp.status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                return Err(format_auth_error("Pinot controller", &resp));
+            }
+            let columns = if resp.is_success() {
+                resp.json::<PinotTableSchema>()
                     .map(map_pinot_table_schema_columns)
-                    .unwrap_or_default(),
-                Ok(_) | Err(_) => Vec::new(),
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
             };
 
             objects.push(ObjectSchema {
@@ -2505,5 +2527,95 @@ mod tests {
             Some("pinot.analytics.test")
         );
         srv.abort();
+    }
+
+    #[test]
+    fn encode_path_segment_prevents_dot_segment_traversal_and_preserves_normal_dots() {
+        assert_eq!(encode_path_segment("."), "%2E");
+        assert_eq!(encode_path_segment(".."), "%2E%2E");
+        assert_eq!(encode_path_segment("metrics.v1"), "metrics.v1");
+        assert_eq!(encode_path_segment("team/stats"), "team%2Fstats");
+    }
+
+    #[tokio::test]
+    async fn pinot_handles_explicit_null_arrays_and_defaults_in_broker_and_controller_json() {
+        let (broker_port, _, broker_srv) = spawn_mock_server(|req| async move {
+            let sql = req.body_json()["sql"].as_str().unwrap_or("").to_string();
+            if sql == "SELECT 1" {
+                MockHttpReply::json(
+                    "200 OK",
+                    serde_json::json!({
+                        "resultTable": {
+                            "dataSchema": { "columnNames": ["1"], "columnDataTypes": ["INT"] },
+                            "rows": [[1]]
+                        },
+                        "exceptions": null
+                    }),
+                )
+            } else {
+                MockHttpReply::json(
+                    "200 OK",
+                    serde_json::json!({
+                        "resultTable": {
+                            "dataSchema": {
+                                "columnNames": ["id"],
+                                "columnDataTypes": ["LONG"]
+                            },
+                            "rows": null
+                        },
+                        "exceptions": null
+                    }),
+                )
+            }
+        })
+        .await;
+
+        let (ctrl_port, _, ctrl_srv) = spawn_mock_server(|req| async move {
+            match req.target.as_str() {
+                "/tables" => {
+                    MockHttpReply::json("200 OK", serde_json::json!({ "tables": ["nullable_tbl"] }))
+                }
+                "/tables/nullable_tbl/schema" => MockHttpReply::json(
+                    "200 OK",
+                    serde_json::json!({
+                        "schemaName": "nullable_tbl",
+                        "primaryKeyColumns": null,
+                        "metricFieldSpecs": null,
+                        "dateTimeFieldSpecs": null,
+                        "dimensionFieldSpecs": [
+                            { "name": "id", "dataType": "LONG", "singleValueField": null },
+                            { "name": "tags", "dataType": "STRING", "singleValueField": false }
+                        ]
+                    }),
+                ),
+                other => MockHttpReply::raw("404 Not Found", format!("unexpected {other}")),
+            }
+        })
+        .await;
+
+        let cfg = base_cfg(broker_port, Some(format!("http://127.0.0.1:{ctrl_port}")));
+        let drv = PinotDriver::connect(&cfg, &ResolvedSecrets::default(), test_ssh())
+            .await
+            .unwrap();
+
+        let res = drv
+            .execute_read("default", "SELECT id FROM nullable_tbl", None)
+            .await
+            .unwrap();
+        assert_eq!(res.columns.len(), 1);
+        assert!(res.rows.is_empty());
+
+        let schema = drv.get_schema("default", None).await.unwrap();
+        assert_eq!(schema.objects.len(), 1);
+        let cols = &schema.objects[0].columns;
+        assert_eq!(cols.len(), 2);
+        assert_eq!(cols[0].name, "id");
+        assert_eq!(cols[0].data_type, "LONG");
+        assert!(!cols[0].is_primary_key);
+        assert_eq!(cols[1].name, "tags");
+        assert_eq!(cols[1].data_type, "STRING_ARRAY");
+
+        broker_srv.abort();
+        ctrl_srv.abort();
     }
 }
