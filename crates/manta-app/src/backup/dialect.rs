@@ -6,12 +6,15 @@ use std::path::Path;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::engine_spec::DialectSupport;
 
+use super::duckdb::is_duckdb_magic;
 use super::temp_secrets::TempSecretDir;
 use super::tools::{
-    CommandSpec, MysqlFlavor, ToolInfo, ToolKind, append_mysql_connection, append_pg_connection,
-    build_mysql_dump_command_with_flavor, build_mysql_restore_command_with_flavor,
-    build_pg_dump_command, build_pg_restore_command, default_env_removals,
+    CommandSpec, MysqlFlavor, ToolInfo, ToolKind, append_clickhouse_connection,
+    append_mysql_connection, append_pg_connection, build_mysql_dump_command_with_flavor,
+    build_mysql_restore_command_with_flavor, build_pg_dump_command, build_pg_restore_command,
+    clickhouse_native_port, default_env_removals,
 };
+use crate::form::default_port;
 use super::{BackupFormat, BackupOptions, RestoreFileProbe, RestoreFormat, RestoreOptions};
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
@@ -21,6 +24,14 @@ const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 pub enum BackupStrategy {
     ExternalCli,
     BuiltInSqlite,
+    BuiltInDuckDb,
+}
+
+impl BackupStrategy {
+    /// True for built-in in-process backup/restore strategies (no external CLI required).
+    pub fn is_built_in(self) -> bool {
+        matches!(self, Self::BuiltInSqlite | Self::BuiltInDuckDb)
+    }
 }
 
 /// Parameters passed to [`InteractiveCliDialect::build_cli_command`].
@@ -44,6 +55,11 @@ pub trait InteractiveCliDialect: Send + Sync {
     /// MySQL/MariaDB client flavor hint when probing or choosing binary order.
     fn mysql_flavor(&self) -> Option<MysqlFlavor> {
         None
+    }
+
+    /// Target remote TCP port when opening an SSH/SOCKS5/command tunnel for this CLI.
+    fn remote_port(&self, cfg: &ConnectionConfig) -> Option<u16> {
+        cfg.port.or_else(|| default_port(cfg.engine))
     }
 }
 
@@ -102,7 +118,7 @@ pub trait BackupDialect: Send + Sync {
     }
 
     fn supports_restore_stop_on_error(&self, format: RestoreFormat) -> bool {
-        format != RestoreFormat::SqliteFile
+        !matches!(format, RestoreFormat::SqliteFile | RestoreFormat::DuckDbFile)
     }
 
     fn supports_restore_single_transaction(&self, _format: RestoreFormat) -> bool {
@@ -122,6 +138,7 @@ pub struct MysqlCli {
 }
 pub struct SqliteCli;
 pub struct DuckDbCli;
+pub struct ClickHouseCli;
 
 pub static POSTGRES_CLI: PostgresCli = PostgresCli;
 pub static MYSQL_CLI: MysqlCli = MysqlCli {
@@ -132,6 +149,7 @@ pub static MARIADB_CLI: MysqlCli = MysqlCli {
 };
 pub static SQLITE_CLI: SqliteCli = SqliteCli;
 pub static DUCKDB_CLI: DuckDbCli = DuckDbCli;
+pub static CLICKHOUSE_CLI: ClickHouseCli = ClickHouseCli;
 
 impl InteractiveCliDialect for PostgresCli {
     fn cli_tool(&self) -> ToolKind {
@@ -283,6 +301,42 @@ impl InteractiveCliDialect for DuckDbCli {
     }
 }
 
+impl InteractiveCliDialect for ClickHouseCli {
+    fn cli_tool(&self) -> ToolKind {
+        ToolKind::ClickHouseClient
+    }
+
+    fn display_name(&self) -> &'static str {
+        ToolKind::ClickHouseClient.display_name_for(false)
+    }
+
+    fn install_hint(&self) -> &'static str {
+        ToolKind::ClickHouseClient.install_hint_for(false)
+    }
+
+    fn remote_port(&self, cfg: &ConnectionConfig) -> Option<u16> {
+        Some(clickhouse_native_port(cfg))
+    }
+
+    fn build_cli_command(&self, ctx: &mut CliCommandContext<'_>) -> Result<CommandSpec, String> {
+        let mut args = Vec::new();
+        append_clickhouse_connection(
+            ctx.cfg,
+            ctx.secrets,
+            ctx.database,
+            ctx.tunnel_port,
+            ctx.temp_dir,
+            &mut args,
+        )?;
+        Ok(CommandSpec {
+            program: ctx.tool.path.clone(),
+            args,
+            env_additions: Vec::new(),
+            env_removals: default_env_removals(),
+        })
+    }
+}
+
 // ------------------------------------------------------------------ Backup & Restore dialects
 
 pub struct PostgresBackup;
@@ -290,6 +344,7 @@ pub struct MysqlBackup {
     flavor: MysqlFlavor,
 }
 pub struct SqliteBackup;
+pub struct DuckDbBackup;
 
 pub static POSTGRES_BACKUP: PostgresBackup = PostgresBackup;
 pub static MYSQL_BACKUP: MysqlBackup = MysqlBackup {
@@ -299,6 +354,7 @@ pub static MARIADB_BACKUP: MysqlBackup = MysqlBackup {
     flavor: MysqlFlavor::MariaDb,
 };
 pub static SQLITE_BACKUP: SqliteBackup = SqliteBackup;
+pub static DUCKDB_BACKUP: DuckDbBackup = DuckDbBackup;
 
 const PG_BACKUP_FORMATS: &[BackupFormat] = &[
     BackupFormat::SqlPlain,
@@ -317,12 +373,47 @@ const SQLITE_BACKUP_FORMATS: &[BackupFormat] = &[
     BackupFormat::SqlPlain,
     BackupFormat::SqlGzip,
 ];
+const DUCKDB_BACKUP_FORMATS: &[BackupFormat] = &[BackupFormat::DuckDbFile];
+
+#[derive(Clone, Copy)]
+struct ProbeAccepts {
+    pg_archive: bool,
+    sqlite_file: bool,
+    duckdb_file: bool,
+    sql_scripts: bool,
+}
+
+impl ProbeAccepts {
+    const PG: Self = Self {
+        pg_archive: true,
+        sqlite_file: false,
+        duckdb_file: false,
+        sql_scripts: true,
+    };
+    const SQL: Self = Self {
+        pg_archive: false,
+        sqlite_file: false,
+        duckdb_file: false,
+        sql_scripts: true,
+    };
+    const SQLITE: Self = Self {
+        pg_archive: false,
+        sqlite_file: true,
+        duckdb_file: false,
+        sql_scripts: true,
+    };
+    const DUCKDB: Self = Self {
+        pg_archive: false,
+        sqlite_file: false,
+        duckdb_file: true,
+        sql_scripts: false,
+    };
+}
 
 fn probe_restore_header(
     header: &[u8],
     path: &Path,
-    accepts_pg_archive: bool,
-    accepts_sqlite_file: bool,
+    accepts: ProbeAccepts,
 ) -> Result<RestoreFormat, String> {
     let lower_name = path
         .file_name()
@@ -339,7 +430,7 @@ fn probe_restore_header(
     let is_pgdmp = header.len() >= 5 && &header[..5] == b"PGDMP";
     let is_tar = header.len() >= 262 && &header[257..262] == b"ustar";
     if is_pgdmp || is_tar {
-        if !accepts_pg_archive {
+        if !accepts.pg_archive {
             return Err("PostgreSQL archive files can only be restored into PostgreSQL".into());
         }
         return Ok(RestoreFormat::PgArchive);
@@ -347,23 +438,46 @@ fn probe_restore_header(
 
     // 2. SQLite binary database file (`SQLite format 3\0`).
     if header.len() >= 16 && &header[..16] == SQLITE_MAGIC {
-        if !accepts_sqlite_file {
+        if !accepts.sqlite_file {
             return Err("SQLite database files can only be restored into SQLite".into());
         }
         return Ok(RestoreFormat::SqliteFile);
     }
 
-    // 3. Gzip-compressed SQL script (`\x1f\x8b`).
+    // 3. DuckDB binary database file (`DUCK` magic at bytes 8..12).
+    // For non-DuckDB targets, only flag as DuckDB when the file looks binary or has a DuckDB
+    // extension so a plain SQL script mentioning "DUCK" at offset 8 isn't misclassified.
+    let is_duck_ext = lower_name.ends_with(".duckdb") || lower_name.ends_with(".ddb");
+    if is_duckdb_magic(header) {
+        if accepts.duckdb_file {
+            return Ok(RestoreFormat::DuckDbFile);
+        }
+        if header.contains(&0) || is_duck_ext {
+            return Err("DuckDB database files can only be restored into DuckDB".into());
+        }
+    }
+
+    if !accepts.sql_scripts {
+        return Err(
+            "File does not have a valid DuckDB database header (expected DUCK magic at bytes 8..12)"
+                .into(),
+        );
+    }
+
+    // 4. Gzip-compressed SQL script (`\x1f\x8b`).
     if header.len() >= 2 && header[0] == 0x1f && header[1] == 0x8b {
         return Ok(RestoreFormat::SqlGzip);
     }
 
-    // 4. Guard against incompatible extensions or binary files being treated as plain SQL.
+    // 5. Guard against incompatible extensions or binary files being treated as plain SQL.
     if lower_name.ends_with(".dump") || lower_name.ends_with(".backup") || lower_name.ends_with(".tar") {
         return Err("File does not have a valid PostgreSQL archive header".into());
     }
     if lower_name.ends_with(".db") || lower_name.ends_with(".sqlite") || lower_name.ends_with(".sqlite3") {
         return Err("File does not have a valid SQLite 3 database header".into());
+    }
+    if is_duck_ext {
+        return Err("File does not have a valid DuckDB database header".into());
     }
     if header.contains(&0) {
         return Err("File appears to be binary and is not a recognized backup archive".into());
@@ -398,7 +512,7 @@ impl BackupDialect for PostgresBackup {
     }
 
     fn probe_restore_file(&self, header: &[u8], path: &Path) -> Result<RestoreFormat, String> {
-        probe_restore_header(header, path, true, false)
+        probe_restore_header(header, path, ProbeAccepts::PG)
     }
 
     fn build_backup_command(&self, ctx: &mut BackupCommandContext<'_>) -> Result<CommandSpec, String> {
@@ -436,7 +550,7 @@ impl BackupDialect for PostgresBackup {
     }
 
     fn supports_restore_single_transaction(&self, format: RestoreFormat) -> bool {
-        format != RestoreFormat::SqliteFile
+        !matches!(format, RestoreFormat::SqliteFile | RestoreFormat::DuckDbFile)
     }
 }
 
@@ -462,7 +576,7 @@ impl BackupDialect for MysqlBackup {
     }
 
     fn probe_restore_file(&self, header: &[u8], path: &Path) -> Result<RestoreFormat, String> {
-        probe_restore_header(header, path, false, false)
+        probe_restore_header(header, path, ProbeAccepts::SQL)
     }
 
     fn build_backup_command(&self, ctx: &mut BackupCommandContext<'_>) -> Result<CommandSpec, String> {
@@ -530,7 +644,7 @@ impl BackupDialect for SqliteBackup {
     }
 
     fn probe_restore_file(&self, header: &[u8], path: &Path) -> Result<RestoreFormat, String> {
-        probe_restore_header(header, path, false, true)
+        probe_restore_header(header, path, ProbeAccepts::SQLITE)
     }
 
     fn build_backup_command(&self, _ctx: &mut BackupCommandContext<'_>) -> Result<CommandSpec, String> {
@@ -554,6 +668,51 @@ impl BackupDialect for SqliteBackup {
     }
 }
 
+impl BackupDialect for DuckDbBackup {
+    fn strategy(&self) -> BackupStrategy {
+        BackupStrategy::BuiltInDuckDb
+    }
+
+    fn backup_tool(&self) -> Option<ToolKind> {
+        None
+    }
+
+    fn restore_tools(&self, _probe: Option<&RestoreFileProbe>) -> &'static [ToolKind] {
+        &[]
+    }
+
+    fn supported_backup_formats(&self) -> &'static [BackupFormat] {
+        DUCKDB_BACKUP_FORMATS
+    }
+
+    fn default_backup_format(&self) -> BackupFormat {
+        BackupFormat::DuckDbFile
+    }
+
+    fn probe_restore_file(&self, header: &[u8], path: &Path) -> Result<RestoreFormat, String> {
+        probe_restore_header(header, path, ProbeAccepts::DUCKDB)
+    }
+
+    fn build_backup_command(&self, _ctx: &mut BackupCommandContext<'_>) -> Result<CommandSpec, String> {
+        Err("DuckDB uses built-in backup rather than external CLI commands".into())
+    }
+
+    fn build_restore_command(
+        &self,
+        _ctx: &mut RestoreCommandContext<'_>,
+    ) -> Result<CommandSpec, String> {
+        Err("DuckDB uses built-in restore rather than external CLI commands".into())
+    }
+
+    fn built_in_engine_label(&self) -> Option<&'static str> {
+        Some("DuckDB native engine (built-in — no external CLI required)")
+    }
+
+    fn supports_restore_stop_on_error(&self, _format: RestoreFormat) -> bool {
+        false
+    }
+}
+
 /// Resolves the [`BackupDialect`] implementation or explicit gap state for `engine`.
 pub fn backup_dialect(engine: EngineKind) -> DialectSupport<dyn BackupDialect> {
     match engine {
@@ -561,9 +720,11 @@ pub fn backup_dialect(engine: EngineKind) -> DialectSupport<dyn BackupDialect> {
         EngineKind::MySql => DialectSupport::Supported(&MYSQL_BACKUP),
         EngineKind::MariaDb => DialectSupport::Supported(&MARIADB_BACKUP),
         EngineKind::Sqlite => DialectSupport::Supported(&SQLITE_BACKUP),
-        EngineKind::DuckDb => DialectSupport::Todo("DuckDB EXPORT/IMPORT DATABASE backup"),
+        EngineKind::DuckDb => DialectSupport::Supported(&DUCKDB_BACKUP),
         EngineKind::MsSql => DialectSupport::Todo("SQL Server sqlcmd/bacpac backup & restore"),
-        EngineKind::ClickHouse => DialectSupport::Todo("ClickHouse clickhouse-backup"),
+        EngineKind::ClickHouse => DialectSupport::NotApplicable(
+            "Distributed ClickHouse uses server-side BACKUP ... TO S3/Disk or host-side clickhouse-backup rather than client-side local dumps",
+        ),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB mongodump/mongorestore"),
         EngineKind::Redis => DialectSupport::Todo("Redis RDB/AOF backup & restore"),
     }
@@ -578,7 +739,7 @@ pub fn interactive_cli_dialect(engine: EngineKind) -> DialectSupport<dyn Interac
         EngineKind::Sqlite => DialectSupport::Supported(&SQLITE_CLI),
         EngineKind::DuckDb => DialectSupport::Supported(&DUCKDB_CLI),
         EngineKind::MsSql => DialectSupport::Todo("SQL Server sqlcmd interactive CLI"),
-        EngineKind::ClickHouse => DialectSupport::Todo("ClickHouse clickhouse-client CLI"),
+        EngineKind::ClickHouse => DialectSupport::Supported(&CLICKHOUSE_CLI),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB mongosh interactive CLI"),
         EngineKind::Redis => DialectSupport::Todo("Redis redis-cli interactive CLI"),
     }
@@ -642,10 +803,34 @@ mod tests {
         assert_eq!(sqlite.backup_tool(), None);
         assert!(sqlite.restore_tools(None).is_empty());
 
+        let duckdb = backup_dialect(EngineKind::DuckDb)
+            .as_supported()
+            .expect("DuckDb backup supported");
+        assert_eq!(duckdb.strategy(), BackupStrategy::BuiltInDuckDb);
+        assert_eq!(duckdb.backup_tool(), None);
+        assert!(duckdb.restore_tools(None).is_empty());
+        assert_eq!(duckdb.supported_backup_formats(), &[BackupFormat::DuckDbFile]);
+        assert_eq!(duckdb.default_backup_format(), BackupFormat::DuckDbFile);
+        assert!(duckdb.built_in_engine_label().is_some());
+        assert!(!duckdb.supports_restore_stop_on_error(RestoreFormat::DuckDbFile));
+        assert!(!duckdb.supports_restore_stop_on_error(RestoreFormat::SqlPlain));
+
+        let mut duck_header = [0u8; 24];
+        duck_header[8..12].copy_from_slice(b"DUCK");
+        assert_eq!(
+            duckdb.probe_restore_file(&duck_header, Path::new("snap.duckdb")),
+            Ok(RestoreFormat::DuckDbFile)
+        );
+        assert!(duckdb.probe_restore_file(b"SELECT 1;\n", Path::new("snap.sql")).is_err());
+        assert!(duckdb.probe_restore_file(b"NOT A DUCKDB FILE", Path::new("bad.duckdb")).is_err());
+
+        assert!(matches!(
+            backup_dialect(EngineKind::ClickHouse),
+            DialectSupport::NotApplicable(_)
+        ));
+
         for engine in [
-            EngineKind::DuckDb,
             EngineKind::MsSql,
-            EngineKind::ClickHouse,
             EngineKind::MongoDb,
             EngineKind::Redis,
         ] {
@@ -698,9 +883,14 @@ mod tests {
         assert_eq!(duckdb.cli_tool(), ToolKind::DuckDbCli);
         assert_eq!(duckdb.display_name(), "duckdb");
 
+        let ch = interactive_cli_dialect(EngineKind::ClickHouse)
+            .as_supported()
+            .expect("ClickHouse CLI supported");
+        assert_eq!(ch.cli_tool(), ToolKind::ClickHouseClient);
+        assert_eq!(ch.display_name(), "clickhouse-client");
+
         for engine in [
             EngineKind::MsSql,
-            EngineKind::ClickHouse,
             EngineKind::MongoDb,
             EngineKind::Redis,
         ] {
@@ -832,5 +1022,132 @@ mod tests {
         let sql_file = base.path().join("x.sql");
         std::fs::write(&sql_file, b"SELECT 1;\n").unwrap();
         assert!(crate::backup::probe_restore_file(&sql_file, EngineKind::DuckDb).is_err());
+    }
+
+    #[test]
+    fn clickhouse_cli_uses_native_port_default_and_override() {
+        use manta_core::connection::{EngineOptions, EnvTag};
+
+        assert!(matches!(
+            backup_dialect(EngineKind::ClickHouse),
+            DialectSupport::NotApplicable(_)
+        ));
+
+        let cli = interactive_cli_dialect(EngineKind::ClickHouse)
+            .as_supported()
+            .expect("ClickHouse interactive CLI should be Supported");
+        assert_eq!(cli.display_name(), "clickhouse-client");
+
+        let base = tempfile::tempdir().unwrap();
+        let mut tmp = TempSecretDir::new(base.path()).unwrap();
+        let tool = ToolInfo {
+            path: PathBuf::from("/usr/bin/clickhouse-client"),
+            version_line: None,
+            mysql_flavor: None,
+        };
+
+        // Default HTTP 8123 -> native port 9000 (plain, no --secure).
+        let mut ch_plain = ConnectionConfig::new("ch-plain", EngineKind::ClickHouse, EnvTag::Local);
+        ch_plain.host = Some("ch.internal".into());
+        ch_plain.port = Some(8123);
+        ch_plain.username = Some("default".into());
+        let plain_spec = cli
+            .build_cli_command(&mut CliCommandContext {
+                tool: &tool,
+                cfg: &ch_plain,
+                secrets: &ResolvedSecrets::default(),
+                database: "analytics",
+                tunnel_port: None,
+                temp_dir: &mut tmp,
+            })
+            .unwrap();
+        assert!(plain_spec.args.windows(2).any(|w| w == ["--port", "9000"]));
+        assert!(!plain_spec.args.contains(&"--secure".to_string()));
+        assert!(plain_spec.args.windows(2).any(|w| w == ["--host", "ch.internal"]));
+        assert!(plain_spec.args.windows(2).any(|w| w == ["--database", "analytics"]));
+
+        // TLS 8443 -> native port 9440 + --secure.
+        let mut ch_tls = ConnectionConfig::new("ch-tls", EngineKind::ClickHouse, EnvTag::Prod);
+        ch_tls.host = Some("ch.prod.internal".into());
+        ch_tls.port = Some(8443);
+        ch_tls.tls.enabled = true;
+        let tls_spec = cli
+            .build_cli_command(&mut CliCommandContext {
+                tool: &tool,
+                cfg: &ch_tls,
+                secrets: &ResolvedSecrets {
+                    password: Some("s3cr3t&pw<1>".into()),
+                    ..Default::default()
+                },
+                database: "default",
+                tunnel_port: None,
+                temp_dir: &mut tmp,
+            })
+            .unwrap();
+        assert!(tls_spec.args.windows(2).any(|w| w == ["--port", "9440"]));
+        assert!(tls_spec.args.contains(&"--secure".to_string()));
+        assert!(!tls_spec.args.iter().any(|a| a.contains("s3cr3t")));
+        assert!(!format!("{tls_spec:?}").contains("s3cr3t"));
+
+        // Explicit native_port: Some(19000) -> --port 19000.
+        let mut ch_custom = ch_tls.clone();
+        ch_custom.engine_options = Some(EngineOptions::ClickHouse {
+            native_port: Some(19000),
+        });
+        assert_eq!(
+            crate::backup::tools::interactive_cli_remote_port(&ch_plain),
+            Some(9000)
+        );
+        assert_eq!(
+            crate::backup::tools::interactive_cli_remote_port(&ch_tls),
+            Some(9440)
+        );
+        assert_eq!(
+            crate::backup::tools::interactive_cli_remote_port(&ch_custom),
+            Some(19000)
+        );
+        let custom_spec = cli
+            .build_cli_command(&mut CliCommandContext {
+                tool: &tool,
+                cfg: &ch_custom,
+                secrets: &ResolvedSecrets::default(),
+                database: "default",
+                tunnel_port: None,
+                temp_dir: &mut tmp,
+            })
+            .unwrap();
+        assert!(custom_spec.args.windows(2).any(|w| w == ["--port", "19000"]));
+        assert!(custom_spec.args.contains(&"--secure".to_string()));
+
+        // Tunnel port overrides host/port to 127.0.0.1:<tunnel_port>, and ReadOnly adds --readonly=1.
+        let mut ch_ro = ch_tls.clone();
+        ch_ro.access_mode = AccessMode::ReadOnly;
+        ch_ro.tls.ca_cert_path = Some(PathBuf::from("/certs/ca.pem"));
+        let tunneled_spec = cli
+            .build_cli_command(&mut CliCommandContext {
+                tool: &tool,
+                cfg: &ch_ro,
+                secrets: &ResolvedSecrets {
+                    password: Some("pw&<1>\"'".into()),
+                    ..Default::default()
+                },
+                database: "analytics",
+                tunnel_port: Some(49000),
+                temp_dir: &mut tmp,
+            })
+            .unwrap();
+        assert!(tunneled_spec.args.windows(2).any(|w| w == ["--host", "127.0.0.1"]));
+        assert!(tunneled_spec.args.windows(2).any(|w| w == ["--port", "49000"]));
+        assert!(tunneled_spec.args.contains(&"--readonly=1".to_string()));
+        let cfg_arg = tunneled_spec
+            .args
+            .iter()
+            .find(|a| a.starts_with("--config-file="))
+            .expect("XML config file passed for password/TLS");
+        let xml_path = cfg_arg.strip_prefix("--config-file=").unwrap();
+        let xml_body = std::fs::read_to_string(xml_path).unwrap();
+        assert!(xml_body.contains("<password>pw&amp;&lt;1&gt;&quot;&apos;</password>"));
+        assert!(xml_body.contains("<caConfig>/certs/ca.pem</caConfig>"));
+        assert!(xml_body.contains("<verificationMode>relaxed</verificationMode>"));
     }
 }

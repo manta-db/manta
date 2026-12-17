@@ -15,7 +15,8 @@ sqlite = ["dep:rusqlite", "rusqlite/bundled"]
 postgres = ["dep:bytes", "dep:tokio-postgres", "dep:deadpool-postgres", "dep:tokio-postgres-rustls"]
 mysql = ["dep:mysql_async"]
 duckdb = ["dep:duckdb", "dep:chrono"]
-clickhouse = ["dep:tokio-rustls"]
+clickhouse = ["dep:tokio-rustls", "http-driver"]
+http-driver = ["dep:reqwest"]
 mssql = ["dep:tiberius", "dep:tokio-util", "dep:futures-util", "dep:chrono"]
 redis = ["dep:tokio-rustls"]
 mongodb = ["dep:mongodb", "dep:futures-util"]
@@ -34,6 +35,7 @@ manta-core = { path = "../manta-core" }
 mongodb = { version = "3.10", optional = true, default-features = false, features = ["compat-3-0-0", "rustls-tls", "dns-resolver"] }
 mysql_async = { version = "0.37", optional = true, default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12"] }
 regex = "1"
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls-manual-roots", "gzip", "json", "http2"] }
 ring = "0.17"
 rusqlite = { version = "0.37", optional = true, features = ["column_decltype", "column_metadata", "functions", "hooks", "limits"] }
 russh = { version = "0.65", default-features = false, features = ["ring"] }

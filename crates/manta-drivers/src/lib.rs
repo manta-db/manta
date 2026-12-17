@@ -10,6 +10,8 @@ pub mod clickhouse;
 pub mod cloud_auth;
 #[cfg(feature = "duckdb")]
 pub mod duckdb;
+#[cfg(feature = "http-driver")]
+pub mod http;
 pub mod manager;
 #[cfg(feature = "mongodb")]
 pub mod mongodb;
@@ -17,6 +19,8 @@ pub mod mongodb;
 pub mod mssql;
 #[cfg(feature = "mysql")]
 pub mod mysql;
+#[cfg(feature = "http-driver")]
+pub mod oauth;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 pub mod profiles;

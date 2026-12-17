@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
+use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EngineOptions, ResolvedSecrets};
 
 use super::dialect::{CliCommandContext, backup_dialect, interactive_cli_dialect};
 use super::temp_secrets::TempSecretDir;
@@ -25,6 +25,7 @@ pub enum ToolKind {
     MysqlClient,
     Sqlite3,
     DuckDbCli,
+    ClickHouseClient,
 }
 
 fn is_mariadb_flavor(engine: EngineKind) -> bool {
@@ -50,6 +51,7 @@ impl ToolKind {
             (Self::MysqlClient, false) => "mysql",
             (Self::Sqlite3, _) => "sqlite3",
             (Self::DuckDbCli, _) => "duckdb",
+            (Self::ClickHouseClient, _) => "clickhouse-client",
         }
     }
 
@@ -74,6 +76,9 @@ impl ToolKind {
             (Self::DuckDbCli, _) => {
                 "Install the DuckDB CLI (`brew install duckdb` or download from duckdb.org)."
             }
+            (Self::ClickHouseClient, _) => {
+                "Install ClickHouse client tools (e.g. `brew install clickhouse` or `curl https://clickhouse.com/ | sh`) or set a custom binary path."
+            }
         }
     }
 
@@ -92,6 +97,7 @@ impl ToolKind {
             (Self::MysqlClient, false) => &["mysql", "mariadb"],
             (Self::Sqlite3, _) => &["sqlite3"],
             (Self::DuckDbCli, _) => &["duckdb"],
+            (Self::ClickHouseClient, _) => &["clickhouse-client"],
         }
     }
 }
@@ -137,6 +143,7 @@ const AMBIENT_ENV_SCRUB: &[&str] = &[
     "MYSQL_PWD",
     "MYSQL_HOST",
     "MYSQL_TCP_PORT",
+    "CLICKHOUSE_PASSWORD",
 ];
 
 /// Pure, testable process specification built before spawning a database CLI.
@@ -438,8 +445,8 @@ pub fn build_pg_dump_command(
     match opts.format {
         BackupFormat::PgCustom => args.push("-Fc".to_string()),
         BackupFormat::SqlPlain | BackupFormat::SqlGzip => args.push("-Fp".to_string()),
-        BackupFormat::SqliteFile => {
-            return Err("SQLite file format is not valid for PostgreSQL".into());
+        BackupFormat::SqliteFile | BackupFormat::DuckDbFile => {
+            return Err("Single-file SQLite/DuckDB formats are not valid for PostgreSQL".into());
         }
     }
 
@@ -517,8 +524,8 @@ pub fn build_pg_restore_command(
                 args.push("--file=-".to_string());
             }
         }
-        RestoreFormat::SqliteFile => {
-            return Err("SQLite database files cannot be restored into PostgreSQL".into());
+        RestoreFormat::SqliteFile | RestoreFormat::DuckDbFile => {
+            return Err("SQLite/DuckDB database files cannot be restored into PostgreSQL".into());
         }
     }
 
@@ -785,6 +792,157 @@ pub fn build_interactive_cli_command(
         temp_dir,
     };
     dialect.build_cli_command(&mut ctx)
+}
+
+/// Resolves the target TCP port for opening a tunnel ahead of an interactive CLI session.
+pub fn interactive_cli_remote_port(cfg: &ConnectionConfig) -> Option<u16> {
+    interactive_cli_dialect(cfg.engine)
+        .as_supported()
+        .and_then(|d| d.remote_port(cfg))
+}
+
+pub(super) fn clickhouse_native_port(cfg: &ConnectionConfig) -> u16 {
+    if let Some(EngineOptions::ClickHouse {
+        native_port: Some(port),
+    }) = cfg.engine_options
+    {
+        return port;
+    }
+    if cfg.tls.enabled { 9440 } else { 9000 }
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub(super) fn append_clickhouse_connection(
+    cfg: &ConnectionConfig,
+    secrets: &ResolvedSecrets,
+    database: &str,
+    tunnel_port: Option<u16>,
+    temp_dir: &mut TempSecretDir,
+    args: &mut Vec<String>,
+) -> Result<(), String> {
+    let (host, port) = match tunnel_port {
+        Some(lp) => ("127.0.0.1", lp),
+        None => (
+            cfg.host
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+                .unwrap_or("127.0.0.1"),
+            clickhouse_native_port(cfg),
+        ),
+    };
+    args.push("--host".to_string());
+    args.push(host.to_string());
+    args.push("--port".to_string());
+    args.push(port.to_string());
+    if cfg.tls.enabled {
+        args.push("--secure".to_string());
+    }
+    if let Some(user) = cfg
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
+        args.push("--user".to_string());
+        args.push(user.to_string());
+    }
+    let db = database.trim();
+    if !db.is_empty() {
+        args.push("--database".to_string());
+        args.push(db.to_string());
+    }
+    if cfg.access_mode == AccessMode::ReadOnly {
+        args.push("--readonly=1".to_string());
+    }
+
+    let mut ssl_client_xml = String::new();
+    if cfg.tls.enabled {
+        match (&cfg.tls.client_cert_path, &secrets.tls_client_key_pem) {
+            (Some(cert), Some(key_pem)) => {
+                let key_path = temp_dir.write_secret_file(
+                    &format!("clickhouse-client-{}.key", uuid::Uuid::new_v4()),
+                    key_pem.as_bytes(),
+                )?;
+                ssl_client_xml.push_str(&format!(
+                    "<certificateFile>{}</certificateFile>",
+                    xml_escape(&cert.display().to_string())
+                ));
+                ssl_client_xml.push_str(&format!(
+                    "<privateKeyFile>{}</privateKeyFile>",
+                    xml_escape(&key_path.display().to_string())
+                ));
+            }
+            (Some(_), None) => {
+                return Err(
+                    "TLS client certificate is configured, but no client key is stored".into(),
+                );
+            }
+            (None, Some(_)) => {
+                return Err(
+                    "TLS client key is stored, but no client certificate path is configured".into(),
+                );
+            }
+            (None, None) => {}
+        }
+
+        if cfg.tls.danger_accept_invalid_certs {
+            ssl_client_xml.push_str(
+                "<verificationMode>none</verificationMode>\
+                 <invalidCertificateHandler><name>AcceptCertificateHandler</name></invalidCertificateHandler>",
+            );
+        } else if let Some(ca) = &cfg.tls.ca_cert_path {
+            ssl_client_xml.push_str(&format!(
+                "<loadDefaultCAFile>false</loadDefaultCAFile>\
+                 <caConfig>{}</caConfig>\
+                 <verificationMode>{}</verificationMode>",
+                xml_escape(&ca.display().to_string()),
+                if tunnel_port.is_some() {
+                    "relaxed"
+                } else {
+                    "strict"
+                }
+            ));
+        } else if tunnel_port.is_some() {
+            ssl_client_xml.push_str("<verificationMode>relaxed</verificationMode>");
+        }
+    }
+
+    let password_xml = secrets
+        .password
+        .as_ref()
+        .map(|pw| format!("<password>{}</password>", xml_escape(pw)))
+        .unwrap_or_default();
+
+    if !password_xml.is_empty() || !ssl_client_xml.is_empty() {
+        let ssl_section = if ssl_client_xml.is_empty() {
+            String::new()
+        } else {
+            format!("<openSSL><client>{ssl_client_xml}</client></openSSL>")
+        };
+        let xml = format!("<config>{password_xml}{ssl_section}</config>\n");
+        let cfg_path = temp_dir.write_secret_file(
+            &format!("clickhouse-client-{}.xml", uuid::Uuid::new_v4()),
+            xml.as_bytes(),
+        )?;
+        args.push(format!("--config-file={}", cfg_path.display()));
+    }
+
+    Ok(())
 }
 
 pub(super) fn append_mysql_connection(

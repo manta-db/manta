@@ -4,10 +4,11 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
-use manta_core::connection::{ConnectionConfig, EngineKind, EnvTag, normalize_group};
+use manta_core::connection::{ConnectionConfig, EngineKind, EngineOptions, EnvTag, normalize_group};
+use manta_core::engine_spec::{ConnectionFormKind, EngineSpec};
 use serde::{Deserialize, Serialize};
 
-use crate::form::{default_port, engine_label, is_file_engine};
+use crate::form::engine_label;
 
 /// Reserved collapse key for the pinned Favorites section.
 pub const FAVORITES_SECTION_KEY: &str = "__favorites__";
@@ -536,6 +537,135 @@ pub enum ConnectionFingerprint {
         database: String,
         username: String,
     },
+    Cloud {
+        engine: EngineKind,
+        endpoint_key: String,
+        namespace: String,
+        identity: String,
+    },
+}
+
+fn normalize_cloud_host(raw: &str) -> String {
+    raw.trim()
+        .strip_prefix("https://")
+        .or_else(|| raw.trim().strip_prefix("http://"))
+        .unwrap_or(raw.trim())
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn normalize_snowflake_endpoint(account: &str) -> String {
+    let host = normalize_cloud_host(account);
+    host.strip_suffix(".snowflakecomputing.com")
+        .unwrap_or(&host)
+        .to_string()
+}
+
+fn join_namespace(parts: &[Option<&str>]) -> String {
+    parts
+        .iter()
+        .flatten()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn cloud_fingerprint_parts(cfg: &ConnectionConfig) -> (String, String, String) {
+    let db = cfg.default_database.as_deref();
+    let user = cfg.username.as_deref().unwrap_or_default().trim();
+    match &cfg.engine_options {
+        Some(EngineOptions::Snowflake {
+            account,
+            role,
+            schema,
+            ..
+        }) => {
+            let endpoint_key = normalize_snowflake_endpoint(account);
+            let namespace = join_namespace(&[db, schema.as_deref()]);
+            let identity = match (
+                (!user.is_empty()).then_some(user),
+                role.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                (Some(u), Some(r)) => format!("{u} ({r})"),
+                (Some(u), None) => u.to_string(),
+                (None, Some(r)) => r.to_string(),
+                (None, None) => String::new(),
+            };
+            (endpoint_key, namespace, identity)
+        }
+        Some(EngineOptions::BigQuery {
+            project_id,
+            service_account_path,
+            ..
+        }) => {
+            let endpoint_key = project_id.trim().to_ascii_lowercase();
+            let namespace = join_namespace(&[db]);
+            let identity = if !user.is_empty() {
+                user.to_string()
+            } else if let Some(path) = service_account_path {
+                path.display().to_string()
+            } else {
+                String::new()
+            };
+            (endpoint_key, namespace, identity)
+        }
+        Some(EngineOptions::Databricks {
+            workspace_host,
+            http_path,
+            catalog,
+            schema,
+            ..
+        }) => {
+            let host = normalize_cloud_host(workspace_host);
+            let path = http_path.trim().trim_end_matches('/');
+            let endpoint_key = if path.is_empty() {
+                host
+            } else {
+                format!("{host}/{path}", path = path.trim_start_matches('/'))
+            };
+            let primary_ns = catalog.as_deref().or(db);
+            let namespace = join_namespace(&[primary_ns, schema.as_deref()]);
+            let identity = user.to_string();
+            (endpoint_key, namespace, identity)
+        }
+        Some(EngineOptions::Athena {
+            region,
+            workgroup,
+            catalog,
+            aws_profile,
+            ..
+        }) => {
+            let endpoint_key = format!(
+                "{}:{}",
+                region.trim().to_ascii_lowercase(),
+                workgroup.trim()
+            );
+            let namespace = join_namespace(&[catalog.as_deref(), db]);
+            let identity = if !user.is_empty() {
+                user.to_string()
+            } else {
+                aws_profile
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            };
+            (endpoint_key, namespace, identity)
+        }
+        Some(
+            EngineOptions::ClickHouse { .. }
+            | EngineOptions::Redshift { .. }
+            | EngineOptions::TrinoPresto { .. }
+            | EngineOptions::Druid { .. }
+            | EngineOptions::Pinot { .. },
+        )
+        | None => (
+            normalize_host(cfg.host.as_deref()),
+            db.unwrap_or_default().trim().to_string(),
+            user.to_string(),
+        ),
+    }
 }
 
 fn normalize_host(raw: Option<&str>) -> String {
@@ -578,33 +708,49 @@ pub fn normalize_path_lexical(path: &Path) -> PathBuf {
 
 /// Computes the deduplication fingerprint for `cfg`.
 pub fn fingerprint(cfg: &ConnectionConfig) -> ConnectionFingerprint {
-    if is_file_engine(cfg.engine) {
-        let path = cfg
-            .file_path
-            .as_deref()
-            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| normalize_path_lexical(p)))
-            .unwrap_or_default();
-        return ConnectionFingerprint::File {
+    fingerprint_for_spec(cfg, cfg.engine.spec())
+}
+
+/// Computes the deduplication fingerprint for `cfg` against an explicit [`EngineSpec`].
+pub fn fingerprint_for_spec(cfg: &ConnectionConfig, spec: &EngineSpec) -> ConnectionFingerprint {
+    match spec.form_kind {
+        ConnectionFormKind::File => {
+            let path = cfg
+                .file_path
+                .as_deref()
+                .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| normalize_path_lexical(p)))
+                .unwrap_or_default();
+            ConnectionFingerprint::File {
+                engine: cfg.engine,
+                path,
+            }
+        }
+        ConnectionFormKind::Server => ConnectionFingerprint::Server {
             engine: cfg.engine,
-            path,
-        };
-    }
-    ConnectionFingerprint::Server {
-        engine: cfg.engine,
-        host: normalize_host(cfg.host.as_deref()),
-        port: cfg.port.or_else(|| default_port(cfg.engine)).unwrap_or(0),
-        database: cfg
-            .default_database
-            .as_deref()
-            .unwrap_or_default()
-            .trim()
-            .to_string(),
-        username: cfg
-            .username
-            .as_deref()
-            .unwrap_or_default()
-            .trim()
-            .to_string(),
+            host: normalize_host(cfg.host.as_deref()),
+            port: cfg.port.or(spec.default_port).unwrap_or(0),
+            database: cfg
+                .default_database
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+            username: cfg
+                .username
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+        },
+        ConnectionFormKind::Cloud(_) => {
+            let (endpoint_key, namespace, identity) = cloud_fingerprint_parts(cfg);
+            ConnectionFingerprint::Cloud {
+                engine: cfg.engine,
+                endpoint_key,
+                namespace,
+                identity,
+            }
+        }
     }
 }
 
@@ -1047,5 +1193,196 @@ mod tests {
         ];
         assert_eq!(duplicate_name("B", &list), "B copy");
         assert_eq!(duplicate_name("A", &list), "A copy 2");
+    }
+
+    #[test]
+    fn connection_fingerprint_distinguishes_cloud_endpoints_and_namespaces() {
+        use manta_core::connection::{
+            AwsAuthMode, BigQueryAuthMode, DatabricksAuthMode, EngineOptions, SnowflakeAuthMode,
+        };
+        use manta_core::driver::DataModel;
+        use manta_core::engine_spec::{
+            ClassifierKind, CloudAuthModeSpec, CloudFieldKind, CloudFieldSpec, CloudFormSpec,
+            ConnectionFormKind, EngineCategory, EngineFeatures, EngineOptionsKind, EngineSpec,
+            FilterSyntax, ReleaseStatus,
+        };
+
+        static CLOUD_FIELDS: &[CloudFieldSpec] = &[CloudFieldSpec {
+            id: "account",
+            label: "Account",
+            placeholder: "xy123",
+            help: None,
+            kind: CloudFieldKind::Text,
+            required: true,
+            default_value: None,
+            file_picker: false,
+        }];
+        static CLOUD_MODES: &[CloudAuthModeSpec] = &[CloudAuthModeSpec {
+            id: "pat",
+            label: "PAT",
+            visible_fields: &["account"],
+            required_fields: &[],
+            uses_interactive_oauth: false,
+            description: None,
+        }];
+        static SYNTH_CLOUD_FORM: CloudFormSpec = CloudFormSpec {
+            fields: CLOUD_FIELDS,
+            auth_modes: CLOUD_MODES,
+            supports_tunnel: false,
+        };
+        let cloud_spec = EngineSpec {
+            kind: EngineKind::Postgres,
+            release_status: ReleaseStatus::ReleaseComplete,
+            label: "Synthetic Cloud",
+            short_badge: "SC",
+            category: EngineCategory::Analytics,
+            aliases: &["sc"],
+            data_model: DataModel::Tabular,
+            classifier: ClassifierKind::Sql,
+            form_kind: ConnectionFormKind::Cloud(&SYNTH_CLOUD_FORM),
+            default_port: Some(443),
+            default_host: None,
+            implicit_default_database: None,
+            uses_schema_namespace: false,
+            default_schema: None,
+            url_schemes: &["sc"],
+            filter_syntax: FilterSyntax::SqlWhere,
+            sql: None,
+            server_extra_fields: &[],
+            options_kind: EngineOptionsKind::Snowflake,
+            features: EngineFeatures {
+                supports_ddl_editor: false,
+                supports_schema_sync: false,
+                supports_row_sync: false,
+                supports_explain: false,
+                supports_explain_analyze: false,
+                supports_sessions: false,
+                supports_users_roles: false,
+                supports_maintenance: false,
+                supports_backup_restore: false,
+                supports_interactive_cli: false,
+                supports_sql_import: false,
+                supports_transfer: false,
+                supports_tls: false,
+                supports_ssh_tunnel: false,
+                supports_aws_iam: false,
+                supports_file_encryption: false,
+            },
+        };
+
+        let mut sf1 = ConnectionConfig::new("sf1", EngineKind::Postgres, EnvTag::Prod);
+        sf1.username = Some("alice".into());
+        sf1.default_database = Some("ANALYTICS".into());
+        sf1.engine_options = Some(EngineOptions::Snowflake {
+            account: "xy12345.us-east-1".into(),
+            warehouse: Some("WH_S".into()),
+            role: Some("ANALYST".into()),
+            schema: Some("PUBLIC".into()),
+            auth_mode: SnowflakeAuthMode::Pat,
+            oauth_client_id: None,
+            oauth_redirect_port: None,
+            oauth_scope: None,
+        });
+
+        let mut sf2 = sf1.clone();
+        sf2.name = "sf2".into();
+        sf2.engine_options = Some(EngineOptions::Snowflake {
+            account: "https://XY12345.us-east-1.snowflakecomputing.com/".into(),
+            warehouse: Some("WH_L".into()),
+            role: Some("ANALYST".into()),
+            schema: Some("PUBLIC".into()),
+            auth_mode: SnowflakeAuthMode::KeyPair,
+            oauth_client_id: None,
+            oauth_redirect_port: None,
+            oauth_scope: None,
+        });
+
+        let fp1 = fingerprint_for_spec(&sf1, &cloud_spec);
+        let fp2 = fingerprint_for_spec(&sf2, &cloud_spec);
+        assert_eq!(fp1, fp2);
+        assert!(matches!(fp1, ConnectionFingerprint::Cloud { .. }));
+
+        let mut sf_diff_db = sf1.clone();
+        sf_diff_db.default_database = Some("RAW".into());
+        assert_ne!(fp1, fingerprint_for_spec(&sf_diff_db, &cloud_spec));
+
+        let mut sf_diff_acct = sf1.clone();
+        sf_diff_acct.engine_options = Some(EngineOptions::Snowflake {
+            account: "other-acct.eu-west-1".into(),
+            warehouse: None,
+            role: Some("ANALYST".into()),
+            schema: Some("PUBLIC".into()),
+            auth_mode: SnowflakeAuthMode::Pat,
+            oauth_client_id: None,
+            oauth_redirect_port: None,
+            oauth_scope: None,
+        });
+        assert_ne!(fp1, fingerprint_for_spec(&sf_diff_acct, &cloud_spec));
+
+        let mut bq1 = ConnectionConfig::new("bq1", EngineKind::Postgres, EnvTag::Prod);
+        bq1.default_database = Some("events".into());
+        bq1.engine_options = Some(EngineOptions::BigQuery {
+            project_id: "acme-analytics".into(),
+            location: Some("US".into()),
+            auth_mode: BigQueryAuthMode::GoogleAdc,
+            service_account_path: None,
+            oauth_client_id: None,
+            max_bytes_billed: None,
+        });
+        let mut bq2 = bq1.clone();
+        bq2.default_database = Some("billing".into());
+        assert_ne!(
+            fingerprint_for_spec(&bq1, &cloud_spec),
+            fingerprint_for_spec(&bq2, &cloud_spec)
+        );
+
+        let mut dbx = ConnectionConfig::new("dbx", EngineKind::Postgres, EnvTag::Staging);
+        dbx.engine_options = Some(EngineOptions::Databricks {
+            workspace_host: "https://adb-123.azuredatabricks.net/".into(),
+            http_path: "/sql/1.0/warehouses/wh1".into(),
+            catalog: Some("main".into()),
+            schema: Some("default".into()),
+            auth_mode: DatabricksAuthMode::Pat,
+            oauth_client_id: None,
+            oauth_redirect_port: None,
+        });
+        let mut dbx2 = dbx.clone();
+        dbx2.engine_options = Some(EngineOptions::Databricks {
+            workspace_host: "adb-123.azuredatabricks.net".into(),
+            http_path: "/sql/1.0/warehouses/wh1".into(),
+            catalog: Some("main".into()),
+            schema: Some("default".into()),
+            auth_mode: DatabricksAuthMode::OAuthU2mPkce,
+            oauth_client_id: Some("databricks-cli".into()),
+            oauth_redirect_port: Some(8020),
+        });
+        assert_eq!(
+            fingerprint_for_spec(&dbx, &cloud_spec),
+            fingerprint_for_spec(&dbx2, &cloud_spec)
+        );
+
+        let mut ath1 = ConnectionConfig::new("ath1", EngineKind::Postgres, EnvTag::Prod);
+        ath1.default_database = Some("logs".into());
+        ath1.engine_options = Some(EngineOptions::Athena {
+            region: "us-east-1".into(),
+            workgroup: "primary".into(),
+            s3_output_location: "s3://bucket/out/".into(),
+            catalog: Some("AwsDataCatalog".into()),
+            auth_mode: AwsAuthMode::Profile,
+            aws_profile: Some("prod".into()),
+        });
+        let mut ath2 = ath1.clone();
+        ath2.engine_options = Some(EngineOptions::Athena {
+            region: "us-west-2".into(),
+            workgroup: "primary".into(),
+            s3_output_location: "s3://bucket/out/".into(),
+            catalog: Some("AwsDataCatalog".into()),
+            auth_mode: AwsAuthMode::Profile,
+            aws_profile: Some("prod".into()),
+        });
+        assert_ne!(
+            fingerprint_for_spec(&ath1, &cloud_spec),
+            fingerprint_for_spec(&ath2, &cloud_spec)
+        );
     }
 }

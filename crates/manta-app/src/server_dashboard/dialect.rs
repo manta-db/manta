@@ -4,6 +4,7 @@ use manta_core::connection::EngineKind;
 use manta_core::driver::QueryResult;
 use manta_core::engine_spec::DialectSupport;
 
+use super::clickhouse::CLICKHOUSE_DASHBOARD;
 use super::duckdb::DUCKDB_DASHBOARD;
 use super::mysql::{MARIADB_DASHBOARD, MYSQL_DASHBOARD};
 use super::postgres::POSTGRES_DASHBOARD;
@@ -60,7 +61,7 @@ pub trait DashboardDialect: Send + Sync {
         base_metrics(sessions)
     }
 
-    fn build_session_action_sql(&self, _action: SessionAction, _id: i64) -> Option<String> {
+    fn build_session_action_sql(&self, _action: SessionAction, _id: &str) -> Option<String> {
         None
     }
 
@@ -115,9 +116,7 @@ pub fn dashboard_dialect(engine: EngineKind) -> DialectSupport<dyn DashboardDial
         EngineKind::Sqlite => DialectSupport::Supported(&SQLITE_DASHBOARD),
         EngineKind::DuckDb => DialectSupport::Supported(&DUCKDB_DASHBOARD),
         EngineKind::MsSql => DialectSupport::Todo("MSSQL server dashboard and maintenance"),
-        EngineKind::ClickHouse => {
-            DialectSupport::Todo("ClickHouse server dashboard and maintenance")
-        }
+        EngineKind::ClickHouse => DialectSupport::Supported(&CLICKHOUSE_DASHBOARD),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB server dashboard and maintenance"),
         EngineKind::Redis => DialectSupport::Todo("Redis server dashboard and maintenance"),
     }
@@ -193,9 +192,17 @@ mod tests {
             ]
         );
 
+        let clickhouse = dashboard_dialect(EngineKind::ClickHouse)
+            .as_supported()
+            .expect("ClickHouse dashboard supported");
+        assert!(clickhouse.supports_sessions());
+        assert!(clickhouse.supports_users_roles());
+        assert!(clickhouse.sessions_query().is_some());
+        assert!(clickhouse.roles_query().is_some());
+        assert_eq!(clickhouse.available_ops(), &[MaintenanceOp::OptimizeTable]);
+
         for engine in [
             EngineKind::MsSql,
-            EngineKind::ClickHouse,
             EngineKind::MongoDb,
             EngineKind::Redis,
         ] {
@@ -239,7 +246,6 @@ mod tests {
     fn todo_engines_and_mariadb_shared_dashboard_behave_safely() {
         for engine in [
             EngineKind::MsSql,
-            EngineKind::ClickHouse,
             EngineKind::MongoDb,
             EngineKind::Redis,
         ] {

@@ -227,6 +227,163 @@ pub struct TunnelCommandConfig {
     pub ready_timeout_secs: u32,
 }
 
+/// Authentication mode for Amazon Redshift connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RedshiftAuthMode {
+    #[default]
+    Password,
+    AwsIam,
+}
+
+/// Authentication mode for HTTP/REST analytics engines (Trino, Presto, Druid, Pinot).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpAuthMode {
+    #[default]
+    None,
+    Basic,
+    BearerToken,
+}
+
+/// Authentication mode for Snowflake connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnowflakeAuthMode {
+    #[default]
+    KeyPair,
+    Pat,
+    BrowserSso,
+    OAuthPkce,
+    Password,
+}
+
+/// Authentication mode for Google BigQuery connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BigQueryAuthMode {
+    #[default]
+    ServiceAccountJson,
+    GoogleAdc,
+    OAuthPkce,
+}
+
+/// Authentication mode for Databricks SQL connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DatabricksAuthMode {
+    #[default]
+    Pat,
+    OAuthM2m,
+    OAuthU2mPkce,
+}
+
+/// AWS credential resolution mode (Athena and AWS IAM flows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AwsAuthMode {
+    #[default]
+    Profile,
+    Env,
+    StaticKeys,
+    CliSso,
+}
+
+/// Typed, non-secret per-engine configuration options stored alongside [`ConnectionConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EngineOptions {
+    ClickHouse {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native_port: Option<u16>,
+    },
+    Redshift {
+        #[serde(default)]
+        auth_mode: RedshiftAuthMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        aws_region: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        aws_profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cluster_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workgroup: Option<String>,
+    },
+    TrinoPresto {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        catalog: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema: Option<String>,
+        #[serde(default)]
+        auth_mode: HttpAuthMode,
+    },
+    Druid {
+        #[serde(default)]
+        auth_mode: HttpAuthMode,
+    },
+    Pinot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller_url: Option<String>,
+        #[serde(default)]
+        auth_mode: HttpAuthMode,
+    },
+    Snowflake {
+        account: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warehouse: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema: Option<String>,
+        #[serde(default)]
+        auth_mode: SnowflakeAuthMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oauth_client_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oauth_redirect_port: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oauth_scope: Option<String>,
+    },
+    BigQuery {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        location: Option<String>,
+        #[serde(default)]
+        auth_mode: BigQueryAuthMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service_account_path: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oauth_client_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes_billed: Option<u64>,
+    },
+    Databricks {
+        workspace_host: String,
+        http_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        catalog: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema: Option<String>,
+        #[serde(default)]
+        auth_mode: DatabricksAuthMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oauth_client_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oauth_redirect_port: Option<u16>,
+    },
+    Athena {
+        region: String,
+        workgroup: String,
+        s3_output_location: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        catalog: Option<String>,
+        #[serde(default)]
+        auth_mode: AwsAuthMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        aws_profile: Option<String>,
+    },
+}
+
 /// Persistent connection metadata (excluding raw secret material).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionConfig {
@@ -270,6 +427,9 @@ pub struct ConnectionConfig {
     /// Optional SOCKS5 proxy tunnel (used when `ssh` and `tunnel_command` are `None`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socks5_proxy: Option<Socks5ProxyConfig>,
+    /// Optional engine-specific non-secret configuration options.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_options: Option<EngineOptions>,
 }
 
 /// Agent read time limit given to new and pre-existing connections.
@@ -360,6 +520,7 @@ impl ConnectionConfig {
             ssh_profile_id: None,
             aws_iam: None,
             socks5_proxy: None,
+            engine_options: None,
         }
     }
 
@@ -401,11 +562,22 @@ pub struct ResolvedSecrets {
     pub jump_ssh_passphrase: Option<String>,
     pub tls_client_key_pem: Option<String>,
     pub sqlcipher_key: Option<String>,
+    pub access_token: Option<String>,
+    pub private_key_pem: Option<String>,
+    pub private_key_passphrase: Option<String>,
+    pub service_account_json: Option<String>,
+    pub client_secret: Option<String>,
+    pub aws_access_key_id: Option<String>,
+    pub aws_secret_access_key: Option<String>,
+    pub aws_session_token: Option<String>,
+    pub oauth_refresh_token: Option<String>,
+    pub oauth_access_token: Option<String>,
+    pub oauth_expires_at: Option<i64>,
 }
 
 impl fmt::Debug for ResolvedSecrets {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fn redacted(opt: &Option<String>) -> &'static str {
+        fn redacted<T>(opt: &Option<T>) -> &'static str {
             if opt.is_some() {
                 "<redacted>"
             } else {
@@ -420,6 +592,23 @@ impl fmt::Debug for ResolvedSecrets {
             .field("jump_ssh_passphrase", &redacted(&self.jump_ssh_passphrase))
             .field("tls_client_key_pem", &redacted(&self.tls_client_key_pem))
             .field("sqlcipher_key", &redacted(&self.sqlcipher_key))
+            .field("access_token", &redacted(&self.access_token))
+            .field("private_key_pem", &redacted(&self.private_key_pem))
+            .field(
+                "private_key_passphrase",
+                &redacted(&self.private_key_passphrase),
+            )
+            .field("service_account_json", &redacted(&self.service_account_json))
+            .field("client_secret", &redacted(&self.client_secret))
+            .field("aws_access_key_id", &redacted(&self.aws_access_key_id))
+            .field(
+                "aws_secret_access_key",
+                &redacted(&self.aws_secret_access_key),
+            )
+            .field("aws_session_token", &redacted(&self.aws_session_token))
+            .field("oauth_refresh_token", &redacted(&self.oauth_refresh_token))
+            .field("oauth_access_token", &redacted(&self.oauth_access_token))
+            .field("oauth_expires_at", &redacted(&self.oauth_expires_at))
             .finish()
     }
 }
@@ -450,6 +639,7 @@ mod tests {
             jump_ssh_passphrase: Some("jump-passphrase-456".into()),
             tls_client_key_pem: None,
             sqlcipher_key: Some("cipher-key".into()),
+            ..Default::default()
         };
         let debug = format!("{secrets:?}");
         assert!(!debug.contains("super-secret-pw"));
@@ -565,5 +755,102 @@ mod tests {
 
         let many = normalize_tags((0..25).map(|i| format!("t{i}")));
         assert_eq!(many.len(), MAX_CONNECTION_TAGS);
+    }
+
+    #[test]
+    fn connection_config_engine_options_round_trips_and_defaults_none_on_legacy_json() {
+        let legacy = r#"{
+            "id": "c1",
+            "name": "Local PG",
+            "engine": "Postgres",
+            "env_tag": "Local",
+            "host": "127.0.0.1",
+            "port": 5432,
+            "username": "postgres",
+            "default_database": "app",
+            "file_path": null,
+            "secret_ref": null,
+            "tls": {
+                "enabled": false,
+                "ca_cert_path": null,
+                "client_cert_path": null,
+                "client_key_secret_ref": null,
+                "danger_accept_invalid_certs": false
+            },
+            "ssh": null,
+            "project_repo_path": null,
+            "access_mode": "ApprovalRequired"
+        }"#;
+        let legacy_cfg: ConnectionConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(legacy_cfg.engine_options, None);
+        let legacy_json = serde_json::to_string(&legacy_cfg).unwrap();
+        assert!(!legacy_json.contains("engine_options"));
+
+        let mut cfg = ConnectionConfig::new("Snowflake Prod", EngineKind::Postgres, EnvTag::Prod);
+        cfg.engine_options = Some(EngineOptions::Snowflake {
+            account: "xy123".into(),
+            warehouse: Some("COMPUTE_WH".into()),
+            role: Some("ANALYST".into()),
+            schema: Some("PUBLIC".into()),
+            auth_mode: SnowflakeAuthMode::KeyPair,
+            oauth_client_id: Some("client-1".into()),
+            oauth_redirect_port: Some(8020),
+            oauth_scope: Some("session:role:ANALYST".into()),
+        });
+        let val = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(val["engine_options"]["kind"], "snowflake");
+        let round_trip: ConnectionConfig = serde_json::from_value(val).unwrap();
+        assert_eq!(round_trip.engine_options, cfg.engine_options);
+    }
+
+    #[test]
+    fn resolved_secrets_debug_redacts_all_cloud_and_oauth_fields() {
+        let secrets = ResolvedSecrets {
+            password: Some("sentinel-password".into()),
+            ssh_password: Some("sentinel-ssh-pw".into()),
+            ssh_passphrase: Some("sentinel-ssh-pp".into()),
+            jump_ssh_password: Some("sentinel-jump-pw".into()),
+            jump_ssh_passphrase: Some("sentinel-jump-pp".into()),
+            tls_client_key_pem: Some("sentinel-tls-key".into()),
+            sqlcipher_key: Some("sentinel-sqlcipher".into()),
+            access_token: Some("sentinel-access-token".into()),
+            private_key_pem: Some("sentinel-private-key-pem".into()),
+            private_key_passphrase: Some("sentinel-private-key-passphrase".into()),
+            service_account_json: Some("sentinel-service-account-json".into()),
+            client_secret: Some("sentinel-client-secret".into()),
+            aws_access_key_id: Some("sentinel-aws-access-key-id".into()),
+            aws_secret_access_key: Some("sentinel-aws-secret-access-key".into()),
+            aws_session_token: Some("sentinel-aws-session-token".into()),
+            oauth_refresh_token: Some("sentinel-oauth-refresh-token".into()),
+            oauth_access_token: Some("sentinel-oauth-access-token".into()),
+            oauth_expires_at: Some(1_799_887_766),
+        };
+        let debug = format!("{secrets:?}");
+        for sentinel in [
+            "sentinel-password",
+            "sentinel-ssh-pw",
+            "sentinel-ssh-pp",
+            "sentinel-jump-pw",
+            "sentinel-jump-pp",
+            "sentinel-tls-key",
+            "sentinel-sqlcipher",
+            "sentinel-access-token",
+            "sentinel-private-key-pem",
+            "sentinel-private-key-passphrase",
+            "sentinel-service-account-json",
+            "sentinel-client-secret",
+            "sentinel-aws-access-key-id",
+            "sentinel-aws-secret-access-key",
+            "sentinel-aws-session-token",
+            "sentinel-oauth-refresh-token",
+            "sentinel-oauth-access-token",
+            "1799887766",
+        ] {
+            assert!(
+                !debug.contains(sentinel),
+                "debug output leaked sentinel {sentinel}: {debug}"
+            );
+        }
+        assert!(debug.contains("<redacted>"));
     }
 }

@@ -233,7 +233,7 @@ async fn live_pg_server_dashboard_cancel_maintenance_and_command_tunnel() {
             .find(|s| !s.is_self && s.query.contains("manta_cancel_probe"))
         {
             assert!(check_session_action(AccessMode::ApprovalRequired, s.is_self).is_ok());
-            target_pid = Some(s.id);
+            target_pid = Some(s.id.clone());
             break;
         }
         last_sessions = sessions;
@@ -242,7 +242,7 @@ async fn live_pg_server_dashboard_cancel_maintenance_and_command_tunnel() {
         panic!("did not observe sleeping pg session; last_sessions={last_sessions:#?}")
     });
     let cancel_sql =
-        build_session_action_sql(EngineKind::Postgres, SessionAction::CancelQuery, pid).unwrap();
+        build_session_action_sql(EngineKind::Postgres, SessionAction::CancelQuery, &pid).unwrap();
     driver.execute_write(&db, &cancel_sql).await.unwrap();
     let sleep_result = tokio::time::timeout(Duration::from_secs(5), sleeper)
         .await
@@ -367,12 +367,12 @@ async fn live_mysql_or_mariadb_server_dashboard_cancel_maintenance_and_command_t
             .find(|s| !s.is_self && s.query.contains("manta_cancel_probe"))
         {
             assert!(check_session_action(AccessMode::ApprovalRequired, s.is_self).is_ok());
-            target_id = Some(s.id);
+            target_id = Some(s.id.clone());
             break;
         }
     }
     let id = target_id.expect("did not observe sleeping mysql/mariadb session");
-    let cancel_sql = build_session_action_sql(engine, SessionAction::CancelQuery, id).unwrap();
+    let cancel_sql = build_session_action_sql(engine, SessionAction::CancelQuery, &id).unwrap();
     driver.execute_write(&db, &cancel_sql).await.unwrap();
     // MySQL/MariaDB SLEEP() interrupted by KILL QUERY finishes immediately (either error or returning 1).
     tokio::time::timeout(Duration::from_secs(5), sleeper)

@@ -11,7 +11,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use chrono::Utc;
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -21,7 +20,8 @@ use rusqlite::{Connection, OpenFlags};
 
 use super::{
     BackupError, BackupFormat, BackupOptions, BackupProgress, BackupSummary, RestoreFormat,
-    RestoreOptions, RestoreSummary,
+    RestoreOptions, RestoreSummary, copy_file_with_cancel, next_pre_restore_backup_path,
+    sibling_temp_path,
 };
 use crate::connection_import::is_sqlite_memory;
 use crate::grid::split_object_ref;
@@ -49,15 +49,6 @@ fn validate_sqlite_target(
         return Err(BackupError::InMemoryUnsupported);
     }
     Ok(path.clone())
-}
-
-fn sibling_temp_path(target: &Path, tag: &str) -> PathBuf {
-    let dir = target.parent().unwrap_or_else(|| Path::new("."));
-    let stem = target
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "db".to_string());
-    dir.join(format!(".{stem}.{tag}-{}.tmp", uuid::Uuid::new_v4()))
 }
 
 fn remove_wal_sidecars(db_path: &Path) {
@@ -103,8 +94,8 @@ pub fn backup_sqlite(
         BackupFormat::SqlGzip => {
             backup_sqlite_sql(&db_path, output_path, true, opts, progress, cancel, started)
         }
-        BackupFormat::PgCustom => Err(BackupError::UnsupportedFormat(
-            "PostgreSQL custom archive format is not supported for SQLite".into(),
+        BackupFormat::PgCustom | BackupFormat::DuckDbFile => Err(BackupError::UnsupportedFormat(
+            format!("{} format is not supported for SQLite", opts.format.label()),
         )),
     }
 }
@@ -597,8 +588,8 @@ pub fn restore_sqlite(
         RestoreFormat::SqlGzip => {
             restore_sqlite_sql(&db_path, input_path, true, opts, progress, cancel, started)
         }
-        RestoreFormat::PgArchive => Err(BackupError::UnsupportedFormat(
-            "PostgreSQL archives cannot be restored into SQLite".into(),
+        RestoreFormat::PgArchive | RestoreFormat::DuckDbFile => Err(BackupError::UnsupportedFormat(
+            format!("{} cannot be restored into SQLite", format.label()),
         )),
     }
 }
@@ -608,26 +599,7 @@ fn create_pre_restore_snapshot(db_path: &Path, progress: &BackupProgress) -> Opt
     if !db_path.is_file() {
         return None;
     }
-    let stamp = Utc::now().format("%Y%m%d_%H%M%S");
-    let bak_path = {
-        let mut candidate = {
-            let mut os = db_path.as_os_str().to_os_string();
-            os.push(format!(".pre-restore-{stamp}.bak"));
-            PathBuf::from(os)
-        };
-        if candidate.exists() {
-            for seq in 1u32..=999 {
-                let mut os = db_path.as_os_str().to_os_string();
-                os.push(format!(".pre-restore-{stamp}-{seq}.bak"));
-                let next = PathBuf::from(os);
-                if !next.exists() {
-                    candidate = next;
-                    break;
-                }
-            }
-        }
-        candidate
-    };
+    let bak_path = next_pre_restore_backup_path(db_path);
 
     // Attempt WAL checkpoint + VACUUM INTO so WAL changes are captured in the safety snapshot.
     let vacuum_ok = (|| -> Option<()> {
@@ -683,39 +655,7 @@ fn restore_sqlite_file(
     let pre_restore_backup = create_pre_restore_snapshot(db_path, progress);
 
     let tmp = sibling_temp_path(db_path, "restore");
-    let mut src = File::open(input_path)
-        .map_err(|e| BackupError::Io(format!("cannot open backup file: {e}")))?;
-    let mut dst = File::create(&tmp)
-        .map_err(|e| BackupError::Io(format!("cannot create staging file: {e}")))?;
-    let mut buf = [0u8; 64 * 1024];
-    let mut total: u64 = 0;
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            drop(dst);
-            let _ = std::fs::remove_file(&tmp);
-            return Err(BackupError::Cancelled);
-        }
-        let n = src
-            .read(&mut buf)
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                BackupError::Io(format!("read backup failed: {e}"))
-            })?;
-        if n == 0 {
-            break;
-        }
-        dst.write_all(&buf[..n]).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            BackupError::Io(format!("write staging file failed: {e}"))
-        })?;
-        total += n as u64;
-        progress.add_bytes(n as u64);
-    }
-    dst.sync_all().map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        BackupError::Io(format!("sync staging file failed: {e}"))
-    })?;
-    drop(dst);
+    let total = copy_file_with_cancel(input_path, &tmp, progress, cancel)?;
 
     remove_wal_sidecars(db_path);
     std::fs::rename(&tmp, db_path).map_err(|e| {

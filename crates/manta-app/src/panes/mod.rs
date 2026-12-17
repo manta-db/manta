@@ -2575,11 +2575,12 @@ impl Shell {
                 .map_err(|e| format!("Secret load task failed: {e}"))?
                 .map_err(|e| format!("Could not resolve secrets: {e}"))?;
 
-            let tunnel = if conn_for_job.ssh.is_some() || conn_for_job.tunnel_command.is_some() {
+            let tunnel = if conn_for_job.ssh.is_some()
+                || conn_for_job.tunnel_command.is_some()
+                || conn_for_job.socks5_proxy.is_some()
+            {
                 let remote_host = conn_for_job.host.as_deref().unwrap_or("localhost");
-                let remote_port = conn_for_job
-                    .port
-                    .or_else(|| manta_app::form::default_port(conn_for_job.engine))
+                let remote_port = manta_app::backup::tools::interactive_cli_remote_port(&conn_for_job)
                     .unwrap_or(5432);
                 ssh.open_for_connection(&conn_for_job, &secrets, remote_host, remote_port)
                     .await
@@ -5866,15 +5867,9 @@ impl Shell {
         let job = self.services.runtime.spawn_blocking(move || {
             let cfg = store.get(&id)?;
             let stored = cfg.as_ref().map(|_| {
-                store.resolve_secrets(&id).map(|s| StoredSecrets {
-                    password: s.password.is_some(),
-                    sqlcipher_key: s.sqlcipher_key.is_some(),
-                    ssh_password: s.ssh_password.is_some(),
-                    ssh_passphrase: s.ssh_passphrase.is_some(),
-                    jump_ssh_password: s.jump_ssh_password.is_some(),
-                    jump_ssh_passphrase: s.jump_ssh_passphrase.is_some(),
-                    tls_client_key: s.tls_client_key_pem.is_some(),
-                })
+                store
+                    .resolve_secrets(&id)
+                    .map(|s| StoredSecrets::from_resolved(&s))
             });
             Ok::<_, manta_core::MantaError>(cfg.zip(stored))
         });

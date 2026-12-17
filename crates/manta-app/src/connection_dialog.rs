@@ -3,6 +3,7 @@
 
 use manta_core::MantaError;
 use manta_core::connection::{AccessMode, EngineKind};
+use manta_core::engine_spec::{ConnectionFormKind, EngineSpec};
 use manta_drivers::manager::TestOutcome;
 
 use crate::form::{
@@ -99,23 +100,59 @@ pub fn tabs_for(kind: FormKind) -> &'static [FormTab] {
             FormTab::Tls,
             FormTab::Safety,
         ],
-        FormKind::File => &[FormTab::General, FormTab::Safety],
+        FormKind::File | FormKind::Cloud => &[FormTab::General, FormTab::Safety],
     }
 }
 
-/// The tabs for a specific engine (enables the Tunnel tab for Remote SQLite over SSH).
-pub fn tabs_for_engine(engine: EngineKind) -> &'static [FormTab] {
-    if engine == EngineKind::Sqlite {
-        &[FormTab::General, FormTab::Ssh, FormTab::Safety]
-    } else {
-        tabs_for(crate::form::form_kind(engine))
+/// The tabs for an [`EngineSpec`], derived purely from `spec.form_kind` and `spec.features`.
+pub fn tabs_for_spec(spec: &EngineSpec) -> &'static [FormTab] {
+    match (
+        spec.form_kind,
+        spec.features.supports_ssh_tunnel,
+        spec.features.supports_tls,
+    ) {
+        (
+            ConnectionFormKind::File | ConnectionFormKind::Server | ConnectionFormKind::Cloud(_),
+            true,
+            true,
+        ) => &[
+            FormTab::General,
+            FormTab::Ssh,
+            FormTab::Tls,
+            FormTab::Safety,
+        ],
+        (
+            ConnectionFormKind::File | ConnectionFormKind::Server | ConnectionFormKind::Cloud(_),
+            true,
+            false,
+        ) => &[FormTab::General, FormTab::Ssh, FormTab::Safety],
+        (
+            ConnectionFormKind::File | ConnectionFormKind::Server | ConnectionFormKind::Cloud(_),
+            false,
+            true,
+        ) => &[FormTab::General, FormTab::Tls, FormTab::Safety],
+        (
+            ConnectionFormKind::File | ConnectionFormKind::Server | ConnectionFormKind::Cloud(_),
+            false,
+            false,
+        ) => &[FormTab::General, FormTab::Safety],
     }
+}
+
+/// The tabs for a specific engine, derived purely from `engine.spec()`.
+pub fn tabs_for_engine(engine: EngineKind) -> &'static [FormTab] {
+    tabs_for_spec(engine.spec())
 }
 
 /// The tab a field lives on.
 pub fn field_tab(field: Field) -> FormTab {
     match field {
-        Field::Name | Field::Host | Field::Port | Field::FilePath => FormTab::General,
+        Field::Name
+        | Field::Host
+        | Field::Port
+        | Field::FilePath
+        | Field::ExtraField(_)
+        | Field::CloudField(_) => FormTab::General,
         Field::SshHost
         | Field::SshPort
         | Field::SshUsername
@@ -165,6 +202,19 @@ pub fn first_error_tab(kind: FormKind, errors: &[FieldError]) -> Option<FormTab>
         .iter()
         .copied()
         .find(|&tab| errors.iter().any(|e| field_tab(e.field) == tab))
+}
+
+/// The first tab (in `spec`'s tab order) holding an error.
+pub fn first_error_tab_for_spec(spec: &EngineSpec, errors: &[FieldError]) -> Option<FormTab> {
+    tabs_for_spec(spec)
+        .iter()
+        .copied()
+        .find(|&tab| errors.iter().any(|e| field_tab(e.field) == tab))
+}
+
+/// The first tab (in `engine`'s tab order) holding an error.
+pub fn first_error_tab_for_engine(engine: EngineKind, errors: &[FieldError]) -> Option<FormTab> {
+    first_error_tab_for_spec(engine.spec(), errors)
 }
 
 /// Which Test run may still show its result: starting a run or editing the form makes every
@@ -272,5 +322,151 @@ mod tests {
         form.ssh_profile_id = None;
         form.socks5_host = "127.0.0.1".into();
         assert_eq!(tab_marker(&form, &[], FormTab::Ssh), TabMarker::On);
+    }
+
+    #[test]
+    fn tabs_for_engine_derives_purely_from_engine_spec_features_and_form_kind() {
+        use manta_core::driver::DataModel;
+        use manta_core::engine_spec::{
+            ClassifierKind, CloudAuthModeSpec, CloudFieldKind, CloudFieldSpec, CloudFormSpec,
+            ConnectionFormKind, EngineCategory, EngineFeatures, EngineOptionsKind, EngineSpec,
+            FilterSyntax, ReleaseStatus,
+        };
+
+        assert_eq!(
+            tabs_for_engine(EngineKind::Sqlite),
+            &[FormTab::General, FormTab::Ssh, FormTab::Safety]
+        );
+        assert_eq!(
+            tabs_for_engine(EngineKind::DuckDb),
+            &[FormTab::General, FormTab::Safety]
+        );
+        for &engine in EngineKind::ALL {
+            let spec = engine.spec();
+            if spec.form_kind == ConnectionFormKind::Server {
+                assert_eq!(
+                    tabs_for_engine(engine),
+                    &[FormTab::General, FormTab::Ssh, FormTab::Tls, FormTab::Safety],
+                    "{engine:?} should expose General, Ssh, Tls, Safety"
+                );
+            }
+        }
+
+        static SYNTH_FIELDS: &[CloudFieldSpec] = &[CloudFieldSpec {
+            id: "account",
+            label: "Account",
+            placeholder: "xy123",
+            help: None,
+            kind: CloudFieldKind::Text,
+            required: true,
+            default_value: None,
+            file_picker: false,
+        }];
+        static SYNTH_MODES: &[CloudAuthModeSpec] = &[CloudAuthModeSpec {
+            id: "pat",
+            label: "PAT",
+            visible_fields: &["account"],
+            required_fields: &[],
+            uses_interactive_oauth: false,
+            description: None,
+        }];
+        static CLOUD_NO_TUNNEL_NO_TLS: CloudFormSpec = CloudFormSpec {
+            fields: SYNTH_FIELDS,
+            auth_modes: SYNTH_MODES,
+            supports_tunnel: false,
+        };
+        static CLOUD_WITH_TUNNEL: CloudFormSpec = CloudFormSpec {
+            fields: SYNTH_FIELDS,
+            auth_modes: SYNTH_MODES,
+            supports_tunnel: true,
+        };
+
+        let make_cloud_spec = |cloud: &'static CloudFormSpec, ssh: bool, tls: bool| EngineSpec {
+            kind: EngineKind::Postgres,
+            release_status: ReleaseStatus::ReleaseComplete,
+            label: "Synthetic Cloud",
+            short_badge: "SC",
+            category: EngineCategory::Analytics,
+            aliases: &["sc"],
+            data_model: DataModel::Tabular,
+            classifier: ClassifierKind::Sql,
+            form_kind: ConnectionFormKind::Cloud(cloud),
+            default_port: Some(443),
+            default_host: None,
+            implicit_default_database: None,
+            uses_schema_namespace: false,
+            default_schema: None,
+            url_schemes: &["sc"],
+            filter_syntax: FilterSyntax::SqlWhere,
+            sql: None,
+            server_extra_fields: &[],
+            options_kind: EngineOptionsKind::None,
+            features: EngineFeatures {
+                supports_ddl_editor: false,
+                supports_schema_sync: false,
+                supports_row_sync: false,
+                supports_explain: false,
+                supports_explain_analyze: false,
+                supports_sessions: false,
+                supports_users_roles: false,
+                supports_maintenance: false,
+                supports_backup_restore: false,
+                supports_interactive_cli: false,
+                supports_sql_import: false,
+                supports_transfer: false,
+                supports_tls: tls,
+                supports_ssh_tunnel: ssh,
+                supports_aws_iam: false,
+                supports_file_encryption: false,
+            },
+        };
+
+        assert_eq!(
+            tabs_for_spec(&make_cloud_spec(&CLOUD_NO_TUNNEL_NO_TLS, false, false)),
+            &[FormTab::General, FormTab::Safety]
+        );
+        assert_eq!(
+            tabs_for_spec(&make_cloud_spec(&CLOUD_WITH_TUNNEL, true, false)),
+            &[FormTab::General, FormTab::Ssh, FormTab::Safety]
+        );
+        assert_eq!(
+            tabs_for_spec(&make_cloud_spec(&CLOUD_NO_TUNNEL_NO_TLS, false, true)),
+            &[FormTab::General, FormTab::Tls, FormTab::Safety]
+        );
+        let full_cloud = make_cloud_spec(&CLOUD_WITH_TUNNEL, true, true);
+        assert_eq!(
+            tabs_for_spec(&full_cloud),
+            &[FormTab::General, FormTab::Ssh, FormTab::Tls, FormTab::Safety]
+        );
+        assert_eq!(
+            first_error_tab_for_spec(
+                &full_cloud,
+                &[FieldError {
+                    field: Field::CloudField("account"),
+                    message: "required".into(),
+                }],
+            ),
+            Some(FormTab::General)
+        );
+        assert_eq!(
+            first_error_tab_for_spec(
+                EngineKind::ClickHouse.spec(),
+                &[FieldError {
+                    field: Field::ExtraField("native_port"),
+                    message: "bad port".into(),
+                }],
+            ),
+            Some(FormTab::General)
+        );
+        assert_eq!(
+            first_error_tab_for_spec(
+                EngineKind::Sqlite.spec(),
+                &[FieldError {
+                    field: Field::SshHost,
+                    message: "required".into(),
+                }],
+            ),
+            Some(FormTab::Ssh)
+        );
     }
 }

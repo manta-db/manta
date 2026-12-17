@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use manta_core::connection::{
-    ConnectionConfig, CredentialProfile, CredentialSource, ResolvedSecrets, SshTunnelProfile,
+    ConnectionConfig, CredentialProfile, CredentialSource, EngineOptions, ResolvedSecrets,
+    SshTunnelProfile,
 };
 use manta_core::{MantaError, Result};
 use serde::{Deserialize, Serialize};
@@ -143,39 +144,43 @@ fn is_env_ident(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Expands `$VAR` / `${VAR:-fallback}` placeholders across connection endpoints, paths, and tunnel commands.
+fn expand_opt_str<F>(opt: &mut Option<String>, lookup: F)
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(s) = opt.as_mut() {
+        *s = expand_env_vars(s, lookup);
+    }
+}
+
+fn expand_opt_path<F>(opt: &mut Option<PathBuf>, lookup: F)
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(p) = opt.as_mut()
+        && let Some(s) = p.to_str()
+    {
+        let expanded = expand_env_vars(s, lookup);
+        if expanded != s {
+            *p = PathBuf::from(expanded);
+        }
+    }
+}
+
+/// Expands `$VAR` / `${VAR:-fallback}` placeholders across connection endpoints, paths,
+/// tunnel commands, and [`EngineOptions`] fields.
 pub fn expand_connection_env_with<F>(cfg: &mut ConnectionConfig, lookup: F)
 where
     F: Fn(&str) -> Option<String> + Copy,
 {
-    if let Some(h) = cfg.host.as_mut() {
-        *h = expand_env_vars(h, lookup);
-    }
-    if let Some(u) = cfg.username.as_mut() {
-        *u = expand_env_vars(u, lookup);
-    }
-    if let Some(db) = cfg.default_database.as_mut() {
-        *db = expand_env_vars(db, lookup);
-    }
-    if let Some(fp) = cfg.file_path.as_mut()
-        && let Some(s) = fp.to_str()
-    {
-        let expanded = expand_env_vars(s, lookup);
-        if expanded != s {
-            *fp = PathBuf::from(expanded);
-        }
-    }
+    expand_opt_str(&mut cfg.host, lookup);
+    expand_opt_str(&mut cfg.username, lookup);
+    expand_opt_str(&mut cfg.default_database, lookup);
+    expand_opt_path(&mut cfg.file_path, lookup);
     if let Some(ssh) = cfg.ssh.as_mut() {
         ssh.host = expand_env_vars(&ssh.host, lookup);
         ssh.username = expand_env_vars(&ssh.username, lookup);
-        if let Some(key) = ssh.private_key_path.as_mut()
-            && let Some(s) = key.to_str()
-        {
-            let expanded = expand_env_vars(s, lookup);
-            if expanded != s {
-                *key = PathBuf::from(expanded);
-            }
-        }
+        expand_opt_path(&mut ssh.private_key_path, lookup);
         if let Some(jump) = ssh.jump_host.as_mut() {
             jump.host = expand_env_vars(&jump.host, lookup);
             jump.username = expand_env_vars(&jump.username, lookup);
@@ -186,8 +191,97 @@ where
     }
     if let Some(proxy) = cfg.socks5_proxy.as_mut() {
         proxy.host = expand_env_vars(&proxy.host, lookup);
-        if let Some(u) = proxy.username.as_mut() {
-            *u = expand_env_vars(u, lookup);
+        expand_opt_str(&mut proxy.username, lookup);
+    }
+    if let Some(opts) = cfg.engine_options.as_mut() {
+        match opts {
+            EngineOptions::ClickHouse { native_port: _ }
+            | EngineOptions::Druid { auth_mode: _ } => {}
+            EngineOptions::Redshift {
+                auth_mode: _,
+                aws_region,
+                aws_profile,
+                cluster_id,
+                workgroup,
+            } => {
+                expand_opt_str(aws_region, lookup);
+                expand_opt_str(aws_profile, lookup);
+                expand_opt_str(cluster_id, lookup);
+                expand_opt_str(workgroup, lookup);
+            }
+            EngineOptions::TrinoPresto {
+                catalog,
+                schema,
+                auth_mode: _,
+            } => {
+                expand_opt_str(catalog, lookup);
+                expand_opt_str(schema, lookup);
+            }
+            EngineOptions::Pinot {
+                controller_url,
+                auth_mode: _,
+            } => {
+                expand_opt_str(controller_url, lookup);
+            }
+            EngineOptions::Snowflake {
+                account,
+                warehouse,
+                role,
+                schema,
+                auth_mode: _,
+                oauth_client_id,
+                oauth_redirect_port: _,
+                oauth_scope,
+            } => {
+                *account = expand_env_vars(account, lookup);
+                expand_opt_str(warehouse, lookup);
+                expand_opt_str(role, lookup);
+                expand_opt_str(schema, lookup);
+                expand_opt_str(oauth_client_id, lookup);
+                expand_opt_str(oauth_scope, lookup);
+            }
+            EngineOptions::BigQuery {
+                project_id,
+                location,
+                auth_mode: _,
+                service_account_path,
+                oauth_client_id,
+                max_bytes_billed: _,
+            } => {
+                *project_id = expand_env_vars(project_id, lookup);
+                expand_opt_str(location, lookup);
+                expand_opt_path(service_account_path, lookup);
+                expand_opt_str(oauth_client_id, lookup);
+            }
+            EngineOptions::Databricks {
+                workspace_host,
+                http_path,
+                catalog,
+                schema,
+                auth_mode: _,
+                oauth_client_id,
+                oauth_redirect_port: _,
+            } => {
+                *workspace_host = expand_env_vars(workspace_host, lookup);
+                *http_path = expand_env_vars(http_path, lookup);
+                expand_opt_str(catalog, lookup);
+                expand_opt_str(schema, lookup);
+                expand_opt_str(oauth_client_id, lookup);
+            }
+            EngineOptions::Athena {
+                region,
+                workgroup,
+                s3_output_location,
+                catalog,
+                auth_mode: _,
+                aws_profile,
+            } => {
+                *region = expand_env_vars(region, lookup);
+                *workgroup = expand_env_vars(workgroup, lookup);
+                *s3_output_location = expand_env_vars(s3_output_location, lookup);
+                expand_opt_str(catalog, lookup);
+                expand_opt_str(aws_profile, lookup);
+            }
         }
     }
 }
@@ -431,5 +525,153 @@ mod tests {
         })
         .unwrap();
         assert_eq!(cmd_val, "from-cmd");
+    }
+
+    #[test]
+    fn expand_connection_env_expands_engine_options_fields() {
+        use manta_core::connection::{
+            AwsAuthMode, BigQueryAuthMode, DatabricksAuthMode, EngineOptions, HttpAuthMode,
+            RedshiftAuthMode, SnowflakeAuthMode,
+        };
+
+        let lookup = |k: &str| match k {
+            "SNOW_ACCT" => Some("acme-us-east".into()),
+            "SNOW_WH" => Some("ANALYTICS_WH".into()),
+            "S3_OUT" => Some("s3://analytics-results/out/".into()),
+            "SA_PATH" => Some("/secrets/bq-sa.json".into()),
+            "DB_HOST" => Some("dbc-123.cloud.databricks.com".into()),
+            "DB_PATH" => Some("/sql/1.0/warehouses/abc".into()),
+            "PINOT_CTRL" => Some("https://pinot-ctrl.internal:9000".into()),
+            "RS_REGION" => Some("us-west-2".into()),
+            _ => None,
+        };
+
+        let mut snow = ConnectionConfig::new("snow", EngineKind::Postgres, EnvTag::Prod);
+        snow.engine_options = Some(EngineOptions::Snowflake {
+            account: "${SNOW_ACCT}".into(),
+            warehouse: Some("$SNOW_WH".into()),
+            role: Some("${SNOW_ROLE:-ANALYST}".into()),
+            schema: Some("${SNOW_SCHEMA:-PUBLIC}".into()),
+            auth_mode: SnowflakeAuthMode::OAuthPkce,
+            oauth_client_id: Some("${SNOW_CID:-default-cid}".into()),
+            oauth_redirect_port: None,
+            oauth_scope: Some("${SNOW_SCOPE:-session:role:ANALYST}".into()),
+        });
+        expand_connection_env_with(&mut snow, lookup);
+        assert_eq!(
+            snow.engine_options,
+            Some(EngineOptions::Snowflake {
+                account: "acme-us-east".into(),
+                warehouse: Some("ANALYTICS_WH".into()),
+                role: Some("ANALYST".into()),
+                schema: Some("PUBLIC".into()),
+                auth_mode: SnowflakeAuthMode::OAuthPkce,
+                oauth_client_id: Some("default-cid".into()),
+                oauth_redirect_port: None,
+                oauth_scope: Some("session:role:ANALYST".into()),
+            })
+        );
+
+        let mut bq = ConnectionConfig::new("bq", EngineKind::Postgres, EnvTag::Prod);
+        bq.engine_options = Some(EngineOptions::BigQuery {
+            project_id: "${BQ_PROJ:-fallback}".into(),
+            location: Some("${BQ_LOC:-US}".into()),
+            auth_mode: BigQueryAuthMode::ServiceAccountJson,
+            service_account_path: Some(PathBuf::from("${SA_PATH}")),
+            oauth_client_id: Some("${BQ_CID:-cid}".into()),
+            max_bytes_billed: None,
+        });
+        expand_connection_env_with(&mut bq, lookup);
+        assert_eq!(
+            bq.engine_options,
+            Some(EngineOptions::BigQuery {
+                project_id: "fallback".into(),
+                location: Some("US".into()),
+                auth_mode: BigQueryAuthMode::ServiceAccountJson,
+                service_account_path: Some(PathBuf::from("/secrets/bq-sa.json")),
+                oauth_client_id: Some("cid".into()),
+                max_bytes_billed: None,
+            })
+        );
+
+        let mut athena = ConnectionConfig::new("ath", EngineKind::Postgres, EnvTag::Prod);
+        athena.engine_options = Some(EngineOptions::Athena {
+            region: "${ATH_REG:-us-east-1}".into(),
+            workgroup: "${ATH_WG:-primary}".into(),
+            s3_output_location: "${S3_OUT}".into(),
+            catalog: Some("${ATH_CAT:-AwsDataCatalog}".into()),
+            auth_mode: AwsAuthMode::Profile,
+            aws_profile: Some("${ATH_PROF:-prod}".into()),
+        });
+        expand_connection_env_with(&mut athena, lookup);
+        assert_eq!(
+            athena.engine_options,
+            Some(EngineOptions::Athena {
+                region: "us-east-1".into(),
+                workgroup: "primary".into(),
+                s3_output_location: "s3://analytics-results/out/".into(),
+                catalog: Some("AwsDataCatalog".into()),
+                auth_mode: AwsAuthMode::Profile,
+                aws_profile: Some("prod".into()),
+            })
+        );
+
+        let mut dbx = ConnectionConfig::new("dbx", EngineKind::Postgres, EnvTag::Prod);
+        dbx.engine_options = Some(EngineOptions::Databricks {
+            workspace_host: "$DB_HOST".into(),
+            http_path: "$DB_PATH".into(),
+            catalog: Some("${DBX_CAT:-main}".into()),
+            schema: Some("${DBX_SCH:-default}".into()),
+            auth_mode: DatabricksAuthMode::OAuthU2mPkce,
+            oauth_client_id: Some("${DBX_CID:-databricks-cli}".into()),
+            oauth_redirect_port: Some(8020),
+        });
+        expand_connection_env_with(&mut dbx, lookup);
+        assert_eq!(
+            dbx.engine_options,
+            Some(EngineOptions::Databricks {
+                workspace_host: "dbc-123.cloud.databricks.com".into(),
+                http_path: "/sql/1.0/warehouses/abc".into(),
+                catalog: Some("main".into()),
+                schema: Some("default".into()),
+                auth_mode: DatabricksAuthMode::OAuthU2mPkce,
+                oauth_client_id: Some("databricks-cli".into()),
+                oauth_redirect_port: Some(8020),
+            })
+        );
+
+        let mut rs = ConnectionConfig::new("rs", EngineKind::Postgres, EnvTag::Prod);
+        rs.engine_options = Some(EngineOptions::Redshift {
+            auth_mode: RedshiftAuthMode::AwsIam,
+            aws_region: Some("$RS_REGION".into()),
+            aws_profile: Some("${RS_PROF:-default}".into()),
+            cluster_id: Some("${RS_CL:-cluster-1}".into()),
+            workgroup: Some("${RS_WG:-wg-1}".into()),
+        });
+        expand_connection_env_with(&mut rs, lookup);
+        assert_eq!(
+            rs.engine_options,
+            Some(EngineOptions::Redshift {
+                auth_mode: RedshiftAuthMode::AwsIam,
+                aws_region: Some("us-west-2".into()),
+                aws_profile: Some("default".into()),
+                cluster_id: Some("cluster-1".into()),
+                workgroup: Some("wg-1".into()),
+            })
+        );
+
+        let mut pinot = ConnectionConfig::new("pinot", EngineKind::Postgres, EnvTag::Prod);
+        pinot.engine_options = Some(EngineOptions::Pinot {
+            controller_url: Some("$PINOT_CTRL".into()),
+            auth_mode: HttpAuthMode::BearerToken,
+        });
+        expand_connection_env_with(&mut pinot, lookup);
+        assert_eq!(
+            pinot.engine_options,
+            Some(EngineOptions::Pinot {
+                controller_url: Some("https://pinot-ctrl.internal:9000".into()),
+                auth_mode: HttpAuthMode::BearerToken,
+            })
+        );
     }
 }

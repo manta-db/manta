@@ -261,8 +261,11 @@ pub fn supports_analyze(engine: EngineKind) -> bool {
         .is_some_and(|d| d.supports_analyze())
 }
 
-/// The EXPLAIN statement for `sql`: exactly one read-only statement (trailing `;` dropped).
-pub fn explain_sql(engine: EngineKind, sql: &str, analyze: bool) -> Result<String, String> {
+fn validate_explain_input(
+    engine: EngineKind,
+    sql: &str,
+    analyze: bool,
+) -> Result<(&'static dyn ExplainDialect, &str, bool), String> {
     let dialect = explain_dialect(engine)
         .as_supported()
         .ok_or_else(|| format!("EXPLAIN is not supported for {engine:?}"))?;
@@ -277,6 +280,12 @@ pub fn explain_sql(engine: EngineKind, sql: &str, analyze: bool) -> Result<Strin
         return Err("Explain works on read queries only".into());
     }
     let analyze = analyze && dialect.supports_analyze();
+    Ok((dialect, sql, analyze))
+}
+
+/// The EXPLAIN statement for `sql`: exactly one read-only statement (trailing `;` dropped).
+pub fn explain_sql(engine: EngineKind, sql: &str, analyze: bool) -> Result<String, String> {
+    let (dialect, sql, analyze) = validate_explain_input(engine, sql, analyze)?;
     Ok(dialect.wrap_explain_sql(sql, analyze))
 }
 
@@ -289,13 +298,22 @@ pub async fn run_explain(
     sql: &str,
     analyze: bool,
 ) -> Result<Plan, String> {
-    let explain = explain_sql(engine, sql, analyze)?;
+    let (dialect, sql, analyze) = validate_explain_input(engine, sql, analyze)?;
+    check_execution(engine, access, ExecutionIntent::Read, sql).map_err(|e| e.to_string())?;
+    if let Some(result) = driver
+        .explain_query(database, sql, analyze)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return dialect.parse_plan(&result);
+    }
+    let explain = dialect.wrap_explain_sql(sql, analyze);
     check_execution(engine, access, ExecutionIntent::Read, &explain).map_err(|e| e.to_string())?;
     let result = driver
         .execute_read(database, &explain, None)
         .await
         .map_err(|e| e.to_string())?;
-    parse_plan(engine, &result)
+    dialect.parse_plan(&result)
 }
 
 /// Turns an EXPLAIN result of `engine` into a plan, with each node rated and the raw output.
@@ -865,5 +883,199 @@ mod tests {
         assert_eq!(node.title(), "SIMPLE · ALL t");
         assert!(node.metrics.is_empty());
         assert_eq!(node.details, ["Using where"]);
+    }
+
+    #[tokio::test]
+    async fn run_explain_uses_driver_explain_query_when_provided() {
+        use manta_core::driver::{
+            CellEdit, DriverCapabilities, PageRequest, SchemaSummary,
+        };
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MockExplainDriver {
+            explain_calls: AtomicUsize,
+            execute_read_calls: AtomicUsize,
+            explain_result: Option<QueryResult>,
+            read_result: Option<QueryResult>,
+        }
+
+        impl DriverAdapter for MockExplainDriver {
+            fn engine(&self) -> EngineKind {
+                EngineKind::Postgres
+            }
+            fn capabilities(&self) -> DriverCapabilities {
+                DriverCapabilities::default()
+            }
+            fn list_databases<'a, 't>(
+                &'a self,
+            ) -> Pin<Box<dyn Future<Output = manta_core::error::Result<Vec<String>>> + Send + 't>>
+            where
+                'a: 't,
+                Self: 't,
+            {
+                Box::pin(async { unimplemented!() })
+            }
+            fn get_schema<'a, 'b, 'c, 't>(
+                &'a self,
+                _: &'b str,
+                _: Option<&'c str>,
+            ) -> Pin<Box<dyn Future<Output = manta_core::error::Result<SchemaSummary>> + Send + 't>>
+            where
+                'a: 't,
+                'b: 't,
+                'c: 't,
+                Self: 't,
+            {
+                Box::pin(async { unimplemented!() })
+            }
+            fn fetch_page<'a, 'b, 't>(
+                &'a self,
+                _: &'b str,
+                _: PageRequest,
+            ) -> Pin<Box<dyn Future<Output = manta_core::error::Result<QueryResult>> + Send + 't>>
+            where
+                'a: 't,
+                'b: 't,
+                Self: 't,
+            {
+                Box::pin(async { unimplemented!() })
+            }
+            fn execute_read<'a, 'b, 'c, 't>(
+                &'a self,
+                _: &'b str,
+                _: &'c str,
+                _: Option<usize>,
+            ) -> Pin<Box<dyn Future<Output = manta_core::error::Result<QueryResult>> + Send + 't>>
+            where
+                'a: 't,
+                'b: 't,
+                'c: 't,
+                Self: 't,
+            {
+                self.execute_read_calls.fetch_add(1, Ordering::SeqCst);
+                let res = self
+                    .read_result
+                    .clone()
+                    .expect("execute_read should not be called when explain_query returns Some");
+                Box::pin(async move { Ok(res) })
+            }
+            fn explain_query<'a, 'b, 'c, 't>(
+                &'a self,
+                _database: &'b str,
+                _sql: &'c str,
+                _analyze: bool,
+            ) -> Pin<
+                Box<
+                    dyn Future<Output = manta_core::error::Result<Option<QueryResult>>>
+                        + Send
+                        + 't,
+                >,
+            >
+            where
+                'a: 't,
+                'b: 't,
+                'c: 't,
+                Self: 't,
+            {
+                self.explain_calls.fetch_add(1, Ordering::SeqCst);
+                let res = self.explain_result.clone();
+                Box::pin(async move { Ok(res) })
+            }
+            fn execute_write<'a, 'b, 'c, 't>(
+                &'a self,
+                _: &'b str,
+                _: &'c str,
+            ) -> Pin<Box<dyn Future<Output = manta_core::error::Result<QueryResult>> + Send + 't>>
+            where
+                'a: 't,
+                'b: 't,
+                'c: 't,
+                Self: 't,
+            {
+                Box::pin(async { unimplemented!() })
+            }
+            fn apply_edits<'a, 'b, 'c, 'd, 't>(
+                &'a self,
+                _: &'b str,
+                _: &'c str,
+                _: &'d [CellEdit],
+            ) -> Pin<Box<dyn Future<Output = manta_core::error::Result<u64>> + Send + 't>>
+            where
+                'a: 't,
+                'b: 't,
+                'c: 't,
+                'd: 't,
+                Self: 't,
+            {
+                Box::pin(async { unimplemented!() })
+            }
+            fn close<'a, 't>(
+                &'a self,
+            ) -> Pin<Box<dyn Future<Output = manta_core::error::Result<()>> + Send + 't>>
+            where
+                'a: 't,
+                Self: 't,
+            {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let driver = MockExplainDriver {
+            explain_calls: AtomicUsize::new(0),
+            execute_read_calls: AtomicUsize::new(0),
+            explain_result: Some(pg_result(PG_ANALYZE)),
+            read_result: None,
+        };
+
+        // Write statement must be rejected BEFORE calling explain_query.
+        let rejected = run_explain(
+            &driver,
+            EngineKind::Postgres,
+            AccessMode::AutoApprove,
+            "db",
+            "DELETE FROM orders",
+            false,
+        )
+        .await;
+        assert!(rejected.is_err());
+        assert_eq!(driver.explain_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(driver.execute_read_calls.load(Ordering::SeqCst), 0);
+
+        let plan = run_explain(
+            &driver,
+            EngineKind::Postgres,
+            AccessMode::ReadOnly,
+            "db",
+            "SELECT * FROM orders;",
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(driver.explain_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(driver.execute_read_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(plan.roots[0].op, "Hash Join");
+
+        // When explain_query returns Ok(None), fall back to wrap_explain_sql + execute_read.
+        let fallback_driver = MockExplainDriver {
+            explain_calls: AtomicUsize::new(0),
+            execute_read_calls: AtomicUsize::new(0),
+            explain_result: None,
+            read_result: Some(pg_result(PG_ANALYZE)),
+        };
+        let fallback_plan = run_explain(
+            &fallback_driver,
+            EngineKind::Postgres,
+            AccessMode::ReadOnly,
+            "db",
+            "SELECT * FROM orders;",
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fallback_driver.explain_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback_driver.execute_read_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback_plan.roots[0].op, "Hash Join");
     }
 }

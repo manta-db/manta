@@ -1,6 +1,7 @@
-//! GPUI-free database backup & restore engine for PostgreSQL, MySQL, MariaDB, and SQLite.
+//! GPUI-free database backup & restore engine for PostgreSQL, MySQL, MariaDB, SQLite, and DuckDB.
 
 pub mod dialect;
+pub mod duckdb;
 pub mod run;
 pub mod sqlite;
 pub mod temp_secrets;
@@ -14,7 +15,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
@@ -33,9 +34,17 @@ pub enum BackupFormat {
     PgCustom,
     /// Native SQLite binary database copy (`VACUUM INTO`, `.db`).
     SqliteFile,
+    /// Native DuckDB single-file binary database copy (`.duckdb`).
+    DuckDbFile,
 }
 
 impl BackupFormat {
+    /// True for single-file binary snapshots that copy the whole database file
+    /// without SQL/table-level options (SQLite `.db`, DuckDB `.duckdb`).
+    pub fn is_single_file_snapshot(self) -> bool {
+        matches!(self, Self::SqliteFile | Self::DuckDbFile)
+    }
+
     pub fn formats_for(engine: EngineKind) -> &'static [Self] {
         backup_dialect(engine)
             .as_supported()
@@ -56,6 +65,7 @@ impl BackupFormat {
             Self::SqlGzip => "Gzip SQL (.sql.gz)",
             Self::PgCustom => "Custom archive (.dump)",
             Self::SqliteFile => "SQLite file (.db)",
+            Self::DuckDbFile => "DuckDB file (.duckdb)",
         }
     }
 
@@ -65,6 +75,7 @@ impl BackupFormat {
             Self::SqlGzip => "sql.gz",
             Self::PgCustom => "dump",
             Self::SqliteFile => "db",
+            Self::DuckDbFile => "duckdb",
         }
     }
 }
@@ -76,6 +87,7 @@ pub enum RestoreFormat {
     SqlGzip,
     PgArchive,
     SqliteFile,
+    DuckDbFile,
 }
 
 impl RestoreFormat {
@@ -85,6 +97,7 @@ impl RestoreFormat {
             Self::SqlGzip => "Gzip SQL script",
             Self::PgArchive => "PostgreSQL archive (pg_restore)",
             Self::SqliteFile => "SQLite database file",
+            Self::DuckDbFile => "DuckDB database file",
         }
     }
 }
@@ -255,7 +268,7 @@ impl fmt::Display for BackupError {
                 "Backup & restore is not supported for SQLCipher-encrypted SQLite databases",
             ),
             Self::InMemoryUnsupported => {
-                f.write_str("Backup & restore is not supported for in-memory SQLite databases")
+                f.write_str("Backup & restore is not supported for in-memory databases")
             }
             Self::Cancelled => f.write_str("Operation cancelled"),
             Self::ProcessFailed {
@@ -306,7 +319,7 @@ pub fn rewrite_extension(path: &Path, format: BackupFormat) -> PathBuf {
     let raw = path.to_string_lossy();
     let lower = raw.to_ascii_lowercase();
     let stripped = [
-        ".sql.gz", ".sql", ".dump", ".backup", ".tar", ".sqlite3", ".sqlite", ".db",
+        ".sql.gz", ".sql", ".dump", ".backup", ".tar", ".duckdb", ".sqlite3", ".sqlite", ".db",
     ]
     .iter()
     .find_map(|ext| {
@@ -316,6 +329,81 @@ pub fn rewrite_extension(path: &Path, format: BackupFormat) -> PathBuf {
     })
     .unwrap_or(&raw);
     PathBuf::from(format!("{stripped}.{}", format.extension()))
+}
+
+/// Generates a unique temporary sibling path in the same directory as `target` for atomic
+/// writes and staging.
+pub(super) fn sibling_temp_path(target: &Path, tag: &str) -> PathBuf {
+    let dir = target.parent().unwrap_or_else(|| Path::new("."));
+    let stem = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "db".to_string());
+    dir.join(format!(".{stem}.{tag}-{}.tmp", uuid::Uuid::new_v4()))
+}
+
+/// Generates a non-colliding `.pre-restore-<timestamp>[-seq].bak` safety snapshot path next to
+/// `db_path`.
+pub(super) fn next_pre_restore_backup_path(db_path: &Path) -> PathBuf {
+    let stamp = Utc::now().format("%Y%m%d_%H%M%S");
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(format!(".pre-restore-{stamp}.bak"));
+    let candidate = PathBuf::from(os);
+    if !candidate.exists() {
+        return candidate;
+    }
+    for seq in 1u32..=999 {
+        let mut os = db_path.as_os_str().to_os_string();
+        os.push(format!(".pre-restore-{stamp}-{seq}.bak"));
+        let next = PathBuf::from(os);
+        if !next.exists() {
+            return next;
+        }
+    }
+    candidate
+}
+
+/// Streams `src_path` to `dst_path` in 64 KiB chunks with cancellation checks, live byte
+/// progress reporting, and `sync_all()`. Removes `dst_path` on cancellation or error.
+pub(super) fn copy_file_with_cancel(
+    src_path: &Path,
+    dst_path: &Path,
+    progress: &BackupProgress,
+    cancel: &Arc<AtomicBool>,
+) -> Result<u64, BackupError> {
+    use std::io::Write;
+
+    let mut src = std::fs::File::open(src_path)
+        .map_err(|e| BackupError::Io(format!("cannot open source file: {e}")))?;
+    let mut dst = std::fs::File::create(dst_path)
+        .map_err(|e| BackupError::Io(format!("cannot create staging file: {e}")))?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            drop(dst);
+            let _ = std::fs::remove_file(dst_path);
+            return Err(BackupError::Cancelled);
+        }
+        let n = src.read(&mut buf).map_err(|e| {
+            let _ = std::fs::remove_file(dst_path);
+            BackupError::Io(format!("read file failed: {e}"))
+        })?;
+        if n == 0 {
+            break;
+        }
+        dst.write_all(&buf[..n]).map_err(|e| {
+            let _ = std::fs::remove_file(dst_path);
+            BackupError::Io(format!("write staging file failed: {e}"))
+        })?;
+        total += n as u64;
+        progress.add_bytes(n as u64);
+    }
+    dst.sync_all().map_err(|e| {
+        let _ = std::fs::remove_file(dst_path);
+        BackupError::Io(format!("sync staging file failed: {e}"))
+    })?;
+    Ok(total)
 }
 
 /// Probes `path` to determine its [`RestoreFormat`] and verify compatibility with `engine`.
@@ -391,6 +479,14 @@ mod tests {
             rewrite_extension(Path::new("/tmp/app"), BackupFormat::SqliteFile),
             PathBuf::from("/tmp/app.db")
         );
+        assert_eq!(
+            rewrite_extension(Path::new("/tmp/app.duckdb"), BackupFormat::SqlGzip),
+            PathBuf::from("/tmp/app.sql.gz")
+        );
+        assert_eq!(
+            rewrite_extension(Path::new("/tmp/app"), BackupFormat::DuckDbFile),
+            PathBuf::from("/tmp/app.duckdb")
+        );
     }
 
     #[test]
@@ -412,6 +508,22 @@ mod tests {
             RestoreFormat::SqliteFile
         );
         assert!(probe_restore_file(&sq, EngineKind::Postgres).is_err());
+        assert!(probe_restore_file(&sq, EngineKind::DuckDb).is_err());
+
+        let dk = dir.path().join("x.duckdb");
+        let mut duck_bytes = vec![0u8; 32];
+        duck_bytes[8..12].copy_from_slice(b"DUCK");
+        std::fs::write(&dk, &duck_bytes).unwrap();
+        assert_eq!(
+            probe_restore_file(&dk, EngineKind::DuckDb).unwrap().format,
+            RestoreFormat::DuckDbFile
+        );
+        assert!(probe_restore_file(&dk, EngineKind::Postgres).is_err());
+        assert!(probe_restore_file(&dk, EngineKind::Sqlite).is_err());
+
+        let bad_dk = dir.path().join("bad.duckdb");
+        std::fs::write(&bad_dk, b"NOT DUCKDB DATA").unwrap();
+        assert!(probe_restore_file(&bad_dk, EngineKind::DuckDb).is_err());
 
         let gz = dir.path().join("x.sql.gz");
         std::fs::write(&gz, [0x1f, 0x8b, 0x08, 0x00]).unwrap();

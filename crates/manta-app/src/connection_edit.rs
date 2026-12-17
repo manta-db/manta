@@ -163,6 +163,7 @@ mod tests {
             ssh_profile_id: None,
             aws_iam: None,
             socks5_proxy: None,
+            engine_options: None,
         }
     }
 

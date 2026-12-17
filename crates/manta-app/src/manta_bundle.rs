@@ -61,6 +61,7 @@ impl From<BundleSecrets> for ResolvedSecrets {
             jump_ssh_passphrase: b.jump_ssh_passphrase,
             tls_client_key_pem: b.tls_client_key_pem,
             sqlcipher_key: b.sqlcipher_key,
+            ..Default::default()
         }
     }
 }

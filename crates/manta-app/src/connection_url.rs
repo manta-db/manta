@@ -319,12 +319,13 @@ pub fn connection_url(form: &ConnectionForm) -> Option<String> {
 
 /// What "Copy URL" puts on the clipboard: the server URL (no credentials) or the file path.
 pub fn copy_text(cfg: &ConnectionConfig) -> Option<String> {
-    if form_kind(cfg.engine) == FormKind::Server {
-        connection_url(&ConnectionForm::from_config(cfg))
-    } else {
-        cfg.file_path
+    match form_kind(cfg.engine) {
+        FormKind::Server => connection_url(&ConnectionForm::from_config(cfg)),
+        FormKind::File => cfg
+            .file_path
             .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
+            .map(|p| p.to_string_lossy().into_owned()),
+        FormKind::Cloud => None,
     }
 }
 

@@ -855,6 +855,7 @@ mod secret_edit {
             jump_ssh_password: Some("j1".into()),
             jump_ssh_passphrase: Some("j2".into()),
             tls_client_key_pem: Some("d".into()),
+            ..Default::default()
         };
         let got = applicable_secrets(&cfg, all);
         assert_eq!(

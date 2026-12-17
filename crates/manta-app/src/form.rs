@@ -4,15 +4,22 @@
 //! Secrets (password, SSH password/passphrase, SQLCipher key, mTLS client key) only ever land in
 //! `ResolvedSecrets`; the config never carries them.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use manta_core::connection::{
-    AccessMode, AwsIamAuthConfig, ConnectionConfig, DEFAULT_AGENT_QUERY_TIMEOUT_SECS,
-    DEFAULT_TUNNEL_READY_TIMEOUT_SECS, EngineKind, EnvTag, ResolvedSecrets, Socks5ProxyConfig,
-    SshAuthMethod, SshConfig, SshJumpConfig, TlsConfig, TunnelCommandConfig, normalize_group,
-    parse_tags_csv,
+    AccessMode, AwsAuthMode, AwsIamAuthConfig, BigQueryAuthMode, ConnectionConfig,
+    DEFAULT_AGENT_QUERY_TIMEOUT_SECS, DEFAULT_TUNNEL_READY_TIMEOUT_SECS, DatabricksAuthMode,
+    EngineKind, EngineOptions, EnvTag, HttpAuthMode, RedshiftAuthMode, ResolvedSecrets,
+    SnowflakeAuthMode, Socks5ProxyConfig, SshAuthMethod, SshConfig, SshJumpConfig, TlsConfig,
+    TunnelCommandConfig, normalize_group, parse_tags_csv,
 };
-use manta_core::engine_spec::{ConnectionFormKind, EngineCategory};
+use manta_core::driver::OAuthTokenSet;
+use manta_core::engine_spec::{
+    CloudAuthModeSpec, CloudFieldKind, CloudFieldSpec, CloudFormSpec, ConnectionFormKind,
+    EngineCategory, EngineOptionsKind, EngineSpec,
+};
+use manta_drivers::oauth::{OAuthProviderConfig, SnowflakeExternalBrowserConfig};
 use manta_drivers::store::{SecretEdit, SecretEdits};
 
 /// Group of engines in the picker.
@@ -41,17 +48,19 @@ const fn from_spec_category(c: EngineCategory) -> Category {
     }
 }
 
-/// Which form an engine uses: a local file, or a server reached over the network.
+/// Which form an engine uses: a local file, a server reached over the network, or a cloud form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormKind {
     File,
     Server,
+    Cloud,
 }
 
 const fn from_spec_form_kind(k: ConnectionFormKind) -> FormKind {
     match k {
         ConnectionFormKind::File => FormKind::File,
         ConnectionFormKind::Server => FormKind::Server,
+        ConnectionFormKind::Cloud(_) => FormKind::Cloud,
     }
 }
 
@@ -179,6 +188,8 @@ pub enum Field {
     TlsClientCert,
     TlsClientKey,
     AgentQueryTimeout,
+    ExtraField(&'static str),
+    CloudField(&'static str),
 }
 
 /// A validation problem on one field.
@@ -208,6 +219,177 @@ pub struct StoredSecrets {
     pub jump_ssh_password: bool,
     pub jump_ssh_passphrase: bool,
     pub tls_client_key: bool,
+    pub access_token: bool,
+    pub private_key_pem: bool,
+    pub private_key_passphrase: bool,
+    pub service_account_json: bool,
+    pub client_secret: bool,
+    pub aws_access_key_id: bool,
+    pub aws_secret_access_key: bool,
+    pub aws_session_token: bool,
+    pub oauth_access_token: bool,
+    pub oauth_refresh_token: bool,
+    pub oauth_expires_at: Option<i64>,
+}
+
+impl StoredSecrets {
+    /// Summarizes which secrets exist in a resolved secret bundle without retaining values.
+    pub fn from_resolved(s: &ResolvedSecrets) -> Self {
+        Self {
+            password: s.password.is_some(),
+            sqlcipher_key: s.sqlcipher_key.is_some(),
+            ssh_password: s.ssh_password.is_some(),
+            ssh_passphrase: s.ssh_passphrase.is_some(),
+            jump_ssh_password: s.jump_ssh_password.is_some(),
+            jump_ssh_passphrase: s.jump_ssh_passphrase.is_some(),
+            tls_client_key: s.tls_client_key_pem.is_some(),
+            access_token: s.access_token.is_some(),
+            private_key_pem: s.private_key_pem.is_some(),
+            private_key_passphrase: s.private_key_passphrase.is_some(),
+            service_account_json: s.service_account_json.is_some(),
+            client_secret: s.client_secret.is_some(),
+            aws_access_key_id: s.aws_access_key_id.is_some(),
+            aws_secret_access_key: s.aws_secret_access_key.is_some(),
+            aws_session_token: s.aws_session_token.is_some(),
+            oauth_access_token: s.oauth_access_token.is_some(),
+            oauth_refresh_token: s.oauth_refresh_token.is_some(),
+            oauth_expires_at: s.oauth_expires_at,
+        }
+    }
+
+    /// Returns whether the stored/cleared flag for declarative field `id` is set.
+    pub fn has_field(&self, id: &str) -> bool {
+        match id {
+            "password" => self.password,
+            "sqlcipher_key" => self.sqlcipher_key,
+            "access_token" => self.access_token,
+            "private_key_pem" => self.private_key_pem,
+            "private_key_passphrase" => self.private_key_passphrase,
+            "service_account_json" => self.service_account_json,
+            "client_secret" => self.client_secret,
+            "aws_access_key_id" => self.aws_access_key_id,
+            "aws_secret_access_key" => self.aws_secret_access_key,
+            "aws_session_token" => self.aws_session_token,
+            "oauth_access_token" => self.oauth_access_token,
+            "oauth_refresh_token" => self.oauth_refresh_token,
+            _ => false,
+        }
+    }
+
+    /// Sets or clears the flag for declarative field `id`.
+    pub fn set_field(&mut self, id: &str, value: bool) {
+        match id {
+            "password" => self.password = value,
+            "sqlcipher_key" => self.sqlcipher_key = value,
+            "access_token" => self.access_token = value,
+            "private_key_pem" => self.private_key_pem = value,
+            "private_key_passphrase" => self.private_key_passphrase = value,
+            "service_account_json" => self.service_account_json = value,
+            "client_secret" => self.client_secret = value,
+            "aws_access_key_id" => self.aws_access_key_id = value,
+            "aws_secret_access_key" => self.aws_secret_access_key = value,
+            "aws_session_token" => self.aws_session_token = value,
+            "oauth_access_token" => self.oauth_access_token = value,
+            "oauth_refresh_token" => self.oauth_refresh_token = value,
+            _ => {}
+        }
+    }
+}
+
+/// Interactive browser OAuth session state displayed by the connection form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OAuthUiStatus {
+    NotSignedIn,
+    SignedIn { expires_at: Option<i64> },
+}
+
+/// Formats the status pill label for an interactive browser OAuth section.
+pub fn format_oauth_status_pill(
+    status: &OAuthUiStatus,
+    in_progress: bool,
+    now_unix: i64,
+) -> String {
+    if in_progress {
+        return "Waiting for browser sign-in…".into();
+    }
+    match status {
+        OAuthUiStatus::NotSignedIn => "Not signed in".into(),
+        OAuthUiStatus::SignedIn { expires_at: None } => "Signed in".into(),
+        OAuthUiStatus::SignedIn {
+            expires_at: Some(ts),
+        } => {
+            let remaining = ts.saturating_sub(now_unix);
+            if remaining <= 0 {
+                "Signed in · session expired (will refresh)".into()
+            } else if remaining >= 3600 {
+                let hours = remaining / 3600;
+                let mins = (remaining % 3600) / 60;
+                format!("Signed in · expires in {hours}h {mins}m")
+            } else if remaining >= 60 {
+                format!("Signed in · expires in {}m", remaining / 60)
+            } else {
+                format!("Signed in · expires in {remaining}s")
+            }
+        }
+    }
+}
+
+/// Resolved browser OAuth flow request ready for execution off the UI thread.
+#[derive(Debug, Clone)]
+pub enum CloudOAuthLaunch {
+    Pkce(OAuthProviderConfig),
+    SnowflakeExternalBrowser(SnowflakeExternalBrowserConfig),
+    DatabricksPkce {
+        workspace_host: String,
+        client_id: Option<String>,
+        client_secret: Option<String>,
+        redirect_port: Option<u16>,
+    },
+}
+
+impl CloudOAuthLaunch {
+    /// Returns the primary HTTPS remote host for initializing `MantaHttpClient`.
+    pub fn remote_host(&self) -> String {
+        match self {
+            Self::Pkce(cfg) => extract_https_host(&cfg.token_url)
+                .unwrap_or_else(|| "oauth2.googleapis.com".to_string()),
+            Self::SnowflakeExternalBrowser(cfg) => snowflake_host(&cfg.account),
+            Self::DatabricksPkce { workspace_host, .. } => strip_url_scheme_host(workspace_host),
+        }
+    }
+}
+
+fn strip_url_scheme_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn extract_https_host(url: &str) -> Option<String> {
+    let host = strip_url_scheme_host(url);
+    (!host.is_empty()).then_some(host)
+}
+
+fn snowflake_host(account: &str) -> String {
+    let host = strip_url_scheme_host(account);
+    if host.to_ascii_lowercase().contains(".snowflakecomputing.") {
+        host
+    } else if host.is_empty() {
+        "snowflakecomputing.com".to_string()
+    } else {
+        format!("{host}.snowflakecomputing.com")
+    }
 }
 
 /// Raw values of the connection form. Text fields hold exactly what the user typed.
@@ -269,6 +451,14 @@ pub struct ConnectionForm {
     pub socks5_host: String,
     /// Optional SOCKS5 proxy port (defaults to 1080 when host is set).
     pub socks5_port: String,
+    /// Engine-specific server extra fields keyed by [`ExtraFieldSpec::id`].
+    pub extra_fields: BTreeMap<String, String>,
+    /// Cloud form fields keyed by [`CloudFieldSpec::id`].
+    pub cloud_fields: BTreeMap<String, String>,
+    /// Selected [`CloudAuthModeSpec::id`] when `engine.spec().form_kind` is `Cloud`.
+    pub cloud_auth_mode: String,
+    /// Pending OAuth tokens acquired via interactive browser sign-in (never stored in config).
+    pub oauth_tokens: Option<OAuthTokenSet>,
 }
 
 fn trimmed(s: &str) -> Option<String> {
@@ -310,18 +500,240 @@ fn port(s: &str) -> Option<u16> {
     s.trim().parse::<u16>().ok().filter(|p| *p != 0)
 }
 
+fn uint_u64(s: &str) -> Option<u64> {
+    s.trim().parse::<u64>().ok()
+}
+
+fn set_opt_field(map: &mut BTreeMap<String, String>, key: &str, value: Option<&str>) {
+    match value {
+        Some(v) if !v.is_empty() => {
+            map.insert(key.to_string(), v.to_string());
+        }
+        _ => {
+            map.remove(key);
+        }
+    }
+}
+
+fn snowflake_auth_id(mode: SnowflakeAuthMode) -> &'static str {
+    match mode {
+        SnowflakeAuthMode::KeyPair => "key_pair",
+        SnowflakeAuthMode::Pat => "pat",
+        SnowflakeAuthMode::BrowserSso => "browser_sso",
+        SnowflakeAuthMode::OAuthPkce => "oauth_pkce",
+        SnowflakeAuthMode::Password => "password",
+    }
+}
+
+fn parse_snowflake_auth_mode(id: &str) -> SnowflakeAuthMode {
+    match id.trim() {
+        "key_pair" => SnowflakeAuthMode::KeyPair,
+        "pat" => SnowflakeAuthMode::Pat,
+        "browser_sso" => SnowflakeAuthMode::BrowserSso,
+        "oauth_pkce" => SnowflakeAuthMode::OAuthPkce,
+        "password" => SnowflakeAuthMode::Password,
+        _ => SnowflakeAuthMode::default(),
+    }
+}
+
+fn bigquery_auth_id(mode: BigQueryAuthMode) -> &'static str {
+    match mode {
+        BigQueryAuthMode::ServiceAccountJson => "service_account_json",
+        BigQueryAuthMode::GoogleAdc => "google_adc",
+        BigQueryAuthMode::OAuthPkce => "oauth_pkce",
+    }
+}
+
+fn parse_bigquery_auth_mode(id: &str) -> BigQueryAuthMode {
+    match id.trim() {
+        "service_account_json" => BigQueryAuthMode::ServiceAccountJson,
+        "google_adc" => BigQueryAuthMode::GoogleAdc,
+        "oauth_pkce" => BigQueryAuthMode::OAuthPkce,
+        _ => BigQueryAuthMode::default(),
+    }
+}
+
+fn databricks_auth_id(mode: DatabricksAuthMode) -> &'static str {
+    match mode {
+        DatabricksAuthMode::Pat => "pat",
+        DatabricksAuthMode::OAuthM2m => "oauth_m2m",
+        DatabricksAuthMode::OAuthU2mPkce => "oauth_u2m_pkce",
+    }
+}
+
+fn parse_databricks_auth_mode(id: &str) -> DatabricksAuthMode {
+    match id.trim() {
+        "pat" => DatabricksAuthMode::Pat,
+        "oauth_m2m" => DatabricksAuthMode::OAuthM2m,
+        "oauth_u2m_pkce" => DatabricksAuthMode::OAuthU2mPkce,
+        _ => DatabricksAuthMode::default(),
+    }
+}
+
+fn aws_auth_id(mode: AwsAuthMode) -> &'static str {
+    match mode {
+        AwsAuthMode::Profile => "profile",
+        AwsAuthMode::Env => "env",
+        AwsAuthMode::StaticKeys => "static_keys",
+        AwsAuthMode::CliSso => "cli_sso",
+    }
+}
+
+fn parse_aws_auth_mode(id: &str) -> AwsAuthMode {
+    match id.trim() {
+        "profile" => AwsAuthMode::Profile,
+        "env" => AwsAuthMode::Env,
+        "static_keys" => AwsAuthMode::StaticKeys,
+        "cli_sso" => AwsAuthMode::CliSso,
+        _ => AwsAuthMode::default(),
+    }
+}
+
+fn redshift_auth_id(mode: RedshiftAuthMode) -> &'static str {
+    match mode {
+        RedshiftAuthMode::Password => "password",
+        RedshiftAuthMode::AwsIam => "aws_iam",
+    }
+}
+
+fn parse_redshift_auth_mode(id: &str) -> RedshiftAuthMode {
+    match id.trim() {
+        "aws_iam" => RedshiftAuthMode::AwsIam,
+        _ => RedshiftAuthMode::Password,
+    }
+}
+
+fn http_auth_id(mode: HttpAuthMode) -> &'static str {
+    match mode {
+        HttpAuthMode::None => "none",
+        HttpAuthMode::Basic => "basic",
+        HttpAuthMode::BearerToken => "bearer_token",
+    }
+}
+
+fn parse_http_auth_mode(id: &str) -> HttpAuthMode {
+    match id.trim() {
+        "basic" => HttpAuthMode::Basic,
+        "bearer_token" => HttpAuthMode::BearerToken,
+        _ => HttpAuthMode::None,
+    }
+}
+
+fn assign_secret_by_id(secrets: &mut ResolvedSecrets, id: &str, val: Option<String>) {
+    let Some(v) = val else {
+        return;
+    };
+    match id {
+        "password" => secrets.password = Some(v),
+        "sqlcipher_key" => secrets.sqlcipher_key = Some(v),
+        "access_token" => secrets.access_token = Some(v),
+        "private_key_pem" => secrets.private_key_pem = Some(v),
+        "private_key_passphrase" => secrets.private_key_passphrase = Some(v),
+        "service_account_json" => secrets.service_account_json = Some(v),
+        "client_secret" => secrets.client_secret = Some(v),
+        "aws_access_key_id" => secrets.aws_access_key_id = Some(v),
+        "aws_secret_access_key" => secrets.aws_secret_access_key = Some(v),
+        "aws_session_token" => secrets.aws_session_token = Some(v),
+        _ => {}
+    }
+}
+
+struct DeclarativeFieldCheck<'a> {
+    field: Field,
+    id: &'static str,
+    label: &'static str,
+    kind: CloudFieldKind,
+    required: bool,
+    raw: &'a str,
+}
+
+fn validate_declarative_field(
+    errors: &mut Vec<FieldError>,
+    check: DeclarativeFieldCheck<'_>,
+    stored: &StoredSecrets,
+    cleared: &StoredSecrets,
+) {
+    let DeclarativeFieldCheck {
+        field,
+        id,
+        label,
+        kind,
+        required,
+        raw,
+    } = check;
+    let is_secret = kind.is_secret();
+    if required {
+        if is_secret {
+            let kept = stored.has_field(id) && !cleared.has_field(id);
+            if secret(raw).is_none() && !kept {
+                errors.push(FieldError::new(field, format!("{label} is required")));
+            }
+        } else if trimmed(raw).is_none() {
+            errors.push(FieldError::new(field, format!("{label} is required")));
+        }
+    }
+    if !raw.trim().is_empty() {
+        match kind {
+            CloudFieldKind::Port => {
+                if port(raw).is_none() {
+                    errors.push(FieldError::new(field, format!("{label} must be 1-65535")));
+                }
+            }
+            CloudFieldKind::Integer => {
+                if uint_u64(raw).is_none() {
+                    errors.push(FieldError::new(
+                        field,
+                        format!("{label} must be a whole number"),
+                    ));
+                }
+            }
+            CloudFieldKind::Text
+            | CloudFieldKind::Secret
+            | CloudFieldKind::MultilineSecret
+            | CloudFieldKind::FilePath => {}
+        }
+    }
+}
+
 impl ConnectionForm {
-    /// An empty form for `engine`, with its default port prefilled.
+    /// An empty form for `engine`, with its default port and declarative defaults prefilled.
     pub fn new(engine: EngineKind) -> Self {
+        Self::new_for_spec(engine.spec())
+    }
+
+    /// An empty form initialized from an explicit [`EngineSpec`].
+    pub fn new_for_spec(spec: &EngineSpec) -> Self {
+        let mut extra_fields = BTreeMap::new();
+        for ef in spec.server_extra_fields {
+            if let Some(default_val) = ef.default_value {
+                extra_fields.insert(ef.id.to_string(), default_val.to_string());
+            }
+        }
+        let (cloud_auth_mode, cloud_fields) = match spec.form_kind {
+            ConnectionFormKind::Cloud(cloud) => {
+                let mode = cloud
+                    .default_auth_mode()
+                    .map(|m| m.id.to_string())
+                    .unwrap_or_default();
+                let mut map = BTreeMap::new();
+                for cf in cloud.fields {
+                    if let Some(default_val) = cf.default_value {
+                        map.insert(cf.id.to_string(), default_val.to_string());
+                    }
+                }
+                (mode, map)
+            }
+            ConnectionFormKind::File | ConnectionFormKind::Server => {
+                (String::new(), BTreeMap::new())
+            }
+        };
         Self {
             name: String::new(),
-            engine,
+            engine: spec.kind,
             env_tag: EnvTag::Local,
             access_mode: AccessMode::ApprovalRequired,
             host: String::new(),
-            port: default_port(engine)
-                .map(|p| p.to_string())
-                .unwrap_or_default(),
+            port: spec.default_port.map(|p| p.to_string()).unwrap_or_default(),
             username: String::new(),
             password: String::new(),
             database: String::new(),
@@ -362,6 +774,10 @@ impl ConnectionForm {
             aws_iam_profile: String::new(),
             socks5_host: String::new(),
             socks5_port: "1080".into(),
+            extra_fields,
+            cloud_fields,
+            cloud_auth_mode,
+            oauth_tokens: None,
         }
     }
 
@@ -376,6 +792,247 @@ impl ConnectionForm {
                 .unwrap_or_default();
         }
         self.engine = engine;
+        self.oauth_tokens = None;
+        let spec = engine.spec();
+        self.extra_fields.clear();
+        for ef in spec.server_extra_fields {
+            if let Some(default_val) = ef.default_value {
+                self.extra_fields
+                    .insert(ef.id.to_string(), default_val.to_string());
+            }
+        }
+        match spec.form_kind {
+            ConnectionFormKind::Cloud(cloud) => {
+                self.cloud_auth_mode = cloud
+                    .default_auth_mode()
+                    .map(|m| m.id.to_string())
+                    .unwrap_or_default();
+                self.cloud_fields.clear();
+                for cf in cloud.fields {
+                    if let Some(default_val) = cf.default_value {
+                        self.cloud_fields
+                            .insert(cf.id.to_string(), default_val.to_string());
+                    }
+                }
+            }
+            ConnectionFormKind::File | ConnectionFormKind::Server => {
+                self.cloud_auth_mode.clear();
+                self.cloud_fields.clear();
+            }
+        }
+    }
+
+    /// Returns the active [`CloudAuthModeSpec`] for `cloud`, falling back to its default mode.
+    pub fn active_cloud_auth_mode<'a>(
+        &self,
+        cloud: &'a CloudFormSpec,
+    ) -> Option<&'a CloudAuthModeSpec> {
+        cloud
+            .auth_mode(&self.cloud_auth_mode)
+            .or_else(|| cloud.default_auth_mode())
+    }
+
+    /// Switches `cloud_auth_mode` to `mode_id` and drops any pending OAuth tokens.
+    ///
+    /// When edit flags are provided and the store currently holds OAuth tokens, those flags are
+    /// marked cleared so `oauth_status` drops to `NotSignedIn` and Save removes stale tokens
+    /// unless the user signs in again under the new mode.
+    pub fn switch_cloud_auth_mode(
+        &mut self,
+        mode_id: &str,
+        stored: Option<&StoredSecrets>,
+        cleared: Option<&mut StoredSecrets>,
+    ) -> bool {
+        if self.cloud_auth_mode == mode_id {
+            return false;
+        }
+        self.cloud_auth_mode = mode_id.to_string();
+        self.oauth_tokens = None;
+        if let (Some(stored), Some(cleared)) = (stored, cleared)
+            && (stored.oauth_access_token
+                || stored.oauth_refresh_token
+                || stored.oauth_expires_at.is_some())
+        {
+            cleared.oauth_access_token = true;
+            cleared.oauth_refresh_token = true;
+        }
+        true
+    }
+
+    /// Returns `true` when `field_id` is visible under the active authentication mode.
+    pub fn is_cloud_field_visible(&self, cloud: &CloudFormSpec, field_id: &str) -> bool {
+        match self.active_cloud_auth_mode(cloud) {
+            Some(mode) => mode.visible_fields.contains(&field_id),
+            None => true,
+        }
+    }
+
+    /// Returns `true` when `field` is visible and required under the active authentication mode.
+    pub fn is_cloud_field_required(&self, cloud: &CloudFormSpec, field: &CloudFieldSpec) -> bool {
+        self.is_cloud_field_visible(cloud, field.id)
+            && (field.required
+                || self
+                    .active_cloud_auth_mode(cloud)
+                    .is_some_and(|m| m.required_fields.contains(&field.id)))
+    }
+
+    /// Computes the UI OAuth sign-in state from pending form tokens and stored/cleared flags.
+    pub fn oauth_status(
+        &self,
+        stored: &StoredSecrets,
+        cleared: &StoredSecrets,
+    ) -> OAuthUiStatus {
+        if let Some(tokens) = &self.oauth_tokens {
+            return OAuthUiStatus::SignedIn {
+                expires_at: Some(tokens.expires_at),
+            };
+        }
+        let has_stored = stored.oauth_access_token || stored.oauth_refresh_token;
+        let is_cleared = cleared.oauth_access_token && cleared.oauth_refresh_token;
+        if has_stored && !is_cleared {
+            OAuthUiStatus::SignedIn {
+                expires_at: stored.oauth_expires_at,
+            }
+        } else {
+            OAuthUiStatus::NotSignedIn
+        }
+    }
+
+    /// Prepares the browser OAuth flow request for the form's current engine and auth mode.
+    pub fn build_oauth_launch(
+        &self,
+        stored_client_secret: Option<&str>,
+    ) -> manta_core::Result<CloudOAuthLaunch> {
+        self.build_oauth_launch_for_spec(self.engine.spec(), stored_client_secret)
+    }
+
+    /// Prepares the browser OAuth flow request against an explicit [`EngineSpec`].
+    pub fn build_oauth_launch_for_spec(
+        &self,
+        spec: &EngineSpec,
+        stored_client_secret: Option<&str>,
+    ) -> manta_core::Result<CloudOAuthLaunch> {
+        let ConnectionFormKind::Cloud(cloud) = spec.form_kind else {
+            return Err(manta_core::MantaError::Unsupported(
+                "Browser OAuth is only supported for cloud engines".into(),
+            ));
+        };
+        let active_mode = self.active_cloud_auth_mode(cloud);
+        if !active_mode.is_some_and(|m| m.uses_interactive_oauth) {
+            return Err(manta_core::MantaError::Unsupported(
+                "Selected authentication mode does not use browser OAuth".into(),
+            ));
+        }
+
+        let cloud_val = |id: &str| {
+            self.cloud_fields
+                .get(id)
+                .and_then(|s| trimmed(s))
+        };
+        let typed_client_secret = self
+            .cloud_fields
+            .get("client_secret")
+            .and_then(|s| secret(s));
+        let effective_secret_owned = typed_client_secret.or_else(|| {
+            stored_client_secret
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+        let effective_secret = effective_secret_owned.as_deref();
+        let redirect_port = self
+            .cloud_fields
+            .get("oauth_redirect_port")
+            .and_then(|s| port(s));
+
+        match spec.options_kind {
+            EngineOptionsKind::Snowflake => {
+                let account = cloud_val("account").ok_or_else(|| {
+                    manta_core::MantaError::Auth(
+                        "Snowflake account identifier is required before signing in".into(),
+                    )
+                })?;
+                let mode_id = active_mode.map(|m| m.id).unwrap_or("");
+                if mode_id == "browser_sso" {
+                    Ok(CloudOAuthLaunch::SnowflakeExternalBrowser(
+                        SnowflakeExternalBrowserConfig {
+                            account,
+                            username: cloud_val("username"),
+                            warehouse: cloud_val("warehouse"),
+                            role: cloud_val("role"),
+                            database: cloud_val("database"),
+                            schema: cloud_val("schema"),
+                            redirect_port,
+                            base_url_override: None,
+                        },
+                    ))
+                } else {
+                    let client_id = cloud_val("oauth_client_id").ok_or_else(|| {
+                        manta_core::MantaError::Auth(
+                            "OAuth Client ID is required before signing in".into(),
+                        )
+                    })?;
+                    let scope = cloud_val("oauth_scope");
+                    let cfg = OAuthProviderConfig::snowflake(
+                        &account,
+                        &client_id,
+                        effective_secret,
+                        scope.as_deref(),
+                        redirect_port,
+                    )?;
+                    Ok(CloudOAuthLaunch::Pkce(cfg))
+                }
+            }
+            EngineOptionsKind::BigQuery => {
+                let client_id = cloud_val("oauth_client_id");
+                let cfg = OAuthProviderConfig::bigquery(client_id.as_deref(), effective_secret)?;
+                Ok(CloudOAuthLaunch::Pkce(cfg))
+            }
+            EngineOptionsKind::Databricks => {
+                let workspace_host = cloud_val("workspace_host").ok_or_else(|| {
+                    manta_core::MantaError::Auth(
+                        "Databricks workspace host is required before signing in".into(),
+                    )
+                })?;
+                Ok(CloudOAuthLaunch::DatabricksPkce {
+                    workspace_host,
+                    client_id: cloud_val("oauth_client_id"),
+                    client_secret: effective_secret_owned,
+                    redirect_port,
+                })
+            }
+            EngineOptionsKind::None
+            | EngineOptionsKind::ClickHouse
+            | EngineOptionsKind::Redshift
+            | EngineOptionsKind::TrinoPresto
+            | EngineOptionsKind::Druid
+            | EngineOptionsKind::Pinot
+            | EngineOptionsKind::Athena => Err(manta_core::MantaError::Unsupported(
+                "This engine does not support interactive browser OAuth".into(),
+            )),
+        }
+    }
+
+    /// Builds a minimal transport-only [`ConnectionConfig`] + [`ResolvedSecrets`] for running
+    /// browser OAuth HTTP requests (TLS enabled by default, preserving any configured tunnel).
+    pub fn transport_for_oauth(&self, spec: &EngineSpec) -> (ConnectionConfig, ResolvedSecrets) {
+        let mut cfg = ConnectionConfig::new("oauth", self.engine, self.env_tag);
+        let mut secrets = ResolvedSecrets::default();
+        if spec.features.supports_ssh_tunnel {
+            self.build_tunnel(&mut cfg, &mut secrets);
+        }
+        if spec.features.supports_tls && self.tls_enabled {
+            cfg.tls = TlsConfig {
+                enabled: true,
+                ca_cert_path: user_path(&self.tls_ca_cert_path),
+                client_cert_path: user_path(&self.tls_client_cert_path),
+                client_key_secret_ref: None,
+                danger_accept_invalid_certs: self.tls_accept_invalid_certs,
+            };
+        } else {
+            cfg.tls.enabled = true;
+        }
+        (cfg, secrets)
     }
 
     /// Whether the engine is file based (path) rather than network based (host/port).
@@ -392,12 +1049,20 @@ impl ConnectionForm {
 
     /// All validation problems, in field order. Empty when the form can be saved.
     pub fn validate(&self) -> Vec<FieldError> {
-        self.validate_with(false)
+        self.validate_for_spec(
+            self.engine.spec(),
+            &StoredSecrets::default(),
+            &StoredSecrets::default(),
+        )
     }
 
-    /// `stored_tls_key`: a client key is already stored (edit mode) and stays, so an empty key
-    /// path next to a client certificate is fine.
-    fn validate_with(&self, stored_tls_key: bool) -> Vec<FieldError> {
+    /// All validation problems against `spec`, taking stored and cleared secret flags into account.
+    pub fn validate_for_spec(
+        &self,
+        spec: &EngineSpec,
+        stored: &StoredSecrets,
+        cleared: &StoredSecrets,
+    ) -> Vec<FieldError> {
         let mut errors = Vec::new();
         if trimmed(&self.name).is_none() {
             errors.push(FieldError::new(Field::Name, "Name is required"));
@@ -408,27 +1073,73 @@ impl ConnectionForm {
                 "Agent query timeout must be a whole number of seconds (0 = no limit)",
             ));
         }
-        if self.is_file_engine() {
-            if trimmed(&self.file_path).is_none() {
-                errors.push(FieldError::new(
-                    Field::FilePath,
-                    "Database file path is required",
-                ));
+
+        match spec.form_kind {
+            ConnectionFormKind::File => {
+                if trimmed(&self.file_path).is_none() {
+                    errors.push(FieldError::new(
+                        Field::FilePath,
+                        "Database file path is required",
+                    ));
+                }
+                if spec.features.supports_ssh_tunnel {
+                    self.validate_tunnel(&mut errors);
+                }
+                return errors;
             }
-            // Remote file engines (e.g. SQLite over SSH) use the Tunnel tab.
-            if self.engine.spec().features.supports_ssh_tunnel {
-                self.validate_tunnel(&mut errors);
+            ConnectionFormKind::Server => {
+                if trimmed(&self.host).is_none() {
+                    errors.push(FieldError::new(Field::Host, "Host is required"));
+                }
+                if port(&self.port).is_none() {
+                    errors.push(FieldError::new(Field::Port, "Port must be 1-65535"));
+                }
+                for ef in spec.server_extra_fields {
+                    let raw = self.extra_fields.get(ef.id).map(String::as_str).unwrap_or("");
+                    validate_declarative_field(
+                        &mut errors,
+                        DeclarativeFieldCheck {
+                            field: Field::ExtraField(ef.id),
+                            id: ef.id,
+                            label: ef.label,
+                            kind: ef.kind,
+                            required: ef.required,
+                            raw,
+                        },
+                        stored,
+                        cleared,
+                    );
+                }
             }
-            return errors;
+            ConnectionFormKind::Cloud(cloud) => {
+                for cf in cloud.fields {
+                    if !self.is_cloud_field_visible(cloud, cf.id) {
+                        continue;
+                    }
+                    let raw = self.cloud_fields.get(cf.id).map(String::as_str).unwrap_or("");
+                    let required = self.is_cloud_field_required(cloud, cf);
+                    validate_declarative_field(
+                        &mut errors,
+                        DeclarativeFieldCheck {
+                            field: Field::CloudField(cf.id),
+                            id: cf.id,
+                            label: cf.label,
+                            kind: cf.kind,
+                            required,
+                            raw,
+                        },
+                        stored,
+                        cleared,
+                    );
+                }
+            }
         }
-        if trimmed(&self.host).is_none() {
-            errors.push(FieldError::new(Field::Host, "Host is required"));
+
+        if spec.features.supports_ssh_tunnel {
+            self.validate_tunnel(&mut errors);
         }
-        if port(&self.port).is_none() {
-            errors.push(FieldError::new(Field::Port, "Port must be 1-65535"));
-        }
-        self.validate_tunnel(&mut errors);
-        if self.tls_enabled {
+        if spec.features.supports_tls && self.tls_enabled {
+            let stored_tls_key = stored.tls_client_key && !cleared.tls_client_key;
             let cert = trimmed(&self.tls_client_cert_path).is_some();
             let key = trimmed(&self.tls_client_key_path).is_some();
             if key && !cert {
@@ -450,7 +1161,13 @@ impl ConnectionForm {
     /// The form for editing `cfg`: every field prefilled except secrets and the mTLS key path,
     /// which stay empty (the store keeps the key contents, not the path).
     pub fn from_config(cfg: &ConnectionConfig) -> Self {
-        let mut f = Self::new(cfg.engine);
+        Self::from_config_with_spec(cfg, cfg.engine.spec())
+    }
+
+    /// Loads `cfg` into a form using an explicit [`EngineSpec`].
+    pub fn from_config_with_spec(cfg: &ConnectionConfig, spec: &EngineSpec) -> Self {
+        let mut f = Self::new_for_spec(spec);
+        f.engine = cfg.engine;
         f.name = cfg.name.clone();
         f.env_tag = cfg.env_tag;
         f.access_mode = cfg.access_mode;
@@ -459,6 +1176,193 @@ impl ConnectionForm {
         f.username = cfg.username.clone().unwrap_or_default();
         f.database = cfg.default_database.clone().unwrap_or_default();
         f.file_path = path_text(cfg.file_path.as_deref());
+        if matches!(spec.form_kind, ConnectionFormKind::Cloud(_)) {
+            set_opt_field(&mut f.cloud_fields, "username", cfg.username.as_deref());
+            set_opt_field(
+                &mut f.cloud_fields,
+                "database",
+                cfg.default_database.as_deref(),
+            );
+        }
+        match (&cfg.engine_options, spec.options_kind) {
+            (None, EngineOptionsKind::ClickHouse) => {
+                set_opt_field(&mut f.extra_fields, "native_port", None);
+            }
+            (None, _) => {}
+            (Some(EngineOptions::ClickHouse { native_port }), _) => {
+                set_opt_field(
+                    &mut f.extra_fields,
+                    "native_port",
+                    native_port.map(|p| p.to_string()).as_deref(),
+                );
+            }
+            (
+                Some(EngineOptions::Redshift {
+                    auth_mode,
+                    aws_region,
+                    aws_profile,
+                    cluster_id,
+                    workgroup,
+                }),
+                _,
+            ) => {
+                f.extra_fields
+                    .insert("auth_mode".into(), redshift_auth_id(*auth_mode).into());
+                set_opt_field(&mut f.extra_fields, "aws_region", aws_region.as_deref());
+                set_opt_field(&mut f.extra_fields, "aws_profile", aws_profile.as_deref());
+                set_opt_field(&mut f.extra_fields, "cluster_id", cluster_id.as_deref());
+                set_opt_field(&mut f.extra_fields, "workgroup", workgroup.as_deref());
+            }
+            (
+                Some(EngineOptions::TrinoPresto {
+                    catalog,
+                    schema,
+                    auth_mode,
+                }),
+                _,
+            ) => {
+                f.extra_fields
+                    .insert("auth_mode".into(), http_auth_id(*auth_mode).into());
+                set_opt_field(&mut f.extra_fields, "catalog", catalog.as_deref());
+                set_opt_field(&mut f.extra_fields, "schema", schema.as_deref());
+            }
+            (Some(EngineOptions::Druid { auth_mode }), _) => {
+                f.extra_fields
+                    .insert("auth_mode".into(), http_auth_id(*auth_mode).into());
+            }
+            (
+                Some(EngineOptions::Pinot {
+                    controller_url,
+                    auth_mode,
+                }),
+                _,
+            ) => {
+                f.extra_fields
+                    .insert("auth_mode".into(), http_auth_id(*auth_mode).into());
+                set_opt_field(
+                    &mut f.extra_fields,
+                    "controller_url",
+                    controller_url.as_deref(),
+                );
+            }
+            (
+                Some(EngineOptions::Snowflake {
+                    account,
+                    warehouse,
+                    role,
+                    schema,
+                    auth_mode,
+                    oauth_client_id,
+                    oauth_redirect_port,
+                    oauth_scope,
+                }),
+                _,
+            ) => {
+                f.cloud_auth_mode = snowflake_auth_id(*auth_mode).into();
+                set_opt_field(&mut f.cloud_fields, "account", Some(account.as_str()));
+                set_opt_field(&mut f.cloud_fields, "warehouse", warehouse.as_deref());
+                set_opt_field(&mut f.cloud_fields, "role", role.as_deref());
+                set_opt_field(&mut f.cloud_fields, "schema", schema.as_deref());
+                set_opt_field(
+                    &mut f.cloud_fields,
+                    "oauth_client_id",
+                    oauth_client_id.as_deref(),
+                );
+                set_opt_field(
+                    &mut f.cloud_fields,
+                    "oauth_redirect_port",
+                    oauth_redirect_port.map(|p| p.to_string()).as_deref(),
+                );
+                set_opt_field(&mut f.cloud_fields, "oauth_scope", oauth_scope.as_deref());
+            }
+            (
+                Some(EngineOptions::BigQuery {
+                    project_id,
+                    location,
+                    auth_mode,
+                    service_account_path,
+                    oauth_client_id,
+                    max_bytes_billed,
+                }),
+                _,
+            ) => {
+                f.cloud_auth_mode = bigquery_auth_id(*auth_mode).into();
+                set_opt_field(&mut f.cloud_fields, "project_id", Some(project_id.as_str()));
+                set_opt_field(&mut f.cloud_fields, "location", location.as_deref());
+                set_opt_field(
+                    &mut f.cloud_fields,
+                    "service_account_path",
+                    service_account_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .as_deref(),
+                );
+                set_opt_field(
+                    &mut f.cloud_fields,
+                    "oauth_client_id",
+                    oauth_client_id.as_deref(),
+                );
+                set_opt_field(
+                    &mut f.cloud_fields,
+                    "max_bytes_billed",
+                    max_bytes_billed.map(|b| b.to_string()).as_deref(),
+                );
+            }
+            (
+                Some(EngineOptions::Databricks {
+                    workspace_host,
+                    http_path,
+                    catalog,
+                    schema,
+                    auth_mode,
+                    oauth_client_id,
+                    oauth_redirect_port,
+                }),
+                _,
+            ) => {
+                f.cloud_auth_mode = databricks_auth_id(*auth_mode).into();
+                set_opt_field(
+                    &mut f.cloud_fields,
+                    "workspace_host",
+                    Some(workspace_host.as_str()),
+                );
+                set_opt_field(&mut f.cloud_fields, "http_path", Some(http_path.as_str()));
+                set_opt_field(&mut f.cloud_fields, "catalog", catalog.as_deref());
+                set_opt_field(&mut f.cloud_fields, "schema", schema.as_deref());
+                set_opt_field(
+                    &mut f.cloud_fields,
+                    "oauth_client_id",
+                    oauth_client_id.as_deref(),
+                );
+                set_opt_field(
+                    &mut f.cloud_fields,
+                    "oauth_redirect_port",
+                    oauth_redirect_port.map(|p| p.to_string()).as_deref(),
+                );
+            }
+            (
+                Some(EngineOptions::Athena {
+                    region,
+                    workgroup,
+                    s3_output_location,
+                    catalog,
+                    auth_mode,
+                    aws_profile,
+                }),
+                _,
+            ) => {
+                f.cloud_auth_mode = aws_auth_id(*auth_mode).into();
+                set_opt_field(&mut f.cloud_fields, "region", Some(region.as_str()));
+                set_opt_field(&mut f.cloud_fields, "workgroup", Some(workgroup.as_str()));
+                set_opt_field(
+                    &mut f.cloud_fields,
+                    "s3_output_location",
+                    Some(s3_output_location.as_str()),
+                );
+                set_opt_field(&mut f.cloud_fields, "catalog", catalog.as_deref());
+                set_opt_field(&mut f.cloud_fields, "aws_profile", aws_profile.as_deref());
+            }
+        }
         if let Some(ssh) = &cfg.ssh {
             f.tunnel_mode = TunnelMode::Ssh;
             f.ssh_host = ssh.host.clone();
@@ -511,18 +1415,42 @@ impl ConnectionForm {
         original: &ConnectionConfig,
         cleared: &StoredSecrets,
     ) -> Result<(ConnectionConfig, SecretEdits), Vec<FieldError>> {
+        let mut stored = StoredSecrets::default();
+        if original.tls.enabled && original.tls.client_cert_path.is_some() {
+            stored.tls_client_key = true;
+        }
+        self.to_config_and_edits_with_stored(original, &stored, cleared)
+    }
+
+    /// Edit-mode conversion using the caller's known [`StoredSecrets`] flags.
+    pub fn to_config_and_edits_with_stored(
+        &self,
+        original: &ConnectionConfig,
+        stored: &StoredSecrets,
+        cleared: &StoredSecrets,
+    ) -> Result<(ConnectionConfig, SecretEdits), Vec<FieldError>> {
+        self.to_config_and_edits_for_spec(original.engine.spec(), original, stored, cleared)
+    }
+
+    /// Edit-mode conversion against an explicit [`EngineSpec`].
+    pub fn to_config_and_edits_for_spec(
+        &self,
+        spec: &EngineSpec,
+        original: &ConnectionConfig,
+        stored: &StoredSecrets,
+        cleared: &StoredSecrets,
+    ) -> Result<(ConnectionConfig, SecretEdits), Vec<FieldError>> {
         let mut form = self.clone();
         form.engine = original.engine;
-        // Saved configs already satisfy cert <=> key, so a TLS-on config with a client cert
-        // has a stored key (unless it is being cleared).
-        let stored_tls_key = original.tls.enabled
-            && original.tls.client_cert_path.is_some()
-            && !cleared.tls_client_key;
-        let errors = form.validate_with(stored_tls_key);
+        let mut effective_stored = *stored;
+        if original.tls.enabled && original.tls.client_cert_path.is_some() {
+            effective_stored.tls_client_key = true;
+        }
+        let errors = form.validate_for_spec(spec, &effective_stored, cleared);
         if !errors.is_empty() {
             return Err(errors);
         }
-        let (mut cfg, typed) = form.build()?;
+        let (mut cfg, typed) = form.build_for_spec(spec)?;
         cfg.id = original.id.clone();
         cfg.secret_ref = original.secret_ref.clone();
         cfg.credential_source = original.credential_source.clone();
@@ -531,6 +1459,8 @@ impl ConnectionForm {
             None if clear => SecretEdit::Clear,
             None => SecretEdit::Keep,
         };
+        let oauth_cleared = cleared.oauth_access_token || cleared.oauth_refresh_token;
+        let has_oauth_token = typed.oauth_access_token.is_some();
         let edits = SecretEdits {
             password: edit(typed.password, cleared.password),
             sqlcipher_key: edit(typed.sqlcipher_key, cleared.sqlcipher_key),
@@ -539,6 +1469,44 @@ impl ConnectionForm {
             jump_ssh_password: edit(typed.jump_ssh_password, cleared.jump_ssh_password),
             jump_ssh_passphrase: edit(typed.jump_ssh_passphrase, cleared.jump_ssh_passphrase),
             tls_client_key_pem: edit(typed.tls_client_key_pem, cleared.tls_client_key),
+            access_token: edit(typed.access_token, cleared.access_token),
+            private_key_pem: edit(typed.private_key_pem, cleared.private_key_pem),
+            private_key_passphrase: edit(
+                typed.private_key_passphrase,
+                cleared.private_key_passphrase,
+            ),
+            service_account_json: edit(typed.service_account_json, cleared.service_account_json),
+            client_secret: edit(typed.client_secret, cleared.client_secret),
+            aws_access_key_id: edit(typed.aws_access_key_id, cleared.aws_access_key_id),
+            aws_secret_access_key: edit(
+                typed.aws_secret_access_key,
+                cleared.aws_secret_access_key,
+            ),
+            aws_session_token: edit(typed.aws_session_token, cleared.aws_session_token),
+            oauth_access_token: if let Some(tok) = typed.oauth_access_token {
+                SecretEdit::Set(tok)
+            } else if oauth_cleared {
+                SecretEdit::Clear
+            } else {
+                SecretEdit::Keep
+            },
+            oauth_refresh_token: if has_oauth_token {
+                match typed.oauth_refresh_token {
+                    Some(rt) => SecretEdit::Set(rt),
+                    None => SecretEdit::Clear,
+                }
+            } else if oauth_cleared {
+                SecretEdit::Clear
+            } else {
+                SecretEdit::Keep
+            },
+            oauth_expires_at: if has_oauth_token {
+                Some(typed.oauth_expires_at)
+            } else if oauth_cleared {
+                Some(None)
+            } else {
+                None
+            },
         };
         Ok((cfg, edits))
     }
@@ -550,15 +1518,30 @@ impl ConnectionForm {
     pub fn to_config_and_secrets(
         &self,
     ) -> Result<(ConnectionConfig, ResolvedSecrets), Vec<FieldError>> {
-        let errors = self.validate();
+        self.to_config_and_secrets_for_spec(self.engine.spec())
+    }
+
+    /// Validates and builds the config/secrets against an explicit [`EngineSpec`].
+    pub fn to_config_and_secrets_for_spec(
+        &self,
+        spec: &EngineSpec,
+    ) -> Result<(ConnectionConfig, ResolvedSecrets), Vec<FieldError>> {
+        let errors = self.validate_for_spec(
+            spec,
+            &StoredSecrets::default(),
+            &StoredSecrets::default(),
+        );
         if !errors.is_empty() {
             return Err(errors);
         }
-        self.build()
+        self.build_for_spec(spec)
     }
 
     /// Conversion without validation (callers validate first).
-    fn build(&self) -> Result<(ConnectionConfig, ResolvedSecrets), Vec<FieldError>> {
+    fn build_for_spec(
+        &self,
+        spec: &EngineSpec,
+    ) -> Result<(ConnectionConfig, ResolvedSecrets), Vec<FieldError>> {
         let name = trimmed(&self.name).unwrap_or_default();
         let mut cfg = ConnectionConfig::new(name, self.engine, self.env_tag);
         cfg.access_mode = self.access_mode;
@@ -570,32 +1553,74 @@ impl ConnectionForm {
             .unwrap_or(DEFAULT_AGENT_QUERY_TIMEOUT_SECS);
         let mut secrets = ResolvedSecrets::default();
 
-        if self.is_file_engine() {
-            cfg.file_path = trimmed(&self.file_path).map(PathBuf::from);
-            secrets.sqlcipher_key = secret(&self.sqlcipher_key);
-            // Remote file engines (e.g. SQLite over SSH) use the Tunnel tab.
-            if self.engine.spec().features.supports_ssh_tunnel {
-                self.build_tunnel(&mut cfg, &mut secrets);
+        match spec.form_kind {
+            ConnectionFormKind::File => {
+                cfg.file_path = trimmed(&self.file_path).map(PathBuf::from);
+                if spec.features.supports_file_encryption {
+                    secrets.sqlcipher_key = secret(&self.sqlcipher_key);
+                }
+                if spec.features.supports_ssh_tunnel {
+                    self.build_tunnel(&mut cfg, &mut secrets);
+                }
+                return Ok((cfg, secrets));
             }
-            return Ok((cfg, secrets));
+            ConnectionFormKind::Server => {
+                cfg.host = trimmed(&self.host);
+                cfg.port = port(&self.port);
+                cfg.username = trimmed(&self.username);
+                cfg.default_database = trimmed(&self.database);
+                secrets.password = secret(&self.password);
+                cfg.credential_profile_id = self.credential_profile_id.clone();
+                if spec.features.supports_aws_iam
+                    && let Some(region) = trimmed(&self.aws_iam_region)
+                {
+                    cfg.aws_iam = Some(AwsIamAuthConfig {
+                        region,
+                        profile: trimmed(&self.aws_iam_profile),
+                    });
+                }
+                for ef in spec.server_extra_fields {
+                    if ef.kind.is_secret() {
+                        let raw = self.extra_fields.get(ef.id).map(String::as_str).unwrap_or("");
+                        assign_secret_by_id(&mut secrets, ef.id, secret(raw));
+                    }
+                }
+                cfg.engine_options = self.build_engine_options(spec, |id| {
+                    self.extra_fields.get(id).and_then(|s| trimmed(s))
+                });
+            }
+            ConnectionFormKind::Cloud(cloud) => {
+                let visible_val = |id: &str| {
+                    self.is_cloud_field_visible(cloud, id)
+                        .then(|| self.cloud_fields.get(id).and_then(|s| trimmed(s)))
+                        .flatten()
+                };
+                cfg.username = visible_val("username");
+                cfg.default_database = visible_val("database");
+                for cf in cloud.fields {
+                    if cf.is_secret() && self.is_cloud_field_visible(cloud, cf.id) {
+                        let raw = self.cloud_fields.get(cf.id).map(String::as_str).unwrap_or("");
+                        assign_secret_by_id(&mut secrets, cf.id, secret(raw));
+                    }
+                }
+                if self
+                    .active_cloud_auth_mode(cloud)
+                    .is_some_and(|m| m.uses_interactive_oauth)
+                    && let Some(tokens) = &self.oauth_tokens
+                {
+                    secrets.oauth_access_token = Some(tokens.access_token.clone());
+                    secrets.oauth_refresh_token = tokens.refresh_token.clone();
+                    secrets.oauth_expires_at = Some(tokens.expires_at);
+                }
+                cfg.engine_options = self.build_engine_options(spec, visible_val);
+            }
         }
 
-        cfg.host = trimmed(&self.host);
-        cfg.port = port(&self.port);
-        cfg.username = trimmed(&self.username);
-        cfg.default_database = trimmed(&self.database);
-        secrets.password = secret(&self.password);
-        cfg.credential_profile_id = self.credential_profile_id.clone();
-        if let Some(region) = trimmed(&self.aws_iam_region) {
-            cfg.aws_iam = Some(AwsIamAuthConfig {
-                region,
-                profile: trimmed(&self.aws_iam_profile),
-            });
+        if spec.features.supports_ssh_tunnel {
+            self.build_tunnel(&mut cfg, &mut secrets);
         }
 
-        self.build_tunnel(&mut cfg, &mut secrets);
-
-        if self.tls_enabled {
+        if spec.features.supports_tls && self.tls_enabled {
             cfg.tls = TlsConfig {
                 enabled: true,
                 ca_cert_path: user_path(&self.tls_ca_cert_path),
@@ -614,6 +1639,86 @@ impl ConnectionForm {
             }
         }
         Ok((cfg, secrets))
+    }
+
+    fn build_engine_options<F>(&self, spec: &EngineSpec, get: F) -> Option<EngineOptions>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        match spec.options_kind {
+            EngineOptionsKind::None => None,
+            EngineOptionsKind::ClickHouse => get("native_port")
+                .and_then(|s| port(&s))
+                .map(|native_port| EngineOptions::ClickHouse {
+                    native_port: Some(native_port),
+                }),
+            EngineOptionsKind::Redshift => Some(EngineOptions::Redshift {
+                auth_mode: get("auth_mode")
+                    .as_deref()
+                    .map(parse_redshift_auth_mode)
+                    .unwrap_or_default(),
+                aws_region: get("aws_region"),
+                aws_profile: get("aws_profile"),
+                cluster_id: get("cluster_id"),
+                workgroup: get("workgroup"),
+            }),
+            EngineOptionsKind::TrinoPresto => Some(EngineOptions::TrinoPresto {
+                catalog: get("catalog"),
+                schema: get("schema"),
+                auth_mode: get("auth_mode")
+                    .as_deref()
+                    .map(parse_http_auth_mode)
+                    .unwrap_or_default(),
+            }),
+            EngineOptionsKind::Druid => Some(EngineOptions::Druid {
+                auth_mode: get("auth_mode")
+                    .as_deref()
+                    .map(parse_http_auth_mode)
+                    .unwrap_or_default(),
+            }),
+            EngineOptionsKind::Pinot => Some(EngineOptions::Pinot {
+                controller_url: get("controller_url"),
+                auth_mode: get("auth_mode")
+                    .as_deref()
+                    .map(parse_http_auth_mode)
+                    .unwrap_or_default(),
+            }),
+            EngineOptionsKind::Snowflake => Some(EngineOptions::Snowflake {
+                account: get("account").unwrap_or_default(),
+                warehouse: get("warehouse"),
+                role: get("role"),
+                schema: get("schema"),
+                auth_mode: parse_snowflake_auth_mode(&self.cloud_auth_mode),
+                oauth_client_id: get("oauth_client_id"),
+                oauth_redirect_port: get("oauth_redirect_port").and_then(|s| port(&s)),
+                oauth_scope: get("oauth_scope"),
+            }),
+            EngineOptionsKind::BigQuery => Some(EngineOptions::BigQuery {
+                project_id: get("project_id").unwrap_or_default(),
+                location: get("location"),
+                auth_mode: parse_bigquery_auth_mode(&self.cloud_auth_mode),
+                service_account_path: get("service_account_path").and_then(|s| user_path(&s)),
+                oauth_client_id: get("oauth_client_id"),
+                max_bytes_billed: get("max_bytes_billed").and_then(|s| uint_u64(&s)),
+            }),
+            EngineOptionsKind::Databricks => Some(EngineOptions::Databricks {
+                workspace_host: get("workspace_host").unwrap_or_default(),
+                http_path: get("http_path").unwrap_or_default(),
+                catalog: get("catalog"),
+                schema: get("schema"),
+                auth_mode: parse_databricks_auth_mode(&self.cloud_auth_mode),
+                oauth_client_id: get("oauth_client_id"),
+                oauth_redirect_port: get("oauth_redirect_port").and_then(|s| port(&s)),
+            }),
+            EngineOptionsKind::Athena => Some(EngineOptions::Athena {
+                region: get("region").unwrap_or_default(),
+                workgroup: get("workgroup").unwrap_or_default(),
+                s3_output_location: get("s3_output_location").unwrap_or_default(),
+                catalog: get("catalog"),
+                auth_mode: parse_aws_auth_mode(&self.cloud_auth_mode),
+                aws_profile: get("aws_profile"),
+            }),
+        }
     }
 
     fn validate_tunnel(&self, errors: &mut Vec<FieldError>) {
@@ -770,5 +1875,851 @@ impl ConnectionForm {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use manta_core::connection::{
+        BigQueryAuthMode, DatabricksAuthMode, EngineOptions, SnowflakeAuthMode,
+    };
+    use manta_core::driver::{DataModel, OAuthTokenSet};
+    use manta_core::engine_spec::{
+        ClassifierKind, CloudAuthModeSpec, CloudFieldKind, CloudFieldSpec, CloudFormSpec,
+        ConnectionFormKind, EngineCategory, EngineFeatures, EngineOptionsKind, EngineSpec,
+        ExtraFieldSpec, FilterSyntax, ReleaseStatus,
+    };
+
+    static SYNTH_SNOWFLAKE_FIELDS: &[CloudFieldSpec] = &[
+        CloudFieldSpec {
+            id: "account",
+            label: "Account",
+            placeholder: "xy12345.us-east-1",
+            help: None,
+            kind: CloudFieldKind::Text,
+            required: true,
+            default_value: None,
+            file_picker: false,
+        },
+        CloudFieldSpec {
+            id: "warehouse",
+            label: "Warehouse",
+            placeholder: "COMPUTE_WH",
+            help: None,
+            kind: CloudFieldKind::Text,
+            required: false,
+            default_value: Some("COMPUTE_WH"),
+            file_picker: false,
+        },
+        CloudFieldSpec {
+            id: "database",
+            label: "Database",
+            placeholder: "ANALYTICS",
+            help: None,
+            kind: CloudFieldKind::Text,
+            required: false,
+            default_value: None,
+            file_picker: false,
+        },
+        CloudFieldSpec {
+            id: "username",
+            label: "Username",
+            placeholder: "alice",
+            help: None,
+            kind: CloudFieldKind::Text,
+            required: false,
+            default_value: None,
+            file_picker: false,
+        },
+        CloudFieldSpec {
+            id: "private_key_pem",
+            label: "Private key (PEM)",
+            placeholder: "Paste PKCS#8 PEM",
+            help: None,
+            kind: CloudFieldKind::MultilineSecret,
+            required: false,
+            default_value: None,
+            file_picker: true,
+        },
+        CloudFieldSpec {
+            id: "private_key_passphrase",
+            label: "Key passphrase",
+            placeholder: "Optional",
+            help: None,
+            kind: CloudFieldKind::Secret,
+            required: false,
+            default_value: None,
+            file_picker: false,
+        },
+        CloudFieldSpec {
+            id: "access_token",
+            label: "Programmatic access token",
+            placeholder: "PAT",
+            help: None,
+            kind: CloudFieldKind::Secret,
+            required: false,
+            default_value: None,
+            file_picker: false,
+        },
+        CloudFieldSpec {
+            id: "oauth_client_id",
+            label: "OAuth Client ID",
+            placeholder: "client-id",
+            help: None,
+            kind: CloudFieldKind::Text,
+            required: false,
+            default_value: None,
+            file_picker: false,
+        },
+        CloudFieldSpec {
+            id: "oauth_redirect_port",
+            label: "OAuth Redirect Port",
+            placeholder: "Auto",
+            help: None,
+            kind: CloudFieldKind::Port,
+            required: false,
+            default_value: None,
+            file_picker: false,
+        },
+    ];
+
+    static SYNTH_SNOWFLAKE_MODES: &[CloudAuthModeSpec] = &[
+        CloudAuthModeSpec {
+            id: "key_pair",
+            label: "Key-Pair",
+            visible_fields: &[
+                "account",
+                "warehouse",
+                "database",
+                "username",
+                "private_key_pem",
+                "private_key_passphrase",
+            ],
+            required_fields: &["username", "private_key_pem"],
+            uses_interactive_oauth: false,
+            description: None,
+        },
+        CloudAuthModeSpec {
+            id: "pat",
+            label: "PAT",
+            visible_fields: &["account", "warehouse", "database", "access_token"],
+            required_fields: &["access_token"],
+            uses_interactive_oauth: false,
+            description: None,
+        },
+        CloudAuthModeSpec {
+            id: "browser_sso",
+            label: "SSO (Browser)",
+            visible_fields: &["account", "warehouse", "database", "username", "oauth_redirect_port"],
+            required_fields: &[],
+            uses_interactive_oauth: true,
+            description: Some("Opens your browser for SAML/SSO sign-in."),
+        },
+        CloudAuthModeSpec {
+            id: "oauth_pkce",
+            label: "OAuth PKCE",
+            visible_fields: &[
+                "account",
+                "warehouse",
+                "database",
+                "oauth_client_id",
+                "oauth_redirect_port",
+            ],
+            required_fields: &["oauth_client_id"],
+            uses_interactive_oauth: true,
+            description: None,
+        },
+    ];
+
+    static SYNTH_SNOWFLAKE_CLOUD: CloudFormSpec = CloudFormSpec {
+        fields: SYNTH_SNOWFLAKE_FIELDS,
+        auth_modes: SYNTH_SNOWFLAKE_MODES,
+        supports_tunnel: false,
+    };
+
+    fn synth_cloud_spec(
+        cloud: &'static CloudFormSpec,
+        options_kind: EngineOptionsKind,
+    ) -> EngineSpec {
+        EngineSpec {
+            kind: EngineKind::Postgres,
+            release_status: ReleaseStatus::ReleaseComplete,
+            label: "Synthetic Cloud",
+            short_badge: "SC",
+            category: EngineCategory::Analytics,
+            aliases: &["sc"],
+            data_model: DataModel::Tabular,
+            classifier: ClassifierKind::Sql,
+            form_kind: ConnectionFormKind::Cloud(cloud),
+            default_port: Some(443),
+            default_host: None,
+            implicit_default_database: None,
+            uses_schema_namespace: false,
+            default_schema: None,
+            url_schemes: &["sc"],
+            filter_syntax: FilterSyntax::SqlWhere,
+            sql: None,
+            server_extra_fields: &[],
+            options_kind,
+            features: EngineFeatures {
+                supports_ddl_editor: false,
+                supports_schema_sync: false,
+                supports_row_sync: false,
+                supports_explain: false,
+                supports_explain_analyze: false,
+                supports_sessions: false,
+                supports_users_roles: false,
+                supports_maintenance: false,
+                supports_backup_restore: false,
+                supports_interactive_cli: false,
+                supports_sql_import: false,
+                supports_transfer: false,
+                supports_tls: false,
+                supports_ssh_tunnel: false,
+                supports_aws_iam: false,
+                supports_file_encryption: false,
+            },
+        }
+    }
+
+    #[test]
+    fn clickhouse_extra_field_native_port_validates_persists_and_round_trips() {
+        let mut form = ConnectionForm::new(EngineKind::ClickHouse);
+        form.name = "ch".into();
+        form.host = "127.0.0.1".into();
+        assert!(form.validate().is_empty());
+
+        let (cfg, _) = form.to_config_and_secrets().expect("blank native_port ok");
+        assert_eq!(cfg.engine_options, None);
+
+        form.extra_fields.insert("native_port".into(), "0".into());
+        assert_eq!(
+            form.validate().into_iter().map(|e| e.field).collect::<Vec<_>>(),
+            vec![Field::ExtraField("native_port")]
+        );
+
+        form.extra_fields
+            .insert("native_port".into(), "not-a-port".into());
+        assert_eq!(
+            form.validate().into_iter().map(|e| e.field).collect::<Vec<_>>(),
+            vec![Field::ExtraField("native_port")]
+        );
+
+        form.extra_fields
+            .insert("native_port".into(), "9440".into());
+        let (cfg, _) = form.to_config_and_secrets().expect("valid native_port");
+        assert_eq!(
+            cfg.engine_options,
+            Some(EngineOptions::ClickHouse {
+                native_port: Some(9440),
+            })
+        );
+
+        let mut loaded = ConnectionForm::from_config(&cfg);
+        assert_eq!(
+            loaded.extra_fields.get("native_port").map(String::as_str),
+            Some("9440")
+        );
+        loaded.extra_fields.insert("native_port".into(), "".into());
+        let (cleared_cfg, _) = loaded
+            .to_config_and_edits(&cfg, &StoredSecrets::default())
+            .expect("clearing native_port succeeds");
+        assert_eq!(cleared_cfg.engine_options, None);
+    }
+
+    #[test]
+    fn cloud_form_validates_visible_fields_and_round_trips_options_and_secrets() {
+        let spec = synth_cloud_spec(&SYNTH_SNOWFLAKE_CLOUD, EngineOptionsKind::Snowflake);
+        let mut form = ConnectionForm::new_for_spec(&spec);
+        assert_eq!(form.cloud_auth_mode, "key_pair");
+        assert_eq!(
+            form.cloud_fields.get("warehouse").map(String::as_str),
+            Some("COMPUTE_WH")
+        );
+
+        form.name = "sf-prod".into();
+        let err_fields: Vec<Field> = form
+            .validate_for_spec(&spec, &StoredSecrets::default(), &StoredSecrets::default())
+            .into_iter()
+            .map(|e| e.field)
+            .collect();
+        assert_eq!(
+            err_fields,
+            vec![
+                Field::CloudField("account"),
+                Field::CloudField("username"),
+                Field::CloudField("private_key_pem"),
+            ]
+        );
+
+        // Switching to PAT requires access_token instead of username/private_key_pem.
+        form.cloud_auth_mode = "pat".into();
+        form.cloud_fields
+            .insert("account".into(), "xy123.us-east-1".into());
+        let pat_errs: Vec<Field> = form
+            .validate_for_spec(&spec, &StoredSecrets::default(), &StoredSecrets::default())
+            .into_iter()
+            .map(|e| e.field)
+            .collect();
+        assert_eq!(pat_errs, vec![Field::CloudField("access_token")]);
+
+        // Switch back to key_pair and populate required fields.
+        form.cloud_auth_mode = "key_pair".into();
+        form.cloud_fields.insert("username".into(), "alice".into());
+        form.cloud_fields
+            .insert("database".into(), "ANALYTICS".into());
+        form.cloud_fields
+            .insert("private_key_pem".into(), "PEM-BODY-SECRET".into());
+        form.cloud_fields
+            .insert("private_key_passphrase".into(), "KEY-PASS-SECRET".into());
+        form.cloud_fields
+            .insert("access_token".into(), "IGNORED-PAT-SECRET".into());
+
+        let (cfg, secrets) = form
+            .to_config_and_secrets_for_spec(&spec)
+            .expect("valid cloud form");
+        assert_eq!(cfg.default_database.as_deref(), Some("ANALYTICS"));
+        assert_eq!(cfg.username.as_deref(), Some("alice"));
+        assert_eq!(
+            cfg.engine_options,
+            Some(EngineOptions::Snowflake {
+                account: "xy123.us-east-1".into(),
+                warehouse: Some("COMPUTE_WH".into()),
+                role: None,
+                schema: None,
+                auth_mode: SnowflakeAuthMode::KeyPair,
+                oauth_client_id: None,
+                oauth_redirect_port: None,
+                oauth_scope: None,
+            })
+        );
+        assert_eq!(secrets.private_key_pem.as_deref(), Some("PEM-BODY-SECRET"));
+        assert_eq!(
+            secrets.private_key_passphrase.as_deref(),
+            Some("KEY-PASS-SECRET")
+        );
+        assert_eq!(secrets.access_token, None);
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let dbg = format!("{cfg:?}");
+        for s in ["PEM-BODY-SECRET", "KEY-PASS-SECRET", "IGNORED-PAT-SECRET"] {
+            assert!(!json.contains(s));
+            assert!(!dbg.contains(s));
+        }
+
+        // Round-trip via from_config_with_spec keeps non-secrets and drops secrets.
+        let loaded = ConnectionForm::from_config_with_spec(&cfg, &spec);
+        assert_eq!(loaded.cloud_auth_mode, "key_pair");
+        assert_eq!(
+            loaded.cloud_fields.get("account").map(String::as_str),
+            Some("xy123.us-east-1")
+        );
+        assert_eq!(loaded.cloud_fields.get("private_key_pem"), None);
+
+        // Edit mode: stored private_key_pem satisfies required validation when kept.
+        let stored = StoredSecrets {
+            private_key_pem: true,
+            private_key_passphrase: true,
+            ..Default::default()
+        };
+        assert!(
+            loaded
+                .validate_for_spec(&spec, &stored, &StoredSecrets::default())
+                .is_empty()
+        );
+        let cleared_passphrase = StoredSecrets {
+            private_key_passphrase: true,
+            ..Default::default()
+        };
+        let (back, edits) = loaded
+            .to_config_and_edits_for_spec(&spec, &cfg, &stored, &cleared_passphrase)
+            .expect("edit keep key + clear passphrase");
+        assert_eq!(back, cfg);
+        assert_eq!(edits.private_key_pem, SecretEdit::Keep);
+        assert_eq!(edits.private_key_passphrase, SecretEdit::Clear);
+
+        // Clearing a required stored secret without typing a replacement fails validation.
+        let cleared_key = StoredSecrets {
+            private_key_pem: true,
+            ..Default::default()
+        };
+        let errs: Vec<Field> = loaded
+            .validate_for_spec(&spec, &stored, &cleared_key)
+            .into_iter()
+            .map(|e| e.field)
+            .collect();
+        assert_eq!(errs, vec![Field::CloudField("private_key_pem")]);
+    }
+
+    #[test]
+    fn cloud_form_oauth_tokens_and_sign_out_manage_secrets_and_status() {
+        let spec = synth_cloud_spec(&SYNTH_SNOWFLAKE_CLOUD, EngineOptionsKind::Snowflake);
+        let mut form = ConnectionForm::new_for_spec(&spec);
+        form.name = "sf-sso".into();
+        form.cloud_auth_mode = "browser_sso".into();
+        form.cloud_fields
+            .insert("account".into(), "xy123.us-east-1".into());
+        form.cloud_fields
+            .insert("oauth_redirect_port".into(), "bad".into());
+        assert_eq!(
+            form.validate_for_spec(&spec, &StoredSecrets::default(), &StoredSecrets::default())
+                .into_iter()
+                .map(|e| e.field)
+                .collect::<Vec<_>>(),
+            vec![Field::CloudField("oauth_redirect_port")]
+        );
+        form.cloud_fields
+            .insert("oauth_redirect_port".into(), "8020".into());
+
+        assert_eq!(
+            form.oauth_status(&StoredSecrets::default(), &StoredSecrets::default()),
+            OAuthUiStatus::NotSignedIn
+        );
+        form.oauth_tokens = Some(OAuthTokenSet {
+            access_token: "oauth-at-1".into(),
+            refresh_token: Some("oauth-rt-1".into()),
+            expires_at: 1_900_000_000,
+        });
+        assert_eq!(
+            form.oauth_status(&StoredSecrets::default(), &StoredSecrets::default()),
+            OAuthUiStatus::SignedIn {
+                expires_at: Some(1_900_000_000)
+            }
+        );
+
+        let (cfg, secrets) = form
+            .to_config_and_secrets_for_spec(&spec)
+            .expect("valid browser_sso form");
+        assert_eq!(secrets.oauth_access_token.as_deref(), Some("oauth-at-1"));
+        assert_eq!(secrets.oauth_refresh_token.as_deref(), Some("oauth-rt-1"));
+        assert_eq!(secrets.oauth_expires_at, Some(1_900_000_000));
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("oauth-at-1"));
+
+        // Edit mode: stored session stays Keep until signed out or replaced.
+        let mut loaded = ConnectionForm::from_config_with_spec(&cfg, &spec);
+        assert_eq!(loaded.cloud_auth_mode, "browser_sso");
+        let stored = StoredSecrets {
+            oauth_access_token: true,
+            oauth_refresh_token: true,
+            oauth_expires_at: Some(1_900_000_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            loaded.oauth_status(&stored, &StoredSecrets::default()),
+            OAuthUiStatus::SignedIn {
+                expires_at: Some(1_900_000_000)
+            }
+        );
+
+        let sign_out = StoredSecrets {
+            oauth_access_token: true,
+            oauth_refresh_token: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            loaded.oauth_status(&stored, &sign_out),
+            OAuthUiStatus::NotSignedIn
+        );
+        let (_, edits) = loaded
+            .to_config_and_edits_for_spec(&spec, &cfg, &stored, &sign_out)
+            .expect("sign out edits");
+        assert_eq!(edits.oauth_access_token, SecretEdit::Clear);
+        assert_eq!(edits.oauth_refresh_token, SecretEdit::Clear);
+        assert_eq!(edits.oauth_expires_at, Some(None));
+
+        // Fresh browser sign-in overrides stored tokens via SecretEdit::Set.
+        loaded.oauth_tokens = Some(OAuthTokenSet {
+            access_token: "oauth-at-2".into(),
+            refresh_token: None,
+            expires_at: 1_950_000_000,
+        });
+        let (_, edits2) = loaded
+            .to_config_and_edits_for_spec(&spec, &cfg, &stored, &sign_out)
+            .expect("re-sign-in edits");
+        assert_eq!(
+            edits2.oauth_access_token,
+            SecretEdit::Set("oauth-at-2".into())
+        );
+        assert_eq!(edits2.oauth_refresh_token, SecretEdit::Clear);
+        assert_eq!(edits2.oauth_expires_at, Some(Some(1_950_000_000)));
+    }
+
+    #[test]
+    fn cloud_oauth_launch_spec_builds_pkce_and_snowflake_configs() {
+        let sf_spec = synth_cloud_spec(&SYNTH_SNOWFLAKE_CLOUD, EngineOptionsKind::Snowflake);
+        let mut form = ConnectionForm::new_for_spec(&sf_spec);
+        form.cloud_fields
+            .insert("account".into(), "acme.us-east-1".into());
+        form.cloud_fields.insert("username".into(), "alice".into());
+        form.cloud_auth_mode = "browser_sso".into();
+        match form.build_oauth_launch_for_spec(&sf_spec, None).unwrap() {
+            CloudOAuthLaunch::SnowflakeExternalBrowser(cfg) => {
+                assert_eq!(cfg.account, "acme.us-east-1");
+                assert_eq!(cfg.username.as_deref(), Some("alice"));
+            }
+            other => panic!("expected SnowflakeExternalBrowser, got {other:?}"),
+        }
+
+        form.cloud_auth_mode = "oauth_pkce".into();
+        form.cloud_fields
+            .insert("oauth_client_id".into(), "sf-client".into());
+        match form.build_oauth_launch_for_spec(&sf_spec, None).unwrap() {
+            CloudOAuthLaunch::Pkce(p) => {
+                assert!(p.authorize_url.contains("acme.us-east-1.snowflakecomputing.com"));
+                assert_eq!(p.client_id, "sf-client");
+            }
+            other => panic!("expected Pkce, got {other:?}"),
+        }
+
+        // BigQuery PKCE launch
+        static BQ_FIELDS: &[CloudFieldSpec] = &[
+            CloudFieldSpec {
+                id: "project_id",
+                label: "Project ID",
+                placeholder: "my-gcp-project",
+                help: None,
+                kind: CloudFieldKind::Text,
+                required: true,
+                default_value: None,
+                file_picker: false,
+            },
+            CloudFieldSpec {
+                id: "oauth_client_id",
+                label: "OAuth Client ID",
+                placeholder: "",
+                help: None,
+                kind: CloudFieldKind::Text,
+                required: false,
+                default_value: None,
+                file_picker: false,
+            },
+            CloudFieldSpec {
+                id: "client_secret",
+                label: "OAuth Client Secret",
+                placeholder: "",
+                help: None,
+                kind: CloudFieldKind::Secret,
+                required: false,
+                default_value: None,
+                file_picker: false,
+            },
+        ];
+        static BQ_MODES: &[CloudAuthModeSpec] = &[CloudAuthModeSpec {
+            id: "oauth_pkce",
+            label: "Google OAuth",
+            visible_fields: &["project_id", "oauth_client_id", "client_secret"],
+            required_fields: &["oauth_client_id", "client_secret"],
+            uses_interactive_oauth: true,
+            description: None,
+        }];
+        static BQ_CLOUD: CloudFormSpec = CloudFormSpec {
+            fields: BQ_FIELDS,
+            auth_modes: BQ_MODES,
+            supports_tunnel: false,
+        };
+        let bq_spec = synth_cloud_spec(&BQ_CLOUD, EngineOptionsKind::BigQuery);
+        let mut bq_form = ConnectionForm::new_for_spec(&bq_spec);
+        bq_form
+            .cloud_fields
+            .insert("project_id".into(), "p1".into());
+        bq_form
+            .cloud_fields
+            .insert("oauth_client_id".into(), "bq-cid".into());
+        match bq_form
+            .build_oauth_launch_for_spec(&bq_spec, Some("stored-csec"))
+            .unwrap()
+        {
+            CloudOAuthLaunch::Pkce(p) => {
+                assert_eq!(p.client_id, "bq-cid");
+                assert_eq!(p.client_secret.as_deref(), Some("stored-csec"));
+            }
+            other => panic!("expected BigQuery Pkce, got {other:?}"),
+        }
+
+        // Databricks U2M PKCE launch
+        static DBX_FIELDS: &[CloudFieldSpec] = &[
+            CloudFieldSpec {
+                id: "workspace_host",
+                label: "Workspace Host",
+                placeholder: "",
+                help: None,
+                kind: CloudFieldKind::Text,
+                required: true,
+                default_value: None,
+                file_picker: false,
+            },
+            CloudFieldSpec {
+                id: "http_path",
+                label: "HTTP Path",
+                placeholder: "",
+                help: None,
+                kind: CloudFieldKind::Text,
+                required: true,
+                default_value: None,
+                file_picker: false,
+            },
+        ];
+        static DBX_MODES: &[CloudAuthModeSpec] = &[CloudAuthModeSpec {
+            id: "oauth_u2m_pkce",
+            label: "OAuth U2M",
+            visible_fields: &["workspace_host", "http_path"],
+            required_fields: &[],
+            uses_interactive_oauth: true,
+            description: None,
+        }];
+        static DBX_CLOUD: CloudFormSpec = CloudFormSpec {
+            fields: DBX_FIELDS,
+            auth_modes: DBX_MODES,
+            supports_tunnel: false,
+        };
+        let dbx_spec = synth_cloud_spec(&DBX_CLOUD, EngineOptionsKind::Databricks);
+        let mut dbx_form = ConnectionForm::new_for_spec(&dbx_spec);
+        dbx_form
+            .cloud_fields
+            .insert("workspace_host".into(), "adb-123.azuredatabricks.net".into());
+        dbx_form
+            .cloud_fields
+            .insert("http_path".into(), "/sql/1.0/warehouses/w1".into());
+        match dbx_form.build_oauth_launch_for_spec(&dbx_spec, None).unwrap() {
+            CloudOAuthLaunch::DatabricksPkce { workspace_host, .. } => {
+                assert_eq!(workspace_host, "adb-123.azuredatabricks.net");
+            }
+            other => panic!("expected DatabricksPkce, got {other:?}"),
+        }
+
+        // Non-OAuth mode fails cleanly.
+        let mut pat_form = ConnectionForm::new_for_spec(&sf_spec);
+        pat_form.cloud_auth_mode = "pat".into();
+        assert!(pat_form.build_oauth_launch_for_spec(&sf_spec, None).is_err());
+
+        // Pill formatter covers NotSignedIn, in-progress, active expiry, and expired.
+        assert_eq!(
+            format_oauth_status_pill(&OAuthUiStatus::NotSignedIn, true, 1000),
+            "Waiting for browser sign-in…"
+        );
+        assert_eq!(
+            format_oauth_status_pill(&OAuthUiStatus::NotSignedIn, false, 1000),
+            "Not signed in"
+        );
+        assert_eq!(
+            format_oauth_status_pill(&OAuthUiStatus::SignedIn { expires_at: None }, false, 1000),
+            "Signed in"
+        );
+        assert_eq!(
+            format_oauth_status_pill(
+                &OAuthUiStatus::SignedIn {
+                    expires_at: Some(4660)
+                },
+                false,
+                1000
+            ),
+            "Signed in · expires in 1h 1m"
+        );
+        assert_eq!(
+            format_oauth_status_pill(
+                &OAuthUiStatus::SignedIn {
+                    expires_at: Some(900)
+                },
+                false,
+                1000
+            ),
+            "Signed in · session expired (will refresh)"
+        );
+
+        // BigQuery, Databricks, and Athena EngineOptions round-trips.
+        let mut bq_cfg_form = ConnectionForm::new_for_spec(&bq_spec);
+        bq_cfg_form.name = "bq".into();
+        bq_cfg_form
+            .cloud_fields
+            .insert("project_id".into(), "acme-dw".into());
+        bq_cfg_form
+            .cloud_fields
+            .insert("oauth_client_id".into(), "cid".into());
+        bq_cfg_form
+            .cloud_fields
+            .insert("client_secret".into(), "csec".into());
+        let (bq_cfg, bq_sec) = bq_cfg_form.to_config_and_secrets_for_spec(&bq_spec).unwrap();
+        assert_eq!(
+            bq_cfg.engine_options,
+            Some(EngineOptions::BigQuery {
+                project_id: "acme-dw".into(),
+                location: None,
+                auth_mode: BigQueryAuthMode::OAuthPkce,
+                service_account_path: None,
+                oauth_client_id: Some("cid".into()),
+                max_bytes_billed: None,
+            })
+        );
+        assert_eq!(bq_sec.client_secret.as_deref(), Some("csec"));
+        let bq_back = ConnectionForm::from_config_with_spec(&bq_cfg, &bq_spec);
+        assert_eq!(bq_back.cloud_auth_mode, "oauth_pkce");
+        assert_eq!(
+            bq_back.cloud_fields.get("project_id").map(String::as_str),
+            Some("acme-dw")
+        );
+
+        dbx_form.name = "dbx".into();
+        let (dbx_cfg, _) = dbx_form.to_config_and_secrets_for_spec(&dbx_spec).unwrap();
+        assert_eq!(
+            dbx_cfg.engine_options,
+            Some(EngineOptions::Databricks {
+                workspace_host: "adb-123.azuredatabricks.net".into(),
+                http_path: "/sql/1.0/warehouses/w1".into(),
+                catalog: None,
+                schema: None,
+                auth_mode: DatabricksAuthMode::OAuthU2mPkce,
+                oauth_client_id: None,
+                oauth_redirect_port: None,
+            })
+        );
+    }
+
+    #[test]
+    fn cloud_auth_mode_switch_clears_oauth_tokens_and_non_oauth_edits_stay_consistent() {
+        let spec = synth_cloud_spec(&SYNTH_SNOWFLAKE_CLOUD, EngineOptionsKind::Snowflake);
+        let mut base = ConnectionForm::new_for_spec(&spec);
+        base.name = "sf-edit".into();
+        base.cloud_auth_mode = "browser_sso".into();
+        base.cloud_fields
+            .insert("account".into(), "xy123.us-east-1".into());
+        base.oauth_tokens = Some(OAuthTokenSet {
+            access_token: "sso-at".into(),
+            refresh_token: Some("sso-rt".into()),
+            expires_at: 1_900_000_000,
+        });
+        let (cfg, _) = base.to_config_and_secrets_for_spec(&spec).unwrap();
+
+        let stored = StoredSecrets {
+            oauth_access_token: true,
+            oauth_refresh_token: true,
+            oauth_expires_at: Some(1_900_000_000),
+            ..Default::default()
+        };
+
+        // Switching auth modes clears pending tokens and marks stored OAuth tokens cleared.
+        let mut cleared = StoredSecrets::default();
+        let mut switched = ConnectionForm::from_config_with_spec(&cfg, &spec);
+        switched.oauth_tokens = Some(OAuthTokenSet {
+            access_token: "pending-at".into(),
+            refresh_token: Some("pending-rt".into()),
+            expires_at: 1_950_000_000,
+        });
+        assert!(!switched.switch_cloud_auth_mode("browser_sso", Some(&stored), Some(&mut cleared)));
+        assert!(switched.oauth_tokens.is_some());
+
+        assert!(switched.switch_cloud_auth_mode("oauth_pkce", Some(&stored), Some(&mut cleared)));
+        assert!(switched.oauth_tokens.is_none());
+        assert!(cleared.oauth_access_token);
+        assert!(cleared.oauth_refresh_token);
+        assert_eq!(
+            switched.oauth_status(&stored, &cleared),
+            OAuthUiStatus::NotSignedIn
+        );
+
+        // Even if oauth_tokens is still Some on a non-OAuth mode (e.g. direct model mutation),
+        // to_config_and_edits_for_spec must keep all three oauth_* SecretEdits consistent.
+        let mut pat_form = ConnectionForm::from_config_with_spec(&cfg, &spec);
+        pat_form.cloud_auth_mode = "pat".into();
+        pat_form
+            .cloud_fields
+            .insert("access_token".into(), "pat-tok".into());
+        pat_form.oauth_tokens = Some(OAuthTokenSet {
+            access_token: "stale-at".into(),
+            refresh_token: Some("stale-rt".into()),
+            expires_at: 1_900_000_000,
+        });
+        let (_, keep_edits) = pat_form
+            .to_config_and_edits_for_spec(&spec, &cfg, &stored, &StoredSecrets::default())
+            .expect("non-OAuth mode edit succeeds");
+        assert_eq!(keep_edits.oauth_access_token, SecretEdit::Keep);
+        assert_eq!(keep_edits.oauth_refresh_token, SecretEdit::Keep);
+        assert_eq!(keep_edits.oauth_expires_at, None);
+
+        let clear_flags = StoredSecrets {
+            oauth_access_token: true,
+            oauth_refresh_token: true,
+            ..Default::default()
+        };
+        let (_, clear_edits) = pat_form
+            .to_config_and_edits_for_spec(&spec, &cfg, &stored, &clear_flags)
+            .expect("non-OAuth mode edit with cleared flags succeeds");
+        assert_eq!(clear_edits.oauth_access_token, SecretEdit::Clear);
+        assert_eq!(clear_edits.oauth_refresh_token, SecretEdit::Clear);
+        assert_eq!(clear_edits.oauth_expires_at, Some(None));
+    }
+
+    #[test]
+    fn from_config_with_spec_keeps_saved_none_fields_blank_over_spec_defaults() {
+        let sf_spec = synth_cloud_spec(&SYNTH_SNOWFLAKE_CLOUD, EngineOptionsKind::Snowflake);
+        let mut form = ConnectionForm::new_for_spec(&sf_spec);
+        // Spec default_value pre-populated "warehouse" with "COMPUTE_WH"; user explicitly clears it.
+        assert_eq!(
+            form.cloud_fields.get("warehouse").map(String::as_str),
+            Some("COMPUTE_WH")
+        );
+        form.name = "sf-no-wh".into();
+        form.cloud_auth_mode = "pat".into();
+        form.cloud_fields
+            .insert("account".into(), "xy123.us-east-1".into());
+        form.cloud_fields
+            .insert("access_token".into(), "tok".into());
+        form.cloud_fields.remove("warehouse");
+
+        let (cfg, _) = form.to_config_and_secrets_for_spec(&sf_spec).unwrap();
+        let reloaded = ConnectionForm::from_config_with_spec(&cfg, &sf_spec);
+        assert_eq!(reloaded.cloud_fields.get("warehouse"), None);
+
+        // Server extra_fields with default_value must likewise remain blank when saved as None.
+        static TRINO_EXTRAS: &[ExtraFieldSpec] = &[
+            ExtraFieldSpec {
+                id: "auth_mode",
+                label: "Auth",
+                placeholder: "",
+                help: None,
+                kind: CloudFieldKind::Text,
+                required: false,
+                default_value: Some("none"),
+            },
+            ExtraFieldSpec {
+                id: "catalog",
+                label: "Catalog",
+                placeholder: "hive",
+                help: None,
+                kind: CloudFieldKind::Text,
+                required: false,
+                default_value: Some("memory"),
+            },
+            ExtraFieldSpec {
+                id: "schema",
+                label: "Schema",
+                placeholder: "default",
+                help: None,
+                kind: CloudFieldKind::Text,
+                required: false,
+                default_value: Some("default"),
+            },
+        ];
+        let mut trino_spec = *EngineKind::Postgres.spec();
+        trino_spec.server_extra_fields = TRINO_EXTRAS;
+        trino_spec.options_kind = EngineOptionsKind::TrinoPresto;
+
+        let mut trino_form = ConnectionForm::new_for_spec(&trino_spec);
+        trino_form.name = "trino".into();
+        trino_form.host = "localhost".into();
+        trino_form.port = "8080".into();
+        trino_form.extra_fields.remove("catalog");
+        trino_form
+            .extra_fields
+            .insert("schema".into(), "analytics".into());
+        let (trino_cfg, _) = trino_form
+            .to_config_and_secrets_for_spec(&trino_spec)
+            .unwrap();
+        let trino_reloaded = ConnectionForm::from_config_with_spec(&trino_cfg, &trino_spec);
+        assert_eq!(trino_reloaded.extra_fields.get("catalog"), None);
+        assert_eq!(
+            trino_reloaded.extra_fields.get("schema").map(String::as_str),
+            Some("analytics")
+        );
     }
 }

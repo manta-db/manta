@@ -90,8 +90,8 @@ pub struct ServerDashboardView {
     active_only: bool,
     auto_refresh: bool,
     search_input: Entity<InputState>,
-    selected_session: Option<i64>,
-    pending_action: Option<(i64, SessionAction, String)>,
+    selected_session: Option<String>,
+    pending_action: Option<(String, SessionAction, String)>,
     action_busy: bool,
     action_status: Option<(bool, String)>,
     load_task: Task<()>,
@@ -291,7 +291,7 @@ impl ServerDashboardView {
         if self.sub_tab != DashboardSubTab::Sessions {
             return None;
         }
-        let sid = self.selected_session?;
+        let sid = self.selected_session.as_deref()?;
         let Loadable::Ready((all, _)) = &self.sessions else {
             return None;
         };
@@ -550,7 +550,7 @@ impl ServerDashboardView {
 
     fn request_session_action(
         &mut self,
-        id: i64,
+        id: &str,
         is_self: bool,
         action: SessionAction,
         cx: &mut Context<Self>,
@@ -564,7 +564,7 @@ impl ServerDashboardView {
         let Some(sql) = build_session_action_sql(self.engine, action, id) else {
             return;
         };
-        self.pending_action = Some((id, action, sql));
+        self.pending_action = Some((id.to_string(), action, sql));
         self.action_status = None;
         cx.notify();
     }
@@ -1380,9 +1380,10 @@ impl ServerDashboardView {
                     rows_col = rows_col.child(empty_state(p, "No matching sessions."));
                 } else {
                     for (idx, s) in filtered.into_iter().enumerate() {
-                        let sid = s.id;
+                        let sid = s.id.clone();
                         let is_self = s.is_self;
-                        let is_selected = self.selected_session == Some(sid);
+                        let is_selected =
+                            self.selected_session.as_deref() == Some(sid.as_str());
                         let state_text = if !s.state.is_empty() {
                             s.state.clone()
                         } else {
@@ -1404,9 +1405,12 @@ impl ServerDashboardView {
                         let id_label = if is_self {
                             format!("{sid} (self)")
                         } else {
-                            sid.to_string()
+                            sid.clone()
                         };
                         let disable_actions = read_only || is_self || self.action_busy;
+                        let sid_row = sid.clone();
+                        let sid_cancel = sid.clone();
+                        let sid_kill = sid.clone();
 
                         rows_col = rows_col.child(
                             div()
@@ -1423,11 +1427,13 @@ impl ServerDashboardView {
                                 .hover(|st| st.bg(rgb(p.hover)))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.selected_session = if this.selected_session == Some(sid) {
-                                        None
-                                    } else {
-                                        Some(sid)
-                                    };
+                                    this.selected_session =
+                                        if this.selected_session.as_deref() == Some(sid_row.as_str())
+                                        {
+                                            None
+                                        } else {
+                                            Some(sid_row.clone())
+                                        };
                                     cx.emit(ServerDashboardEvent::InspectorChanged);
                                     cx.notify();
                                 }))
@@ -1499,7 +1505,7 @@ impl ServerDashboardView {
                                                 move |this, _: &ClickEvent, _, cx| {
                                                     cx.stop_propagation();
                                                     this.request_session_action(
-                                                        sid,
+                                                        &sid_cancel,
                                                         is_self,
                                                         SessionAction::CancelQuery,
                                                         cx,
@@ -1518,7 +1524,7 @@ impl ServerDashboardView {
                                                 move |this, _: &ClickEvent, _, cx| {
                                                     cx.stop_propagation();
                                                     this.request_session_action(
-                                                        sid,
+                                                        &sid_kill,
                                                         is_self,
                                                         SessionAction::TerminateSession,
                                                         cx,

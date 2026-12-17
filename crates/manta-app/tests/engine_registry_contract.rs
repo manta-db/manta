@@ -151,6 +151,8 @@ fn release_complete_engines_have_zero_todo_dialects() {
         EngineKind::MySql,
         EngineKind::MariaDb,
         EngineKind::Sqlite,
+        EngineKind::DuckDb,
+        EngineKind::ClickHouse,
     ] {
         assert_eq!(
             expected_complete.spec().release_status,
@@ -283,7 +285,9 @@ fn every_engine_has_brand_form_skill_url_and_safe_classifier() {
             }
             let sample_url = match spec.form_kind {
                 ConnectionFormKind::File => format!("{scheme}:///tmp/test.db"),
-                ConnectionFormKind::Server => format!("{scheme}://db.internal/app"),
+                ConnectionFormKind::Server | ConnectionFormKind::Cloud(_) => {
+                    format!("{scheme}://db.internal/app")
+                }
             };
             let parsed = parse_connection_url(&sample_url).unwrap_or_else(|e| {
                 panic!("{engine:?} scheme {scheme:?} failed parse_connection_url({sample_url:?}): {e}")

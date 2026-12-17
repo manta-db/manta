@@ -577,6 +577,18 @@ pub trait DriverAdapter: Send + Sync {
         limit: Option<usize>,
     ) -> Result<QueryResult>;
 
+    /// Executes an engine-native explain (e.g. BigQuery `dryRun` or `queryPlan`), returning
+    /// `Ok(None)` when the engine uses SQL-wrapped `EXPLAIN` via `execute_read` instead.
+    async fn explain_query(
+        &self,
+        database: &str,
+        sql: &str,
+        analyze: bool,
+    ) -> Result<Option<QueryResult>> {
+        let _ = (database, sql, analyze);
+        Ok(None)
+    }
+
     /// Streams a read to `tx`: `Columns` exactly once (even for zero rows), then `Rows`
     /// batches of 1..=`batch` rows, all inside one read-only transaction. Returns the
     /// number of rows sent. When `tx`'s receiver is gone it stops reading and returns
@@ -683,6 +695,48 @@ pub trait DriverAdapter: Send + Sync {
     async fn close(&self) -> Result<()>;
 }
 
+/// Refreshed OAuth2 token bundle persisted back to the connection's secret store.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OAuthTokenSet {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_at: i64,
+}
+
+impl fmt::Debug for OAuthTokenSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthTokenSet")
+            .field("access_token", &"<redacted>")
+            .field(
+                "refresh_token",
+                &if self.refresh_token.is_some() {
+                    "<redacted>"
+                } else {
+                    "<none>"
+                },
+            )
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// Callback invoked by OAuth-backed drivers to persist refreshed tokens to keyring storage.
+pub type TokenPersistFn = Arc<dyn Fn(OAuthTokenSet) -> Result<()> + Send + Sync>;
+
+/// Runtime context supplied alongside `(ConnectionConfig, ResolvedSecrets)` when connecting.
+#[derive(Clone, Default)]
+pub struct ConnectContext {
+    pub token_persist: Option<TokenPersistFn>,
+}
+
+impl fmt::Debug for ConnectContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectContext")
+            .field("token_persist", &self.token_persist.as_ref().map(|_| "<fn>"))
+            .finish()
+    }
+}
+
 /// Boxed future returned by a `DriverFactory`.
 pub type DriverFuture = Pin<Box<dyn Future<Output = Result<Arc<dyn DriverAdapter>>> + Send>>;
 
@@ -690,10 +744,16 @@ pub type DriverFuture = Pin<Box<dyn Future<Output = Result<Arc<dyn DriverAdapter
 pub type DriverFactory =
     Arc<dyn Fn((ConnectionConfig, ResolvedSecrets)) -> DriverFuture + Send + Sync>;
 
+/// Context-aware async factory creating a connected `DriverAdapter` from config,
+/// resolved secrets, and [`ConnectContext`].
+pub type ContextDriverFactory =
+    Arc<dyn Fn((ConnectionConfig, ResolvedSecrets, ConnectContext)) -> DriverFuture + Send + Sync>;
+
 /// Registry mapping `EngineKind` values to async driver factories.
 #[derive(Default, Clone)]
 pub struct DriverRegistry {
     factories: HashMap<EngineKind, DriverFactory>,
+    context_factories: HashMap<EngineKind, ContextDriverFactory>,
 }
 
 impl DriverRegistry {
@@ -704,12 +764,19 @@ impl DriverRegistry {
 
     /// Registers or replaces the factory for `engine`.
     pub fn register(&mut self, engine: EngineKind, factory: DriverFactory) {
+        self.context_factories.remove(&engine);
         self.factories.insert(engine, factory);
+    }
+
+    /// Registers or replaces a context-aware factory for `engine`.
+    pub fn register_with_context(&mut self, engine: EngineKind, factory: ContextDriverFactory) {
+        self.factories.remove(&engine);
+        self.context_factories.insert(engine, factory);
     }
 
     /// Returns true if a driver factory is registered for `engine`.
     pub fn supports(&self, engine: EngineKind) -> bool {
-        self.factories.contains_key(&engine)
+        self.factories.contains_key(&engine) || self.context_factories.contains_key(&engine)
     }
 
     /// Returns the registered factory for `engine`, if present.
@@ -717,13 +784,29 @@ impl DriverRegistry {
         self.factories.get(&engine)
     }
 
-    /// Connects to a database using the factory registered for `config.engine`.
+    /// Connects to a database using the factory registered for `config.engine` with a default
+    /// [`ConnectContext`].
     pub async fn connect(
         &self,
         config: ConnectionConfig,
         secrets: ResolvedSecrets,
     ) -> Result<Arc<dyn DriverAdapter>> {
+        self.connect_with_context(config, secrets, ConnectContext::default())
+            .await
+    }
+
+    /// Connects to a database using the factory registered for `config.engine`, passing `ctx`
+    /// to context-aware factories.
+    pub async fn connect_with_context(
+        &self,
+        config: ConnectionConfig,
+        secrets: ResolvedSecrets,
+        ctx: ConnectContext,
+    ) -> Result<Arc<dyn DriverAdapter>> {
         let engine = config.engine;
+        if let Some(factory) = self.context_factories.get(&engine) {
+            return factory((config, secrets, ctx)).await;
+        }
         let factory = self.factories.get(&engine).ok_or_else(|| {
             MantaError::Unsupported(format!("no driver registered for {engine:?}"))
         })?;
@@ -1060,5 +1143,70 @@ mod tests {
         let r = routine(RoutineKind::Function, "calc");
         let err = Mock(0).routine_definition("db", &r).await.unwrap_err();
         assert!(matches!(err, MantaError::Unsupported(_)));
+    }
+
+    #[tokio::test]
+    async fn default_explain_query_returns_none() {
+        let res = Mock(0).explain_query("main", "SELECT 1", false).await.unwrap();
+        assert_eq!(res, None);
+    }
+
+    #[test]
+    fn oauth_token_set_debug_redacts_tokens() {
+        let tokens = OAuthTokenSet {
+            access_token: "secret-access-token".into(),
+            refresh_token: Some("secret-refresh-token".into()),
+            expires_at: 1_750_000_000,
+        };
+        let debug = format!("{tokens:?}");
+        assert!(!debug.contains("secret-access-token"));
+        assert!(!debug.contains("secret-refresh-token"));
+        assert!(debug.contains("<redacted>"));
+        assert!(debug.contains("1750000000"));
+    }
+
+    #[tokio::test]
+    async fn registry_with_context_forwards_token_persist_and_connect_defaults_to_none() {
+        use std::sync::Mutex;
+
+        let persisted: Arc<Mutex<Vec<OAuthTokenSet>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut reg = DriverRegistry::new();
+        reg.register_with_context(
+            EngineKind::Postgres,
+            Arc::new(|(_cfg, _secrets, ctx)| {
+                Box::pin(async move {
+                    if let Some(persist) = ctx.token_persist {
+                        persist(OAuthTokenSet {
+                            access_token: "acc".into(),
+                            refresh_token: Some("ref".into()),
+                            expires_at: 1_750_000_000,
+                        })?;
+                    }
+                    Ok(Arc::new(Mock(0)) as Arc<dyn DriverAdapter>)
+                })
+            }),
+        );
+        assert!(reg.supports(EngineKind::Postgres));
+
+        let cfg = ConnectionConfig::new("pg", EngineKind::Postgres, EnvTag::Local);
+        // Plain `connect` passes `token_persist: None`.
+        reg.connect(cfg.clone(), ResolvedSecrets::default())
+            .await
+            .unwrap();
+        assert!(persisted.lock().unwrap().is_empty());
+
+        // `connect_with_context` forwards `token_persist: Some(...)`.
+        let sink = persisted.clone();
+        let ctx = ConnectContext {
+            token_persist: Some(Arc::new(move |tokens| {
+                sink.lock().unwrap().push(tokens);
+                Ok(())
+            })),
+        };
+        reg.connect_with_context(cfg, ResolvedSecrets::default(), ctx)
+            .await
+            .unwrap();
+        assert_eq!(persisted.lock().unwrap().len(), 1);
+        assert_eq!(persisted.lock().unwrap()[0].access_token, "acc");
     }
 }

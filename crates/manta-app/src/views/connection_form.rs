@@ -4,8 +4,10 @@
 
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _, tooltip_sized};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
@@ -19,27 +21,36 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::connection_dialog::{
-    FormTab, Picker, ResultTone, TabMarker, TestResult, TestState, first_error_tab, tab_marker,
-    tabs_for_engine, test_result,
+    FormTab, Picker, ResultTone, TabMarker, TestResult, TestState, first_error_tab_for_engine,
+    tab_marker, tabs_for_engine, test_result,
 };
 use manta_app::connection_url::{connection_url, parse_for_engine};
 use manta_app::form::{
-    ConnectionForm, Field, FieldError, FormKind, SshAuth, StoredSecrets, TunnelMode, default_port,
-    engine_label, form_kind,
+    CloudOAuthLaunch, ConnectionForm, Field, FieldError, OAuthUiStatus, SshAuth, StoredSecrets,
+    TunnelMode, default_port, engine_label, format_oauth_status_pill,
 };
 use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec, ui_rem};
 use manta_app::ui::button::ButtonSize;
 use manta_app::ui::components::{
     ACCESS_PILL_ALPHA, composite, danger_button, engine_badge, env_dot, ghost_button, icon_button,
-    outline_button, primary_button,
+    outline_button, pill, primary_button,
 };
 use manta_app::ui::shortcuts::{
     ConfirmSelection, ENGINE_PICKER, SelectLeft, SelectNext, SelectPrev, SelectRight,
 };
 use manta_app::ui::theme_runtime::{palette, with_alpha};
 use manta_app::ui::tokens::{Palette, TypeRole};
+use manta_core::MantaError;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag};
+use manta_core::engine_spec::{
+    CloudFieldKind, CloudFieldSpec, CloudFormSpec, ConnectionFormKind, ExtraFieldSpec,
+};
+use manta_drivers::http::MantaHttpClient;
 use manta_drivers::manager::ConnectionManager;
+use manta_drivers::oauth::{
+    OAuthFlowHandle, OAuthProviderConfig, run_browser_pkce_flow,
+    run_snowflake_external_browser_flow,
+};
 use manta_drivers::ssh::SshTunnelManager;
 use manta_drivers::store::ConnectionStore;
 use tokio::runtime::Handle;
@@ -254,10 +265,19 @@ pub(crate) enum Step {
     Form,
 }
 
+struct ActiveOAuthFlow {
+    seq: u64,
+    handle: OAuthFlowHandle,
+}
+
 pub struct ConnectionFormView {
     /// Source of truth for the non-text fields; text fields are read from `inputs` on save.
     model: ConnectionForm,
     inputs: Inputs,
+    /// Dynamic inputs for `EngineSpec::server_extra_fields`, keyed by field id.
+    extra_inputs: BTreeMap<&'static str, Entity<InputState>>,
+    /// Dynamic inputs for `CloudFormSpec::fields`, keyed by field id.
+    cloud_inputs: BTreeMap<&'static str, Entity<InputState>>,
     errors: Vec<FieldError>,
     /// Save or picker failure shown above the buttons.
     status: Option<String>,
@@ -277,6 +297,12 @@ pub struct ConnectionFormView {
     test: TestState,
     /// What the last Test showed; cleared by any edit.
     test_result: Option<TestResult>,
+    /// Monotonic id for interactive browser OAuth runs.
+    oauth_seq: u64,
+    /// Active browser OAuth sign-in awaiting callback/exchange.
+    oauth_flow: Option<ActiveOAuthFlow>,
+    /// Last browser OAuth sign-in error displayed in the OAuth strip.
+    oauth_error: Option<String>,
     pub(crate) step: Step,
     /// The step 2 tab shown.
     tab: FormTab,
@@ -294,6 +320,15 @@ pub struct ConnectionFormView {
     /// The dialog panel; it traps Tab.
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
+    _dynamic_subscriptions: Vec<Subscription>,
+}
+
+impl Drop for ConnectionFormView {
+    fn drop(&mut self) {
+        if let Some(flow) = self.oauth_flow.take() {
+            flow.handle.cancel();
+        }
+    }
 }
 
 impl EventEmitter<FormEvent> for ConnectionFormView {}
@@ -301,10 +336,11 @@ impl EventEmitter<FormEvent> for ConnectionFormView {}
 fn text_input(
     window: &mut Window,
     cx: &mut App,
-    placeholder: &'static str,
+    placeholder: impl Into<SharedString>,
     masked: bool,
     value: &str,
 ) -> Entity<InputState> {
+    let placeholder = placeholder.into();
     let value = value.to_string();
     cx.new(|cx| {
         InputState::new(window, cx)
@@ -316,7 +352,7 @@ fn text_input(
 
 impl ConnectionFormView {
     pub fn new(services: FormServices, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let model = ConnectionForm::new(EngineKind::Sqlite);
+        let model = ConnectionForm::new(EngineKind::ALL[0]);
         Self::with_model(model, None, services, window, cx)
     }
 
@@ -525,9 +561,11 @@ impl ConnectionFormView {
             .as_deref()
             .map(manta_drivers::profiles::ProfilesData::load)
             .unwrap_or_default();
-        Self {
+        let mut view = Self {
             model,
             inputs,
+            extra_inputs: BTreeMap::new(),
+            cloud_inputs: BTreeMap::new(),
             groups,
             new_group: false,
             errors: Vec::new(),
@@ -540,6 +578,9 @@ impl ConnectionFormView {
             runtime,
             test: TestState::default(),
             test_result: None,
+            oauth_seq: 0,
+            oauth_flow: None,
+            oauth_error: None,
             step,
             tab: FormTab::General,
             picker: Picker::default(),
@@ -550,6 +591,83 @@ impl ConnectionFormView {
             profiles,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
+            _dynamic_subscriptions: Vec::new(),
+        };
+        view.rebuild_engine_inputs(window, cx);
+        view
+    }
+
+    /// Rebuilds the dynamic `extra_inputs` and `cloud_inputs` maps for `self.model.engine`.
+    fn rebuild_engine_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.extra_inputs.clear();
+        self.cloud_inputs.clear();
+        self._dynamic_subscriptions.clear();
+
+        let stored = self.editing.as_ref().map(|e| e.stored).unwrap_or_default();
+        let cleared = self.editing.as_ref().map(|e| e.cleared).unwrap_or_default();
+        let spec = self.model.engine.spec();
+
+        for ef in spec.server_extra_fields {
+            let is_secret = ef.kind.is_secret();
+            let (placeholder, value) = if is_secret {
+                let is_stored = stored.has_field(ef.id) && !cleared.has_field(ef.id);
+                (if is_stored { UNCHANGED } else { ef.placeholder }, "")
+            } else {
+                (
+                    ef.placeholder,
+                    self.model
+                        .extra_fields
+                        .get(ef.id)
+                        .map(String::as_str)
+                        .unwrap_or(""),
+                )
+            };
+            let input = text_input(window, cx, placeholder, is_secret, value);
+            self._dynamic_subscriptions.push(cx.subscribe_in(
+                &input,
+                window,
+                |this, _, event, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.input_changed(cx);
+                    }
+                },
+            ));
+            self.extra_inputs.insert(ef.id, input);
+        }
+
+        if let ConnectionFormKind::Cloud(cloud) = spec.form_kind {
+            if self.model.active_cloud_auth_mode(cloud).is_none()
+                && let Some(default_mode) = cloud.default_auth_mode()
+            {
+                self.model.cloud_auth_mode = default_mode.id.to_string();
+            }
+            for cf in cloud.fields {
+                let is_secret = cf.is_secret();
+                let (placeholder, value) = if is_secret {
+                    let is_stored = stored.has_field(cf.id) && !cleared.has_field(cf.id);
+                    (if is_stored { UNCHANGED } else { cf.placeholder }, "")
+                } else {
+                    (
+                        cf.placeholder,
+                        self.model
+                            .cloud_fields
+                            .get(cf.id)
+                            .map(String::as_str)
+                            .unwrap_or(""),
+                    )
+                };
+                let input = text_input(window, cx, placeholder, is_secret, value);
+                self._dynamic_subscriptions.push(cx.subscribe_in(
+                    &input,
+                    window,
+                    |this, _, event, _, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            this.input_changed(cx);
+                        }
+                    },
+                ));
+                self.cloud_inputs.insert(cf.id, input);
+            }
         }
     }
 
@@ -564,6 +682,7 @@ impl ConnectionFormView {
         if self.saving && self.editing.is_some() {
             return;
         }
+        self.cancel_oauth_flow(cx);
         cx.emit(FormEvent::Cancelled);
     }
 
@@ -619,12 +738,14 @@ impl ConnectionFormView {
         let editing = self
             .editing
             .as_ref()
-            .map(|e| (e.original.clone(), e.cleared));
+            .map(|e| (e.original.clone(), e.stored, e.cleared));
         // Reading the client key and the OS keyring both block.
         let prepare = self.runtime.spawn_blocking(move || match editing {
             None => form.to_config_and_secrets().map_err(Ok),
-            Some((original, cleared)) => {
-                let (cfg, edits) = form.to_config_and_edits(&original, &cleared).map_err(Ok)?;
+            Some((original, stored, cleared)) => {
+                let (cfg, edits) = form
+                    .to_config_and_edits_with_stored(&original, &stored, &cleared)
+                    .map_err(Ok)?;
                 let secrets = store.merged_secrets(&cfg, &edits).map_err(Err)?;
                 Ok((cfg, secrets))
             }
@@ -711,7 +832,7 @@ impl ConnectionFormView {
 
     /// Shows validation `errors` (none clears them) and switches to the first tab holding one.
     fn show_errors(&mut self, errors: Vec<FieldError>) {
-        if let Some(tab) = first_error_tab(form_kind(self.model.engine), &errors) {
+        if let Some(tab) = first_error_tab_for_engine(self.model.engine, &errors) {
             self.tab = tab;
         }
         self.errors = errors;
@@ -804,6 +925,7 @@ impl ConnectionFormView {
         if self.editing.is_some() {
             return;
         }
+        self.cancel_oauth_flow(cx);
         self.picker.select(self.model.engine);
         self.step = Step::Picker;
         self.search.focus_handle(cx).focus(window, cx);
@@ -949,11 +1071,18 @@ impl ConnectionFormView {
         form.aws_iam_profile = v(&i.aws_iam_profile);
         form.socks5_host = v(&i.socks5_host);
         form.socks5_port = v(&i.socks5_port);
+        for (&id, input) in &self.extra_inputs {
+            form.extra_fields.insert(id.to_string(), v(input));
+        }
+        for (&id, input) in &self.cloud_inputs {
+            form.cloud_fields.insert(id.to_string(), v(input));
+        }
         form
     }
 
     /// Switches engine; replaces the port when it is empty or still the old engine's default.
     fn set_engine(&mut self, engine: EngineKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_oauth_flow(cx);
         let mut form = self.collect(cx);
         form.switch_engine(engine);
         if form.port != self.inputs.port.read(cx).value().as_ref() {
@@ -962,6 +1091,12 @@ impl ConnectionFormView {
                 .update(cx, |state, cx| state.set_value(form.port, window, cx));
         }
         self.model.engine = engine;
+        self.model.extra_fields = form.extra_fields;
+        self.model.cloud_fields = form.cloud_fields;
+        self.model.cloud_auth_mode = form.cloud_auth_mode;
+        self.model.oauth_tokens = form.oauth_tokens;
+        self.oauth_error = None;
+        self.rebuild_engine_inputs(window, cx);
         self.connect_by_url = false;
         self.url_error = None;
         self.url_input.update(cx, |state, cx| {
@@ -978,6 +1113,7 @@ impl ConnectionFormView {
         if self.saving || self.url_blocks() {
             return;
         }
+        self.cancel_oauth_flow(cx);
         let form = self.collect(cx);
         self.status = None;
         let store = self.store.clone();
@@ -1002,10 +1138,11 @@ impl ConnectionFormView {
             // Validated with the stored secrets in mind, off the UI thread with the rest.
             Some(editing) => {
                 self.errors.clear();
-                let (old, cleared) = (editing.original.clone(), editing.cleared);
+                let (old, stored, cleared) =
+                    (editing.original.clone(), editing.stored, editing.cleared);
                 self.runtime.spawn_blocking(move || {
                     let (cfg, edits) = form
-                        .to_config_and_edits(&old, &cleared)
+                        .to_config_and_edits_with_stored(&old, &stored, &cleared)
                         .map_err(SaveError::Invalid)?;
                     let secrets_edited = edits.any_change();
                     let new = store
@@ -1076,6 +1213,224 @@ impl ConnectionFormView {
         .detach();
     }
 
+    /// The Clear action of a stored declarative secret: marked to remove on save, placeholder reset.
+    fn clear_declarative_secret(
+        &mut self,
+        id: &'static str,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        editing.cleared.set_field(id, true);
+        if let Some(input) = self
+            .cloud_inputs
+            .get(id)
+            .or_else(|| self.extra_inputs.get(id))
+        {
+            input.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+                state.set_placeholder(placeholder, window, cx);
+            });
+        }
+        self.input_changed(cx);
+    }
+
+    /// Reads a key or JSON credential file off the UI thread into a declarative secret input.
+    fn pick_secret_file(
+        &mut self,
+        id: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select key or credential file".into()),
+        });
+        let runtime = self.runtime.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = rx.await;
+            let Some(path) = (match picked {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                Ok(Err(e)) => {
+                    this.update(cx, |view, cx| {
+                        view.status = Some(format!("File picker unavailable: {e}"));
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+                Ok(Ok(None)) | Err(_) => return,
+            }) else {
+                return;
+            };
+            let contents = runtime
+                .spawn_blocking(move || std::fs::read_to_string(&path))
+                .await;
+            this.update_in(cx, |view, window, cx| {
+                match contents {
+                    Ok(Ok(text)) => {
+                        if let Some(input) = view
+                            .cloud_inputs
+                            .get(id)
+                            .or_else(|| view.extra_inputs.get(id))
+                        {
+                            input.update(cx, |state, cx| state.set_value(text, window, cx));
+                            view.input_changed(cx);
+                        }
+                    }
+                    Ok(Err(e)) => view.status = Some(format!("Could not read file: {e}")),
+                    Err(e) => view.status = Some(format!("Could not read file: {e}")),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Cancels any pending browser OAuth sign-in flow and releases its loopback listener.
+    fn cancel_oauth_flow(&mut self, cx: &mut Context<Self>) {
+        if let Some(flow) = self.oauth_flow.take() {
+            flow.handle.cancel();
+            cx.notify();
+        }
+    }
+
+    /// Clears pending and persisted browser OAuth tokens (marking `oauth_*` for removal on save).
+    fn sign_out_oauth(&mut self, cx: &mut Context<Self>) {
+        self.cancel_oauth_flow(cx);
+        self.model.oauth_tokens = None;
+        self.oauth_error = None;
+        if let Some(editing) = &mut self.editing {
+            editing.cleared.oauth_access_token = true;
+            editing.cleared.oauth_refresh_token = true;
+        }
+        self.input_changed(cx);
+    }
+
+    /// Switches the active cloud auth mode, cancels any active OAuth flow, and discards stale tokens.
+    fn switch_cloud_auth_mode(&mut self, mode_id: &str, cx: &mut Context<Self>) {
+        let changed = match &mut self.editing {
+            Some(editing) => self.model.switch_cloud_auth_mode(
+                mode_id,
+                Some(&editing.stored),
+                Some(&mut editing.cleared),
+            ),
+            None => self.model.switch_cloud_auth_mode(mode_id, None, None),
+        };
+        if !changed {
+            return;
+        }
+        self.cancel_oauth_flow(cx);
+        self.oauth_error = None;
+        self.input_changed(cx);
+    }
+
+    /// Starts an interactive browser OAuth / ExternalBrowser SSO flow off the UI thread.
+    fn start_oauth_flow(&mut self, cx: &mut Context<Self>) {
+        if self.oauth_flow.is_some() || self.saving {
+            return;
+        }
+        let form = self.collect(cx);
+        self.oauth_error = None;
+        self.oauth_seq += 1;
+        let seq = self.oauth_seq;
+        let handle = OAuthFlowHandle::new();
+        self.oauth_flow = Some(ActiveOAuthFlow {
+            seq,
+            handle: handle.clone(),
+        });
+        let store = self.store.clone();
+        let ssh = self.ssh.clone();
+        let editing = self
+            .editing
+            .as_ref()
+            .map(|e| (e.original.id.clone(), e.cleared.client_secret));
+        let run = self.runtime.spawn(async move {
+            let stored_client_secret = match editing {
+                Some((id, false)) => {
+                    let resolved = tokio::task::spawn_blocking(move || store.resolve_secrets(&id))
+                        .await
+                        .map_err(|e| MantaError::Auth(format!("secret lookup failed: {e}")))??;
+                    resolved.client_secret
+                }
+                _ => None,
+            };
+            let spec = form.engine.spec();
+            let launch = form.build_oauth_launch_for_spec(spec, stored_client_secret.as_deref())?;
+            let remote_host = launch.remote_host();
+            let (http_cfg, http_secrets) = form.transport_for_oauth(spec);
+            let http =
+                MantaHttpClient::from_config(&http_cfg, &http_secrets, &remote_host, 443, ssh)
+                    .await?;
+            match launch {
+                CloudOAuthLaunch::SnowflakeExternalBrowser(cfg) => {
+                    let tokens =
+                        run_snowflake_external_browser_flow(&http, &cfg, &handle).await?;
+                    Ok(tokens.into_oauth_token_set())
+                }
+                CloudOAuthLaunch::Pkce(provider) => {
+                    run_browser_pkce_flow(&http, &provider, &handle).await
+                }
+                CloudOAuthLaunch::DatabricksPkce {
+                    workspace_host,
+                    client_id,
+                    client_secret,
+                    redirect_port,
+                } => {
+                    let provider = OAuthProviderConfig::discover_databricks(
+                        &http,
+                        &workspace_host,
+                        client_id.as_deref(),
+                        client_secret.as_deref(),
+                        redirect_port,
+                    )
+                    .await?;
+                    run_browser_pkce_flow(&http, &provider, &handle).await
+                }
+            }
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = run.await;
+            this.update(cx, |view, cx| {
+                if !view.oauth_flow.as_ref().is_some_and(|f| f.seq == seq) {
+                    return;
+                }
+                view.oauth_flow = None;
+                match result {
+                    Ok(Ok(tokens)) => {
+                        view.model.oauth_tokens = Some(tokens);
+                        view.oauth_error = None;
+                        if let Some(editing) = &mut view.editing {
+                            editing.cleared.oauth_access_token = false;
+                            editing.cleared.oauth_refresh_token = false;
+                        }
+                        view.input_changed(cx);
+                    }
+                    Ok(Err(MantaError::Cancelled)) => {
+                        cx.notify();
+                    }
+                    Ok(Err(e)) => {
+                        view.oauth_error = Some(e.to_string());
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        view.oauth_error = Some(format!("Browser sign-in failed: {e}"));
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn error(&self, field: Field) -> Option<String> {
         self.errors
             .iter()
@@ -1134,6 +1489,40 @@ impl ConnectionFormView {
             .as_ref()
             .is_some_and(|e| which.is_set(&e.stored) && !which.is_set(&e.cleared));
         let error = field.and_then(|f| self.error(f));
+        self.render_secret_box(
+            p,
+            SecretBoxProps {
+                label,
+                clear_id: which.id(),
+                input: which.input(&self.inputs),
+                clearable,
+                file_picker: false,
+                help: None,
+                error,
+            },
+            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.clear_secret(which, window, cx)
+            }),
+            cx.listener(|_, _: &ClickEvent, _, _| {}),
+        )
+    }
+
+    fn render_secret_box(
+        &self,
+        p: &Palette,
+        props: SecretBoxProps<'_>,
+        on_clear: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        on_pick: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Div {
+        let SecretBoxProps {
+            label,
+            clear_id,
+            input,
+            clearable,
+            file_picker,
+            help,
+            error,
+        } = props;
         div()
             .flex()
             .flex_col()
@@ -1148,26 +1537,37 @@ impl ConnectionFormView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(
-                                Input::new(which.input(&self.inputs))
-                                    .manta_input(InputSize::Regular),
-                            ),
+                            .child(Input::new(input).manta_input(InputSize::Regular)),
                     )
+                    .when(file_picker, |d| {
+                        d.child(
+                            ghost_button(
+                                SharedString::from(format!("pick-{clear_id}")),
+                                "Browse…",
+                                Some(IconName::FolderOpen),
+                            )
+                            .on_click(on_pick),
+                        )
+                    })
                     .when(clearable, |d| {
                         d.child(
                             ghost_button(
-                                SharedString::from(format!("clear-{}", which.id())),
+                                SharedString::from(format!("clear-{clear_id}")),
                                 "Clear",
                                 None,
                             )
-                            .on_click(cx.listener(
-                                move |this, _: &ClickEvent, window, cx| {
-                                    this.clear_secret(which, window, cx)
-                                },
-                            )),
+                            .on_click(on_clear),
                         )
                     }),
             )
+            .when_some(help, |d, msg| {
+                d.child(
+                    div()
+                        .type_role(TypeRole::Secondary)
+                        .text_color(rgb(p.muted))
+                        .child(msg),
+                )
+            })
             .when_some(error, |d, msg| {
                 d.child(
                     div()
@@ -1176,6 +1576,95 @@ impl ConnectionFormView {
                         .child(msg),
                 )
             })
+    }
+
+    fn render_declarative_field(
+        &self,
+        p: &Palette,
+        meta: DeclarativeFieldMeta,
+        input: &Entity<InputState>,
+        field: Field,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let DeclarativeFieldMeta {
+            id,
+            label,
+            placeholder,
+            help,
+            kind,
+            file_picker,
+        } = meta;
+        let error = self.error(field);
+        if kind.is_secret() {
+            let clearable = self
+                .editing
+                .as_ref()
+                .is_some_and(|e| e.stored.has_field(id) && !e.cleared.has_field(id));
+            return self.render_secret_box(
+                p,
+                SecretBoxProps {
+                    label,
+                    clear_id: id,
+                    input,
+                    clearable,
+                    file_picker,
+                    help,
+                    error,
+                },
+                cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.clear_declarative_secret(id, placeholder, window, cx)
+                }),
+                cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.pick_secret_file(id, window, cx)
+                }),
+            );
+        }
+
+        let input_for_browse = input.clone();
+        let row = div()
+            .flex()
+            .items_end()
+            .gap_2()
+            .child(self.field(p, label, input, Some(field)).flex_1().min_w_0())
+            .when(file_picker, |d| {
+                let target = input_for_browse.clone();
+                d.child(
+                    ghost_button(
+                        SharedString::from(format!("browse-{id}")),
+                        "Browse…",
+                        Some(IconName::FolderOpen),
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        let target = target.clone();
+                        this.pick_path(
+                            false,
+                            "Select file",
+                            window,
+                            cx,
+                            move |_, path, window, cx| {
+                                let path = path.display().to_string();
+                                target.update(cx, |state, cx| state.set_value(path, window, cx));
+                            },
+                        );
+                    })),
+                )
+            });
+
+        if let Some(msg) = help {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(row)
+                .child(
+                    div()
+                        .type_role(TypeRole::Secondary)
+                        .text_color(rgb(p.muted))
+                        .child(msg),
+                )
+        } else {
+            row
+        }
     }
 
     /// Environment as one joined control: each part is a coloured dot and its label.
@@ -1255,11 +1744,12 @@ impl ConnectionFormView {
 
     fn render_file_section(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
-        let remote_sqlite = self.model.engine == EngineKind::Sqlite
+        let features = self.model.engine.spec().features;
+        let remote_file = features.supports_ssh_tunnel
             && (self.model.tunnel_mode == TunnelMode::Ssh
                 || self.model.ssh_profile_id.is_some());
-        let file_label = if remote_sqlite {
-            "Remote SQLite path"
+        let file_label = if remote_file {
+            "Remote database file"
         } else {
             "Database file"
         };
@@ -1279,7 +1769,7 @@ impl ConnectionFormView {
                         )
                         .flex_1(),
                     )
-                    .when(!remote_sqlite, |d| {
+                    .when(!remote_file, |d| {
                         d.child(
                             ghost_button("browse-file", "Browse…", Some(IconName::FolderOpen))
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -1299,7 +1789,7 @@ impl ConnectionFormView {
                         )
                     }),
             )
-            .when(remote_sqlite, |d| {
+            .when(remote_file, |d| {
                 d.child(
                     div()
                         .px_2p5()
@@ -1310,10 +1800,10 @@ impl ConnectionFormView {
                         .border_color(with_alpha(p.accent, 0.30))
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.text))
-                        .child("Remote SQLite over SSH: downloads a local working copy on connect and uploads writes atomically."),
+                        .child("Remote database over SSH: downloads a local working copy on connect and uploads writes atomically."),
                 )
             })
-            .when(self.model.engine == EngineKind::Sqlite, |d| {
+            .when(features.supports_file_encryption, |d| {
                 d.child(self.secret_field(&p, "SQLCipher key", Secret::SqlcipherKey, None, cx))
             })
             .child(self.render_org_section(cx))
@@ -1486,7 +1976,172 @@ impl ConnectionFormView {
                     )
                 },
             )
+            .children(self.model.engine.spec().server_extra_fields.iter().filter_map(|ef| {
+                let input = self.extra_inputs.get(ef.id)?;
+                Some(self.render_declarative_field(
+                    &p,
+                    ef.into(),
+                    input,
+                    Field::ExtraField(ef.id),
+                    cx,
+                ))
+            }))
             .child(self.render_org_section(cx))
+    }
+
+    fn render_cloud_section(&self, cloud: &'static CloudFormSpec, cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
+        let active_mode = self.model.active_cloud_auth_mode(cloud);
+        let active_mode_id = active_mode.map(|m| m.id).unwrap_or("");
+        let uses_oauth = active_mode.is_some_and(|m| m.uses_interactive_oauth);
+
+        let mut body = tab_body().child(self.render_name_row(cx));
+
+        if !cloud.auth_modes.is_empty() {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(field_label("Authentication", &p))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(cloud.auth_modes.iter().map(|mode| {
+                                let mode_id = mode.id;
+                                ghost_button(
+                                    SharedString::from(format!("cloud-auth-{mode_id}")),
+                                    mode.label,
+                                    None,
+                                )
+                                .selected(mode_id == active_mode_id)
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _, cx| {
+                                        this.switch_cloud_auth_mode(mode_id, cx);
+                                    },
+                                ))
+                            })),
+                    )
+                    .when_some(active_mode.and_then(|m| m.description), |d, desc| {
+                        d.child(
+                            div()
+                                .type_role(TypeRole::Secondary)
+                                .text_color(rgb(p.muted))
+                                .child(desc),
+                        )
+                    }),
+            );
+        }
+
+        for cf in cloud.fields {
+            if !self.model.is_cloud_field_visible(cloud, cf.id) {
+                continue;
+            }
+            if let Some(input) = self.cloud_inputs.get(cf.id) {
+                body = body.child(self.render_declarative_field(
+                    &p,
+                    cf.into(),
+                    input,
+                    Field::CloudField(cf.id),
+                    cx,
+                ));
+            }
+        }
+
+        if uses_oauth {
+            body = body.child(self.render_oauth_strip(&p, cx));
+        }
+
+        body.child(self.render_org_section(cx))
+    }
+
+    fn render_oauth_strip(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let in_progress = self.oauth_flow.is_some();
+        let stored = self.editing.as_ref().map(|e| e.stored).unwrap_or_default();
+        let cleared = self.editing.as_ref().map(|e| e.cleared).unwrap_or_default();
+        let status = self.model.oauth_status(&stored, &cleared);
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        let status_label = format_oauth_status_pill(&status, in_progress, now_unix);
+        let (pill_fg, pill_bg) = if in_progress {
+            (p.accent, composite(p.accent, ACCESS_PILL_ALPHA, p.panel))
+        } else {
+            match &status {
+                OAuthUiStatus::NotSignedIn => {
+                    (p.muted, composite(p.muted, ACCESS_PILL_ALPHA, p.panel))
+                }
+                OAuthUiStatus::SignedIn { expires_at } => {
+                    let fg = if expires_at.is_some_and(|ts| ts <= now_unix) {
+                        p.warning
+                    } else {
+                        p.success
+                    };
+                    (fg, composite(fg, ACCESS_PILL_ALPHA, p.panel))
+                }
+            }
+        };
+        let signed_in = !matches!(status, OAuthUiStatus::NotSignedIn);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2p5()
+            .corner_md()
+            .border_1()
+            .border_color(rgb(p.border))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(field_label("Browser OAuth session", p))
+                    .child(pill(status_label, None, pill_fg, rgb(pill_bg)).flex_none()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(!in_progress, |d| {
+                        d.child(
+                            outline_button("oauth-sign-in", "Sign in with Browser", None)
+                                .disabled(self.saving)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.start_oauth_flow(cx)
+                                })),
+                        )
+                        .when(signed_in, |d| {
+                            d.child(
+                                ghost_button("oauth-sign-out", "Sign out", None)
+                                    .disabled(self.saving)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.sign_out_oauth(cx)
+                                    })),
+                            )
+                        })
+                    })
+                    .when(in_progress, |d| {
+                        d.child(
+                            ghost_button("oauth-cancel", "Cancel", None).on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| this.cancel_oauth_flow(cx),
+                            )),
+                        )
+                    }),
+            )
+            .when_some(self.oauth_error.clone(), |d, err| {
+                d.child(
+                    div()
+                        .type_role(TypeRole::Secondary)
+                        .text_color(rgb(p.danger))
+                        .child(err),
+                )
+            })
     }
 
     fn render_ssh_section(&self, cx: &mut Context<Self>) -> Div {
@@ -2084,7 +2739,6 @@ impl ConnectionFormView {
         cx: &mut Context<Self>,
     ) -> (TabBar, Div, AnyElement, Div) {
         let p = palette(cx);
-        let kind = form_kind(self.model.engine);
         let tabs = tabs_for_engine(self.model.engine);
         let tab = if tabs.contains(&self.tab) {
             self.tab
@@ -2113,9 +2767,12 @@ impl ConnectionFormView {
                     cx.notify();
                 }
             }));
-        let body = match (tab, kind) {
-            (FormTab::General, FormKind::File) => self.render_file_section(cx),
-            (FormTab::General, FormKind::Server) => self.render_server_section(cx),
+        let body = match (tab, self.model.engine.spec().form_kind) {
+            (FormTab::General, ConnectionFormKind::File) => self.render_file_section(cx),
+            (FormTab::General, ConnectionFormKind::Server) => self.render_server_section(cx),
+            (FormTab::General, ConnectionFormKind::Cloud(cloud)) => {
+                self.render_cloud_section(cloud, cx)
+            }
             (FormTab::Ssh, _) => self.render_ssh_section(cx),
             (FormTab::Tls, _) => self.render_tls_section(cx),
             (FormTab::Safety, _) => self.render_workspace_section(cx),
@@ -2304,16 +2961,64 @@ impl Render for ConnectionFormView {
     }
 }
 
-fn url_placeholder_for(engine: EngineKind) -> &'static str {
-    match engine {
-        EngineKind::Postgres => "postgres://user:password@host:5432/database",
-        EngineKind::MySql => "mysql://user:password@host:3306/database",
-        EngineKind::MariaDb => "mariadb://user:password@host:3306/database",
-        EngineKind::ClickHouse => "clickhouse://user:password@host:8123/default",
-        EngineKind::MsSql => "mssql://user:password@host:1433/master",
-        EngineKind::Redis => "redis://:password@host:6379/0",
-        EngineKind::MongoDb => "mongodb://user:password@host:27017/admin",
-        EngineKind::Sqlite => "sqlite:///path/to/database.db",
-        EngineKind::DuckDb => "duckdb:///path/to/database.duckdb",
+struct SecretBoxProps<'a> {
+    label: &'static str,
+    clear_id: &'static str,
+    input: &'a Entity<InputState>,
+    clearable: bool,
+    file_picker: bool,
+    help: Option<&'static str>,
+    error: Option<String>,
+}
+
+struct DeclarativeFieldMeta {
+    id: &'static str,
+    label: &'static str,
+    placeholder: &'static str,
+    help: Option<&'static str>,
+    kind: CloudFieldKind,
+    file_picker: bool,
+}
+
+impl From<&ExtraFieldSpec> for DeclarativeFieldMeta {
+    fn from(spec: &ExtraFieldSpec) -> Self {
+        Self {
+            id: spec.id,
+            label: spec.label,
+            placeholder: spec.placeholder,
+            help: spec.help,
+            kind: spec.kind,
+            file_picker: false,
+        }
+    }
+}
+
+impl From<&CloudFieldSpec> for DeclarativeFieldMeta {
+    fn from(spec: &CloudFieldSpec) -> Self {
+        Self {
+            id: spec.id,
+            label: spec.label,
+            placeholder: spec.placeholder,
+            help: spec.help,
+            kind: spec.kind,
+            file_picker: spec.file_picker,
+        }
+    }
+}
+
+fn url_placeholder_for(engine: EngineKind) -> String {
+    let spec = engine.spec();
+    let scheme = spec.url_schemes.first().copied().unwrap_or("db");
+    match spec.form_kind {
+        ConnectionFormKind::File => format!("{scheme}:///path/to/database.db"),
+        ConnectionFormKind::Server => {
+            let port_part = spec
+                .default_port
+                .map(|p| format!(":{p}"))
+                .unwrap_or_default();
+            let db_part = spec.implicit_default_database.unwrap_or("database");
+            format!("{scheme}://user:password@host{port_part}/{db_part}")
+        }
+        ConnectionFormKind::Cloud(_) => String::new(),
     }
 }
