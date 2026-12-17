@@ -819,7 +819,7 @@ pub(crate) const REDSHIFT_SPEC: EngineSpec = EngineSpec {
     label: "Redshift",
     short_badge: "RS",
     category: EngineCategory::Analytics,
-    aliases: &["redshift", "amazon redshift", "rs", "aws"],
+    aliases: &["redshift", "amazon redshift", "rs"],
     data_model: DataModel::Tabular,
     classifier: ClassifierKind::Sql,
     form_kind: ConnectionFormKind::Server,
@@ -875,6 +875,17 @@ pub(crate) const REDSHIFT_SPEC: EngineSpec = EngineSpec {
     },
 };
 
+const OLAP_MYSQL_DANGEROUS_FUNCTIONS: &[&str] = &[
+    "export",
+    "outfile",
+    "s3",
+    "hdfs",
+    "broker_load",
+    "local",
+    "files",
+    "file",
+];
+
 pub(crate) const DORIS_SPEC: EngineSpec = EngineSpec {
     kind: EngineKind::Doris,
     release_status: ReleaseStatus::ReleaseComplete,
@@ -896,7 +907,7 @@ pub(crate) const DORIS_SPEC: EngineSpec = EngineSpec {
         supports_dml_limit_one: false,
         ddl_sync_group: None,
         type_family_group: Some(TypeFamilyGroup::OlapMySql),
-        extra_dangerous_functions: &["export", "outfile", "s3", "hdfs", "broker_load"],
+        extra_dangerous_functions: OLAP_MYSQL_DANGEROUS_FUNCTIONS,
         ..MYSQL_FAMILY_SQL
     }),
     server_extra_fields: &[],
@@ -942,7 +953,7 @@ pub(crate) const STARROCKS_SPEC: EngineSpec = EngineSpec {
         supports_dml_limit_one: false,
         ddl_sync_group: None,
         type_family_group: Some(TypeFamilyGroup::OlapMySql),
-        extra_dangerous_functions: &["export", "outfile", "s3", "hdfs", "broker_load"],
+        extra_dangerous_functions: OLAP_MYSQL_DANGEROUS_FUNCTIONS,
         ..MYSQL_FAMILY_SQL
     }),
     server_extra_fields: &[],
@@ -1469,6 +1480,8 @@ mod tests {
         assert!(rs.uses_schema_namespace);
         assert_eq!(rs.default_schema, Some("public"));
         assert_eq!(rs.url_schemes, &["redshift", "redshifts"]);
+        assert_eq!(rs.aliases, &["redshift", "amazon redshift", "rs"]);
+        assert!(!rs.aliases.contains(&"aws"));
         assert_eq!(
             rs.options_kind,
             crate::engine_spec::EngineOptionsKind::Redshift
@@ -1537,7 +1550,16 @@ mod tests {
             assert_eq!(sql.type_family_group, Some(TypeFamilyGroup::OlapMySql));
             assert_eq!(
                 sql.extra_dangerous_functions,
-                &["export", "outfile", "s3", "hdfs", "broker_load"]
+                &[
+                    "export",
+                    "outfile",
+                    "s3",
+                    "hdfs",
+                    "broker_load",
+                    "local",
+                    "files",
+                    "file",
+                ]
             );
         }
 

@@ -1,6 +1,6 @@
 //! Shared MySQL-wire OLAP Server Dashboard & Maintenance dialect for Apache Doris and
-//! StarRocks (`SHOW FULL PROCESSLIST`, `KILL QUERY` / `KILL`, `ANALYZE TABLE`, and
-//! `information_schema.user_privileges`).
+//! StarRocks (`SHOW FULL PROCESSLIST`, `KILL QUERY` / `KILL`, `ANALYZE TABLE`,
+//! `information_schema.*_privileges` on Doris, and `sys.grants_to_users` on StarRocks 3.x).
 
 use manta_core::connection::EngineKind;
 use manta_core::driver::QueryResult;

@@ -2,7 +2,7 @@
 
 use manta_core::connection::EngineKind;
 use manta_core::driver::{ColumnInfo, Value};
-use manta_core::engine_spec::{HiddenRowId, SqlParserDialectKind};
+use manta_core::engine_spec::{HiddenRowId, SqlParserDialectKind, TypeFamilyGroup};
 
 /// Formats `v` as a SQL literal for `engine`. When `exact` is true, numeric-looking text is
 /// emitted bare (for `NUMERIC`/`DECIMAL` columns in SQL export); when false, `Value::Text` is
@@ -51,10 +51,19 @@ pub(crate) fn sql_literal(engine: EngineKind, v: &Value, exact: bool) -> String 
         Value::Text(t) => quote_text(t, mysql),
         Value::Bytes(b) => {
             let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
-            if pg {
-                format!("'\\x{hex}'::bytea")
-            } else {
-                format!("X'{hex}'")
+            match sql_spec.and_then(|s| s.type_family_group) {
+                Some(TypeFamilyGroup::Postgres) => format!("'\\x{hex}'::bytea"),
+                Some(TypeFamilyGroup::Redshift) => format!("FROM_HEX('{hex}')"),
+                Some(TypeFamilyGroup::QuestDb) => format!("'\\x{hex}'"),
+                Some(
+                    TypeFamilyGroup::MySql
+                    | TypeFamilyGroup::OlapMySql
+                    | TypeFamilyGroup::Sqlite
+                    | TypeFamilyGroup::DuckDb
+                    | TypeFamilyGroup::MsSql
+                    | TypeFamilyGroup::ClickHouse,
+                )
+                | None => format!("X'{hex}'"),
             }
         }
         Value::Json(j) => quote_text(&j.to_string(), mysql),
@@ -131,5 +140,16 @@ mod tests {
             assert_eq!(exact_number_digits(t), None, "{t}");
         }
         assert_eq!(hex(&[0xde, 0xad]), "0xdead");
+    }
+
+    #[test]
+    fn sql_literal_bytes_per_engine() {
+        let bytes = Value::Bytes(vec![0xde, 0xad]);
+        assert_eq!(sql_literal(EngineKind::Postgres, &bytes, false), "'\\xdead'::bytea");
+        assert_eq!(sql_literal(EngineKind::Redshift, &bytes, false), "FROM_HEX('dead')");
+        assert_eq!(sql_literal(EngineKind::QuestDb, &bytes, false), "'\\xdead'");
+        assert_eq!(sql_literal(EngineKind::Doris, &bytes, false), "X'dead'");
+        assert_eq!(sql_literal(EngineKind::StarRocks, &bytes, false), "X'dead'");
+        assert_eq!(sql_literal(EngineKind::MySql, &bytes, false), "X'dead'");
     }
 }

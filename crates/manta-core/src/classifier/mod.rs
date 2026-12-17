@@ -979,6 +979,12 @@ mod tests {
                 "SELECT * FROM t INTO OUTFILE '/tmp/x'",
                 "SELECT LOAD_FILE('/etc/passwd')",
                 "SELECT GET_LOCK('a', 10)",
+                "SELECT * FROM local('file_path' = '/etc/passwd')",
+                "SELECT * FROM local('/etc/passwd')",
+                "SELECT * FROM files('path' = 's3://b/k')",
+                "SELECT * FROM files('s3://b/k')",
+                "SELECT * FROM file('/etc/passwd')",
+                "SELECT file('/etc/passwd')",
             ] {
                 let res = QueryClassifier::classify(engine, dangerous_sql);
                 assert!(
@@ -986,6 +992,18 @@ mod tests {
                     "{engine:?} dangerous construct must NOT classify as Read: {dangerous_sql} => {res:?}"
                 );
             }
+            assert_eq!(
+                QueryClassifier::classify(engine, "SELECT * FROM local('/etc/passwd')").kind,
+                StatementKind::Write
+            );
+            assert_eq!(
+                QueryClassifier::classify(engine, "SELECT * FROM files('s3://b/k')").kind,
+                StatementKind::Write
+            );
+            assert_eq!(
+                QueryClassifier::classify(engine, "SELECT * FROM file('/etc/passwd')").kind,
+                StatementKind::Write
+            );
             assert_eq!(
                 QueryClassifier::classify(engine, "SELECT * FROM s3('s3://bucket/file')").kind,
                 StatementKind::Write

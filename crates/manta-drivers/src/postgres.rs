@@ -1079,6 +1079,9 @@ impl PostgresDriver {
             {
                 Ok(r) => out.push(r),
                 Err(e) => {
+                    if self.flavor.uses_simple_protocol_only() {
+                        plain = false;
+                    }
                     failure = Some(e);
                     break;
                 }
@@ -1149,10 +1152,23 @@ async fn run_questdb_query(
     };
     let mut rows = Vec::new();
     let mut truncated = false;
-    let stream = client.simple_query_raw(sql).await.map_err(pg_err)?;
+    let stream = match client.simple_query_raw(sql).await {
+        Ok(s) => s,
+        Err(e) => {
+            *plain = false;
+            return Err(pg_err(e));
+        }
+    };
     let mut stream = std::pin::pin!(stream);
     while let Some(msg) = stream.next().await {
-        match msg.map_err(pg_err)? {
+        let msg = match msg {
+            Ok(m) => m,
+            Err(e) => {
+                *plain = false;
+                return Err(pg_err(e));
+            }
+        };
+        match msg {
             SimpleQueryMessage::RowDescription(cols) => {
                 if columns.is_empty() {
                     columns = simple_columns_to_info(cols.as_ref());
@@ -1200,7 +1216,13 @@ async fn run_questdb_stream(
         Some((t, c)) => (t, Some(c)),
         None => (Vec::new(), None),
     };
-    let stream = client.simple_query_raw(sql).await.map_err(pg_err)?;
+    let stream = match client.simple_query_raw(sql).await {
+        Ok(s) => s,
+        Err(e) => {
+            *plain = false;
+            return Err(pg_err(e));
+        }
+    };
     let mut stream = std::pin::pin!(stream);
     let mut sent = 0u64;
     let mut sent_columns = false;
@@ -1208,7 +1230,14 @@ async fn run_questdb_stream(
     let mut rows = Vec::with_capacity(batch);
 
     while let Some(msg) = stream.next().await {
-        match msg.map_err(pg_err)? {
+        let msg = match msg {
+            Ok(m) => m,
+            Err(e) => {
+                *plain = false;
+                return Err(pg_err(e));
+            }
+        };
+        match msg {
             SimpleQueryMessage::RowDescription(cols) => {
                 if !sent_columns {
                     let columns = prepared_cols
@@ -2456,6 +2485,9 @@ impl DriverAdapter for PostgresDriver {
         let mut exec = self.track(&conn, prefix).await?;
         let mut plain = true;
         let result = run_stream(conn.client(), self.flavor, &sql, batch, &tx, &mut plain).await;
+        if result.is_err() && self.flavor.uses_simple_protocol_only() {
+            plain = false;
+        }
         finish_exec(&mut exec);
         let rolled_back = conn.reset_read(plain).await;
         let sent = result?;
@@ -4766,6 +4798,66 @@ mod tests {
                     "QuestDB emitted forbidden SQL `{forbidden}`: {simple_queries:?}"
                 );
             }
+        }
+
+        #[tokio::test]
+        async fn questdb_errored_read_and_stream_discard_connection_from_pool() {
+            let (port, startups, _queries, handle) = spawn_mock_questdb().await;
+            let mut cfg = ConnectionConfig::new(
+                "qd-err-pool",
+                EngineKind::QuestDb,
+                manta_core::connection::EnvTag::Local,
+            );
+            cfg.host = Some("127.0.0.1".into());
+            cfg.port = Some(port);
+            let ssh = Arc::new(SshTunnelManager::new(
+                Vec::new(),
+                std::env::temp_dir().join("manta-qd-err-pool-kh"),
+            ));
+            let drv = PostgresDriver::connect(&cfg, &ResolvedSecrets::default(), ssh)
+                .await
+                .unwrap();
+
+            assert_eq!(startups.lock().unwrap().len(), 1);
+
+            // Successful read reuses the initial pooled connection.
+            drv.execute_read("qdb", "SELECT 1", None).await.unwrap();
+            assert_eq!(startups.lock().unwrap().len(), 1);
+
+            // Errored read must discard the connection instead of returning it to the pool.
+            assert!(drv.execute_read("qdb", "SELECT * FROM FAIL_STMT", None).await.is_err());
+            drv.execute_read("qdb", "SELECT 1", None).await.unwrap();
+            assert_eq!(
+                startups.lock().unwrap().len(),
+                2,
+                "errored QuestDB execute_read connection must be discarded, not reused"
+            );
+
+            // Errored stream_read must also discard the connection instead of returning it to the pool.
+            let (tx, _rx) = tokio::sync::mpsc::channel(4);
+            assert!(
+                drv.stream_read(
+                    "qdb",
+                    ReadSource::Query("SELECT * FROM FAIL_STMT".into()),
+                    4,
+                    tx,
+                )
+                .await
+                .is_err()
+            );
+            let (tx2, mut rx2) = tokio::sync::mpsc::channel(4);
+            drv.stream_read("qdb", ReadSource::Query("SELECT 1".into()), 4, tx2)
+                .await
+                .unwrap();
+            while rx2.recv().await.is_some() {}
+            assert_eq!(
+                startups.lock().unwrap().len(),
+                3,
+                "errored QuestDB stream_read connection must be discarded, not reused"
+            );
+
+            drv.close().await.unwrap();
+            handle.abort();
         }
     }
 }
