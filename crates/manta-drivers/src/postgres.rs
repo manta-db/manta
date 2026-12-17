@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use bytes::{BufMut, BytesMut};
 use deadpool_postgres::{ManagerConfig, Object, Pool, RecyclingMethod, Runtime};
-use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
+use manta_core::connection::{
+    ConnectionConfig, EngineKind, EngineOptions, RedshiftAuthMode, ResolvedSecrets,
+};
 use manta_core::driver::{
     CellEdit, ColumnInfo, ColumnOrigin, DataModel, DriverAdapter, DriverCapabilities, FailedRow,
     FailedStatement, ForeignKeyInfo, ImportBatchMsg, ImportedRow, IndexInfo, ObjectSchema,
@@ -38,14 +40,317 @@ use crate::sql_util::{
 use crate::ssh::{ActiveTunnel, SshTunnelManager};
 use crate::tls::build_rustls_config;
 
-const ENGINE: EngineKind = EngineKind::Postgres;
 const POOL_SIZE: usize = 8;
 const CURSOR: &str = "manta_cur";
 
-/// `now()` is the transaction's start and `statement_timestamp()` this statement's: they differ
-/// only while an explicit transaction block is still open. Unlike a `SAVEPOINT` probe it never
-/// errors on an idle session, so a successful write leaves nothing in the server log.
-const OPEN_TRANSACTION_PROBE: &str = "SELECT now() <> statement_timestamp()";
+/// Wire/catalog dialect flavor parameterized within [`PostgresDriver`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PostgresFlavor {
+    Postgres,
+    Redshift,
+}
+
+impl PostgresFlavor {
+    fn from_engine(engine: EngineKind) -> Result<Self> {
+        match engine {
+            EngineKind::Postgres => Ok(Self::Postgres),
+            #[cfg(feature = "redshift")]
+            EngineKind::Redshift => Ok(Self::Redshift),
+            #[cfg(not(feature = "redshift"))]
+            EngineKind::Redshift => Err(MantaError::Unsupported(
+                "Redshift driver support is not enabled in this build".into(),
+            )),
+            other => Err(MantaError::Unsupported(format!(
+                "PostgresDriver does not handle engine {other:?}"
+            ))),
+        }
+    }
+
+    pub(crate) fn capabilities(self) -> DriverCapabilities {
+        match self {
+            Self::Postgres => DriverCapabilities {
+                data_model: DataModel::Tabular,
+                supports_schemas: true,
+                supports_transactions: true,
+                supports_explain: true,
+                supports_cancel: true,
+                supports_inline_edit: true,
+                supports_pagination: true,
+            },
+            Self::Redshift => DriverCapabilities {
+                data_model: DataModel::Tabular,
+                supports_schemas: true,
+                supports_transactions: true,
+                supports_explain: true,
+                supports_cancel: true,
+                supports_inline_edit: false,
+                supports_pagination: true,
+            },
+        }
+    }
+
+    fn sets_application_name(self) -> bool {
+        match self {
+            Self::Postgres => true,
+            // Redshift (PG 8.0.2 core) can reject `application_name` in the startup packet.
+            Self::Redshift => false,
+        }
+    }
+
+    fn supports_savepoints(self) -> bool {
+        match self {
+            Self::Postgres => true,
+            Self::Redshift => false,
+        }
+    }
+
+    fn enforces_classifier_on_read(self) -> bool {
+        match self {
+            Self::Postgres => false,
+            Self::Redshift => true,
+        }
+    }
+}
+
+pub(crate) fn read_reset_statements(flavor: PostgresFlavor) -> &'static [&'static str] {
+    match flavor {
+        PostgresFlavor::Postgres => &["ROLLBACK", "SELECT pg_advisory_unlock_all()"],
+        // Redshift has no advisory lock functions (`pg_advisory_unlock_all()` fails).
+        PostgresFlavor::Redshift => &["ROLLBACK"],
+    }
+}
+
+pub(crate) fn pool_recycling_method(flavor: PostgresFlavor) -> RecyclingMethod {
+    match flavor {
+        PostgresFlavor::Postgres => RecyclingMethod::Clean,
+        // `RecyclingMethod::Clean` runs `pg_advisory_unlock_all()`, `UNLISTEN *`, and `DISCARD`,
+        // all of which fail on Redshift.
+        PostgresFlavor::Redshift => RecyclingMethod::Custom("SELECT 1".into()),
+    }
+}
+
+/// `now()`/`SYSDATE` is the transaction's start and `statement_timestamp()`/`GETDATE()` this
+/// statement's: they differ only while an explicit transaction block is still open. Unlike a
+/// `SAVEPOINT` probe it never errors on an idle session, so a successful write leaves nothing in
+/// the server log.
+pub(crate) fn open_transaction_probe_sql(flavor: PostgresFlavor) -> &'static str {
+    match flavor {
+        PostgresFlavor::Postgres => "SELECT now() <> statement_timestamp()",
+        PostgresFlavor::Redshift => "SELECT SYSDATE <> GETDATE()",
+    }
+}
+
+pub(crate) fn list_relations_sql(flavor: PostgresFlavor, has_filter: bool) -> &'static str {
+    match (flavor, has_filter) {
+        (PostgresFlavor::Postgres, true) | (PostgresFlavor::Postgres, false) => {
+            "SELECT c.oid::int8, n.nspname::text, c.relname::text, c.relkind::text \
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.relkind IN ('r','p','v','m','f') \
+               AND n.nspname NOT IN ('pg_catalog','information_schema') \
+               AND n.nspname NOT LIKE 'pg\\_toast%' \
+               AND ($1::text IS NULL OR c.relname = $1 OR n.nspname || '.' || c.relname = $1) \
+             ORDER BY n.nspname, c.relname"
+        }
+        (PostgresFlavor::Redshift, false) => {
+            "SELECT c.oid::int8, n.nspname::text, c.relname::text, c.relkind::text \
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.relkind IN ('r','v','m','f') \
+               AND n.nspname NOT IN ('pg_catalog','pg_internal','information_schema') \
+               AND n.nspname NOT LIKE 'pg\\_toast%' \
+               AND n.nspname NOT LIKE 'pg\\_temp%' \
+             ORDER BY n.nspname, c.relname"
+        }
+        (PostgresFlavor::Redshift, true) => {
+            "SELECT c.oid::int8, n.nspname::text, c.relname::text, c.relkind::text \
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.relkind IN ('r','v','m','f') \
+               AND n.nspname NOT IN ('pg_catalog','pg_internal','information_schema') \
+               AND n.nspname NOT LIKE 'pg\\_toast%' \
+               AND n.nspname NOT LIKE 'pg\\_temp%' \
+               AND (c.relname = $1 OR n.nspname || '.' || c.relname = $1) \
+             ORDER BY n.nspname, c.relname"
+        }
+    }
+}
+
+fn oid_in_list(oids: &[i64]) -> String {
+    oids.iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub(crate) fn columns_sql(flavor: PostgresFlavor, oids: &[i64]) -> String {
+    match flavor {
+        PostgresFlavor::Postgres => {
+            "SELECT a.attrelid::int8, a.attname::text, format_type(a.atttypid, a.atttypmod), \
+                    NOT a.attnotnull, pg_get_expr(d.adbin, d.adrelid), a.attidentity::text, \
+                    a.attgenerated::text, \
+                    EXISTS (SELECT 1 FROM pg_index i \
+                            WHERE i.indrelid = a.attrelid AND i.indisprimary \
+                              AND a.attnum = ANY(i.indkey)), \
+                    ARRAY(SELECT e.enumlabel::text \
+                          FROM pg_enum e JOIN pg_type t ON t.oid = a.atttypid \
+                          WHERE e.enumtypid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END \
+                          ORDER BY e.enumsortorder) \
+             FROM pg_attribute a \
+             LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+             WHERE a.attrelid = ANY($1::int8[]::oid[]) AND a.attnum > 0 AND NOT a.attisdropped \
+             ORDER BY a.attrelid, a.attnum"
+                .to_string()
+        }
+        PostgresFlavor::Redshift => {
+            let in_list = oid_in_list(oids);
+            format!(
+                "SELECT a.attrelid::int8, a.attname::text, format_type(a.atttypid, a.atttypmod), \
+                        NOT a.attnotnull, pg_get_expr(d.adbin, d.adrelid) \
+                 FROM pg_attribute a \
+                 LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+                 WHERE a.attrelid IN ({in_list}) AND a.attnum > 0 AND NOT a.attisdropped \
+                 ORDER BY a.attrelid, a.attnum"
+            )
+        }
+    }
+}
+
+pub(crate) fn list_functions_sql(flavor: PostgresFlavor) -> &'static str {
+    match flavor {
+        PostgresFlavor::Postgres => {
+            "SELECT p.prokind::text, n.nspname::text, p.proname::text, \
+                    pg_get_function_identity_arguments(p.oid) \
+             FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+             WHERE p.prokind IN ('f','p') \
+               AND n.nspname NOT IN ('pg_catalog','information_schema') \
+               AND n.nspname NOT LIKE 'pg\\_toast%' \
+               AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid \
+                               AND d.classid = 'pg_proc'::regclass AND d.deptype = 'e')"
+        }
+        PostgresFlavor::Redshift => {
+            "SELECT CASE WHEN p.prorettype = 0 THEN 'p' ELSE 'f' END, \
+                    n.nspname::text, p.proname::text, oidvectortypes(p.proargtypes)::text \
+             FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+             WHERE NOT p.proisagg \
+               AND n.nspname NOT IN ('pg_catalog','pg_internal','information_schema') \
+               AND n.nspname NOT LIKE 'pg\\_toast%' \
+               AND n.nspname NOT LIKE 'pg\\_temp%'"
+        }
+    }
+}
+
+pub(crate) fn list_triggers_sql(flavor: PostgresFlavor) -> Option<&'static str> {
+    match flavor {
+        PostgresFlavor::Postgres => Some(
+            "SELECT n.nspname::text, t.tgname::text, n.nspname::text || '.' || c.relname::text \
+             FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE NOT t.tgisinternal \
+               AND n.nspname NOT IN ('pg_catalog','information_schema') \
+               AND n.nspname NOT LIKE 'pg\\_toast%' \
+               AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = t.oid \
+                               AND d.classid = 'pg_trigger'::regclass AND d.deptype = 'e') \
+               AND NOT (c.relispartition AND EXISTS (SELECT 1 FROM pg_inherits i \
+                    JOIN pg_trigger pt ON pt.tgrelid = i.inhparent AND pt.tgname = t.tgname \
+                    WHERE i.inhrelid = c.oid))",
+        ),
+        PostgresFlavor::Redshift => None,
+    }
+}
+
+pub(crate) fn list_sequences_sql(flavor: PostgresFlavor) -> Option<&'static str> {
+    match flavor {
+        PostgresFlavor::Postgres => Some(
+            "SELECT n.nspname::text, c.relname::text \
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.relkind = 'S' \
+               AND n.nspname NOT IN ('pg_catalog','information_schema') \
+               AND n.nspname NOT LIKE 'pg\\_toast%' \
+               AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = c.oid \
+                               AND d.classid = 'pg_class'::regclass AND d.deptype = 'e')",
+        ),
+        PostgresFlavor::Redshift => None,
+    }
+}
+
+pub(crate) fn declare_cursor_sql(flavor: PostgresFlavor, sql: &str) -> Option<String> {
+    match flavor {
+        PostgresFlavor::Postgres => Some(format!("DECLARE {CURSOR} NO SCROLL CURSOR FOR {sql}")),
+        PostgresFlavor::Redshift => {
+            if starts_with_query_keyword(sql) || leading_keyword(sql) == "WITH" {
+                Some(format!("DECLARE {CURSOR} CURSOR FOR {sql}"))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+pub(crate) fn close_cursor_sql(flavor: PostgresFlavor) -> String {
+    match flavor {
+        PostgresFlavor::Postgres => format!("CLOSE {CURSOR}; RELEASE SAVEPOINT manta_decl"),
+        PostgresFlavor::Redshift => format!("CLOSE {CURSOR}"),
+    }
+}
+
+pub(crate) fn attach_origins_sql(flavor: PostgresFlavor, oids: &[i64]) -> String {
+    match flavor {
+        PostgresFlavor::Postgres => {
+            "SELECT c.oid::int8, n.nspname::text, c.relname::text, a.attnum, a.attname::text \
+             FROM pg_class c \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 \
+             WHERE c.oid::int8 = ANY($1)"
+                .to_string()
+        }
+        PostgresFlavor::Redshift => {
+            let in_list = oid_in_list(oids);
+            format!(
+                "SELECT c.oid::int8, n.nspname::text, c.relname::text, a.attnum, a.attname::text \
+                 FROM pg_class c \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 \
+                 WHERE c.oid::int8 IN ({in_list})"
+            )
+        }
+    }
+}
+
+pub(crate) fn validate_read_query(
+    flavor: PostgresFlavor,
+    engine: EngineKind,
+    query: &str,
+) -> Result<()> {
+    if flavor.enforces_classifier_on_read()
+        && !manta_core::classifier::QueryClassifier::classify(engine, query).is_read_only()
+    {
+        return Err(MantaError::QueryRejected(
+            "read-only execution rejected a non-read statement".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn should_resolve_redshift_iam(
+    cfg: &ConnectionConfig,
+    secrets: &ResolvedSecrets,
+) -> bool {
+    if cfg.engine != EngineKind::Redshift {
+        return false;
+    }
+    let password_empty = secrets.password.as_deref().is_none_or(str::is_empty);
+    match cfg.engine_options.as_ref() {
+        Some(EngineOptions::Redshift {
+            auth_mode,
+            cluster_id,
+            workgroup,
+            ..
+        }) => {
+            *auth_mode == RedshiftAuthMode::AwsIam
+                || ((cluster_id.is_some() || workgroup.is_some()) && password_empty)
+                || (cfg.aws_iam.is_some() && password_empty)
+        }
+        _ => cfg.aws_iam.is_some() && password_empty,
+    }
+}
 
 /// Reads the probe's single boolean cell (`t` = a transaction is still open).
 fn probe_says_open(cell: Option<&str>) -> Result<bool> {
@@ -213,6 +518,7 @@ fn decode_bytea_hex(t: &str) -> Option<Vec<u8>> {
 struct Conn {
     obj: Option<Object>,
     dirty: bool,
+    flavor: PostgresFlavor,
 }
 
 impl Conn {
@@ -220,17 +526,15 @@ impl Conn {
         self.obj.as_ref().expect("connection present until drop")
     }
 
-    /// After a read: ends the transaction and drops session-level advisory locks (they
-    /// survive `ROLLBACK`). The connection goes back to the pool only if that succeeded and
+    /// After a read: ends the transaction and drops session-level advisory locks (on Postgres;
+    /// skipped on Redshift). The connection goes back to the pool only if that succeeded and
     /// the statement was a plain row query; anything that ran through the simple-protocol
     /// fallback (EXPLAIN, `PREPARE`, ...) might have changed session state, so it is discarded.
     async fn reset_read(&mut self, plain: bool) -> Result<()> {
         let client = self.client();
-        client.simple_query("ROLLBACK").await.map_err(pg_err)?;
-        client
-            .simple_query("SELECT pg_advisory_unlock_all()")
-            .await
-            .map_err(pg_err)?;
+        for sql in read_reset_statements(self.flavor) {
+            client.simple_query(sql).await.map_err(pg_err)?;
+        }
         self.dirty = !plain;
         Ok(())
     }
@@ -264,6 +568,8 @@ enum Tls {
 }
 
 pub struct PostgresDriver {
+    engine: EngineKind,
+    flavor: PostgresFlavor,
     base: tokio_postgres::Config,
     tls: Tls,
     default_db: String,
@@ -283,15 +589,26 @@ impl PostgresDriver {
         secrets: &ResolvedSecrets,
         ssh: Arc<SshTunnelManager>,
     ) -> Result<Self> {
+        let flavor = PostgresFlavor::from_engine(cfg.engine)?;
         let host = cfg.host.clone().unwrap_or_else(|| "localhost".into());
-        let port = cfg.port.unwrap_or(5432);
+        let port = cfg.port.or(cfg.engine.spec().default_port).unwrap_or(5432);
         let mut base = tokio_postgres::Config::new();
-        base.user(cfg.username.as_deref().unwrap_or("postgres"));
-        if let Some(pw) = &secrets.password {
-            base.password(pw);
+
+        if should_resolve_redshift_iam(cfg, secrets) {
+            let (iam_user, iam_pw) =
+                crate::cloud_auth::resolve_redshift_iam_credentials(cfg, secrets).await?;
+            base.user(&iam_user);
+            base.password(&iam_pw);
+        } else {
+            base.user(cfg.username.as_deref().unwrap_or("postgres"));
+            if let Some(pw) = &secrets.password {
+                base.password(pw);
+            }
         }
         base.connect_timeout(Duration::from_secs(15));
-        base.application_name("manta");
+        if flavor.sets_application_name() {
+            base.application_name("manta");
+        }
 
         let mut cancel_target = (host.clone(), host.clone(), port);
         let tunnel = match ssh.open_for_connection(cfg, secrets, &host, port).await? {
@@ -316,13 +633,20 @@ impl PostgresDriver {
         } else {
             Tls::None
         };
+        let default_db = cfg
+            .default_database
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| cfg.engine.implicit_default_database().map(str::to_string))
+            .unwrap_or_else(|| "postgres".into());
         let driver = Self {
+            engine: cfg.engine,
+            flavor,
             base,
             tls,
-            default_db: cfg
-                .default_database
-                .clone()
-                .unwrap_or_else(|| "postgres".into()),
+            default_db,
             pools: Mutex::new(HashMap::new()),
             execs: Arc::default(),
             cancel_target,
@@ -359,7 +683,7 @@ impl PostgresDriver {
         let mut cfg = self.base.clone();
         cfg.dbname(db);
         let mgr_cfg = ManagerConfig {
-            recycling_method: RecyclingMethod::Clean,
+            recycling_method: pool_recycling_method(self.flavor),
         };
         let mgr = match &self.tls {
             Tls::None => deadpool_postgres::Manager::from_config(cfg, NoTls, mgr_cfg),
@@ -387,6 +711,7 @@ impl PostgresDriver {
         Ok(Conn {
             obj: Some(obj),
             dirty: false,
+            flavor: self.flavor,
         })
     }
 
@@ -446,7 +771,8 @@ impl PostgresDriver {
         let mut failure = None;
         let mut plain = true;
         for (sql, limit) in queries {
-            match run_query(conn.client(), sql, *limit, with_origin, &mut plain).await {
+            match run_query(conn.client(), self.flavor, sql, *limit, with_origin, &mut plain).await
+            {
                 Ok(r) => out.push(r),
                 Err(e) => {
                     failure = Some(e);
@@ -474,6 +800,7 @@ impl PostgresDriver {
 /// connection).
 async fn run_query(
     client: &Client,
+    flavor: PostgresFlavor,
     sql: &str,
     limit: Option<usize>,
     with_origin: bool,
@@ -484,16 +811,16 @@ async fn run_query(
     let stmt = client.prepare(sql).await.map_err(pg_err)?;
     let (types, mut columns) = describe(&stmt);
     if with_origin {
-        attach_origins(client, &stmt, &mut columns).await?;
+        attach_origins(client, flavor, &stmt, &mut columns).await?;
     }
     let mut msgs = None;
-    if !types.is_empty() && declare_cursor(client, sql).await? {
+    if !types.is_empty() && declare_cursor_for_read(client, flavor, sql, true).await? {
         let fetch = match limit {
             Some(l) => format!("FETCH FORWARD {} FROM {CURSOR}", l.saturating_add(1)),
             None => format!("FETCH ALL FROM {CURSOR}"),
         };
         let fetched = client.simple_query(&fetch).await.map_err(pg_err)?;
-        close_cursor(client).await?;
+        close_cursor(client, flavor).await?;
         msgs = Some(fetched);
     }
     let msgs = match msgs {
@@ -524,41 +851,63 @@ async fn run_query(
     })
 }
 
-/// Declares the read cursor inside a savepoint. `false` means the server refused a cursor
-/// for this statement (EXPLAIN, SHOW, ...); the savepoint is rolled back so the
-/// transaction stays usable.
-async fn declare_cursor(client: &Client, sql: &str) -> Result<bool> {
-    client
-        .simple_query("SAVEPOINT manta_decl")
-        .await
-        .map_err(pg_err)?;
-    match client
-        .execute(&format!("DECLARE {CURSOR} NO SCROLL CURSOR FOR {sql}"), &[])
-        .await
-    {
-        Ok(_) => Ok(true),
-        Err(_) => {
+/// Declares the read cursor. On Postgres uses `SAVEPOINT` + `NO SCROLL`; on Redshift (which
+/// has neither savepoints nor `NO SCROLL`) skips non-query statements up front and recovers
+/// from a rejected cursor by restarting `BEGIN READ ONLY`.
+async fn declare_cursor_for_read(
+    client: &Client,
+    flavor: PostgresFlavor,
+    sql: &str,
+    in_read_only_tx: bool,
+) -> Result<bool> {
+    let Some(decl_sql) = declare_cursor_sql(flavor, sql) else {
+        return Ok(false);
+    };
+    match flavor {
+        PostgresFlavor::Postgres => {
             client
-                .simple_query("ROLLBACK TO SAVEPOINT manta_decl")
+                .simple_query("SAVEPOINT manta_decl")
                 .await
                 .map_err(pg_err)?;
-            Ok(false)
+            match client.execute(&decl_sql, &[]).await {
+                Ok(_) => Ok(true),
+                Err(_) => {
+                    client
+                        .simple_query("ROLLBACK TO SAVEPOINT manta_decl")
+                        .await
+                        .map_err(pg_err)?;
+                    Ok(false)
+                }
+            }
         }
+        PostgresFlavor::Redshift => match client.execute(&decl_sql, &[]).await {
+            Ok(_) => Ok(true),
+            Err(e) => {
+                if !in_read_only_tx {
+                    return Err(pg_err(e));
+                }
+                client.simple_query("ROLLBACK").await.map_err(pg_err)?;
+                client
+                    .simple_query("BEGIN READ ONLY")
+                    .await
+                    .map_err(pg_err)?;
+                Ok(false)
+            }
+        },
     }
 }
 
-/// Closes the cursor from `declare_cursor` and releases its savepoint.
-async fn close_cursor(client: &Client) -> Result<()> {
-    client
-        .simple_query(&format!("CLOSE {CURSOR}; RELEASE SAVEPOINT manta_decl"))
-        .await
-        .map_err(pg_err)?;
+/// Closes the cursor from [`declare_cursor_for_read`] (and releases its savepoint on Postgres).
+async fn close_cursor(client: &Client, flavor: PostgresFlavor) -> Result<()> {
+    let sql = close_cursor_sql(flavor);
+    client.simple_query(&sql).await.map_err(pg_err)?;
     Ok(())
 }
 
 /// Resolves base-table origins for `stmt`'s columns via one catalog lookup.
 async fn attach_origins(
     client: &Client,
+    flavor: PostgresFlavor,
     stmt: &tokio_postgres::Statement,
     columns: &mut [ColumnInfo],
 ) -> Result<()> {
@@ -572,17 +921,11 @@ async fn attach_origins(
     if oids.is_empty() {
         return Ok(());
     }
-    let rows = client
-        .query(
-            "SELECT c.oid::int8, n.nspname::text, c.relname::text, a.attnum, a.attname::text \
-             FROM pg_class c \
-             JOIN pg_namespace n ON n.oid = c.relnamespace \
-             JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 \
-             WHERE c.oid::int8 = ANY($1)",
-            &[&oids],
-        )
-        .await
-        .map_err(pg_err)?;
+    let sql = attach_origins_sql(flavor, &oids);
+    let rows = match flavor {
+        PostgresFlavor::Postgres => client.query(&sql, &[&oids]).await.map_err(pg_err)?,
+        PostgresFlavor::Redshift => client.query(&sql, &[]).await.map_err(pg_err)?,
+    };
     let mut map: HashMap<(i64, i16), (String, String)> = HashMap::with_capacity(rows.len());
     for r in &rows {
         let oid: i64 = r.get(0);
@@ -673,6 +1016,7 @@ async fn send_chunks(
 /// sent; a vanished receiver ends the stream early with `Ok`.
 async fn run_stream(
     client: &Client,
+    flavor: PostgresFlavor,
     sql: &str,
     batch: usize,
     tx: &tokio::sync::mpsc::Sender<ReadBatch>,
@@ -687,7 +1031,7 @@ async fn run_stream(
     let mut sent = 0u64;
     let mut declared = false;
     if !types.is_empty() {
-        declared = declare_cursor(client, sql).await?;
+        declared = declare_cursor_for_read(client, flavor, sql, true).await?;
     }
     if declared {
         let fetch = format!("FETCH FORWARD {batch} FROM {CURSOR}");
@@ -702,7 +1046,7 @@ async fn run_stream(
                 break;
             }
         }
-        close_cursor(client).await?;
+        close_cursor(client, flavor).await?;
     } else {
         *plain = false;
         let msgs = client.simple_query(sql).await.map_err(pg_err)?;
@@ -754,7 +1098,7 @@ fn compose_sequence_ddl(
     format!(
         "CREATE SEQUENCE {} AS {data_type} INCREMENT BY {increment} MINVALUE {min} \
          MAXVALUE {max} START WITH {start} {};",
-        quote_qualified(ENGINE, Some(schema), name),
+        quote_qualified(EngineKind::Postgres, Some(schema), name),
         if cycle { "CYCLE" } else { "NO CYCLE" }
     )
 }
@@ -783,28 +1127,27 @@ fn pg_fk_action(code: &str) -> Option<String> {
 /// catalog queries, pipelined on one connection, instead of several round trips per relation.
 async fn objects_schema(
     client: &Client,
+    flavor: PostgresFlavor,
+    rels: Vec<(i64, String, String, String)>,
+) -> Result<Vec<ObjectSchema>> {
+    if rels.is_empty() {
+        return Ok(Vec::new());
+    }
+    match flavor {
+        PostgresFlavor::Postgres => pg_objects_schema(client, rels).await,
+        PostgresFlavor::Redshift => redshift_objects_schema(client, rels).await,
+    }
+}
+
+async fn pg_objects_schema(
+    client: &Client,
     rels: Vec<(i64, String, String, String)>,
 ) -> Result<Vec<ObjectSchema>> {
     let oids: Vec<i64> = rels.iter().map(|r| r.0).collect();
     let params: &[&(dyn ToSql + Sync)] = &[&oids];
+    let col_query = columns_sql(PostgresFlavor::Postgres, &oids);
     let (columns, indexes, foreign_keys) = tokio::try_join!(
-        client.query(
-            "SELECT a.attrelid::int8, a.attname::text, format_type(a.atttypid, a.atttypmod), \
-                    NOT a.attnotnull, pg_get_expr(d.adbin, d.adrelid), a.attidentity::text, \
-                    a.attgenerated::text, \
-                    EXISTS (SELECT 1 FROM pg_index i \
-                            WHERE i.indrelid = a.attrelid AND i.indisprimary \
-                              AND a.attnum = ANY(i.indkey)), \
-                    ARRAY(SELECT e.enumlabel::text \
-                          FROM pg_enum e JOIN pg_type t ON t.oid = a.atttypid \
-                          WHERE e.enumtypid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END \
-                          ORDER BY e.enumsortorder) \
-             FROM pg_attribute a \
-             LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
-             WHERE a.attrelid = ANY($1::int8[]::oid[]) AND a.attnum > 0 AND NOT a.attisdropped \
-             ORDER BY a.attrelid, a.attnum",
-            params,
-        ),
+        client.query(&col_query, params),
         client.query(
             "SELECT i.indrelid::int8, ic.relname::text, i.indisunique, i.indisprimary, \
                     ARRAY(SELECT a.attname::text \
@@ -906,22 +1249,185 @@ async fn objects_schema(
     Ok(rels.iter().filter_map(|r| by_oid.remove(&r.0)).collect())
 }
 
+async fn redshift_objects_schema(
+    client: &Client,
+    rels: Vec<(i64, String, String, String)>,
+) -> Result<Vec<ObjectSchema>> {
+    use std::collections::HashSet;
+
+    let oids: Vec<i64> = rels.iter().map(|r| r.0).collect();
+    let col_query = columns_sql(PostgresFlavor::Redshift, &oids);
+    let (columns, constraints, foreign_keys) = tokio::try_join!(
+        client.query(&col_query, &[]),
+        client.query(
+            "SELECT kcu.table_schema::text, kcu.table_name::text, tco.constraint_name::text, \
+                    tco.constraint_type::text, kcu.column_name::text \
+             FROM information_schema.table_constraints tco \
+             JOIN information_schema.key_column_usage kcu \
+               ON tco.constraint_schema = kcu.constraint_schema \
+              AND tco.constraint_name = kcu.constraint_name \
+              AND tco.table_name = kcu.table_name \
+             WHERE tco.constraint_type IN ('PRIMARY KEY', 'UNIQUE') \
+               AND kcu.table_schema NOT IN ('pg_catalog','pg_internal','information_schema') \
+             ORDER BY kcu.table_schema, kcu.table_name, tco.constraint_name, kcu.ordinal_position",
+            &[],
+        ),
+        client.query(
+            "SELECT kcu.table_schema::text, kcu.table_name::text, tco.constraint_name::text, \
+                    kcu.column_name::text, \
+                    rel_kcu.table_schema::text || '.' || rel_kcu.table_name::text, \
+                    rel_kcu.column_name::text, \
+                    rco.delete_rule::text, rco.update_rule::text \
+             FROM information_schema.table_constraints tco \
+             JOIN information_schema.key_column_usage kcu \
+               ON tco.constraint_schema = kcu.constraint_schema \
+              AND tco.constraint_name = kcu.constraint_name \
+              AND tco.table_name = kcu.table_name \
+             JOIN information_schema.referential_constraints rco \
+               ON tco.constraint_schema = rco.constraint_schema \
+              AND tco.constraint_name = rco.constraint_name \
+             JOIN information_schema.key_column_usage rel_kcu \
+               ON rco.unique_constraint_schema = rel_kcu.constraint_schema \
+              AND rco.unique_constraint_name = rel_kcu.constraint_name \
+              AND kcu.ordinal_position = rel_kcu.ordinal_position \
+             WHERE tco.constraint_type = 'FOREIGN KEY' \
+               AND kcu.table_schema NOT IN ('pg_catalog','pg_internal','information_schema') \
+             ORDER BY kcu.table_schema, kcu.table_name, tco.constraint_name, kcu.ordinal_position",
+            &[],
+        ),
+    )
+    .map_err(pg_err)?;
+
+    let mut by_oid: HashMap<i64, ObjectSchema> = HashMap::with_capacity(rels.len());
+    let mut oid_by_name: HashMap<(String, String), i64> = HashMap::with_capacity(rels.len());
+    for (oid, schema, name, kind) in &rels {
+        oid_by_name.insert((schema.clone(), name.clone()), *oid);
+        by_oid.insert(
+            *oid,
+            ObjectSchema {
+                name: name.clone(),
+                schema: Some(schema.clone()),
+                kind: kind.clone(),
+                columns: Vec::new(),
+                indexes: Vec::new(),
+                foreign_keys: Vec::new(),
+            },
+        );
+    }
+
+    let mut pk_cols: HashSet<(i64, String)> = HashSet::new();
+    let mut idx_groups: Vec<(i64, String, bool, Vec<String>)> = Vec::new();
+    let mut idx_lookup: HashMap<(i64, String), usize> = HashMap::new();
+    for r in &constraints {
+        let schema: String = r.get(0);
+        let table: String = r.get(1);
+        let Some(&oid) = oid_by_name.get(&(schema, table)) else {
+            continue;
+        };
+        let cname: String = r.get(2);
+        let ctype: String = r.get(3);
+        let col: String = r.get(4);
+        let is_primary = ctype == "PRIMARY KEY";
+        if is_primary {
+            pk_cols.insert((oid, col.clone()));
+        }
+        if let Some(&pos) = idx_lookup.get(&(oid, cname.clone())) {
+            idx_groups[pos].3.push(col);
+        } else {
+            let pos = idx_groups.len();
+            idx_lookup.insert((oid, cname.clone()), pos);
+            idx_groups.push((oid, cname, is_primary, vec![col]));
+        }
+    }
+    for (oid, cname, is_primary, cols) in idx_groups {
+        if let Some(o) = by_oid.get_mut(&oid) {
+            o.indexes.push(IndexInfo {
+                name: cname.clone(),
+                columns: cols,
+                is_unique: true,
+                is_primary,
+                constraint_name: Some(cname),
+                is_immutable: false,
+            });
+        }
+    }
+
+    for r in &columns {
+        let oid: i64 = r.get(0);
+        let Some(o) = by_oid.get_mut(&oid) else {
+            continue;
+        };
+        let col_name: String = r.get(1);
+        let default_value: Option<String> = r.get(4);
+        let is_auto_generated = default_value
+            .as_deref()
+            .is_some_and(|d| d.starts_with("\"identity\"(") || d.starts_with("identity("));
+        let is_primary_key = pk_cols.contains(&(oid, col_name.clone()));
+        o.columns.push(ColumnInfo {
+            name: col_name,
+            data_type: r.get(2),
+            nullable: r.get(3),
+            is_primary_key,
+            default_value,
+            is_auto_generated,
+            origin: None,
+            is_generated: false,
+            on_update_expr: None,
+            enum_values: Vec::new(),
+        });
+    }
+
+    let mut fk_groups: Vec<(i64, ForeignKeyInfo)> = Vec::new();
+    let mut fk_lookup: HashMap<(i64, String), usize> = HashMap::new();
+    for r in &foreign_keys {
+        let schema: String = r.get(0);
+        let table: String = r.get(1);
+        let Some(&oid) = oid_by_name.get(&(schema, table)) else {
+            continue;
+        };
+        let cname: String = r.get(2);
+        let col: String = r.get(3);
+        let ref_table: String = r.get(4);
+        let ref_col: String = r.get(5);
+        let on_delete: Option<String> = r.get(6);
+        let on_update: Option<String> = r.get(7);
+        if let Some(&pos) = fk_lookup.get(&(oid, cname.clone())) {
+            fk_groups[pos].1.columns.push(col);
+            fk_groups[pos].1.referenced_columns.push(ref_col);
+        } else {
+            let pos = fk_groups.len();
+            fk_lookup.insert((oid, cname.clone()), pos);
+            fk_groups.push((
+                oid,
+                ForeignKeyInfo {
+                    name: Some(cname),
+                    columns: vec![col],
+                    referenced_table: ref_table,
+                    referenced_columns: vec![ref_col],
+                    referenced_database: None,
+                    on_delete: on_delete.filter(|s| !s.is_empty()),
+                    on_update: on_update.filter(|s| !s.is_empty()),
+                },
+            ));
+        }
+    }
+    for (oid, fk) in fk_groups {
+        if let Some(o) = by_oid.get_mut(&oid) {
+            o.foreign_keys.push(fk);
+        }
+    }
+
+    Ok(rels.iter().filter_map(|r| by_oid.remove(&r.0)).collect())
+}
+
 #[async_trait]
 impl DriverAdapter for PostgresDriver {
     fn engine(&self) -> EngineKind {
-        ENGINE
+        self.engine
     }
 
     fn capabilities(&self) -> DriverCapabilities {
-        DriverCapabilities {
-            data_model: DataModel::Tabular,
-            supports_schemas: true,
-            supports_transactions: true,
-            supports_explain: true,
-            supports_cancel: true,
-            supports_inline_edit: true,
-            supports_pagination: true,
-        }
+        self.flavor.capabilities()
     }
 
     async fn list_databases(&self) -> Result<Vec<String>> {
@@ -942,19 +1448,14 @@ impl DriverAdapter for PostgresDriver {
     async fn get_schema(&self, database: &str, object: Option<&str>) -> Result<SchemaSummary> {
         let conn = self.acquire(database).await?;
         let client = conn.client();
-        let found = client
-            .query(
-                "SELECT c.oid::int8, n.nspname::text, c.relname::text, c.relkind::text \
-                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE c.relkind IN ('r','p','v','m','f') \
-                   AND n.nspname NOT IN ('pg_catalog','information_schema') \
-                   AND n.nspname NOT LIKE 'pg\\_toast%' \
-                   AND ($1::text IS NULL OR c.relname = $1 OR n.nspname || '.' || c.relname = $1) \
-                 ORDER BY n.nspname, c.relname",
-                &[&object],
-            )
-            .await
-            .map_err(pg_err)?;
+        let sql = list_relations_sql(self.flavor, object.is_some());
+        let found = match (self.flavor, object) {
+            (PostgresFlavor::Postgres, _) => {
+                client.query(sql, &[&object]).await.map_err(pg_err)?
+            }
+            (PostgresFlavor::Redshift, Some(o)) => client.query(sql, &[&o]).await.map_err(pg_err)?,
+            (PostgresFlavor::Redshift, None) => client.query(sql, &[]).await.map_err(pg_err)?,
+        };
         if let Some(o) = object
             && found.is_empty()
         {
@@ -967,7 +1468,7 @@ impl DriverAdapter for PostgresDriver {
                 (r.get(0), r.get(1), r.get(2), kind_label(&kind).to_string())
             })
             .collect();
-        let objects = objects_schema(client, rels).await?;
+        let objects = objects_schema(client, self.flavor, rels).await?;
         let database = if database.is_empty() {
             self.default_db.clone()
         } else {
@@ -981,17 +1482,7 @@ impl DriverAdapter for PostgresDriver {
         let client = conn.client();
         let mut out = Vec::new();
         let rows = client
-            .query(
-                "SELECT p.prokind::text, n.nspname::text, p.proname::text, \
-                        pg_get_function_identity_arguments(p.oid) \
-                 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
-                 WHERE p.prokind IN ('f','p') \
-                   AND n.nspname NOT IN ('pg_catalog','information_schema') \
-                   AND n.nspname NOT LIKE 'pg\\_toast%' \
-                   AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid \
-                                   AND d.classid = 'pg_proc'::regclass AND d.deptype = 'e')",
-                &[],
-            )
+            .query(list_functions_sql(self.flavor), &[])
             .await
             .map_err(pg_err)?;
         for r in &rows {
@@ -1008,53 +1499,29 @@ impl DriverAdapter for PostgresDriver {
                 table: None,
             });
         }
-        let rows = client
-            .query(
-                "SELECT n.nspname::text, t.tgname::text, n.nspname::text || '.' || c.relname::text \
-                 FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid \
-                 JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE NOT t.tgisinternal \
-                   AND n.nspname NOT IN ('pg_catalog','information_schema') \
-                   AND n.nspname NOT LIKE 'pg\\_toast%' \
-                   AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = t.oid \
-                                   AND d.classid = 'pg_trigger'::regclass AND d.deptype = 'e') \
-                   AND NOT (c.relispartition AND EXISTS (SELECT 1 FROM pg_inherits i \
-                        JOIN pg_trigger pt ON pt.tgrelid = i.inhparent AND pt.tgname = t.tgname \
-                        WHERE i.inhrelid = c.oid))",
-                &[],
-            )
-            .await
-            .map_err(pg_err)?;
-        for r in &rows {
-            out.push(RoutineInfo {
-                kind: RoutineKind::Trigger,
-                schema: Some(r.get(0)),
-                name: r.get(1),
-                signature: None,
-                table: Some(r.get(2)),
-            });
+        if let Some(trigger_sql) = list_triggers_sql(self.flavor) {
+            let rows = client.query(trigger_sql, &[]).await.map_err(pg_err)?;
+            for r in &rows {
+                out.push(RoutineInfo {
+                    kind: RoutineKind::Trigger,
+                    schema: Some(r.get(0)),
+                    name: r.get(1),
+                    signature: None,
+                    table: Some(r.get(2)),
+                });
+            }
         }
-        let rows = client
-            .query(
-                "SELECT n.nspname::text, c.relname::text \
-                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE c.relkind = 'S' \
-                   AND n.nspname NOT IN ('pg_catalog','information_schema') \
-                   AND n.nspname NOT LIKE 'pg\\_toast%' \
-                   AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = c.oid \
-                                   AND d.classid = 'pg_class'::regclass AND d.deptype = 'e')",
-                &[],
-            )
-            .await
-            .map_err(pg_err)?;
-        for r in &rows {
-            out.push(RoutineInfo {
-                kind: RoutineKind::Sequence,
-                schema: Some(r.get(0)),
-                name: r.get(1),
-                signature: None,
-                table: None,
-            });
+        if let Some(seq_sql) = list_sequences_sql(self.flavor) {
+            let rows = client.query(seq_sql, &[]).await.map_err(pg_err)?;
+            for r in &rows {
+                out.push(RoutineInfo {
+                    kind: RoutineKind::Sequence,
+                    schema: Some(r.get(0)),
+                    name: r.get(1),
+                    signature: None,
+                    table: None,
+                });
+            }
         }
         out.sort_by(|a, b| {
             (a.kind, &a.schema, &a.name, &a.signature).cmp(&(
@@ -1089,7 +1556,7 @@ impl DriverAdapter for PostgresDriver {
             return Ok(None);
         };
         let body: String = row.get(0);
-        let qualified = quote_qualified(EngineKind::Postgres, Some(schema), name);
+        let qualified = quote_qualified(self.engine, Some(schema), name);
         Ok(Some(format!("CREATE OR REPLACE VIEW {qualified} AS\n{body}")))
     }
 
@@ -1102,20 +1569,35 @@ impl DriverAdapter for PostgresDriver {
         let client = conn.client();
         let schema = routine.schema.as_deref().unwrap_or_default();
         let prop = |k: &str, v: String| (k.to_string(), v);
-        match routine.kind {
-            RoutineKind::Function | RoutineKind::Procedure => {
+        match (self.flavor, routine.kind) {
+            (
+                PostgresFlavor::Postgres | PostgresFlavor::Redshift,
+                RoutineKind::Function | RoutineKind::Procedure,
+            ) => {
                 let sig = routine.signature.as_deref().unwrap_or_default();
-                let Some(r) = client
-                    .query_opt(
+                let sql = match self.flavor {
+                    PostgresFlavor::Postgres => {
                         "SELECT pg_get_functiondef(p.oid), l.lanname::text, p.provolatile::text, \
                                 pg_get_function_result(p.oid), pg_get_userbyid(p.proowner)::text, \
                                 p.prokind::text \
                          FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
                          JOIN pg_language l ON l.oid = p.prolang \
                          WHERE n.nspname = $1 AND p.proname = $2 AND p.prokind IN ('f','p') \
-                           AND pg_get_function_identity_arguments(p.oid) = $3",
-                        &[&schema, &routine.name, &sig],
-                    )
+                           AND pg_get_function_identity_arguments(p.oid) = $3"
+                    }
+                    PostgresFlavor::Redshift => {
+                        "SELECT p.prosrc::text, l.lanname::text, p.provolatile::text, \
+                                CASE WHEN p.prorettype = 0 THEN 'void' ELSE format_type(p.prorettype, NULL) END, \
+                                pg_get_userbyid(p.proowner)::text, \
+                                CASE WHEN p.prorettype = 0 THEN 'p' ELSE 'f' END \
+                         FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+                         JOIN pg_language l ON l.oid = p.prolang \
+                         WHERE n.nspname = $1 AND p.proname = $2 AND NOT p.proisagg \
+                           AND oidvectortypes(p.proargtypes)::text = $3"
+                    }
+                };
+                let Some(r) = client
+                    .query_opt(sql, &[&schema, &routine.name, &sig])
                     .await
                     .map_err(pg_err)?
                 else {
@@ -1144,7 +1626,7 @@ impl DriverAdapter for PostgresDriver {
                     properties,
                 }))
             }
-            RoutineKind::Trigger => {
+            (PostgresFlavor::Postgres, RoutineKind::Trigger) => {
                 let table = routine.table.as_deref().unwrap_or_default();
                 let (tschema, tname) = split_object(table);
                 let Some(r) = client
@@ -1185,7 +1667,7 @@ impl DriverAdapter for PostgresDriver {
                     ],
                 }))
             }
-            RoutineKind::Sequence => {
+            (PostgresFlavor::Postgres, RoutineKind::Sequence) => {
                 let Some(r) = client
                     .query_opt(
                         "SELECT s.data_type::text, s.start_value, s.increment_by, s.min_value, \
@@ -1243,40 +1725,97 @@ impl DriverAdapter for PostgresDriver {
 
     async fn referencing_keys(&self, database: &str, object: &str) -> Result<Vec<ReferencingKey>> {
         let (schema, table) = split_object(object);
-        let qualified = quote_qualified(ENGINE, schema, table);
         let conn = self.acquire(database).await?;
-        let rows = conn
-            .client()
-            .query(
-                "SELECT con.conname::text, \
-                        format('%s.%s', cn.nspname, cc.relname), \
-                        ARRAY(SELECT a.attname::text \
-                              FROM unnest(con.conkey) WITH ORDINALITY k(attnum, ord) \
-                              JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum \
-                              ORDER BY k.ord), \
-                        ARRAY(SELECT a.attname::text \
-                              FROM unnest(con.confkey) WITH ORDINALITY k(attnum, ord) \
-                              JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum \
-                              ORDER BY k.ord) \
-                 FROM pg_constraint con \
-                 JOIN pg_class cc ON cc.oid = con.conrelid \
-                 JOIN pg_namespace cn ON cn.oid = cc.relnamespace \
-                 WHERE con.contype = 'f' AND con.confrelid = $1::text::regclass \
-                 ORDER BY cn.nspname, cc.relname, con.conname",
-                &[&qualified],
-            )
-            .await
-            .map_err(pg_err)?;
-        Ok(rows
-            .iter()
-            .map(|r| ReferencingKey {
-                name: Some(r.get(0)),
-                table: r.get(1),
-                database: None,
-                columns: r.get(2),
-                referenced_columns: r.get(3),
-            })
-            .collect())
+        match self.flavor {
+            PostgresFlavor::Postgres => {
+                let qualified = quote_qualified(self.engine, schema, table);
+                let rows = conn
+                    .client()
+                    .query(
+                        "SELECT con.conname::text, \
+                                format('%s.%s', cn.nspname, cc.relname), \
+                                ARRAY(SELECT a.attname::text \
+                                      FROM unnest(con.conkey) WITH ORDINALITY k(attnum, ord) \
+                                      JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum \
+                                      ORDER BY k.ord), \
+                                ARRAY(SELECT a.attname::text \
+                                      FROM unnest(con.confkey) WITH ORDINALITY k(attnum, ord) \
+                                      JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum \
+                                      ORDER BY k.ord) \
+                         FROM pg_constraint con \
+                         JOIN pg_class cc ON cc.oid = con.conrelid \
+                         JOIN pg_namespace cn ON cn.oid = cc.relnamespace \
+                         WHERE con.contype = 'f' AND con.confrelid = $1::text::regclass \
+                         ORDER BY cn.nspname, cc.relname, con.conname",
+                        &[&qualified],
+                    )
+                    .await
+                    .map_err(pg_err)?;
+                Ok(rows
+                    .iter()
+                    .map(|r| ReferencingKey {
+                        name: Some(r.get(0)),
+                        table: r.get(1),
+                        database: None,
+                        columns: r.get(2),
+                        referenced_columns: r.get(3),
+                    })
+                    .collect())
+            }
+            PostgresFlavor::Redshift => {
+                let target_schema = schema.unwrap_or("public");
+                let rows = conn
+                    .client()
+                    .query(
+                        "SELECT tco.constraint_name::text, \
+                                kcu.table_schema::text || '.' || kcu.table_name::text, \
+                                kcu.column_name::text, \
+                                rel_kcu.column_name::text \
+                         FROM information_schema.table_constraints tco \
+                         JOIN information_schema.key_column_usage kcu \
+                           ON tco.constraint_schema = kcu.constraint_schema \
+                          AND tco.constraint_name = kcu.constraint_name \
+                          AND tco.table_name = kcu.table_name \
+                         JOIN information_schema.referential_constraints rco \
+                           ON tco.constraint_schema = rco.constraint_schema \
+                          AND tco.constraint_name = rco.constraint_name \
+                         JOIN information_schema.key_column_usage rel_kcu \
+                           ON rco.unique_constraint_schema = rel_kcu.constraint_schema \
+                          AND rco.unique_constraint_name = rel_kcu.constraint_name \
+                          AND kcu.ordinal_position = rel_kcu.ordinal_position \
+                         WHERE tco.constraint_type = 'FOREIGN KEY' \
+                           AND rel_kcu.table_schema = $1 \
+                           AND rel_kcu.table_name = $2 \
+                         ORDER BY kcu.table_schema, kcu.table_name, tco.constraint_name, kcu.ordinal_position",
+                        &[&target_schema, &table],
+                    )
+                    .await
+                    .map_err(pg_err)?;
+                let mut out: Vec<ReferencingKey> = Vec::new();
+                let mut by_key: HashMap<(String, String), usize> = HashMap::new();
+                for r in &rows {
+                    let cname: String = r.get(0);
+                    let child_table: String = r.get(1);
+                    let child_col: String = r.get(2);
+                    let ref_col: String = r.get(3);
+                    if let Some(&pos) = by_key.get(&(child_table.clone(), cname.clone())) {
+                        out[pos].columns.push(child_col);
+                        out[pos].referenced_columns.push(ref_col);
+                    } else {
+                        let pos = out.len();
+                        by_key.insert((child_table.clone(), cname.clone()), pos);
+                        out.push(ReferencingKey {
+                            name: Some(cname),
+                            table: child_table,
+                            database: None,
+                            columns: vec![child_col],
+                            referenced_columns: vec![ref_col],
+                        });
+                    }
+                }
+                Ok(out)
+            }
+        }
     }
 
     async fn fetch_page(&self, database: &str, req: PageRequest) -> Result<QueryResult> {
@@ -1288,7 +1827,7 @@ impl DriverAdapter for PostgresDriver {
             ..req
         };
         // The raw `filter` is embedded in the SQL: only ever run it read-only.
-        let (sql, count_sql) = build_page_sql_in(ENGINE, schema.as_deref(), &req);
+        let (sql, count_sql) = build_page_sql_in(self.engine, schema.as_deref(), &req);
         let mut results = match self
             .read_only(database, &[(sql, None), (count_sql.clone(), None)], false)
             .await
@@ -1306,7 +1845,8 @@ impl DriverAdapter for PostgresDriver {
                     include_row_id: false,
                     ..req
                 };
-                let (fallback_sql, _) = build_page_sql_in(ENGINE, schema.as_deref(), &fallback);
+                let (fallback_sql, _) =
+                    build_page_sql_in(self.engine, schema.as_deref(), &fallback);
                 self.read_only(database, &[(fallback_sql, None), (count_sql, None)], false)
                     .await?
             }
@@ -1337,14 +1877,14 @@ impl DriverAdapter for PostgresDriver {
                 sort,
             } => {
                 let (schema, table) = split_object(&object);
-                build_select_sql_in(ENGINE, schema, table, filter.as_deref(), &sort)
+                build_select_sql_in(self.engine, schema, table, filter.as_deref(), &sort)
             }
         };
         let mut conn = self.acquire(database).await?;
         conn.dirty = true;
         let mut exec = self.track(&conn, Some("BEGIN READ ONLY")).await?;
         let mut plain = true;
-        let result = run_stream(conn.client(), &sql, batch, &tx, &mut plain).await;
+        let result = run_stream(conn.client(), self.flavor, &sql, batch, &tx, &mut plain).await;
         exec.finish();
         let rolled_back = conn.reset_read(plain).await;
         let sent = result?;
@@ -1358,6 +1898,7 @@ impl DriverAdapter for PostgresDriver {
         query: &str,
         limit: Option<usize>,
     ) -> Result<QueryResult> {
+        validate_read_query(self.flavor, self.engine, query)?;
         let mut r = self
             .read_only(database, &[(query.to_string(), limit)], true)
             .await?;
@@ -1390,7 +1931,7 @@ impl DriverAdapter for PostgresDriver {
             .sum();
         let probe = conn
             .client()
-            .simple_query(OPEN_TRANSACTION_PROBE)
+            .simple_query(open_transaction_probe_sql(self.flavor))
             .await
             .map_err(pg_err)
             .and_then(|msgs| {
@@ -1458,13 +1999,16 @@ impl DriverAdapter for PostgresDriver {
                 // Bound memory for large SELECTs inside wrapped transactions using a cursor,
                 // falling back cleanly to `simple_query` if a cursor cannot be declared.
                 let msgs = if wrap_tx
+                    && self.flavor.supports_savepoints()
                     && let Some(limit) = row_limit
                     && starts_with_query_keyword(sql)
-                    && declare_cursor(client, sql).await.unwrap_or(false)
+                    && declare_cursor_for_read(client, self.flavor, sql, false)
+                        .await
+                        .unwrap_or(false)
                 {
                     let fetch = format!("FETCH FORWARD {} FROM {CURSOR}", limit.saturating_add(1));
                     let fetched = client.simple_query(&fetch).await;
-                    let closed = close_cursor(client).await;
+                    let closed = close_cursor(client, self.flavor).await;
                     match (fetched, closed) {
                         (Ok(m), Ok(())) => m,
                         (Err(e), _) => {
@@ -1600,7 +2144,7 @@ impl DriverAdapter for PostgresDriver {
                 }
             } else {
                 let probe = client
-                    .simple_query(OPEN_TRANSACTION_PROBE)
+                    .simple_query(open_transaction_probe_sql(self.flavor))
                     .await
                     .map_err(pg_err)
                     .and_then(|msgs| {
@@ -1639,6 +2183,12 @@ impl DriverAdapter for PostgresDriver {
     }
 
     async fn apply_edits(&self, database: &str, table: &str, edits: &[CellEdit]) -> Result<u64> {
+        if !self.flavor.capabilities().supports_inline_edit {
+            return Err(MantaError::Unsupported(
+                "Redshift does not support inline cell editing; use the Query editor or staged row mutations"
+                    .into(),
+            ));
+        }
         let mutations: Vec<RowMutation> = edits.iter().cloned().map(RowMutation::Update).collect();
         self.apply_mutations(database, table, &mutations).await
     }
@@ -1664,16 +2214,16 @@ impl DriverAdapter for PostgresDriver {
             for mutation in mutations {
                 let built: Result<(String, Vec<PgText<'_>>)> = match mutation {
                     RowMutation::Insert(insert) => Ok((
-                        build_insert_sql_in(ENGINE, schema, table, insert),
+                        build_insert_sql_in(self.engine, schema, table, insert),
                         insert.values.iter().map(|(_, v)| PgText(v)).collect(),
                     )),
-                    RowMutation::Update(edit) => build_edit_sql_in(ENGINE, schema, table, edit)
+                    RowMutation::Update(edit) => build_edit_sql_in(self.engine, schema, table, edit)
                         .map(|sql| {
                             let params = edit_bind_values(edit).into_iter().map(PgText).collect();
                             (sql, params)
                         }),
                     RowMutation::Delete(delete) => {
-                        build_delete_sql_in(ENGINE, schema, table, delete).map(|sql| {
+                        build_delete_sql_in(self.engine, schema, table, delete).map(|sql| {
                             let params =
                                 delete_bind_values(delete).into_iter().map(PgText).collect();
                             (sql, params)
@@ -1727,9 +2277,19 @@ impl DriverAdapter for PostgresDriver {
                 "import requires at least one column".into(),
             ));
         }
+        if plan.single_transaction
+            && !self.flavor.supports_savepoints()
+            && matches!(plan.on_error, RowErrorPolicy::Skip)
+        {
+            return Err(MantaError::Unsupported(
+                "Redshift does not support SAVEPOINT; disable single-transaction mode for Skip error policy"
+                    .into(),
+            ));
+        }
         let (schema, table) = split_object(&plan.target_table);
-        let cap = batch_row_cap(ENGINE, plan.columns.len(), 500);
-        let single_sql = build_batch_insert_sql_in(ENGINE, schema, table, &plan.columns, 1)?;
+        let cap = batch_row_cap(self.engine, plan.columns.len(), 500);
+        let single_sql =
+            build_batch_insert_sql_in(self.engine, schema, table, &plan.columns, 1)?;
 
         let mut conn = self.acquire(database).await?;
         conn.dirty = true;
@@ -1789,7 +2349,7 @@ impl DriverAdapter for PostgresDriver {
                             if slice.is_empty() {
                                 continue;
                             }
-                            let use_sp = plan.single_transaction;
+                            let use_sp = plan.single_transaction && self.flavor.supports_savepoints();
                             if use_sp {
                                 client
                                     .batch_execute("SAVEPOINT manta_imp_batch")
@@ -1798,6 +2358,7 @@ impl DriverAdapter for PostgresDriver {
                             }
                             let batch_res = pg_exec_batch(
                                 client,
+                                self.engine,
                                 schema,
                                 table,
                                 &plan.columns,
@@ -1845,10 +2406,11 @@ impl DriverAdapter for PostgresDriver {
                                                 row_number: slice[0].row_number,
                                                 error: batch_err.to_string(),
                                             };
-                                            if client
-                                                .batch_execute("SAVEPOINT manta_imp_probe")
-                                                .await
-                                                .is_ok()
+                                            if self.flavor.supports_savepoints()
+                                                && client
+                                                    .batch_execute("SAVEPOINT manta_imp_probe")
+                                                    .await
+                                                    .is_ok()
                                             {
                                                 for row in slice {
                                                     if let Err(e) =
@@ -2127,6 +2689,7 @@ fn pg_sql_snippet(sql: &str) -> String {
 
 async fn pg_exec_batch(
     client: &Client,
+    engine: EngineKind,
     schema: Option<&str>,
     table: &str,
     columns: &[String],
@@ -2136,7 +2699,7 @@ async fn pg_exec_batch(
     let stmt = match cached {
         Some((n, s)) if *n == rows.len() => s,
         _ => {
-            let sql = build_batch_insert_sql_in(ENGINE, schema, table, columns, rows.len())?;
+            let sql = build_batch_insert_sql_in(engine, schema, table, columns, rows.len())?;
             let prepared = client.prepare(&sql).await.map_err(pg_err)?;
             *cached = Some((rows.len(), prepared));
             &cached.as_ref().expect("just set").1
@@ -2193,12 +2756,11 @@ mod tests {
     #[test]
     fn open_transaction_probe_never_errors_on_idle_sessions() {
         // A plain SELECT is legal in and out of a transaction block, unlike SAVEPOINT (25P01).
-        assert!(OPEN_TRANSACTION_PROBE.starts_with("SELECT "));
-        assert!(
-            !OPEN_TRANSACTION_PROBE
-                .to_ascii_uppercase()
-                .contains("SAVEPOINT")
-        );
+        for flavor in [PostgresFlavor::Postgres, PostgresFlavor::Redshift] {
+            let probe = open_transaction_probe_sql(flavor);
+            assert!(probe.starts_with("SELECT "));
+            assert!(!probe.to_ascii_uppercase().contains("SAVEPOINT"));
+        }
     }
 
     #[test]
@@ -2207,5 +2769,131 @@ mod tests {
         assert!(!probe_says_open(Some("f")).unwrap());
         assert!(probe_says_open(None).is_err());
         assert!(probe_says_open(Some("true")).is_err());
+    }
+
+    #[test]
+    fn redshift_flavor_read_reset_omits_pg_advisory_unlock_and_schema_query_avoids_attgenerated() {
+        let rs_reset = read_reset_statements(PostgresFlavor::Redshift);
+        assert_eq!(rs_reset, &["ROLLBACK"]);
+        assert!(
+            !rs_reset
+                .iter()
+                .any(|s| s.to_ascii_lowercase().contains("pg_advisory_unlock_all")),
+            "Redshift read reset must not call pg_advisory_unlock_all: {rs_reset:?}"
+        );
+
+        let pg_reset = read_reset_statements(PostgresFlavor::Postgres);
+        assert!(
+            pg_reset
+                .iter()
+                .any(|s| s.to_ascii_lowercase().contains("pg_advisory_unlock_all")),
+            "Postgres read reset must preserve pg_advisory_unlock_all: {pg_reset:?}"
+        );
+
+        let recycling = pool_recycling_method(PostgresFlavor::Redshift);
+        let recycle_sql = recycling.query().unwrap_or("");
+        assert!(!recycle_sql.contains("pg_advisory_unlock_all"));
+        assert!(!recycle_sql.contains("UNLISTEN"));
+        assert!(!recycle_sql.contains("DISCARD"));
+
+        let cols_sql = columns_sql(PostgresFlavor::Redshift, &[101, 202]);
+        assert!(!cols_sql.contains("attgenerated"));
+        assert!(!cols_sql.contains("attidentity"));
+        assert!(!cols_sql.contains("pg_enum"));
+        assert!(!cols_sql.contains("ARRAY("));
+        assert!(!cols_sql.contains("ANY("));
+        assert!(cols_sql.contains("pg_attribute"));
+        assert!(cols_sql.contains("101, 202"));
+
+        let probe_sql = open_transaction_probe_sql(PostgresFlavor::Redshift);
+        assert!(!probe_sql.contains("statement_timestamp"));
+        assert!(!probe_sql.to_ascii_uppercase().contains("SAVEPOINT"));
+
+        assert!(list_triggers_sql(PostgresFlavor::Redshift).is_none());
+        assert!(list_sequences_sql(PostgresFlavor::Redshift).is_none());
+        let fn_sql = list_functions_sql(PostgresFlavor::Redshift);
+        assert!(!fn_sql.contains("prokind"));
+        assert!(!fn_sql.contains("relispartition"));
+
+        let rs_caps = PostgresFlavor::Redshift.capabilities();
+        assert!(rs_caps.supports_schemas);
+        assert!(rs_caps.supports_transactions);
+        assert!(rs_caps.supports_explain);
+        assert!(rs_caps.supports_cancel);
+        assert!(!rs_caps.supports_inline_edit);
+        assert!(rs_caps.supports_pagination);
+
+        let pg_caps = PostgresFlavor::Postgres.capabilities();
+        assert!(pg_caps.supports_inline_edit);
+
+        // Cursor & origin helpers avoid SAVEPOINT / NO SCROLL / array ANY($1) on Redshift.
+        let rs_decl = declare_cursor_sql(PostgresFlavor::Redshift, "SELECT * FROM sales").unwrap();
+        assert!(!rs_decl.contains("NO SCROLL"));
+        assert!(declare_cursor_sql(PostgresFlavor::Redshift, "EXPLAIN SELECT 1").is_none());
+        let rs_close = close_cursor_sql(PostgresFlavor::Redshift);
+        assert!(!rs_close.contains("SAVEPOINT"));
+        let rs_orig = attach_origins_sql(PostgresFlavor::Redshift, &[10, 20]);
+        assert!(!rs_orig.contains("ANY("));
+        assert!(rs_orig.contains("IN (10, 20)"));
+
+        // Layer 2 classifier guard on Redshift read path.
+        assert!(validate_read_query(PostgresFlavor::Redshift, EngineKind::Redshift, "SELECT 1").is_ok());
+        assert!(matches!(
+            validate_read_query(
+                PostgresFlavor::Redshift,
+                EngineKind::Redshift,
+                "UNLOAD ('select 1') TO 's3://b/k'"
+            ),
+            Err(MantaError::QueryRejected(_))
+        ));
+        assert!(matches!(
+            validate_read_query(
+                PostgresFlavor::Redshift,
+                EngineKind::Redshift,
+                "SELECT pg_terminate_backend(1)"
+            ),
+            Err(MantaError::QueryRejected(_))
+        ));
+    }
+
+    #[test]
+    fn redshift_flavor_iam_activation_respects_engine_options_and_aws_iam_fallback() {
+        use manta_core::connection::{AwsIamAuthConfig, EngineOptions, EnvTag, RedshiftAuthMode};
+
+        let mut cfg = ConnectionConfig::new("rs", EngineKind::Redshift, EnvTag::Prod);
+        cfg.engine_options = Some(EngineOptions::Redshift {
+            auth_mode: RedshiftAuthMode::AwsIam,
+            aws_region: Some("us-east-1".into()),
+            aws_profile: None,
+            cluster_id: Some("prod-rs".into()),
+            workgroup: None,
+        });
+        assert!(should_resolve_redshift_iam(&cfg, &ResolvedSecrets::default()));
+
+        // Password mode with cluster_id and empty password still activates IAM fallback.
+        cfg.engine_options = Some(EngineOptions::Redshift {
+            auth_mode: RedshiftAuthMode::Password,
+            aws_region: Some("us-east-1".into()),
+            aws_profile: None,
+            cluster_id: Some("prod-rs".into()),
+            workgroup: None,
+        });
+        assert!(should_resolve_redshift_iam(&cfg, &ResolvedSecrets::default()));
+
+        // Password mode with non-empty password uses password auth.
+        let with_pw = ResolvedSecrets {
+            password: Some("secret-pw".into()),
+            ..Default::default()
+        };
+        assert!(!should_resolve_redshift_iam(&cfg, &with_pw));
+
+        // Hand-crafted config without engine_options falls back to cfg.aws_iam when password is empty.
+        let mut legacy = ConnectionConfig::new("rs-legacy", EngineKind::Redshift, EnvTag::Prod);
+        legacy.aws_iam = Some(AwsIamAuthConfig {
+            region: "us-west-2".into(),
+            profile: None,
+        });
+        assert!(should_resolve_redshift_iam(&legacy, &ResolvedSecrets::default()));
+        assert!(!should_resolve_redshift_iam(&legacy, &with_pw));
     }
 }

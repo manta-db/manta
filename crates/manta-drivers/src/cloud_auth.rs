@@ -1,17 +1,21 @@
 //! Cloud authentication & discovery:
 //! - AWS RDS / Aurora IAM authentication token signing (SigV4 presigned token via `ring`
 //!   HMAC-SHA256, with AWS CLI fallback for SSO/IMDS/AssumeRole profiles).
+//! - Amazon Redshift & Redshift Serverless temporary IAM credentials (`GetClusterCredentials`,
+//!   `GetClusterCredentialsWithIAM`, and `RedshiftServerless.GetCredentials` via SigV4 HTTPS
+//!   through `MantaHttpClient`, with AWS CLI fallback).
 //! - AWS RDS / Aurora instance discovery from AWS CLI profiles (`aws rds describe-db-instances`).
 //! - Ready-to-run `TunnelCommandConfig` presets for Google Cloud SQL Auth Proxy and
 //!   Cloudflare Access (`cloudflared access tcp`).
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use manta_core::connection::{
-    AwsIamAuthConfig, ConnectionConfig, EngineKind, EnvTag, TlsConfig, TunnelCommandConfig,
-    default_tunnel_ready_timeout_secs,
+    AwsIamAuthConfig, ConnectionConfig, EngineKind, EngineOptions, EnvTag, ResolvedSecrets,
+    TlsConfig, TunnelCommandConfig, default_tunnel_ready_timeout_secs,
 };
 use manta_core::{MantaError, Result};
 use ring::digest::{SHA256, digest};
@@ -21,11 +25,24 @@ use serde::Deserialize;
 const RDS_TOKEN_EXPIRES_SECS: u32 = 900;
 
 /// Static or session AWS credentials for SigV4 signing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AwsCredentials {
     pub access_key_id: String,
     pub secret_access_key: String,
     pub session_token: Option<String>,
+}
+
+impl fmt::Debug for AwsCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AwsCredentials")
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"<redacted>")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// Discovered AWS RDS / Aurora database instance ready to import as a Manta connection.
@@ -220,16 +237,718 @@ pub fn sign_rds_iam_token(
     let string_to_sign =
         format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{req_hash}");
 
-    let k_date = hmac_sha256(
-        format!("AWS4{}", creds.secret_access_key).as_bytes(),
-        date_stamp.as_bytes(),
+    let k_signing = derive_sigv4_signing_key(
+        &creds.secret_access_key,
+        &date_stamp,
+        region,
+        "rds-db",
     );
-    let k_region = hmac_sha256(&k_date, region.as_bytes());
-    let k_service = hmac_sha256(&k_region, b"rds-db");
-    let k_signing = hmac_sha256(&k_service, b"aws4_request");
     let signature = hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
 
     format!("{authority}/?{canonical_query}&X-Amz-Signature={signature}")
+}
+
+/// Signed AWS SigV4 HTTP request produced by [`sign_aws_v4_request`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct SignedAwsRequest {
+    pub method: String,
+    pub url: String,
+    pub host: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+impl fmt::Debug for SignedAwsRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignedAwsRequest")
+            .field("method", &self.method)
+            .field("url", &self.url)
+            .field("host", &self.host)
+            .field("headers_len", &self.headers.len())
+            .field("body_len", &self.body.len())
+            .finish()
+    }
+}
+
+/// Signs an HTTP request using AWS SigV4 header authentication (`AWS4-HMAC-SHA256`).
+#[allow(clippy::too_many_arguments)]
+pub fn sign_aws_v4_request(
+    method: &str,
+    url: &str,
+    host: &str,
+    region: &str,
+    service: &str,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    body: &str,
+    creds: &AwsCredentials,
+    unix_secs: u64,
+) -> SignedAwsRequest {
+    let (date_stamp, amz_date) = format_amz_timestamps(unix_secs);
+    let credential_scope = format!("{date_stamp}/{region}/{service}/aws4_request");
+    let canonical_uri = extract_url_path(url);
+
+    let mut sign_map: BTreeMap<String, String> = BTreeMap::new();
+    sign_map.insert("content-type".into(), content_type.trim().to_string());
+    sign_map.insert("host".into(), host.trim().to_string());
+    sign_map.insert("x-amz-date".into(), amz_date.clone());
+    if let Some(ref tok) = creds.session_token {
+        sign_map.insert("x-amz-security-token".into(), tok.trim().to_string());
+    }
+    for (k, v) in extra_headers {
+        sign_map.insert(k.to_ascii_lowercase(), v.trim().to_string());
+    }
+
+    let mut canonical_headers = String::new();
+    let mut signed_names = Vec::with_capacity(sign_map.len());
+    for (k, v) in &sign_map {
+        canonical_headers.push_str(k);
+        canonical_headers.push(':');
+        canonical_headers.push_str(v);
+        canonical_headers.push('\n');
+        signed_names.push(k.as_str());
+    }
+    let signed_headers = signed_names.join(";");
+    let payload_hash = hex_lower(digest(&SHA256, body.as_bytes()).as_ref());
+    let canonical_request = format!(
+        "{method}\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    );
+    let req_hash = hex_lower(digest(&SHA256, canonical_request.as_bytes()).as_ref());
+    let string_to_sign =
+        format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{req_hash}");
+
+    let k_signing = derive_sigv4_signing_key(&creds.secret_access_key, &date_stamp, region, service);
+    let signature = hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}",
+        creds.access_key_id
+    );
+
+    let mut headers = Vec::with_capacity(sign_map.len() + 1);
+    headers.push(("Content-Type".to_string(), content_type.trim().to_string()));
+    headers.push(("X-Amz-Date".to_string(), amz_date));
+    if let Some(ref tok) = creds.session_token {
+        headers.push(("X-Amz-Security-Token".to_string(), tok.trim().to_string()));
+    }
+    for (k, v) in extra_headers {
+        headers.push(((*k).to_string(), v.trim().to_string()));
+    }
+    headers.push(("Authorization".to_string(), authorization));
+
+    SignedAwsRequest {
+        method: method.to_string(),
+        url: url.to_string(),
+        host: host.trim().to_string(),
+        headers,
+        body: body.to_string(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RedshiftIamTarget {
+    Provisioned {
+        cluster_id: String,
+        db_user: Option<String>,
+    },
+    Serverless {
+        workgroup: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RedshiftIamParams {
+    pub target: RedshiftIamTarget,
+    pub region: String,
+    pub profile: Option<String>,
+    pub db_name: Option<String>,
+}
+
+enum InferredRedshiftHost {
+    Provisioned { cluster_id: String, region: String },
+    Serverless { workgroup: String, region: String },
+}
+
+fn infer_redshift_host(host: &str) -> Option<InferredRedshiftHost> {
+    let clean = host.trim().trim_end_matches('.');
+    let labels: Vec<&str> = clean.split('.').collect();
+    let lower: Vec<String> = labels.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let suffix_len = if lower.ends_with(&["amazonaws".into(), "com".into()]) {
+        2
+    } else if lower.ends_with(&["amazonaws".into(), "com".into(), "cn".into()]) {
+        3
+    } else {
+        return None;
+    };
+    if labels.len() < 4 + suffix_len {
+        return None;
+    }
+    let service_idx = labels.len() - suffix_len - 1;
+    let region_idx = service_idx.checked_sub(1)?;
+    let region = lower[region_idx].clone();
+    if !region.contains('-') || region.is_empty() {
+        return None;
+    }
+    let first = labels[0].trim();
+    if first.is_empty() {
+        return None;
+    }
+    match lower[service_idx].as_str() {
+        "redshift" => Some(InferredRedshiftHost::Provisioned {
+            cluster_id: first.to_string(),
+            region,
+        }),
+        "redshift-serverless" => Some(InferredRedshiftHost::Serverless {
+            workgroup: first.to_string(),
+            region,
+        }),
+        _ => None,
+    }
+}
+
+fn clean_opt(s: Option<&str>) -> Option<String> {
+    s.map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+pub(crate) fn resolve_redshift_iam_params(cfg: &ConnectionConfig) -> Result<RedshiftIamParams> {
+    let (opt_region, opt_profile, opt_cluster, opt_workgroup) = match cfg.engine_options.as_ref() {
+        Some(EngineOptions::Redshift {
+            auth_mode: _,
+            aws_region,
+            aws_profile,
+            cluster_id,
+            workgroup,
+        }) => (
+            clean_opt(aws_region.as_deref()),
+            clean_opt(aws_profile.as_deref()),
+            clean_opt(cluster_id.as_deref()),
+            clean_opt(workgroup.as_deref()),
+        ),
+        _ => (None, None, None, None),
+    };
+
+    if opt_cluster.is_some() && opt_workgroup.is_some() {
+        return Err(MantaError::Auth(
+            "Specify either Redshift cluster_id (provisioned) or workgroup (serverless), not both"
+                .into(),
+        ));
+    }
+
+    let inferred = cfg.host.as_deref().and_then(infer_redshift_host);
+    let inferred_region = match &inferred {
+        Some(InferredRedshiftHost::Provisioned { region, .. })
+        | Some(InferredRedshiftHost::Serverless { region, .. }) => Some(region.clone()),
+        None => None,
+    };
+
+    let region = opt_region
+        .or_else(|| cfg.aws_iam.as_ref().and_then(|i| clean_opt(Some(&i.region))))
+        .or(inferred_region)
+        .or_else(|| clean_opt(std::env::var("AWS_REGION").ok().as_deref()))
+        .or_else(|| clean_opt(std::env::var("AWS_DEFAULT_REGION").ok().as_deref()))
+        .ok_or_else(|| {
+            MantaError::Auth(
+                "Redshift IAM authentication requires an AWS region (set aws_region or AWS_REGION)"
+                    .into(),
+            )
+        })?;
+
+    let profile = opt_profile.or_else(|| {
+        cfg.aws_iam
+            .as_ref()
+            .and_then(|i| clean_opt(i.profile.as_deref()))
+    });
+    let db_name = clean_opt(cfg.default_database.as_deref());
+    let db_user = clean_opt(cfg.username.as_deref());
+
+    let target = if let Some(workgroup) = opt_workgroup {
+        RedshiftIamTarget::Serverless { workgroup }
+    } else if let Some(cluster_id) = opt_cluster {
+        RedshiftIamTarget::Provisioned {
+            cluster_id,
+            db_user,
+        }
+    } else {
+        match inferred {
+            Some(InferredRedshiftHost::Serverless { workgroup, .. }) => {
+                RedshiftIamTarget::Serverless { workgroup }
+            }
+            Some(InferredRedshiftHost::Provisioned { cluster_id, .. }) => {
+                RedshiftIamTarget::Provisioned {
+                    cluster_id,
+                    db_user,
+                }
+            }
+            None => {
+                return Err(MantaError::Auth(
+                    "Redshift IAM authentication requires cluster_id (provisioned) or workgroup (serverless)"
+                        .into(),
+                ));
+            }
+        }
+    };
+
+    Ok(RedshiftIamParams {
+        target,
+        region,
+        profile,
+        db_name,
+    })
+}
+
+#[cfg(any(feature = "http-driver", test))]
+pub(crate) fn build_redshift_iam_request(
+    params: &RedshiftIamParams,
+    creds: &AwsCredentials,
+    unix_secs: u64,
+) -> SignedAwsRequest {
+    let (default_host, default_url) = match &params.target {
+        RedshiftIamTarget::Provisioned { .. } => {
+            let host = format!("redshift.{}.amazonaws.com", params.region);
+            let url = format!("https://{host}/");
+            (host, url)
+        }
+        RedshiftIamTarget::Serverless { .. } => {
+            let host = format!("redshift-serverless.{}.amazonaws.com", params.region);
+            let url = format!("https://{host}/");
+            (host, url)
+        }
+    };
+    build_redshift_iam_request_for_endpoint(params, &default_url, &default_host, creds, unix_secs)
+}
+
+#[cfg(any(feature = "http-driver", test))]
+fn build_redshift_iam_request_for_endpoint(
+    params: &RedshiftIamParams,
+    endpoint_url: &str,
+    host_header: &str,
+    creds: &AwsCredentials,
+    unix_secs: u64,
+) -> SignedAwsRequest {
+    match &params.target {
+        RedshiftIamTarget::Provisioned {
+            cluster_id,
+            db_user,
+        } => {
+            let mut form: BTreeMap<&str, &str> = BTreeMap::new();
+            match db_user.as_deref() {
+                Some(user) => {
+                    form.insert("Action", "GetClusterCredentials");
+                    form.insert("DbUser", user);
+                }
+                None => {
+                    form.insert("Action", "GetClusterCredentialsWithIAM");
+                }
+            }
+            form.insert("ClusterIdentifier", cluster_id.as_str());
+            if let Some(db) = params.db_name.as_deref() {
+                form.insert("DbName", db);
+            }
+            form.insert("Version", "2012-12-01");
+            let body = form
+                .iter()
+                .map(|(k, v)| format!("{}={}", aws_uri_encode(k), aws_uri_encode(v)))
+                .collect::<Vec<_>>()
+                .join("&");
+            sign_aws_v4_request(
+                "POST",
+                endpoint_url,
+                host_header,
+                &params.region,
+                "redshift",
+                "application/x-www-form-urlencoded; charset=utf-8",
+                &[],
+                &body,
+                creds,
+                unix_secs,
+            )
+        }
+        RedshiftIamTarget::Serverless { workgroup } => {
+            let mut obj = serde_json::Map::new();
+            obj.insert(
+                "workgroupName".to_string(),
+                serde_json::Value::String(workgroup.clone()),
+            );
+            if let Some(db) = params.db_name.as_deref() {
+                obj.insert("dbName".to_string(), serde_json::Value::String(db.to_string()));
+            }
+            let body = serde_json::Value::Object(obj).to_string();
+            sign_aws_v4_request(
+                "POST",
+                endpoint_url,
+                host_header,
+                &params.region,
+                "redshift-serverless",
+                "application/x-amz-json-1.1",
+                &[("X-Amz-Target", "RedshiftServerless.GetCredentials")],
+                &body,
+                creds,
+                unix_secs,
+            )
+        }
+    }
+}
+
+/// Resolves temporary `(db_user, db_password)` credentials for Amazon Redshift IAM auth.
+///
+/// Prefers direct AWS SigV4 HTTPS requests via [`crate::http::MantaHttpClient`] using static/env/INI
+/// credentials (`GetClusterCredentials` / `GetClusterCredentialsWithIAM` for provisioned clusters,
+/// `RedshiftServerless.GetCredentials` for Serverless workgroups), falling back to the `aws` CLI
+/// for SSO / IMDS / AssumeRole profiles.
+pub async fn resolve_redshift_iam_credentials(
+    cfg: &ConnectionConfig,
+    secrets: &ResolvedSecrets,
+) -> Result<(String, String)> {
+    resolve_redshift_iam_credentials_with_endpoint(cfg, secrets, None).await
+}
+
+async fn resolve_redshift_iam_credentials_with_endpoint(
+    cfg: &ConnectionConfig,
+    secrets: &ResolvedSecrets,
+    endpoint_override: Option<&str>,
+) -> Result<(String, String)> {
+    let params = resolve_redshift_iam_params(cfg)?;
+
+    let static_creds = match (
+        clean_opt(secrets.aws_access_key_id.as_deref()),
+        clean_opt(secrets.aws_secret_access_key.as_deref()),
+    ) {
+        (Some(ak), Some(sk)) => Some(AwsCredentials {
+            access_key_id: ak,
+            secret_access_key: sk,
+            session_token: clean_opt(secrets.aws_session_token.as_deref()),
+        }),
+        _ => load_aws_credentials(params.profile.as_deref()),
+    };
+
+    if let Some(creds) = static_creds {
+        return send_redshift_iam_http(cfg, &params, &creds, endpoint_override).await;
+    }
+
+    if endpoint_override.is_some() {
+        return Err(MantaError::Auth(
+            "No AWS credentials found for Redshift IAM HTTP request".into(),
+        ));
+    }
+
+    tokio::task::spawn_blocking(move || resolve_redshift_iam_via_cli(&params))
+        .await
+        .map_err(|e| MantaError::Auth(format!("Redshift IAM CLI task failed: {e}")))?
+}
+
+#[cfg(feature = "http-driver")]
+async fn send_redshift_iam_http(
+    cfg: &ConnectionConfig,
+    params: &RedshiftIamParams,
+    creds: &AwsCredentials,
+    endpoint_override: Option<&str>,
+) -> Result<(String, String)> {
+    let default_host = match &params.target {
+        RedshiftIamTarget::Provisioned { .. } => {
+            format!("redshift.{}.amazonaws.com", params.region)
+        }
+        RedshiftIamTarget::Serverless { .. } => {
+            format!("redshift-serverless.{}.amazonaws.com", params.region)
+        }
+    };
+
+    let (remote_host, remote_port, tls_enabled, endpoint_url, host_header) =
+        if let Some(base) = endpoint_override {
+            let trimmed = base.trim_end_matches('/');
+            let (tls_enabled, authority) = if let Some(rest) = trimmed.strip_prefix("https://") {
+                (true, rest)
+            } else if let Some(rest) = trimmed.strip_prefix("http://") {
+                (false, rest)
+            } else {
+                (true, trimmed)
+            };
+            let authority_host = authority.split('/').next().unwrap_or(authority);
+            let (h, p) = parse_host_port_authority(authority_host, if tls_enabled { 443 } else { 80 })?;
+            let url = format!("{trimmed}/");
+            (h, p, tls_enabled, url, authority_host.to_string())
+        } else {
+            let url = format!("https://{default_host}/");
+            (default_host.clone(), 443, true, url, default_host)
+        };
+
+    let mut http_cfg = ConnectionConfig::new("redshift-iam", cfg.engine, cfg.env_tag);
+    http_cfg.tls = TlsConfig {
+        enabled: tls_enabled,
+        ca_cert_path: cfg.tls.ca_cert_path.clone(),
+        client_cert_path: None,
+        client_key_secret_ref: None,
+        danger_accept_invalid_certs: cfg.tls.danger_accept_invalid_certs,
+    };
+
+    let client = crate::http::MantaHttpClient::from_config_with_tunnel_port(
+        &http_cfg,
+        &ResolvedSecrets::default(),
+        &remote_host,
+        remote_port,
+        None,
+    )?;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let signed = if endpoint_override.is_some() {
+        build_redshift_iam_request_for_endpoint(params, &endpoint_url, &host_header, creds, now)
+    } else {
+        build_redshift_iam_request(params, creds, now)
+    };
+
+    let mut builder = client.client().post(&signed.url).body(signed.body);
+    for (k, v) in &signed.headers {
+        builder = builder.header(k.as_str(), v.as_str());
+    }
+    let resp = client.send_bounded(builder, false).await?;
+    let status = resp.status.as_u16();
+    let body_text = resp.text_lossy();
+    if !resp.is_success() {
+        return Err(parse_redshift_aws_error(status, &body_text));
+    }
+
+    match &params.target {
+        RedshiftIamTarget::Provisioned { .. } => parse_redshift_credentials_xml(&body_text),
+        RedshiftIamTarget::Serverless { .. } => parse_redshift_credentials_json(&body_text),
+    }
+}
+
+#[cfg(not(feature = "http-driver"))]
+async fn send_redshift_iam_http(
+    _cfg: &ConnectionConfig,
+    _params: &RedshiftIamParams,
+    _creds: &AwsCredentials,
+    _endpoint_override: Option<&str>,
+) -> Result<(String, String)> {
+    Err(MantaError::Unsupported(
+        "Redshift SigV4 HTTP IAM authentication requires the `http-driver` feature".into(),
+    ))
+}
+
+#[cfg(feature = "http-driver")]
+fn parse_host_port_authority(authority: &str, default_port: u16) -> Result<(String, u16)> {
+    if let Some(rest) = authority.strip_prefix('[')
+        && let Some((ipv6, after)) = rest.split_once(']')
+    {
+        let port = after
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        return Ok((ipv6.to_string(), port));
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':')
+        && let Ok(port) = port_str.parse::<u16>()
+    {
+        return Ok((host.to_string(), port));
+    }
+    Ok((authority.to_string(), default_port))
+}
+
+fn resolve_redshift_iam_via_cli(params: &RedshiftIamParams) -> Result<(String, String)> {
+    let mut cmd = Command::new("aws");
+    if let Some(profile) = params.profile.as_deref() {
+        cmd.args(["--profile", profile]);
+    }
+    cmd.args(["--region", &params.region]);
+    match &params.target {
+        RedshiftIamTarget::Provisioned {
+            cluster_id,
+            db_user,
+        } => {
+            if let Some(user) = db_user.as_deref() {
+                cmd.args([
+                    "redshift",
+                    "get-cluster-credentials",
+                    "--cluster-identifier",
+                    cluster_id,
+                    "--db-user",
+                    user,
+                ]);
+            } else {
+                cmd.args([
+                    "redshift",
+                    "get-cluster-credentials-with-iam",
+                    "--cluster-identifier",
+                    cluster_id,
+                ]);
+            }
+            if let Some(db) = params.db_name.as_deref() {
+                cmd.args(["--db-name", db]);
+            }
+        }
+        RedshiftIamTarget::Serverless { workgroup } => {
+            cmd.args([
+                "redshift-serverless",
+                "get-credentials",
+                "--workgroup-name",
+                workgroup,
+            ]);
+            if let Some(db) = params.db_name.as_deref() {
+                cmd.args(["--db-name", db]);
+            }
+        }
+    }
+    cmd.args(["--output", "json"]);
+
+    let out = cmd.output().map_err(|e| {
+        MantaError::Auth(format!(
+            "No AWS credentials found in secrets/env/~/.aws/credentials and `aws` CLI failed: {e}"
+        ))
+    })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(MantaError::Auth(format!(
+            "`aws` Redshift IAM credential command failed: {}",
+            stderr.trim()
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_redshift_credentials_json(&stdout)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RedshiftCredentialsJson {
+    #[serde(alias = "DbUser")]
+    db_user: Option<String>,
+    #[serde(alias = "DbPassword")]
+    db_password: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AwsJsonError {
+    #[serde(rename = "__type")]
+    err_type: Option<String>,
+    #[serde(alias = "Message")]
+    message: Option<String>,
+}
+
+/// Parses temporary `(db_user, db_password)` from Redshift Serverless HTTP JSON or AWS CLI JSON.
+pub fn parse_redshift_credentials_json(json: &str) -> Result<(String, String)> {
+    let parsed: RedshiftCredentialsJson = serde_json::from_str(json)
+        .map_err(|_| MantaError::Auth("invalid Redshift IAM JSON credential response".into()))?;
+    let user = parsed
+        .db_user
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let pass = parsed.db_password.filter(|s| !s.is_empty());
+    match (user, pass) {
+        (Some(u), Some(p)) => Ok((u, p)),
+        _ => Err(MantaError::Auth(
+            "Redshift IAM JSON response missing dbUser or dbPassword".into(),
+        )),
+    }
+}
+
+/// Parses temporary `(db_user, db_password)` from Redshift Query API XML (`GetClusterCredentials`).
+pub fn parse_redshift_credentials_xml(xml: &str) -> Result<(String, String)> {
+    if extract_xml_tag_text(xml, "ErrorResponse").is_some() {
+        return Err(parse_redshift_aws_error(400, xml));
+    }
+    let user = extract_xml_tag_text(xml, "DbUser")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let pass = extract_xml_tag_text(xml, "DbPassword").filter(|s| !s.is_empty());
+    match (user, pass) {
+        (Some(u), Some(p)) => Ok((u, p)),
+        _ => Err(MantaError::Auth(
+            "Redshift GetClusterCredentials XML response missing DbUser or DbPassword".into(),
+        )),
+    }
+}
+
+fn parse_redshift_aws_error(status: u16, body: &str) -> MantaError {
+    if let Some(code) = extract_xml_tag_text(body, "Code") {
+        let msg = extract_xml_tag_text(body, "Message").unwrap_or_default();
+        return MantaError::Auth(format!(
+            "Redshift IAM credential request failed ({status} {code}): {}",
+            msg.trim()
+        ));
+    }
+    if let Ok(err) = serde_json::from_str::<AwsJsonError>(body)
+        && (err.err_type.is_some() || err.message.is_some())
+    {
+        let code = err.err_type.as_deref().unwrap_or("AwsError");
+        let msg = err.message.as_deref().unwrap_or("");
+        return MantaError::Auth(format!(
+            "Redshift IAM credential request failed ({status} {code}): {}",
+            msg.trim()
+        ));
+    }
+    MantaError::Auth(format!(
+        "Redshift IAM credential request failed with HTTP {status}"
+    ))
+}
+
+fn extract_xml_tag_text(xml: &str, tag: &str) -> Option<String> {
+    let mut search_from = 0usize;
+    let open_prefix = format!("<{tag}");
+    while let Some(rel_start) = xml[search_from..].find(&open_prefix) {
+        let start = search_from + rel_start;
+        let after_name = start + open_prefix.len();
+        let Some(next_ch) = xml[after_name..].chars().next() else {
+            break;
+        };
+        if next_ch != '>' && !next_ch.is_ascii_whitespace() && next_ch != '/' {
+            search_from = after_name;
+            continue;
+        }
+        let close_angle = xml[after_name..].find('>')? + after_name;
+        if xml[..close_angle].ends_with('/') {
+            return None;
+        }
+        let content_start = close_angle + 1;
+        let close_tag = format!("</{tag}>");
+        let content_end = xml[content_start..].find(&close_tag)? + content_start;
+        let raw = &xml[content_start..content_end];
+        let trimmed = raw.trim();
+        if let Some(inner) = trimmed
+            .strip_prefix("<![CDATA[")
+            .and_then(|s| s.strip_suffix("]]>"))
+        {
+            return Some(inner.to_string());
+        }
+        return Some(decode_xml_entities(raw));
+    }
+    None
+}
+
+fn decode_xml_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after_amp = &rest[amp + 1..];
+        if let Some(semi) = after_amp.find(';') {
+            let entity = &after_amp[..semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => entity[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after_amp[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after_amp;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Discovers RDS & Aurora DB instances using the AWS CLI (`aws rds describe-db-instances`).
@@ -416,6 +1135,36 @@ fn parse_aws_credentials_ini(content: &str, section: &str) -> Option<AwsCredenti
     })
 }
 
+fn derive_sigv4_signing_key(
+    secret_access_key: &str,
+    date_stamp: &str,
+    region: &str,
+    service: &str,
+) -> Vec<u8> {
+    let k_date = hmac_sha256(
+        format!("AWS4{secret_access_key}").as_bytes(),
+        date_stamp.as_bytes(),
+    );
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, service.as_bytes());
+    hmac_sha256(&k_service, b"aws4_request")
+}
+
+fn extract_url_path(url: &str) -> String {
+    let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
+    match after_scheme.find('/') {
+        Some(idx) => {
+            let path = after_scheme[idx..].split('?').next().unwrap_or("/");
+            if path.is_empty() {
+                "/".to_string()
+            } else {
+                path.to_string()
+            }
+        }
+        None => "/".to_string(),
+    }
+}
+
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     let k = hmac::Key::new(hmac::HMAC_SHA256, key);
     hmac::sign(&k, data).as_ref().to_vec()
@@ -547,5 +1296,295 @@ mod tests {
             cf.command,
             "cloudflared access tcp --hostname db.internal.example.com --url 127.0.0.1:15433"
         );
+    }
+
+    #[test]
+    fn redshift_iam_builds_and_signs_provisioned_and_serverless_requests() {
+        use manta_core::connection::{EngineOptions, RedshiftAuthMode};
+
+        let creds = AwsCredentials {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+            session_token: Some("session-tok-123".into()),
+        };
+
+        let mut cfg = ConnectionConfig::new("rs-prov", EngineKind::Redshift, EnvTag::Prod);
+        cfg.host = Some("prod-cluster.abc123.us-east-1.redshift.amazonaws.com".into());
+        cfg.username = Some("alice".into());
+        cfg.default_database = Some("analytics".into());
+        cfg.engine_options = Some(EngineOptions::Redshift {
+            auth_mode: RedshiftAuthMode::AwsIam,
+            aws_region: Some("us-east-1".into()),
+            aws_profile: None,
+            cluster_id: Some("prod-cluster".into()),
+            workgroup: None,
+        });
+
+        let params = resolve_redshift_iam_params(&cfg).unwrap();
+        let req = build_redshift_iam_request(&params, &creds, 1_736_944_200);
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.url, "https://redshift.us-east-1.amazonaws.com/");
+        assert_eq!(req.host, "redshift.us-east-1.amazonaws.com");
+        assert!(req.body.contains("Action=GetClusterCredentials"));
+        assert!(req.body.contains("ClusterIdentifier=prod-cluster"));
+        assert!(req.body.contains("DbUser=alice"));
+        assert!(req.body.contains("DbName=analytics"));
+        assert!(req.body.contains("Version=2012-12-01"));
+        let auth = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .unwrap()
+            .1
+            .as_str();
+        assert!(auth.contains("Credential=AKIAIOSFODNN7EXAMPLE/20250115/us-east-1/redshift/aws4_request"));
+        assert!(auth.contains("SignedHeaders=content-type;host;x-amz-date;x-amz-security-token"));
+
+        // Serverless request
+        let mut sl_cfg = ConnectionConfig::new("rs-sl", EngineKind::Redshift, EnvTag::Prod);
+        sl_cfg.host = Some("bi-wg.123456.us-west-2.redshift-serverless.amazonaws.com".into());
+        sl_cfg.default_database = Some("dev".into());
+        sl_cfg.engine_options = Some(EngineOptions::Redshift {
+            auth_mode: RedshiftAuthMode::AwsIam,
+            aws_region: None,
+            aws_profile: None,
+            cluster_id: None,
+            workgroup: None,
+        });
+        let sl_params = resolve_redshift_iam_params(&sl_cfg).unwrap();
+        let sl_req = build_redshift_iam_request(&sl_params, &creds, 1_736_944_200);
+        assert_eq!(
+            sl_req.url,
+            "https://redshift-serverless.us-west-2.amazonaws.com/"
+        );
+        let target = sl_req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("x-amz-target"))
+            .unwrap()
+            .1
+            .as_str();
+        assert_eq!(target, "RedshiftServerless.GetCredentials");
+        let body_json: serde_json::Value = serde_json::from_str(&sl_req.body).unwrap();
+        assert_eq!(body_json["workgroupName"], "bi-wg");
+        assert_eq!(body_json["dbName"], "dev");
+        let sl_auth = sl_req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .unwrap()
+            .1
+            .as_str();
+        assert!(
+            sl_auth.contains(
+                "Credential=AKIAIOSFODNN7EXAMPLE/20250115/us-west-2/redshift-serverless/aws4_request"
+            )
+        );
+        assert!(sl_auth.contains(
+            "SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-amz-target"
+        ));
+    }
+
+    #[test]
+    fn parse_redshift_get_cluster_credentials_response_extracts_user_and_password() {
+        let xml = r#"<GetClusterCredentialsResponse xmlns="http://redshift.amazonaws.com/doc/2012-12-01/">
+            <GetClusterCredentialsResult>
+                <DbUser>IAM:alice</DbUser>
+                <DbPassword>Tmp&amp;Pass&lt;1&gt;&quot;&apos;99</DbPassword>
+                <Expiration>2026-12-17T03:00:00Z</Expiration>
+            </GetClusterCredentialsResult>
+        </GetClusterCredentialsResponse>"#;
+        let (u, p) = parse_redshift_credentials_xml(xml).unwrap();
+        assert_eq!(u, "IAM:alice");
+        assert_eq!(p, "Tmp&Pass<1>\"'99");
+
+        let iam_xml = r#"<GetClusterCredentialsWithIAMResponse xmlns="http://redshift.amazonaws.com/doc/2012-12-01/">
+            <GetClusterCredentialsWithIAMResult>
+                <ClusterExtendedCredentials>
+                    <DbUser>IAMR:analyst</DbUser>
+                    <DbPassword>Secret123!</DbPassword>
+                </ClusterExtendedCredentials>
+            </GetClusterCredentialsWithIAMResult>
+        </GetClusterCredentialsWithIAMResponse>"#;
+        let (u2, p2) = parse_redshift_credentials_xml(iam_xml).unwrap();
+        assert_eq!(u2, "IAMR:analyst");
+        assert_eq!(p2, "Secret123!");
+
+        let serverless_json = r#"{"dbUser":"IAMR:bi-role","dbPassword":"sl-temp-pw","expiration":1700000000.0}"#;
+        let (su, sp) = parse_redshift_credentials_json(serverless_json).unwrap();
+        assert_eq!(su, "IAMR:bi-role");
+        assert_eq!(sp, "sl-temp-pw");
+
+        let cli_provisioned_json = r#"{"DbUser":"IAM:bob","DbPassword":"cli-temp-pw","Expiration":"2026-12-17T03:00:00Z"}"#;
+        let (cu, cp) = parse_redshift_credentials_json(cli_provisioned_json).unwrap();
+        assert_eq!(cu, "IAM:bob");
+        assert_eq!(cp, "cli-temp-pw");
+
+        // Error redaction: missing DbUser must never leak DbPassword in the returned error.
+        let leaky_xml = "<GetClusterCredentialsResponse><DbPassword>DO_NOT_LEAK_PW</DbPassword></GetClusterCredentialsResponse>";
+        let err = parse_redshift_credentials_xml(leaky_xml).unwrap_err();
+        assert!(!err.to_string().contains("DO_NOT_LEAK_PW"));
+
+        let leaky_json = r#"{"dbPassword":"DO_NOT_LEAK_JSON_PW"}"#;
+        let err2 = parse_redshift_credentials_json(leaky_json).unwrap_err();
+        assert!(!err2.to_string().contains("DO_NOT_LEAK_JSON_PW"));
+
+        // XML ErrorResponse and JSON error parsing.
+        let xml_err = r#"<ErrorResponse><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>Not authorized</Message></Error></ErrorResponse>"#;
+        let parsed_xml_err = parse_redshift_credentials_xml(xml_err).unwrap_err();
+        assert!(parsed_xml_err.to_string().contains("AccessDenied"));
+        assert!(parsed_xml_err.to_string().contains("Not authorized"));
+
+        let json_err = parse_redshift_aws_error(
+            403,
+            r#"{"__type":"AccessDeniedException","message":"Denied by IAM"}"#,
+        );
+        assert!(json_err.to_string().contains("AccessDeniedException"));
+        assert!(json_err.to_string().contains("Denied by IAM"));
+    }
+
+    #[test]
+    fn redshift_iam_handles_iam_identity_action_host_fallback_validation_and_redaction() {
+        use manta_core::connection::{AwsIamAuthConfig, EngineOptions, RedshiftAuthMode};
+
+        let creds = AwsCredentials {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_access_key: "SUPER_SECRET_AWS_KEY".into(),
+            session_token: Some("SUPER_SECRET_SESSION_TOKEN".into()),
+        };
+        let creds_dbg = format!("{creds:?}");
+        assert!(!creds_dbg.contains("SUPER_SECRET_AWS_KEY"));
+        assert!(!creds_dbg.contains("SUPER_SECRET_SESSION_TOKEN"));
+
+        // Provisioned without username uses GetClusterCredentialsWithIAM and cfg.aws_iam fallback.
+        let mut legacy_cfg = ConnectionConfig::new("rs-iam", EngineKind::Redshift, EnvTag::Prod);
+        legacy_cfg.host = Some("dw-prod.xyz123.eu-west-1.redshift.amazonaws.com".into());
+        legacy_cfg.aws_iam = Some(AwsIamAuthConfig {
+            region: "eu-west-1".into(),
+            profile: Some("analytics".into()),
+        });
+        let params = resolve_redshift_iam_params(&legacy_cfg).unwrap();
+        assert_eq!(params.region, "eu-west-1");
+        assert_eq!(params.profile.as_deref(), Some("analytics"));
+        let req = build_redshift_iam_request(&params, &creds, 1_736_944_200);
+        assert!(req.body.contains("Action=GetClusterCredentialsWithIAM"));
+        assert!(req.body.contains("ClusterIdentifier=dw-prod"));
+        assert!(!req.body.contains("DbUser="));
+        let req_dbg = format!("{req:?}");
+        assert!(!req_dbg.contains("SUPER_SECRET_AWS_KEY"));
+        assert!(!req_dbg.contains("SUPER_SECRET_SESSION_TOKEN"));
+        assert!(!req_dbg.contains("ClusterIdentifier=dw-prod"));
+
+        // Specifying both cluster_id and workgroup is rejected clearly.
+        let mut both_cfg = ConnectionConfig::new("rs-both", EngineKind::Redshift, EnvTag::Prod);
+        both_cfg.engine_options = Some(EngineOptions::Redshift {
+            auth_mode: RedshiftAuthMode::AwsIam,
+            aws_region: Some("us-east-1".into()),
+            aws_profile: None,
+            cluster_id: Some("c1".into()),
+            workgroup: Some("w1".into()),
+        });
+        let err = resolve_redshift_iam_params(&both_cfg).unwrap_err();
+        assert!(matches!(err, MantaError::Auth(_)));
+        assert!(err.to_string().contains("not both"));
+
+        // Non-AWS host without cluster_id or workgroup fails clearly.
+        let mut local_cfg = ConnectionConfig::new("rs-local", EngineKind::Redshift, EnvTag::Local);
+        local_cfg.host = Some("127.0.0.1".into());
+        local_cfg.engine_options = Some(EngineOptions::Redshift {
+            auth_mode: RedshiftAuthMode::AwsIam,
+            aws_region: Some("us-east-1".into()),
+            aws_profile: None,
+            cluster_id: None,
+            workgroup: None,
+        });
+        let err2 = resolve_redshift_iam_params(&local_cfg).unwrap_err();
+        assert!(matches!(err2, MantaError::Auth(_)));
+    }
+
+    #[cfg(feature = "http-driver")]
+    #[tokio::test]
+    async fn redshift_iam_http_round_trip_against_mock_servers() {
+        use manta_core::connection::{EngineOptions, RedshiftAuthMode};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let resp_body = if raw.contains("RedshiftServerless.GetCredentials") {
+                    assert!(raw.contains("AWS4-HMAC-SHA256"));
+                    assert!(raw.contains("bi-wg"));
+                    r#"{"dbUser":"IAMR:wg-user","dbPassword":"wg-mock-password"}"#.to_string()
+                } else {
+                    assert!(raw.contains("Action=GetClusterCredentials"));
+                    assert!(raw.contains("ClusterIdentifier=my-rs"));
+                    "<GetClusterCredentialsResponse><GetClusterCredentialsResult><DbUser>IAM:alice</DbUser><DbPassword>rs-mock-password</DbPassword></GetClusterCredentialsResult></GetClusterCredentialsResponse>".to_string()
+                };
+                let ctype = if raw.contains("RedshiftServerless.GetCredentials") {
+                    "application/x-amz-json-1.1"
+                } else {
+                    "text/xml"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let secrets = ResolvedSecrets {
+            aws_access_key_id: Some("AKIAIOSFODNN7EXAMPLE".into()),
+            aws_secret_access_key: Some("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into()),
+            ..Default::default()
+        };
+        let endpoint = format!("http://127.0.0.1:{port}");
+
+        let mut prov_cfg = ConnectionConfig::new("rs", EngineKind::Redshift, EnvTag::Prod);
+        prov_cfg.username = Some("alice".into());
+        prov_cfg.engine_options = Some(EngineOptions::Redshift {
+            auth_mode: RedshiftAuthMode::AwsIam,
+            aws_region: Some("us-east-1".into()),
+            aws_profile: None,
+            cluster_id: Some("my-rs".into()),
+            workgroup: None,
+        });
+        let (pu, pp) = resolve_redshift_iam_credentials_with_endpoint(
+            &prov_cfg,
+            &secrets,
+            Some(&endpoint),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pu, "IAM:alice");
+        assert_eq!(pp, "rs-mock-password");
+
+        let mut sl_cfg = ConnectionConfig::new("rs-sl", EngineKind::Redshift, EnvTag::Prod);
+        sl_cfg.engine_options = Some(EngineOptions::Redshift {
+            auth_mode: RedshiftAuthMode::AwsIam,
+            aws_region: Some("us-west-2".into()),
+            aws_profile: None,
+            cluster_id: None,
+            workgroup: Some("bi-wg".into()),
+        });
+        let (su, sp) = resolve_redshift_iam_credentials_with_endpoint(
+            &sl_cfg,
+            &secrets,
+            Some(&endpoint),
+        )
+        .await
+        .unwrap();
+        assert_eq!(su, "IAMR:wg-user");
+        assert_eq!(sp, "wg-mock-password");
+
+        srv.abort();
     }
 }

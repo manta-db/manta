@@ -43,7 +43,7 @@ use crate::ssh::SshTunnelManager;
 /// (PostgreSQL, MySQL, MariaDB) share `ssh`; each driver owns its tunnel for its lifetime.
 // Without a tunnelling driver `ssh` (and, with no driver at all, `reg`) goes unused.
 #[cfg_attr(
-    not(any(feature = "postgres", feature = "mysql", feature = "clickhouse", feature = "mssql", feature = "redis", feature = "mongodb")),
+    not(any(feature = "postgres", feature = "redshift", feature = "mysql", feature = "clickhouse", feature = "mssql", feature = "redis", feature = "mongodb")),
     allow(unused_variables)
 )]
 pub fn register_builtin_drivers(reg: &mut DriverRegistry, ssh: Arc<SshTunnelManager>) {
@@ -78,11 +78,25 @@ pub fn register_builtin_drivers(reg: &mut DriverRegistry, ssh: Arc<SshTunnelMana
     );
     #[cfg(feature = "postgres")]
     {
-        let ssh = ssh.clone();
+        let ssh_pg = ssh.clone();
         reg.register(
             manta_core::connection::EngineKind::Postgres,
             Arc::new(move |(cfg, secrets)| {
-                let ssh = ssh.clone();
+                let ssh = ssh_pg.clone();
+                Box::pin(async move {
+                    let drv = postgres::PostgresDriver::connect(&cfg, &secrets, ssh).await?;
+                    Ok(Arc::new(drv) as Arc<dyn manta_core::driver::DriverAdapter>)
+                })
+            }),
+        );
+    }
+    #[cfg(feature = "redshift")]
+    {
+        let ssh_rs = ssh.clone();
+        reg.register(
+            manta_core::connection::EngineKind::Redshift,
+            Arc::new(move |(cfg, secrets)| {
+                let ssh = ssh_rs.clone();
                 Box::pin(async move {
                     let drv = postgres::PostgresDriver::connect(&cfg, &secrets, ssh).await?;
                     Ok(Arc::new(drv) as Arc<dyn manta_core::driver::DriverAdapter>)
