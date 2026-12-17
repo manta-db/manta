@@ -69,7 +69,7 @@ pub fn render_skill(engine: EngineKind, database: &str, access_mode: AccessMode)
         }
         EngineKind::Doris | EngineKind::StarRocks => {
             "- MySQL-wire columnar MPP OLAP engine: quote identifiers with backticks (`` `table` ``) and always include `LIMIT N`.\n\
-             - Filter on partition and distribution/key columns. `SHOW CREATE TABLE` and `SHOW PARTITIONS FROM <table>` inspect table layout; `EXPORT` / `INTO OUTFILE` / `s3()` / `hdfs()` require `manta mutate`."
+             - Filter on partition and distribution/key columns. `SHOW CREATE TABLE <table>`, `SHOW TABLES`, `DESCRIBE <table>`, and `SELECT ... FROM information_schema.partitions` inspect table layout; `EXPORT` / `INTO OUTFILE` / `s3()` / `hdfs()` require `manta mutate`."
         }
         EngineKind::QuestDb => {
             "- Time-series SQL over PostgreSQL wire: quote identifiers with double quotes (`\"table\"`) and use `LIMIT N` (negative limits return tail rows).\n\
@@ -144,6 +144,9 @@ mod tests {
             assert!(rendered.contains("analytics"), "{rendered}");
             assert!(rendered.contains("backtick"), "{rendered}");
             assert!(rendered.contains("LIMIT"), "{rendered}");
+            assert!(rendered.contains("SHOW CREATE TABLE"), "{rendered}");
+            assert!(rendered.contains("information_schema.partitions"), "{rendered}");
+            assert!(!rendered.contains("SHOW PARTITIONS"), "{rendered}");
         }
 
         let qd = render_skill(EngineKind::QuestDb, "qdb", AccessMode::ApprovalRequired);

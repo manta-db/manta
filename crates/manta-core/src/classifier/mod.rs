@@ -207,7 +207,7 @@ fn contains_into_outfile(input: &str, hash_comments: bool) -> bool {
                     tokens.push(std::mem::take(&mut cur));
                 }
                 while let Some(c) = chars.next() {
-                    if c == '\\' {
+                    if c == '\\' && ch != '`' {
                         let _ = chars.next();
                     } else if c == ch {
                         if chars.peek() == Some(&ch) {
@@ -889,6 +889,7 @@ mod tests {
         for read_sql in [
             "SELECT 1",
             "WITH c AS (SELECT id FROM sales) SELECT * FROM c LIMIT 10",
+            "SELECT \"id\" FROM \"public\".\"sales\" WHERE \"name\" ILIKE '%abc%' LIMIT 10",
             "EXPLAIN SELECT * FROM sales",
             "SHOW TABLES",
         ] {
@@ -903,6 +904,7 @@ mod tests {
             "UNLOAD ('select 1') TO 's3://b/k' IAM_ROLE 'arn:aws:iam::123:role/r'",
             "COPY t FROM 's3://b'",
             "SELECT pg_terminate_backend(1)",
+            "SELECT /*c*/ PG_TERMINATE_BACKEND(1)",
             "SELECT pg_cancel_backend(1)",
             "SELECT set_config('search_path', 'evil', false)",
             "SELECT unload('x')",
@@ -924,6 +926,14 @@ mod tests {
             StatementKind::Write
         );
         assert_eq!(
+            QueryClassifier::classify(
+                EngineKind::Redshift,
+                "SELECT /*c*/ PG_TERMINATE_BACKEND(1)"
+            )
+            .kind,
+            StatementKind::Write
+        );
+        assert_eq!(
             QueryClassifier::classify(EngineKind::Redshift, "SELECT pg_cancel_backend(1)").kind,
             StatementKind::Write
         );
@@ -940,9 +950,12 @@ mod tests {
         for engine in [EngineKind::Doris, EngineKind::StarRocks] {
             for read_sql in [
                 "SELECT 1",
+                "SELECT * FROM `my_table` LIMIT 10",
                 "SHOW DATABASES",
                 "SHOW TABLES",
-                "DESCRIBE events",
+                "SHOW CREATE TABLE `my_table`",
+                "DESCRIBE `my_table`",
+                "SELECT * FROM information_schema.partitions WHERE table_name = 'my_table' LIMIT 50",
                 "SELECT 'into outfile'",
                 "SELECT 1 # INTO OUTFILE '/tmp/x'",
             ] {
@@ -955,10 +968,14 @@ mod tests {
             for dangerous_sql in [
                 "SELECT * FROM s3('s3://bucket/file')",
                 "SELECT * FROM s3('uri' = 's3://bucket/file')",
+                "SELECT * FROM (SELECT * FROM s3('s3://b/k')) t",
+                "WITH x AS (SELECT * FROM hdfs('hdfs://nn/p')) SELECT * FROM x",
                 "SELECT * FROM hdfs('hdfs://nn/path')",
                 "SELECT broker_load('job')",
                 "EXPORT TABLE db.tbl TO 's3://b/k'",
                 "SELECT 1 INTO OUTFILE '/tmp/x'",
+                "SELECT 1 INTO /*c*/ OUTFILE '/tmp/x'",
+                "SELECT `a\\` INTO OUTFILE '/tmp/x'",
                 "SELECT * FROM t INTO OUTFILE '/tmp/x'",
                 "SELECT LOAD_FILE('/etc/passwd')",
                 "SELECT GET_LOCK('a', 10)",
@@ -974,7 +991,20 @@ mod tests {
                 StatementKind::Write
             );
             assert_eq!(
+                QueryClassifier::classify(engine, "SELECT * FROM (SELECT * FROM s3('s3://b/k')) t")
+                    .kind,
+                StatementKind::Write
+            );
+            assert_eq!(
                 QueryClassifier::classify(engine, "SELECT 1 INTO OUTFILE '/tmp/x'").kind,
+                StatementKind::Write
+            );
+            assert_eq!(
+                QueryClassifier::classify(engine, "SELECT 1 INTO /*c*/ OUTFILE '/tmp/x'").kind,
+                StatementKind::Write
+            );
+            assert_eq!(
+                QueryClassifier::classify(engine, "SELECT `a\\` INTO OUTFILE '/tmp/x'").kind,
                 StatementKind::Write
             );
         }
@@ -982,6 +1012,8 @@ mod tests {
         // QuestDB: safe SELECT/SHOW reads allowed; BACKUP DATABASE, COPY, and PG dangerous functions rejected.
         for read_sql in [
             "SELECT 1",
+            "SELECT * FROM \"trades\" LIMIT 10",
+            "SELECT * FROM \"trades\" LIMIT -10",
             "SELECT * FROM trades WHERE symbol = 'BTC-USD' ORDER BY ts DESC LIMIT 10",
             "SELECT * FROM table_columns('trades')",
             "SHOW TABLES",
@@ -998,6 +1030,7 @@ mod tests {
             "COPY t FROM '/tmp/x'",
             "SELECT copy('t')",
             "SELECT pg_terminate_backend(1)",
+            "SELECT /*c*/ PG_TERMINATE_BACKEND(1)",
             "SELECT set_config('a', 'b', false)",
         ] {
             let res = QueryClassifier::classify(EngineKind::QuestDb, dangerous_sql);
@@ -1008,6 +1041,11 @@ mod tests {
         }
         assert_eq!(
             QueryClassifier::classify(EngineKind::QuestDb, "COPY t FROM '/tmp/x'").kind,
+            StatementKind::Write
+        );
+        assert_eq!(
+            QueryClassifier::classify(EngineKind::QuestDb, "SELECT /*c*/ PG_TERMINATE_BACKEND(1)")
+                .kind,
             StatementKind::Write
         );
     }

@@ -869,10 +869,9 @@ pub(crate) const REDSHIFT_SPEC: EngineSpec = EngineSpec {
     }),
     server_extra_fields: REDSHIFT_EXTRA_FIELDS,
     options_kind: EngineOptionsKind::Redshift,
-    features: EngineFeatures {
-        supports_aws_iam: true,
-        ..WAVE1_UNWIRED_SERVER_FEATURES
-    },
+    // Redshift uses `REDSHIFT_EXTRA_FIELDS` / `EngineOptions::Redshift` (`aws_region`,
+    // `aws_profile`, `cluster_id`, `workgroup`) for IAM credentials rather than RDS `AwsIamAuthConfig`.
+    features: WAVE1_UNWIRED_SERVER_FEATURES,
 };
 
 pub(crate) const DORIS_SPEC: EngineSpec = EngineSpec {
@@ -1446,7 +1445,7 @@ mod tests {
         );
         assert!(rs.features.supports_tls);
         assert!(rs.features.supports_ssh_tunnel);
-        assert!(rs.features.supports_aws_iam);
+        assert!(!rs.features.supports_aws_iam);
         let rs_sql = rs.sql.unwrap();
         assert_eq!(rs_sql.parser_dialect, SqlParserDialectKind::Redshift);
         assert_eq!(rs_sql.quote_style, IdentQuoteStyle::DoubleQuote);

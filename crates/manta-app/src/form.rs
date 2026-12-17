@@ -1652,16 +1652,29 @@ impl ConnectionForm {
                 .map(|native_port| EngineOptions::ClickHouse {
                     native_port: Some(native_port),
                 }),
-            EngineOptionsKind::Redshift => Some(EngineOptions::Redshift {
-                auth_mode: get("auth_mode")
+            EngineOptionsKind::Redshift => {
+                let aws_region = get("aws_region");
+                let aws_profile = get("aws_profile");
+                let cluster_id = get("cluster_id");
+                let workgroup = get("workgroup");
+                let auth_mode = get("auth_mode")
                     .as_deref()
                     .map(parse_redshift_auth_mode)
-                    .unwrap_or_default(),
-                aws_region: get("aws_region"),
-                aws_profile: get("aws_profile"),
-                cluster_id: get("cluster_id"),
-                workgroup: get("workgroup"),
-            }),
+                    .unwrap_or_else(|| {
+                        if cluster_id.is_some() || workgroup.is_some() {
+                            RedshiftAuthMode::AwsIam
+                        } else {
+                            RedshiftAuthMode::Password
+                        }
+                    });
+                Some(EngineOptions::Redshift {
+                    auth_mode,
+                    aws_region,
+                    aws_profile,
+                    cluster_id,
+                    workgroup,
+                })
+            }
             EngineOptionsKind::TrinoPresto => Some(EngineOptions::TrinoPresto {
                 catalog: get("catalog"),
                 schema: get("schema"),
@@ -2725,8 +2738,29 @@ mod tests {
 
     #[test]
     fn redshift_server_extra_fields_round_trip_engine_options() {
+        // Without cluster_id/workgroup, auth_mode defaults to Password.
+        let mut pw_form = ConnectionForm::new(EngineKind::Redshift);
+        assert_eq!(pw_form.port, "5439");
+        pw_form.name = "rs-pw".into();
+        pw_form.host = "example.abc.us-east-1.redshift.amazonaws.com".into();
+        pw_form.database = "dev".into();
+        pw_form
+            .extra_fields
+            .insert("aws_region".into(), "us-east-1".into());
+        let (pw_cfg, _) = pw_form.to_config_and_secrets().unwrap();
+        assert_eq!(
+            pw_cfg.engine_options,
+            Some(EngineOptions::Redshift {
+                auth_mode: RedshiftAuthMode::Password,
+                aws_region: Some("us-east-1".into()),
+                aws_profile: None,
+                cluster_id: None,
+                workgroup: None,
+            })
+        );
+
+        // With cluster_id or workgroup set (and no explicit auth_mode override), auth_mode infers AwsIam.
         let mut form = ConnectionForm::new(EngineKind::Redshift);
-        assert_eq!(form.port, "5439");
         form.name = "rs-prod".into();
         form.host = "example.abc.us-east-1.redshift.amazonaws.com".into();
         form.database = "dev".into();
@@ -2743,7 +2777,7 @@ mod tests {
         assert_eq!(
             cfg.engine_options,
             Some(EngineOptions::Redshift {
-                auth_mode: RedshiftAuthMode::Password,
+                auth_mode: RedshiftAuthMode::AwsIam,
                 aws_region: Some("us-east-1".into()),
                 aws_profile: Some("analytics-ro".into()),
                 cluster_id: Some("prod-cluster".into()),
@@ -2768,5 +2802,23 @@ mod tests {
             reloaded.extra_fields.get("workgroup").map(String::as_str),
             Some("wg-main")
         );
+
+        // Workgroup-only Serverless connection also infers AwsIam.
+        let mut wg_form = ConnectionForm::new(EngineKind::Redshift);
+        wg_form.name = "rs-serverless".into();
+        wg_form.host = "wg.123.us-east-1.redshift-serverless.amazonaws.com".into();
+        wg_form
+            .extra_fields
+            .insert("workgroup".into(), "analytics-wg".into());
+        let (wg_cfg, _) = wg_form.to_config_and_secrets().unwrap();
+        assert!(matches!(
+            wg_cfg.engine_options,
+            Some(EngineOptions::Redshift {
+                auth_mode: RedshiftAuthMode::AwsIam,
+                cluster_id: None,
+                workgroup: Some(_),
+                ..
+            })
+        ));
     }
 }
