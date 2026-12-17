@@ -9,7 +9,7 @@ homepage.workspace = true
 repository.workspace = true
 
 [features]
-default = ["sqlite", "postgres", "redshift", "questdb", "mysql", "doris", "starrocks", "duckdb", "clickhouse", "trino", "presto", "druid", "mssql", "redis", "mongodb"]
+default = ["sqlite", "postgres", "redshift", "questdb", "mysql", "doris", "starrocks", "duckdb", "clickhouse", "trino", "presto", "druid", "pinot", "mssql", "redis", "mongodb"]
 sqlite = ["dep:rusqlite", "rusqlite/bundled"]
 # Mutually exclusive with `sqlite`. Not built or verified in CI of this task.
 postgres = ["dep:bytes", "dep:futures-util", "dep:tokio-postgres", "dep:deadpool-postgres", "dep:tokio-postgres-rustls"]
@@ -23,6 +23,7 @@ clickhouse = ["dep:tokio-rustls", "http-driver"]
 trino = ["http-driver"]
 presto = ["http-driver"]
 druid = ["http-driver"]
+pinot = ["http-driver"]
 http-driver = ["dep:reqwest"]
 mssql = ["dep:tiberius", "dep:tokio-util", "dep:futures-util", "dep:chrono"]
 redis = ["dep:tokio-rustls"]
