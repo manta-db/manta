@@ -76,6 +76,10 @@ fn brand_icon_table() {
     assert!(matches!(engine_icon(EngineKind::Doris), BrandIcon::Letters { .. }));
     assert!(matches!(engine_icon(EngineKind::StarRocks), BrandIcon::Letters { .. }));
     assert!(matches!(engine_icon(EngineKind::QuestDb), BrandIcon::Letters { .. }));
+    assert!(matches!(engine_icon(EngineKind::Trino), BrandIcon::Letters { .. }));
+    assert!(matches!(engine_icon(EngineKind::Presto), BrandIcon::Letters { .. }));
+    assert!(matches!(engine_icon(EngineKind::Druid), BrandIcon::Letters { .. }));
+    assert!(matches!(engine_icon(EngineKind::Pinot), BrandIcon::Letters { .. }));
     // Every logo the tables name is embedded, and a one-colour logo stays visible on
     // its tile (WCAG 1.4.11 non-text contrast, 3:1).
     let tiles = ENGINES

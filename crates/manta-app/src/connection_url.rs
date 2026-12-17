@@ -159,7 +159,14 @@ pub fn parse_connection_url(text: &str) -> Result<UrlFill, UrlError> {
     let mut password = url.password().map(decode).and_then(non_empty);
     let mut tls = matches!(
         base_scheme,
-        "clickhouses" | "redshifts" | "rediss" | "mongodb+srv"
+        "clickhouses"
+            | "redshifts"
+            | "trinos"
+            | "prestos"
+            | "druids"
+            | "pinots"
+            | "rediss"
+            | "mongodb+srv"
     );
     let mut ssh = UrlSshFill::default();
     let mut saw_ssh_param = has_ssh_suffix;

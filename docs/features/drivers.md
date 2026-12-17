@@ -1,6 +1,6 @@
 # Drivers
 
-The driver layer turns a saved `ConnectionConfig` plus `ResolvedSecrets` into a live `Arc<dyn DriverAdapter>` for one of 13 engines (SQLite/SQLCipher, PostgreSQL, MySQL, MariaDB, MSSQL, ClickHouse, DuckDB, Amazon Redshift, Apache Doris, StarRocks, QuestDB, MongoDB, Redis). The trait and its result types are defined in `manta-core`. The implementations, the per-connection driver cache (`ConnectionManager`), cancel-by-drop helpers, and SQL builders are in `manta-drivers`. The UI and the agent bridge both get drivers through `DriverProvider::driver(connection_id)`.
+The driver layer turns a saved `ConnectionConfig` plus `ResolvedSecrets` into a live `Arc<dyn DriverAdapter>` for one of 17 engines (SQLite/SQLCipher, PostgreSQL, MySQL, MariaDB, MSSQL, ClickHouse, DuckDB, Amazon Redshift, Apache Doris, StarRocks, QuestDB, Trino, Presto, Apache Druid, Apache Pinot, MongoDB, Redis). The trait and its result types are defined in `manta-core`. The implementations, the per-connection driver cache (`ConnectionManager`), cancel-by-drop helpers, and SQL builders are in `manta-drivers`. The UI and the agent bridge both get drivers through `DriverProvider::driver(connection_id)`.
 
 ## Key files
 - `crates/manta-core/src/driver.rs`: `DriverAdapter` trait, `DriverRegistry`, `DriverProvider`, the `Value` cell type, and the schema, result, mutation and import message types.
@@ -16,6 +16,10 @@ The driver layer turns a saved `ConnectionConfig` plus `ResolvedSecrets` into a 
 - `crates/manta-drivers/src/mysql.rs`: `mysql_async` pool. Serves `MySql`, `MariaDb`, `Doris` (9030), and `StarRocks` (9030) via `MySqlFlavor`.
 - `crates/manta-drivers/src/mssql.rs`: `tiberius` (TDS 7.3+) with a single `Mutex<Client>`.
 - `crates/manta-drivers/src/clickhouse.rs`: hand-written HTTP/1.1 client using `JSONCompact` output.
+- `crates/manta-drivers/src/http.rs`: shared pure-Rust `MantaHttpClient` (`reqwest` + `rustls`/`ring`), tunnel SNI resolution, `AsyncJobPoller`, and `AsyncCancelGuard`.
+- `crates/manta-drivers/src/trino_presto.rs`: shared Trino/Presto HTTP v1 driver (`POST /v1/statement`, `nextUri` polling, `DELETE nextUri` cancel-on-drop, `X-Trino-*` / `X-Presto-*` headers).
+- `crates/manta-drivers/src/druid.rs`: Apache Druid HTTP SQL driver (`POST /druid/v2/sql`, `DELETE /druid/v2/sql/<sqlQueryId>` cancel-on-drop, `INFORMATION_SCHEMA` introspection).
+- `crates/manta-drivers/src/pinot.rs`: Apache Pinot broker HTTP SQL driver (`POST /query/sql`) with optional controller REST (`GET /tables`, `GET /tables/{name}/schema`) discovery and `SHOW TABLES` fallback.
 - `crates/manta-drivers/src/duckdb.rs`: embedded duckdb on `spawn_blocking`. Also exports `query_tabular_with_duckdb` and `write_parquet_bytes`.
 - `crates/manta-drivers/src/mongodb.rs`: official `mongodb` crate. Also has the shell-style MQL parser (`parse_mql_command`, `MqlCommand`).
 - `crates/manta-drivers/src/redis.rs`: hand-written RESP2 client over TCP or TLS.
@@ -66,7 +70,8 @@ The driver layer turns a saved `ConnectionConfig` plus `ResolvedSecrets` into a 
    - Postgres/MySQL: `ExecGuard` registers `(backend pid or conn id -> seq)`. When dropped unfinished, it spawns a task that opens a side connection, checks `is_current(key, seq)`, then sends the cancel. Postgres uses `cancel_query_raw`; MySQL uses `KILL QUERY <id>`. `finish()` must be called on every completion path, including errors.
    - SQLite: `CancelOnDrop` sets an `AtomicBool`. A `progress_handler` checks the flag every `PROGRESS_STEPS` (1000) VM steps and aborts. The handler is installed only for the duration of `with_conn`.
    - DuckDB: `CancelOnDrop` sets the flag and calls `InterruptHandle::interrupt()`.
-   - MSSQL, ClickHouse, MongoDB, Redis: `supports_cancel: false`.
+   - Trino / Presto / Druid: `AsyncCancelGuard` dispatches a best-effort `DELETE <nextUri>` (Trino/Presto) or `DELETE /druid/v2/sql/<sqlQueryId>` (Druid) when the future is dropped before completion.
+   - MSSQL, ClickHouse, Pinot, MongoDB, Redis: `supports_cancel: false`.
 6. Edits after a save: `ConnectionManager::retire(id)` removes the slot so the next `driver(id)` reconnects. A spawned task polls every `RETIRE_POLL` (200 ms) until no one holds the old driver, then calls `close()`. `disconnect(id)` closes immediately.
 7. `begin_maintenance(id)` (SQLite restore):
    - Inserts the id into the maintenance set.
@@ -88,6 +93,9 @@ The driver layer turns a saved `ConnectionConfig` plus `ResolvedSecrets` into a 
 | Doris / StarRocks | `MySqlDriver` (`MySqlFlavor::{Doris, StarRocks}`), port `9030`, default user `root`; skips `COM_RESET_CONNECTION`, filters `__internal_schema`/`_statistics_` | `QueryClassifier` (`MySqlDialect` + `export`/`outfile`/`s3`/`hdfs`/`broker_load`) + text protocol (`COM_QUERY`) reads | no / no / yes / no |
 | MSSQL | `MsSqlDriver::connect`; one `Mutex<Client>`, `USE [db]` before each call | `execute_read` wraps the query in `BEGIN TRANSACTION` ... `IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION` (no read-only mode exists) | yes / yes / no / yes |
 | ClickHouse | `ClickHouseDriver::connect`; a new TCP/TLS connection per HTTP POST, `Connection: close`, 128 MiB response cap | `execute_read` sends the `readonly=1` URL parameter | no / no / no / no (`apply_edits` returns `Unsupported`; `apply_mutations` exists) |
+| Trino / Presto | `TrinoPrestoDriver::connect` (`TrinoPrestoFlavor::{Trino, Presto}`), port `8080`; `POST /v1/statement` + `nextUri` polling, `EngineOptions::TrinoPresto` (`catalog`, `schema`, `auth_mode`) | `QueryClassifier` (`SqlParserDialectKind::Trino`, blocks `system.query`, `kill_query`, `flush_metadata_cache`, `register_table`, `unregister_table`, `unload`) | yes / no / yes / no |
+| Druid | `DruidDriver::connect`, port `8888`, default db `druid`; `POST /druid/v2/sql` (`resultFormat: "array"`, `header`/`sqlTypesHeader`), `EngineOptions::Druid` (`auth_mode`) | `QueryClassifier` (`SqlParserDialectKind::Generic`, blocks `extern`, allows `EXPLAIN PLAN FOR`) + `sqlQueryId` cancellation | no / no / yes / no |
+| Pinot | `PinotDriver::connect`, port `8099`, default db `default`; broker `POST /query/sql` + optional controller REST (`EngineOptions::Pinot { controller_url, auth_mode }`) | `QueryClassifier` (`SqlParserDialectKind::Generic`, allows `EXPLAIN PLAN FOR`); broker SQL endpoint is read-only (`execute_write` / `import_sql` return `Unsupported`) | no / no / no / no |
 | DuckDB | `DuckDbDriver::connect`; `enable_external_access(false)`, `enable_autoload_extension(false)` | `BEGIN TRANSACTION READ ONLY` ... `ROLLBACK`; a DuckDB schema is reported as a "database" | no / yes / yes / yes |
 | MongoDB | `MongoDbDriver::connect`; `direct_connection(true)` when tunnelled; driver default db `admin` | `execute_read` rejects `!MqlCommand::is_read_only()`. Aggregate with `$out`/`$merge` is a write. `runCommand` is allowed only for an allowlist (ping, hello, dbStats, ...) | no / yes / no / yes |
 | Redis | `RedisDriver::connect`; `AUTH [user] pass`, `SELECT n`, `PING`; databases `db0..dbN` | `execute_read` rejects commands outside `is_read_only_redis_command` | no / no / no / yes |
@@ -98,6 +106,9 @@ Type mapping to `Value`:
 - MySQL: `from_my`. UInt values above `i64::MAX` become `Text`. Dates and times become `Text`. Binary charset (63) or BIT/GEOMETRY becomes `Bytes`. JSON becomes `Json`.
 - MSSQL: `column_data_to_value`. Numeric and GUID values become `Text`; temporal values become formatted `Text`. Mutations are rendered as literals (`value_to_mssql_literal`, `N'..'`, `0x..`), not binds.
 - ClickHouse: `json_to_value`. Int64/UInt64 arrive as JSON strings and are parsed to `Int`. Arrays and objects become `Json`.
+- Trino / Presto: typed column mapping (`bigint`/`integer`/`smallint`/`tinyint` -> `Int`, `double`/`real` -> `Float`, `boolean` -> `Bool`, `varbinary` base64 -> `Bytes`, `json`/`array`/`map`/`row` -> `Json`, `decimal`/`date`/`timestamp`/`varchar`/`uuid` -> `Text`).
+- Druid: `sqlTypesHeader` + `array` row mapping (`BIGINT`/`INTEGER` -> `Int`, `DOUBLE`/`FLOAT` -> `Float`, `BOOLEAN` -> `Bool`, `COMPLEX<json>`/`ARRAY` -> `Json`, timestamps/strings -> `Text`).
+- Pinot: `resultTable.dataSchema.columnDataTypes` mapping (`INT`/`LONG` -> `Int`, `FLOAT`/`DOUBLE` -> `Float`, `BOOLEAN` -> `Bool`, `BYTES` hex -> `Bytes`, `JSON`/`*_ARRAY` -> `Json`, `BIG_DECIMAL`/`TIMESTAMP`/`STRING` -> `Text`).
 - DuckDB: `from_duck`. HugeInt and UBigInt become `Int` or, on overflow, `Text`. Decimal becomes `Text`. Nested types become `Json`.
 
 `sql_util` details (driven by `EngineKind::spec().sql` / `SqlSyntaxSpec`):
@@ -149,6 +160,7 @@ Type mapping to `Value`:
   - `connection_groups`: store group persistence.
   - `pg_mysql`: unit tests always run. Live tests are `#[ignore]` and need `MANTA_TEST_PG_URL` / `MANTA_TEST_MYSQL_URL`. `MANTA_TEST_MYSQL_ENGINE=mariadb` switches the MySQL tests to MariaDB.
   - `wave1_olap`: unit tests always run. Live tests are `#[ignore]` and read `MANTA_TEST_REDSHIFT_URL`, `MANTA_TEST_DORIS_PORT` (optional `MANTA_TEST_DORIS_PASSWORD`), `MANTA_TEST_STARROCKS_PORT` (optional `MANTA_TEST_STARROCKS_PASSWORD`), and `MANTA_TEST_QUESTDB_PORT` (optional `MANTA_TEST_QUESTDB_USER` / `MANTA_TEST_QUESTDB_PASSWORD`).
+  - `wave2_http_olap`: unit tests always run. Live tests are `#[ignore]` and read `MANTA_TEST_TRINO_PORT` (optional `MANTA_TEST_TRINO_USER` / `MANTA_TEST_TRINO_PASSWORD`), `MANTA_TEST_PRESTO_PORT` (optional `MANTA_TEST_PRESTO_USER` / `MANTA_TEST_PRESTO_PASSWORD`), `MANTA_TEST_DRUID_PORT` (optional `MANTA_TEST_DRUID_USER` / `MANTA_TEST_DRUID_PASSWORD`), and `MANTA_TEST_PINOT_PORT` (optional `MANTA_TEST_PINOT_CONTROLLER_URL` / `MANTA_TEST_PINOT_TOKEN`).
 - Commands:
   - `cargo test -p manta-app --test engine_registry_contract` (enforces `EngineKind::ALL` exhaustiveness, `EngineSpec.features` parity with all 6 domain dialect resolvers, and `ReleaseStatus::ReleaseComplete` zero-`Todo` gate)
   - `cargo test -p manta-drivers`
@@ -189,6 +201,23 @@ Type mapping to `Value`:
     ```
     MANTA_TEST_REDSHIFT_URL=redshift://user:pass@host:5439/dev \
     cargo test -p manta-drivers --test wave1_olap live_redshift_smoke -- --ignored
+    ```
+  - Wave 2 HTTP OLAP Docker containers (Trino, Presto, Druid, Pinot):
+    ```
+    docker run -d --name manta-test-trino -p 127.0.0.1:18080:8080 trinodb/trino
+    docker run -d --name manta-test-presto -p 127.0.0.1:18081:8080 prestodb/presto
+    docker run -d --name manta-test-pinot -p 127.0.0.1:18099:8099 -p 127.0.0.1:19001:9000 \
+      apachepinot/pinot:latest QuickStart -type batch
+    ```
+    Apache Druid runs as a multi-service stack (coordinator, broker, router on port `8888`, historical, middlemanager, zookeeper, metadata DB) rather than a bare `docker run apache/druid`; start it with the official Druid Docker Compose quickstart (`curl -O https://raw.githubusercontent.com/apache/druid/master/distribution/docker/docker-compose.yml && docker compose up -d`, or map the router port to `127.0.0.1:18888:8888`).
+    Wait for the coordinators/brokers/routers to become ready, then run:
+    ```
+    MANTA_TEST_TRINO_PORT=18080 \
+    MANTA_TEST_PRESTO_PORT=18081 \
+    MANTA_TEST_DRUID_PORT=18888 \
+    MANTA_TEST_PINOT_PORT=18099 \
+    MANTA_TEST_PINOT_CONTROLLER_URL=http://127.0.0.1:19001 \
+    cargo test -p manta-drivers --test wave2_http_olap -- --ignored
     ```
   - The same PG/MySQL env vars run the `manta-app` live tests (`data_rewind`, `server_dashboard`): `cargo test -p manta-app -- --ignored live_`.
 - No live test targets ClickHouse, MSSQL, Redis or Mongo; their coverage is the inline unit tests.

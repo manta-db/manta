@@ -52,6 +52,14 @@ fn step_clamps_in_list_order() {
     p.step(1);
     assert_eq!(p.current(), Some(EngineKind::QuestDb));
     p.step(1);
+    assert_eq!(p.current(), Some(EngineKind::Trino));
+    p.step(1);
+    assert_eq!(p.current(), Some(EngineKind::Presto));
+    p.step(1);
+    assert_eq!(p.current(), Some(EngineKind::Druid));
+    p.step(1);
+    assert_eq!(p.current(), Some(EngineKind::Pinot));
+    p.step(1);
     assert_eq!(p.current(), Some(EngineKind::MongoDb));
     p.step(1);
     assert_eq!(p.current(), Some(EngineKind::Redis));

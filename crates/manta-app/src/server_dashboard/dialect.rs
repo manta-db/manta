@@ -5,12 +5,14 @@ use manta_core::driver::QueryResult;
 use manta_core::engine_spec::DialectSupport;
 
 use super::clickhouse::CLICKHOUSE_DASHBOARD;
+use super::druid::DRUID_DASHBOARD;
 use super::duckdb::DUCKDB_DASHBOARD;
 use super::mysql::{MARIADB_DASHBOARD, MYSQL_DASHBOARD};
 use super::olap_mysql::{DORIS_DASHBOARD, STARROCKS_DASHBOARD};
 use super::postgres::POSTGRES_DASHBOARD;
 use super::redshift::REDSHIFT_DASHBOARD;
 use super::sqlite::SQLITE_DASHBOARD;
+use super::trino::TRINO_DASHBOARD;
 use super::{
     GrantAction, GrantScopeKind, MaintenanceOp, MaintenanceScope, OpScopeKind, Privilege,
     ServerMetrics, ServerRole, ServerSession, SessionAction,
@@ -124,6 +126,11 @@ pub fn dashboard_dialect(engine: EngineKind) -> DialectSupport<dyn DashboardDial
         EngineKind::StarRocks => DialectSupport::Supported(&STARROCKS_DASHBOARD),
         EngineKind::QuestDb => DialectSupport::NotApplicable(
             "QuestDB does not expose server session or workload dashboard system tables over PGWire",
+        ),
+        EngineKind::Trino | EngineKind::Presto => DialectSupport::Supported(&TRINO_DASHBOARD),
+        EngineKind::Druid => DialectSupport::Supported(&DRUID_DASHBOARD),
+        EngineKind::Pinot => DialectSupport::NotApplicable(
+            "Apache Pinot brokers do not expose server session or cluster workload system tables over SQL",
         ),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB server dashboard and maintenance"),
         EngineKind::Redis => DialectSupport::Todo("Redis server dashboard and maintenance"),
@@ -240,6 +247,34 @@ mod tests {
             "QuestDb dashboard should be NotApplicable"
         );
 
+        for engine in [EngineKind::Trino, EngineKind::Presto] {
+            let trino = dashboard_dialect(engine)
+                .as_supported()
+                .unwrap_or_else(|| panic!("{engine:?} dashboard supported"));
+            assert!(trino.supports_sessions());
+            assert!(!trino.supports_users_roles());
+            assert!(trino.sessions_query().is_some());
+            assert!(trino.metrics_query().is_some());
+            assert!(trino.available_ops().is_empty());
+        }
+
+        let druid = dashboard_dialect(EngineKind::Druid)
+            .as_supported()
+            .expect("Druid dashboard supported");
+        assert!(druid.supports_sessions());
+        assert!(!druid.supports_users_roles());
+        assert!(druid.sessions_query().is_some());
+        assert!(druid.metrics_query().is_some());
+        assert!(druid.available_ops().is_empty());
+
+        assert!(
+            matches!(
+                dashboard_dialect(EngineKind::Pinot),
+                DialectSupport::NotApplicable(_)
+            ),
+            "Pinot dashboard should be NotApplicable"
+        );
+
         for engine in [
             EngineKind::MsSql,
             EngineKind::MongoDb,
@@ -286,6 +321,7 @@ mod tests {
         for engine in [
             EngineKind::MsSql,
             EngineKind::QuestDb,
+            EngineKind::Pinot,
             EngineKind::MongoDb,
             EngineKind::Redis,
         ] {

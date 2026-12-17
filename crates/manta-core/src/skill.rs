@@ -75,6 +75,21 @@ pub fn render_skill(engine: EngineKind, database: &str, access_mode: AccessMode)
             "- Time-series SQL over PostgreSQL wire: quote identifiers with double quotes (`\"table\"`) and use `LIMIT N` (negative limits return tail rows).\n\
              - Use `SHOW TABLES` and `SELECT * FROM table_columns('<table>')` for schema inspection; `manta query` enforces single read-only statements (avoid transaction blocks like `BEGIN`/`COMMIT`)."
         }
+        EngineKind::Trino | EngineKind::Presto => {
+            "- Distributed SQL engine (`catalog.schema.table` hierarchy; default schema `default`): quote identifiers with double quotes (`\"catalog\".\"schema\".\"table\"`) and always include `LIMIT N`.\n\
+             - Inspect catalogs, schemas, and tables with `SHOW CATALOGS`, `SHOW SCHEMAS FROM \"<catalog>\"`, `SHOW TABLES FROM \"<catalog>\".\"<schema>\"`, `DESCRIBE \"<catalog>\".\"<schema>\".\"<table>\"`, and `SHOW CREATE TABLE \"<catalog>\".\"<schema>\".\"<table>\"`.\n\
+             - `EXPLAIN` and `EXPLAIN ANALYZE` on `SELECT` run via `manta query`; `CALL` procedures (e.g. `system.runtime.kill_query`), `UNLOAD`, and `EXPLAIN ANALYZE` on writes require `manta mutate`."
+        }
+        EngineKind::Druid => {
+            "- Apache Druid SQL (HTTP): quote identifiers with double quotes (`\"datasource\"`, case-sensitive) and always include `LIMIT N`.\n\
+             - Inspect datasources via `SELECT * FROM INFORMATION_SCHEMA.TABLES`, `SELECT * FROM sys.tasks LIMIT 20`, and `EXPLAIN PLAN FOR SELECT ...`.\n\
+             - Druid datasources are ingestion-managed (no SQL DDL); avoid `SELECT *` without `LIMIT` on large segments."
+        }
+        EngineKind::Pinot => {
+            "- Apache Pinot SQL (HTTP): quote identifiers with double quotes (`\"table\"`, case-sensitive) and always include `LIMIT N` (Pinot defaults to 10 rows when `LIMIT` is omitted).\n\
+             - Inspect tables with `SHOW TABLES`, `DESCRIBE \"<table>\"`, and `EXPLAIN PLAN FOR SELECT ...`.\n\
+             - Pinot tables are ingestion-managed (no SQL DDL); filter on indexed/time columns on large segments."
+        }
         EngineKind::MsSql => {
             "- T-SQL dialect: use `SELECT TOP (N) ...` (not `LIMIT`), bracket quoting `[schema].[table]` (`dbo` default schema), and `OFFSET ... ROWS FETCH NEXT ... ROWS ONLY` for paging."
         }
@@ -153,5 +168,69 @@ mod tests {
         assert!(qd.contains("QuestDb"), "{qd}");
         assert!(qd.contains("qdb"), "{qd}");
         assert!(qd.contains("table_columns"), "{qd}");
+    }
+
+    #[test]
+    fn wave2_render_skill_covers_trino_presto_druid_and_pinot() {
+        use crate::classifier::{QueryClassifier, StatementKind};
+
+        for engine in [EngineKind::Trino, EngineKind::Presto] {
+            let rendered = render_skill(engine, "hive", AccessMode::ReadOnly);
+            assert!(rendered.contains(&format!("{engine:?}")), "{rendered}");
+            assert!(rendered.contains("hive"), "{rendered}");
+            assert!(rendered.contains("SHOW CATALOGS"), "{rendered}");
+            assert!(rendered.contains("SHOW CREATE TABLE"), "{rendered}");
+            assert!(rendered.contains("LIMIT"), "{rendered}");
+
+            for recommended_read in [
+                "SHOW CATALOGS",
+                "SHOW SCHEMAS FROM \"hive\"",
+                "SHOW TABLES FROM \"hive\".\"default\"",
+                "DESCRIBE \"hive\".\"default\".\"orders\"",
+                "SHOW CREATE TABLE \"hive\".\"default\".\"orders\"",
+                "EXPLAIN SELECT * FROM \"hive\".\"default\".\"orders\" LIMIT 10",
+                "EXPLAIN ANALYZE SELECT * FROM \"hive\".\"default\".\"orders\" LIMIT 10",
+            ] {
+                assert_eq!(
+                    QueryClassifier::classify(engine, recommended_read).kind,
+                    StatementKind::Read,
+                    "{engine:?} skill query must be Read: {recommended_read}"
+                );
+            }
+        }
+
+        let du = render_skill(EngineKind::Druid, "druid", AccessMode::ApprovalRequired);
+        assert!(du.contains("Druid"), "{du}");
+        assert!(du.contains("INFORMATION_SCHEMA.TABLES"), "{du}");
+        assert!(du.contains("EXPLAIN PLAN FOR SELECT"), "{du}");
+        for recommended_read in [
+            "SELECT * FROM \"wikipedia\" LIMIT 10",
+            "SELECT * FROM INFORMATION_SCHEMA.TABLES",
+            "SELECT * FROM sys.tasks LIMIT 20",
+            "EXPLAIN PLAN FOR SELECT * FROM \"wikipedia\" LIMIT 10",
+        ] {
+            assert_eq!(
+                QueryClassifier::classify(EngineKind::Druid, recommended_read).kind,
+                StatementKind::Read,
+                "Druid skill query must be Read: {recommended_read}"
+            );
+        }
+
+        let pn = render_skill(EngineKind::Pinot, "default", AccessMode::ApprovalRequired);
+        assert!(pn.contains("Pinot"), "{pn}");
+        assert!(pn.contains("SHOW TABLES"), "{pn}");
+        assert!(pn.contains("EXPLAIN PLAN FOR SELECT"), "{pn}");
+        for recommended_read in [
+            "SELECT * FROM \"baseballStats\" LIMIT 10",
+            "SHOW TABLES",
+            "DESCRIBE \"baseballStats\"",
+            "EXPLAIN PLAN FOR SELECT * FROM \"baseballStats\" LIMIT 10",
+        ] {
+            assert_eq!(
+                QueryClassifier::classify(EngineKind::Pinot, recommended_read).kind,
+                StatementKind::Read,
+                "Pinot skill query must be Read: {recommended_read}"
+            );
+        }
     }
 }

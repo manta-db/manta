@@ -174,6 +174,9 @@ impl MantaHttpClient {
 
         let mut builder = Client::builder()
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            // Never auto-follow HTTP redirects so callers control origin policy and
+            // credentials/headers are never forwarded to third-party Location targets.
+            .redirect(reqwest::redirect::Policy::none())
             .use_preconfigured_tls(tls_cfg);
 
         let base_url = if let Some(local_port) = tunnel_port {
@@ -1280,5 +1283,68 @@ mod tests {
         assert!(matches!(err, MantaError::Driver(_)));
         tokio::task::yield_now().await;
         assert_eq!(cancel_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn http_client_does_not_follow_redirects_or_forward_auth_headers() {
+        let other_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_port = other_listener.local_addr().unwrap().port();
+        let other_hits = Arc::new(AtomicUsize::new(0));
+        let oh = other_hits.clone();
+        let other_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = other_listener.accept().await else {
+                    break;
+                };
+                oh.fetch_add(1, Ordering::SeqCst);
+                let _ = read_http_request(&mut sock).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .await;
+            }
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let _ = read_http_request(&mut sock).await;
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{other_port}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let cfg = base_http_cfg("127.0.0.1", port, false);
+        let client = MantaHttpClient::from_config_with_tunnel_port(
+            &cfg,
+            &ResolvedSecrets::default(),
+            "127.0.0.1",
+            port,
+            None,
+        )
+        .unwrap();
+
+        let resp = client
+            .send_bounded(
+                client
+                    .client()
+                    .get(client.url("/v1/statement"))
+                    .header("authorization", "Bearer secret"),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status, StatusCode::FOUND);
+        assert_eq!(other_hits.load(Ordering::SeqCst), 0);
+
+        other_srv.abort();
+        srv.abort();
     }
 }

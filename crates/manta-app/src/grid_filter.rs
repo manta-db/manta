@@ -519,11 +519,13 @@ fn compile_rule(
                 Some(SqlParserDialectKind::MySql) => {
                     Ok(format!("{} REGEXP {pat}", cast_as_text(engine, &col)))
                 }
+                Some(SqlParserDialectKind::Trino | SqlParserDialectKind::Generic) => {
+                    Ok(format!("REGEXP_LIKE({}, {pat})", cast_as_text(engine, &col)))
+                }
                 Some(
                     SqlParserDialectKind::Sqlite
                     | SqlParserDialectKind::MsSql
-                    | SqlParserDialectKind::ClickHouse
-                    | SqlParserDialectKind::Generic,
+                    | SqlParserDialectKind::ClickHouse,
                 )
                 | None => Ok(format!("{col} REGEXP {pat}")),
             }
@@ -540,10 +542,20 @@ fn is_mysql_dialect(engine: EngineKind) -> bool {
 }
 
 fn cast_as_text(engine: EngineKind, quoted_col: &str) -> String {
-    if is_mysql_dialect(engine) {
-        format!("CAST({quoted_col} AS CHAR)")
-    } else {
-        format!("CAST({quoted_col} AS TEXT)")
+    match parser_dialect(engine) {
+        Some(SqlParserDialectKind::MySql) => format!("CAST({quoted_col} AS CHAR)"),
+        Some(SqlParserDialectKind::Trino | SqlParserDialectKind::Generic) => {
+            format!("CAST({quoted_col} AS VARCHAR)")
+        }
+        Some(
+            SqlParserDialectKind::Postgres
+            | SqlParserDialectKind::Redshift
+            | SqlParserDialectKind::Sqlite
+            | SqlParserDialectKind::MsSql
+            | SqlParserDialectKind::ClickHouse
+            | SqlParserDialectKind::DuckDb,
+        )
+        | None => format!("CAST({quoted_col} AS TEXT)"),
     }
 }
 
@@ -630,6 +642,7 @@ fn format_bool_literal(engine: EngineKind, b: bool) -> String {
             | SqlParserDialectKind::Redshift
             | SqlParserDialectKind::DuckDb
             | SqlParserDialectKind::ClickHouse
+            | SqlParserDialectKind::Trino
             | SqlParserDialectKind::Generic,
         )
         | None => false,
@@ -1403,5 +1416,25 @@ mod tests {
 
         assert!(compile_filter_sql(EngineKind::MongoDb, &cols, &rules).is_err());
         assert!(compile_filter_sql(EngineKind::Redis, &cols, &rules).is_err());
+
+        let wave2_rules = vec![
+            rule(1, "name", FilterOp::Regex, "^a.*"),
+            rule(2, "active", FilterOp::Eq, "true"),
+        ];
+        for engine in [
+            EngineKind::Trino,
+            EngineKind::Presto,
+            EngineKind::Druid,
+            EngineKind::Pinot,
+        ] {
+            let sql = compile_filter_sql(engine, &cols, &wave2_rules)
+                .unwrap()
+                .unwrap();
+            assert!(
+                sql.contains("REGEXP_LIKE(CAST(\"name\" AS VARCHAR), '^a.*')"),
+                "{engine:?}: {sql}"
+            );
+            assert!(sql.contains("\"active\" = TRUE"), "{engine:?}: {sql}");
+        }
     }
 }

@@ -8,9 +8,9 @@ use uuid::Uuid;
 
 use crate::driver::DataModel;
 use crate::engine_spec::{
-    CLICKHOUSE_SPEC, DORIS_SPEC, DUCKDB_SPEC, EngineSpec, MARIADB_SPEC, MONGODB_SPEC, MSSQL_SPEC,
-    MYSQL_SPEC, POSTGRES_SPEC, QUESTDB_SPEC, REDIS_SPEC, REDSHIFT_SPEC, SQLITE_SPEC,
-    STARROCKS_SPEC,
+    CLICKHOUSE_SPEC, DORIS_SPEC, DRUID_SPEC, DUCKDB_SPEC, EngineSpec, MARIADB_SPEC, MONGODB_SPEC,
+    MSSQL_SPEC, MYSQL_SPEC, PINOT_SPEC, POSTGRES_SPEC, PRESTO_SPEC, QUESTDB_SPEC, REDIS_SPEC,
+    REDSHIFT_SPEC, SQLITE_SPEC, STARROCKS_SPEC, TRINO_SPEC,
 };
 
 /// Supported database engines across tabular, document, and key-value models.
@@ -27,6 +27,10 @@ pub enum EngineKind {
     Doris,
     StarRocks,
     QuestDb,
+    Trino,
+    Presto,
+    Druid,
+    Pinot,
     MongoDb,
     Redis,
 }
@@ -45,6 +49,10 @@ impl EngineKind {
         Self::Doris,
         Self::StarRocks,
         Self::QuestDb,
+        Self::Trino,
+        Self::Presto,
+        Self::Druid,
+        Self::Pinot,
         Self::MongoDb,
         Self::Redis,
     ];
@@ -63,6 +71,10 @@ impl EngineKind {
             Self::Doris => &DORIS_SPEC,
             Self::StarRocks => &STARROCKS_SPEC,
             Self::QuestDb => &QUESTDB_SPEC,
+            Self::Trino => &TRINO_SPEC,
+            Self::Presto => &PRESTO_SPEC,
+            Self::Druid => &DRUID_SPEC,
+            Self::Pinot => &PINOT_SPEC,
             Self::MongoDb => &MONGODB_SPEC,
             Self::Redis => &REDIS_SPEC,
         }

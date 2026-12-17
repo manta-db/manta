@@ -200,6 +200,7 @@ fn supports_driver_execute_script(engine: EngineKind) -> bool {
         Some(
             SqlParserDialectKind::MsSql
             | SqlParserDialectKind::ClickHouse
+            | SqlParserDialectKind::Trino
             | SqlParserDialectKind::Generic,
         )
         | None => false,

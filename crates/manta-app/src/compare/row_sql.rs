@@ -83,6 +83,7 @@ pub fn coerce_and_format_literal(
             SqlParserDialectKind::Postgres
                 | SqlParserDialectKind::Redshift
                 | SqlParserDialectKind::DuckDb
+                | SqlParserDialectKind::Trino
         )
     }) && is_pg_bool_type(&target_col.data_type)
     {

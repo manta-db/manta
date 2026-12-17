@@ -111,6 +111,9 @@ pub struct DuckDbTypeMapper;
 pub struct MsSqlTypeMapper;
 pub struct ClickHouseTypeMapper;
 pub struct QuestDbTypeMapper;
+pub struct TrinoTypeMapper;
+pub struct DruidTypeMapper;
+pub struct PinotTypeMapper;
 
 static POSTGRES_TYPE_MAPPER: PostgresTypeMapper = PostgresTypeMapper;
 static REDSHIFT_TYPE_MAPPER: RedshiftTypeMapper = RedshiftTypeMapper;
@@ -121,6 +124,9 @@ static DUCKDB_TYPE_MAPPER: DuckDbTypeMapper = DuckDbTypeMapper;
 static MSSQL_TYPE_MAPPER: MsSqlTypeMapper = MsSqlTypeMapper;
 static CLICKHOUSE_TYPE_MAPPER: ClickHouseTypeMapper = ClickHouseTypeMapper;
 static QUESTDB_TYPE_MAPPER: QuestDbTypeMapper = QuestDbTypeMapper;
+static TRINO_TYPE_MAPPER: TrinoTypeMapper = TrinoTypeMapper;
+static DRUID_TYPE_MAPPER: DruidTypeMapper = DruidTypeMapper;
+static PINOT_TYPE_MAPPER: PinotTypeMapper = PinotTypeMapper;
 
 /// Resolves the [`TypeMapper`] dialect implementation or explicit gap state for `engine`.
 pub fn type_mapper(engine: EngineKind) -> DialectSupport<dyn TypeMapper> {
@@ -136,6 +142,9 @@ pub fn type_mapper(engine: EngineKind) -> DialectSupport<dyn TypeMapper> {
         EngineKind::MsSql => DialectSupport::Supported(&MSSQL_TYPE_MAPPER),
         EngineKind::ClickHouse => DialectSupport::Supported(&CLICKHOUSE_TYPE_MAPPER),
         EngineKind::QuestDb => DialectSupport::Supported(&QUESTDB_TYPE_MAPPER),
+        EngineKind::Trino | EngineKind::Presto => DialectSupport::Supported(&TRINO_TYPE_MAPPER),
+        EngineKind::Druid => DialectSupport::Supported(&DRUID_TYPE_MAPPER),
+        EngineKind::Pinot => DialectSupport::Supported(&PINOT_TYPE_MAPPER),
         EngineKind::MongoDb => {
             DialectSupport::NotApplicable("MongoDB is schemaless and has no SQL DDL types")
         }
@@ -221,6 +230,24 @@ pub fn parse_canonical_type(src_engine: EngineKind, raw: &str) -> CanonicalType 
             element: Box::new(element),
         };
     }
+    // Pinot multi-value array types (`INT_ARRAY`, `STRING_ARRAY`, `LONG_ARRAY`, ...).
+    if let Some(elem_raw) = lower.strip_suffix("_array")
+        && !elem_raw.is_empty()
+    {
+        return CanonicalType::Array {
+            element: Box::new(parse_canonical_type(src_engine, elem_raw)),
+        };
+    }
+
+    // Druid `COMPLEX<json>` maps cleanly to JSON; other Druid complex types remain Unknown.
+    if base == "complex" {
+        if unwrap_outer_delims(trimmed, '<', '>')
+            .is_some_and(|inner| inner.eq_ignore_ascii_case("json"))
+        {
+            return CanonicalType::Json { binary: false };
+        }
+        return CanonicalType::Unknown(trimmed.to_string());
+    }
 
     // ENUM / SET types.
     if matches!(base, "enum" | "set" | "enum8" | "enum16") {
@@ -300,9 +327,9 @@ pub fn parse_canonical_type(src_engine: EngineKind, raw: &str) -> CanonicalType 
     // Exact decimals / numerics.
     if matches!(
         base,
-        "numeric" | "decimal" | "decimalv3" | "newdecimal" | "money" | "smallmoney"
+        "numeric" | "decimal" | "decimalv3" | "newdecimal" | "big_decimal" | "money" | "smallmoney"
     ) {
-        let (precision, scale) = if matches!(base, "money" | "smallmoney") {
+        let (precision, scale) = if matches!(base, "money" | "smallmoney" | "big_decimal") {
             (None, None)
         } else {
             parse_decimal_args(trimmed)
@@ -331,8 +358,8 @@ pub fn parse_canonical_type(src_engine: EngineKind, raw: &str) -> CanonicalType 
         return CanonicalType::Double;
     }
 
-    // JSON / JSONB / Redshift SUPER.
-    if matches!(base, "json" | "jsonb" | "super") {
+    // JSON / JSONB / Redshift SUPER / Trino MAP & ROW.
+    if matches!(base, "json" | "jsonb" | "super" | "map" | "row") {
         return CanonicalType::Json {
             binary: matches!(base, "jsonb" | "super"),
         };
@@ -350,6 +377,7 @@ pub fn parse_canonical_type(src_engine: EngineKind, raw: &str) -> CanonicalType 
             | "varbinary"
             | "varbyte"
             | "binary varying"
+            | "bytes"
             | "image"
     ) {
         return CanonicalType::Binary;
@@ -787,6 +815,130 @@ impl TypeMapper for QuestDbTypeMapper {
             CanonicalType::Array { .. } => array_mapped(original_raw, "VARCHAR"),
             CanonicalType::Enum => enum_mapped(original_raw, "SYMBOL"),
             CanonicalType::Unknown(_) => unknown_mapped(original_raw, "VARCHAR", "QuestDB"),
+        }
+    }
+}
+
+impl TypeMapper for TrinoTypeMapper {
+    fn render_type(&self, canonical: &CanonicalType, original_raw: &str) -> MappedType {
+        match canonical {
+            CanonicalType::Bool => ok_type("BOOLEAN"),
+            CanonicalType::SmallInt => ok_type("SMALLINT"),
+            CanonicalType::Int => ok_type("INTEGER"),
+            CanonicalType::BigInt => ok_type("BIGINT"),
+            CanonicalType::Float => ok_type("REAL"),
+            CanonicalType::Double => ok_type("DOUBLE"),
+            CanonicalType::Decimal { precision, scale } => ok_type(render_decimal(
+                "DECIMAL",
+                *precision,
+                *scale,
+                "DECIMAL(38, 10)",
+                38,
+            )),
+            CanonicalType::Text => ok_type("VARCHAR"),
+            CanonicalType::VarChar(Some(n)) => ok_type(format!("VARCHAR({n})")),
+            CanonicalType::VarChar(None) => ok_type("VARCHAR"),
+            CanonicalType::Char(Some(n)) => ok_type(format!("CHAR({n})")),
+            CanonicalType::Char(None) => ok_type("VARCHAR"),
+            CanonicalType::Binary => ok_type("VARBINARY"),
+            CanonicalType::Date => ok_type("DATE"),
+            CanonicalType::Time => ok_type("TIME"),
+            CanonicalType::Timestamp { with_tz: true } => ok_type("TIMESTAMP(3) WITH TIME ZONE"),
+            CanonicalType::Timestamp { with_tz: false } => ok_type("TIMESTAMP(3)"),
+            CanonicalType::Json { .. } => ok_type("JSON"),
+            CanonicalType::Uuid => ok_type("UUID"),
+            CanonicalType::Array { element } => {
+                let elem_type = self.render_type(element, original_raw).target_type;
+                let target = format!("ARRAY({elem_type})");
+                MappedType {
+                    warning: Some(format!(
+                        "Array type `{original_raw}` mapped to `{target}` (verify array literal formatting on transfer)"
+                    )),
+                    target_type: target,
+                }
+            }
+            CanonicalType::Enum => enum_mapped(original_raw, "VARCHAR"),
+            CanonicalType::Unknown(_) => unknown_mapped(original_raw, "VARCHAR", "Trino/Presto"),
+        }
+    }
+}
+
+impl TypeMapper for DruidTypeMapper {
+    fn render_type(&self, canonical: &CanonicalType, original_raw: &str) -> MappedType {
+        match canonical {
+            CanonicalType::Bool => MappedType {
+                target_type: "BIGINT".into(),
+                warning: Some(format!(
+                    "Boolean `{original_raw}` mapped to Druid `BIGINT` (stored as 0/1)"
+                )),
+            },
+            CanonicalType::SmallInt | CanonicalType::Int | CanonicalType::BigInt => {
+                ok_type("BIGINT")
+            }
+            CanonicalType::Float => ok_type("FLOAT"),
+            CanonicalType::Double => ok_type("DOUBLE"),
+            CanonicalType::Decimal { .. } => MappedType {
+                target_type: "DOUBLE".into(),
+                warning: Some(format!(
+                    "Exact decimal `{original_raw}` mapped to Druid `DOUBLE` (floating-point)"
+                )),
+            },
+            CanonicalType::Text
+            | CanonicalType::VarChar(_)
+            | CanonicalType::Char(_)
+            | CanonicalType::Date
+            | CanonicalType::Time
+            | CanonicalType::Uuid => ok_type("VARCHAR"),
+            CanonicalType::Binary => MappedType {
+                target_type: "VARCHAR".into(),
+                warning: Some(format!(
+                    "Binary type `{original_raw}` mapped to Druid `VARCHAR` (encoded text)"
+                )),
+            },
+            CanonicalType::Timestamp { with_tz } => MappedType {
+                target_type: "TIMESTAMP".into(),
+                warning: with_tz.then(|| {
+                    format!(
+                        "`{original_raw}` mapped to Druid `TIMESTAMP` (stored as UTC milliseconds)"
+                    )
+                }),
+            },
+            CanonicalType::Json { .. } => ok_type("COMPLEX<json>"),
+            CanonicalType::Array { .. } => array_mapped(original_raw, "COMPLEX<json>"),
+            CanonicalType::Enum => enum_mapped(original_raw, "VARCHAR"),
+            CanonicalType::Unknown(_) => unknown_mapped(original_raw, "VARCHAR", "Druid"),
+        }
+    }
+}
+
+impl TypeMapper for PinotTypeMapper {
+    fn render_type(&self, canonical: &CanonicalType, original_raw: &str) -> MappedType {
+        match canonical {
+            CanonicalType::Bool => ok_type("BOOLEAN"),
+            CanonicalType::SmallInt | CanonicalType::Int => ok_type("INT"),
+            CanonicalType::BigInt => ok_type("LONG"),
+            CanonicalType::Float => ok_type("FLOAT"),
+            CanonicalType::Double => ok_type("DOUBLE"),
+            CanonicalType::Decimal { .. } => ok_type("BIG_DECIMAL"),
+            CanonicalType::Text
+            | CanonicalType::VarChar(_)
+            | CanonicalType::Char(_)
+            | CanonicalType::Date
+            | CanonicalType::Time
+            | CanonicalType::Uuid => ok_type("STRING"),
+            CanonicalType::Binary => ok_type("BYTES"),
+            CanonicalType::Timestamp { with_tz } => MappedType {
+                target_type: "TIMESTAMP".into(),
+                warning: with_tz.then(|| {
+                    format!(
+                        "`{original_raw}` mapped to Pinot `TIMESTAMP` (stored as epoch milliseconds without offset)"
+                    )
+                }),
+            },
+            CanonicalType::Json { .. } => ok_type("JSON"),
+            CanonicalType::Array { .. } => array_mapped(original_raw, "JSON"),
+            CanonicalType::Enum => enum_mapped(original_raw, "STRING"),
+            CanonicalType::Unknown(_) => unknown_mapped(original_raw, "STRING", "Pinot"),
         }
     }
 }
@@ -1680,7 +1832,11 @@ mod tests {
                 | EngineKind::Redshift
                 | EngineKind::Doris
                 | EngineKind::StarRocks
-                | EngineKind::QuestDb => {
+                | EngineKind::QuestDb
+                | EngineKind::Trino
+                | EngineKind::Presto
+                | EngineKind::Druid
+                | EngineKind::Pinot => {
                     assert!(matches!(support, DialectSupport::Supported(_)), "{engine:?}");
                 }
                 EngineKind::MongoDb | EngineKind::Redis => {
@@ -1707,6 +1863,10 @@ mod tests {
             EngineKind::Doris,
             EngineKind::StarRocks,
             EngineKind::QuestDb,
+            EngineKind::Trino,
+            EngineKind::Presto,
+            EngineKind::Druid,
+            EngineKind::Pinot,
         ];
 
         for dst in sql_targets {
@@ -1762,6 +1922,12 @@ mod tests {
         assert!(same_type_family(EngineKind::StarRocks, EngineKind::Doris));
         assert!(same_type_family(EngineKind::Redshift, EngineKind::Redshift));
         assert!(same_type_family(EngineKind::QuestDb, EngineKind::QuestDb));
+        assert!(same_type_family(EngineKind::Trino, EngineKind::Presto));
+        assert!(same_type_family(EngineKind::Presto, EngineKind::Trino));
+        assert!(same_type_family(EngineKind::Druid, EngineKind::Druid));
+        assert!(same_type_family(EngineKind::Pinot, EngineKind::Pinot));
+        assert!(!same_type_family(EngineKind::Trino, EngineKind::Druid));
+        assert!(!same_type_family(EngineKind::Druid, EngineKind::Pinot));
         assert!(!same_type_family(EngineKind::Doris, EngineKind::MySql));
         assert!(!same_type_family(EngineKind::Redshift, EngineKind::Postgres));
         assert!(!same_type_family(EngineKind::QuestDb, EngineKind::Postgres));
@@ -1903,6 +2069,91 @@ mod tests {
         assert_eq!(
             map_column_type(EngineKind::QuestDb, EngineKind::Postgres, "SYMBOL").target_type,
             "TEXT"
+        );
+
+        // Wave 2 type mappers & source parsing (Trino, Presto, Druid, Pinot).
+        for engine in [EngineKind::Trino, EngineKind::Presto] {
+            assert_eq!(
+                map_column_type(EngineKind::Postgres, engine, "int8").target_type,
+                "BIGINT"
+            );
+            assert_eq!(
+                map_column_type(EngineKind::Postgres, engine, "bytea").target_type,
+                "VARBINARY"
+            );
+            assert_eq!(
+                map_column_type(EngineKind::Postgres, engine, "timestamptz").target_type,
+                "TIMESTAMP(3) WITH TIME ZONE"
+            );
+            assert_eq!(
+                map_column_type(EngineKind::Postgres, engine, "timestamp").target_type,
+                "TIMESTAMP(3)"
+            );
+            let arr = map_column_type(EngineKind::Postgres, engine, "text[]");
+            assert_eq!(arr.target_type, "ARRAY(VARCHAR)");
+            assert!(arr.warning.is_some());
+        }
+        assert_eq!(
+            map_column_type(EngineKind::Trino, EngineKind::Presto, "ROW(a BIGINT, b VARCHAR)")
+                .target_type,
+            "ROW(a BIGINT, b VARCHAR)"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Trino, EngineKind::Postgres, "MAP(VARCHAR, BIGINT)")
+                .target_type,
+            "JSONB"
+        );
+
+        let du_bool = map_column_type(EngineKind::Postgres, EngineKind::Druid, "bool");
+        assert_eq!(du_bool.target_type, "BIGINT");
+        assert!(du_bool.warning.is_some());
+        let du_dec = map_column_type(EngineKind::Postgres, EngineKind::Druid, "decimal(10,2)");
+        assert_eq!(du_dec.target_type, "DOUBLE");
+        assert!(du_dec.warning.is_some());
+        let du_bin = map_column_type(EngineKind::Postgres, EngineKind::Druid, "bytea");
+        assert_eq!(du_bin.target_type, "VARCHAR");
+        assert!(du_bin.warning.is_some());
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::Druid, "jsonb").target_type,
+            "COMPLEX<json>"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Druid, EngineKind::Postgres, "COMPLEX<json>").target_type,
+            "JSONB"
+        );
+        assert!(
+            map_column_type(EngineKind::Druid, EngineKind::Postgres, "COMPLEX<hyperUnique>")
+                .warning
+                .is_some()
+        );
+
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::Pinot, "int8").target_type,
+            "LONG"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::Pinot, "bytea").target_type,
+            "BYTES"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::Pinot, "decimal(18,4)").target_type,
+            "BIG_DECIMAL"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::Pinot, "jsonb").target_type,
+            "JSON"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Pinot, EngineKind::Postgres, "BIG_DECIMAL").target_type,
+            "NUMERIC"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Pinot, EngineKind::Postgres, "BYTES").target_type,
+            "BYTEA"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Pinot, EngineKind::Trino, "INT_ARRAY").target_type,
+            "ARRAY(INTEGER)"
         );
     }
 
