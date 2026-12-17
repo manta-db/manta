@@ -3,7 +3,7 @@
 #[cfg(all(feature = "sqlite", feature = "sqlcipher"))]
 compile_error!("features `sqlite` and `sqlcipher` are mutually exclusive");
 
-#[cfg(any(feature = "postgres", feature = "redshift", feature = "mysql", feature = "doris", feature = "starrocks"))]
+#[cfg(any(feature = "postgres", feature = "redshift", feature = "questdb", feature = "mysql", feature = "doris", feature = "starrocks"))]
 mod cancel;
 #[cfg(feature = "clickhouse")]
 pub mod clickhouse;
@@ -21,7 +21,7 @@ pub mod mssql;
 pub mod mysql;
 #[cfg(feature = "http-driver")]
 pub mod oauth;
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "redshift", feature = "questdb"))]
 pub mod postgres;
 pub mod profiles;
 #[cfg(feature = "redis")]
@@ -40,11 +40,11 @@ use manta_core::driver::DriverRegistry;
 use crate::ssh::SshTunnelManager;
 
 /// Registers every driver whose cargo feature is enabled. Drivers that can tunnel
-/// (PostgreSQL, Redshift, MySQL, MariaDB, Doris, StarRocks, ClickHouse, MSSQL, Redis, MongoDB)
+/// (PostgreSQL, Redshift, QuestDB, MySQL, MariaDB, Doris, StarRocks, ClickHouse, MSSQL, Redis, MongoDB)
 /// share `ssh`; each driver owns its tunnel for its lifetime.
 // Without a tunnelling driver `ssh` (and, with no driver at all, `reg`) goes unused.
 #[cfg_attr(
-    not(any(feature = "postgres", feature = "redshift", feature = "mysql", feature = "doris", feature = "starrocks", feature = "clickhouse", feature = "mssql", feature = "redis", feature = "mongodb")),
+    not(any(feature = "postgres", feature = "redshift", feature = "questdb", feature = "mysql", feature = "doris", feature = "starrocks", feature = "clickhouse", feature = "mssql", feature = "redis", feature = "mongodb")),
     allow(unused_variables)
 )]
 pub fn register_builtin_drivers(reg: &mut DriverRegistry, ssh: Arc<SshTunnelManager>) {
@@ -77,33 +77,29 @@ pub fn register_builtin_drivers(reg: &mut DriverRegistry, ssh: Arc<SshTunnelMana
             })
         }),
     );
-    #[cfg(feature = "postgres")]
+    #[cfg(any(feature = "postgres", feature = "redshift", feature = "questdb"))]
     {
-        let ssh_pg = ssh.clone();
-        reg.register(
+        let engines: &[manta_core::connection::EngineKind] = &[
+            #[cfg(feature = "postgres")]
             manta_core::connection::EngineKind::Postgres,
-            Arc::new(move |(cfg, secrets)| {
-                let ssh = ssh_pg.clone();
-                Box::pin(async move {
-                    let drv = postgres::PostgresDriver::connect(&cfg, &secrets, ssh).await?;
-                    Ok(Arc::new(drv) as Arc<dyn manta_core::driver::DriverAdapter>)
-                })
-            }),
-        );
-    }
-    #[cfg(feature = "redshift")]
-    {
-        let ssh_rs = ssh.clone();
-        reg.register(
+            #[cfg(feature = "redshift")]
             manta_core::connection::EngineKind::Redshift,
-            Arc::new(move |(cfg, secrets)| {
-                let ssh = ssh_rs.clone();
-                Box::pin(async move {
-                    let drv = postgres::PostgresDriver::connect(&cfg, &secrets, ssh).await?;
-                    Ok(Arc::new(drv) as Arc<dyn manta_core::driver::DriverAdapter>)
-                })
-            }),
-        );
+            #[cfg(feature = "questdb")]
+            manta_core::connection::EngineKind::QuestDb,
+        ];
+        for &engine in engines {
+            let ssh = ssh.clone();
+            reg.register(
+                engine,
+                Arc::new(move |(cfg, secrets)| {
+                    let ssh = ssh.clone();
+                    Box::pin(async move {
+                        let drv = postgres::PostgresDriver::connect(&cfg, &secrets, ssh).await?;
+                        Ok(Arc::new(drv) as Arc<dyn manta_core::driver::DriverAdapter>)
+                    })
+                }),
+            );
+        }
     }
     #[cfg(any(feature = "mysql", feature = "doris", feature = "starrocks"))]
     {

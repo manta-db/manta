@@ -221,6 +221,14 @@ fn doris_and_starrocks_registry_supports_engines() {
     assert!(reg.supports(EngineKind::StarRocks));
 }
 
+#[cfg(feature = "questdb")]
+#[test]
+fn questdb_registry_supports_questdb_engine() {
+    let mut reg = DriverRegistry::new();
+    register_builtin_drivers(&mut reg, ssh_manager());
+    assert!(reg.supports(EngineKind::QuestDb));
+}
+
 // ---------------------------------------------------------------- live helpers
 
 fn config_from_url(url: &str, engine: EngineKind) -> (ConnectionConfig, ResolvedSecrets) {

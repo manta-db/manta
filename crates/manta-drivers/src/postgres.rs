@@ -1,11 +1,16 @@
-//! PostgreSQL driver: `deadpool_postgres` pools (one per database, created lazily),
-//! optional SSH tunnel and rustls TLS.
+//! PostgreSQL / Redshift / QuestDB driver: `deadpool_postgres` pools (one per database,
+//! created lazily), optional SSH tunnel and rustls TLS.
 //!
-//! Read layer (layer 2 of the agent read defence): every read runs as
-//! `BEGIN READ ONLY` -> statements -> `ROLLBACK` on one pooled connection. The user text is
-//! first `prepare`d, which makes the server reject multi-statement strings, so it cannot
-//! `COMMIT` its way out of the read-only transaction. A connection is returned to the pool
-//! only after its `ROLLBACK` succeeded; otherwise (error, dropped future) it is discarded.
+//! Read layer (layer 2 of the agent read defence):
+//! - PostgreSQL / Redshift: every read runs as `BEGIN READ ONLY` -> statements -> `ROLLBACK` on
+//!   one pooled connection. The user text is first `prepare`d, which makes the server reject
+//!   multi-statement strings, so it cannot `COMMIT` its way out of the read-only transaction.
+//!   A connection is returned to the pool only after its `ROLLBACK` succeeded; otherwise (error,
+//!   dropped future) it is discarded.
+//! - QuestDB (`!supports_transactions`): `BEGIN READ ONLY`, `ROLLBACK`, `SAVEPOINT`,
+//!   `DECLARE CURSOR`, `pg_advisory_unlock_all()`, and `pg_catalog` queries are omitted;
+//!   `QueryClassifier::classify` enforces single-statement `StatementKind::Read` before any read
+//!   hits the wire, and queries run over the simple query protocol.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -14,6 +19,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use bytes::{BufMut, BytesMut};
 use deadpool_postgres::{ManagerConfig, Object, Pool, RecyclingMethod, Runtime};
+use futures_util::StreamExt;
 use manta_core::connection::{
     ConnectionConfig, EngineKind, EngineOptions, RedshiftAuthMode, ResolvedSecrets,
 };
@@ -25,6 +31,7 @@ use manta_core::driver::{
     RowImportProgress, RowMutation, SchemaSummary, ScriptRunResult, ScriptStatementOutcome,
     SqlChunk, SqlImportOutcome, SqlImportProgress, SqlStreamMsg, Value, script_sql_preview,
 };
+use manta_core::engine_spec::HiddenRowId;
 use manta_core::{MantaError, Result};
 use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::types::{Format, IsNull, ToSql, Type, to_sql_checked};
@@ -35,7 +42,7 @@ use crate::cancel::{ExecGuard, Executions};
 use crate::sql_util::{
     batch_row_cap, build_batch_insert_sql_in, build_delete_sql_in, build_edit_sql_in,
     build_insert_sql_in, build_page_sql_in, build_select_sql_in, delete_bind_values,
-    edit_bind_values, quote_qualified, strip_hidden_row_id,
+    edit_bind_values, quote_ident, quote_qualified, strip_hidden_row_id,
 };
 use crate::ssh::{ActiveTunnel, SshTunnelManager};
 use crate::tls::build_rustls_config;
@@ -45,9 +52,11 @@ const CURSOR: &str = "manta_cur";
 
 /// Wire/catalog dialect flavor parameterized within [`PostgresDriver`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(all(feature = "redshift", feature = "questdb")), allow(dead_code))]
 pub(crate) enum PostgresFlavor {
     Postgres,
     Redshift,
+    QuestDb,
 }
 
 impl PostgresFlavor {
@@ -59,6 +68,12 @@ impl PostgresFlavor {
             #[cfg(not(feature = "redshift"))]
             EngineKind::Redshift => Err(MantaError::Unsupported(
                 "Redshift driver support is not enabled in this build".into(),
+            )),
+            #[cfg(feature = "questdb")]
+            EngineKind::QuestDb => Ok(Self::QuestDb),
+            #[cfg(not(feature = "questdb"))]
+            EngineKind::QuestDb => Err(MantaError::Unsupported(
+                "QuestDB driver support is not enabled in this build".into(),
             )),
             other => Err(MantaError::Unsupported(format!(
                 "PostgresDriver does not handle engine {other:?}"
@@ -86,28 +101,72 @@ impl PostgresFlavor {
                 supports_inline_edit: false,
                 supports_pagination: true,
             },
+            Self::QuestDb => DriverCapabilities {
+                data_model: DataModel::Tabular,
+                supports_schemas: false,
+                supports_transactions: false,
+                supports_explain: true,
+                supports_cancel: false,
+                supports_inline_edit: false,
+                supports_pagination: true,
+            },
+        }
+    }
+
+    fn default_username(self) -> &'static str {
+        match self {
+            Self::Postgres | Self::Redshift => "postgres",
+            Self::QuestDb => "admin",
         }
     }
 
     fn sets_application_name(self) -> bool {
         match self {
             Self::Postgres => true,
-            // Redshift (PG 8.0.2 core) can reject `application_name` in the startup packet.
-            Self::Redshift => false,
+            // Redshift (PG 8.0.2 core) and QuestDB PGWire reject/ignore `application_name` in startup.
+            Self::Redshift | Self::QuestDb => false,
         }
     }
 
     fn supports_savepoints(self) -> bool {
         match self {
             Self::Postgres => true,
-            Self::Redshift => false,
+            Self::Redshift | Self::QuestDb => false,
         }
     }
 
     fn enforces_classifier_on_read(self) -> bool {
         match self {
             Self::Postgres => false,
-            Self::Redshift => true,
+            Self::Redshift | Self::QuestDb => true,
+        }
+    }
+
+    fn uses_simple_protocol_only(self) -> bool {
+        match self {
+            Self::Postgres | Self::Redshift => false,
+            Self::QuestDb => true,
+        }
+    }
+
+    fn supports_routines(self) -> bool {
+        match self {
+            Self::Postgres | Self::Redshift => true,
+            Self::QuestDb => false,
+        }
+    }
+
+    fn supports_views(self) -> bool {
+        match self {
+            Self::Postgres | Self::Redshift => true,
+            Self::QuestDb => false,
+        }
+    }
+
+    fn supports_foreign_keys(self) -> bool {
+        match self {
+            Self::Postgres | Self::Redshift => true,
+            Self::QuestDb => false,
         }
     }
 }
@@ -117,6 +176,8 @@ pub(crate) fn read_reset_statements(flavor: PostgresFlavor) -> &'static [&'stati
         PostgresFlavor::Postgres => &["ROLLBACK", "SELECT pg_advisory_unlock_all()"],
         // Redshift has no advisory lock functions (`pg_advisory_unlock_all()` fails).
         PostgresFlavor::Redshift => &["ROLLBACK"],
+        // QuestDB has no transactions or advisory locks.
+        PostgresFlavor::QuestDb => &[],
     }
 }
 
@@ -124,43 +185,46 @@ pub(crate) fn pool_recycling_method(flavor: PostgresFlavor) -> RecyclingMethod {
     match flavor {
         PostgresFlavor::Postgres => RecyclingMethod::Clean,
         // `RecyclingMethod::Clean` runs `pg_advisory_unlock_all()`, `UNLISTEN *`, and `DISCARD`,
-        // all of which fail on Redshift.
-        PostgresFlavor::Redshift => RecyclingMethod::Custom("SELECT 1".into()),
+        // all of which fail on Redshift and QuestDB.
+        PostgresFlavor::Redshift | PostgresFlavor::QuestDb => {
+            RecyclingMethod::Custom("SELECT 1".into())
+        }
     }
 }
 
 /// `now()`/`SYSDATE` is the transaction's start and `statement_timestamp()`/`GETDATE()` this
 /// statement's: they differ only while an explicit transaction block is still open. Unlike a
 /// `SAVEPOINT` probe it never errors on an idle session, so a successful write leaves nothing in
-/// the server log.
-pub(crate) fn open_transaction_probe_sql(flavor: PostgresFlavor) -> &'static str {
+/// the server log. Returns `None` on non-transactional flavors such as QuestDB.
+pub(crate) fn open_transaction_probe_sql(flavor: PostgresFlavor) -> Option<&'static str> {
     match flavor {
-        PostgresFlavor::Postgres => "SELECT now() <> statement_timestamp()",
-        PostgresFlavor::Redshift => "SELECT SYSDATE <> GETDATE()",
+        PostgresFlavor::Postgres => Some("SELECT now() <> statement_timestamp()"),
+        PostgresFlavor::Redshift => Some("SELECT SYSDATE <> GETDATE()"),
+        PostgresFlavor::QuestDb => None,
     }
 }
 
-pub(crate) fn list_relations_sql(flavor: PostgresFlavor, has_filter: bool) -> &'static str {
+pub(crate) fn list_relations_sql(flavor: PostgresFlavor, has_filter: bool) -> Option<&'static str> {
     match (flavor, has_filter) {
-        (PostgresFlavor::Postgres, true) | (PostgresFlavor::Postgres, false) => {
+        (PostgresFlavor::Postgres, true) | (PostgresFlavor::Postgres, false) => Some(
             "SELECT c.oid::int8, n.nspname::text, c.relname::text, c.relkind::text \
              FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
              WHERE c.relkind IN ('r','p','v','m','f') \
                AND n.nspname NOT IN ('pg_catalog','information_schema') \
                AND n.nspname NOT LIKE 'pg\\_toast%' \
                AND ($1::text IS NULL OR c.relname = $1 OR n.nspname || '.' || c.relname = $1) \
-             ORDER BY n.nspname, c.relname"
-        }
-        (PostgresFlavor::Redshift, false) => {
+             ORDER BY n.nspname, c.relname",
+        ),
+        (PostgresFlavor::Redshift, false) => Some(
             "SELECT c.oid::int8, n.nspname::text, c.relname::text, c.relkind::text \
              FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
              WHERE c.relkind IN ('r','v','m','f') \
                AND n.nspname NOT IN ('pg_catalog','pg_internal','information_schema') \
                AND n.nspname NOT LIKE 'pg\\_toast%' \
                AND n.nspname NOT LIKE 'pg\\_temp%' \
-             ORDER BY n.nspname, c.relname"
-        }
-        (PostgresFlavor::Redshift, true) => {
+             ORDER BY n.nspname, c.relname",
+        ),
+        (PostgresFlavor::Redshift, true) => Some(
             "SELECT c.oid::int8, n.nspname::text, c.relname::text, c.relkind::text \
              FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
              WHERE c.relkind IN ('r','v','m','f') \
@@ -168,8 +232,9 @@ pub(crate) fn list_relations_sql(flavor: PostgresFlavor, has_filter: bool) -> &'
                AND n.nspname NOT LIKE 'pg\\_toast%' \
                AND n.nspname NOT LIKE 'pg\\_temp%' \
                AND (c.relname = $1 OR n.nspname || '.' || c.relname = $1) \
-             ORDER BY n.nspname, c.relname"
-        }
+             ORDER BY n.nspname, c.relname",
+        ),
+        (PostgresFlavor::QuestDb, _) => None,
     }
 }
 
@@ -180,9 +245,9 @@ fn oid_in_list(oids: &[i64]) -> String {
         .join(", ")
 }
 
-pub(crate) fn columns_sql(flavor: PostgresFlavor, oids: &[i64]) -> String {
+pub(crate) fn columns_sql(flavor: PostgresFlavor, oids: &[i64]) -> Option<String> {
     match flavor {
-        PostgresFlavor::Postgres => {
+        PostgresFlavor::Postgres => Some(
             "SELECT a.attrelid::int8, a.attname::text, format_type(a.atttypid, a.atttypmod), \
                     NOT a.attnotnull, pg_get_expr(d.adbin, d.adrelid), a.attidentity::text, \
                     a.attgenerated::text, \
@@ -197,25 +262,26 @@ pub(crate) fn columns_sql(flavor: PostgresFlavor, oids: &[i64]) -> String {
              LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
              WHERE a.attrelid = ANY($1::int8[]::oid[]) AND a.attnum > 0 AND NOT a.attisdropped \
              ORDER BY a.attrelid, a.attnum"
-                .to_string()
-        }
+                .to_string(),
+        ),
         PostgresFlavor::Redshift => {
             let in_list = oid_in_list(oids);
-            format!(
+            Some(format!(
                 "SELECT a.attrelid::int8, a.attname::text, format_type(a.atttypid, a.atttypmod), \
                         NOT a.attnotnull, pg_get_expr(d.adbin, d.adrelid) \
                  FROM pg_attribute a \
                  LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
                  WHERE a.attrelid IN ({in_list}) AND a.attnum > 0 AND NOT a.attisdropped \
                  ORDER BY a.attrelid, a.attnum"
-            )
+            ))
         }
+        PostgresFlavor::QuestDb => None,
     }
 }
 
-pub(crate) fn list_functions_sql(flavor: PostgresFlavor) -> &'static str {
+pub(crate) fn list_functions_sql(flavor: PostgresFlavor) -> Option<&'static str> {
     match flavor {
-        PostgresFlavor::Postgres => {
+        PostgresFlavor::Postgres => Some(
             "SELECT p.prokind::text, n.nspname::text, p.proname::text, \
                     pg_get_function_identity_arguments(p.oid) \
              FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
@@ -223,17 +289,18 @@ pub(crate) fn list_functions_sql(flavor: PostgresFlavor) -> &'static str {
                AND n.nspname NOT IN ('pg_catalog','information_schema') \
                AND n.nspname NOT LIKE 'pg\\_toast%' \
                AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid \
-                               AND d.classid = 'pg_proc'::regclass AND d.deptype = 'e')"
-        }
-        PostgresFlavor::Redshift => {
+                               AND d.classid = 'pg_proc'::regclass AND d.deptype = 'e')",
+        ),
+        PostgresFlavor::Redshift => Some(
             "SELECT CASE WHEN p.prorettype = 0 THEN 'p' ELSE 'f' END, \
                     n.nspname::text, p.proname::text, oidvectortypes(p.proargtypes)::text \
              FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
              WHERE NOT p.proisagg \
                AND n.nspname NOT IN ('pg_catalog','pg_internal','information_schema') \
                AND n.nspname NOT LIKE 'pg\\_toast%' \
-               AND n.nspname NOT LIKE 'pg\\_temp%'"
-        }
+               AND n.nspname NOT LIKE 'pg\\_temp%'",
+        ),
+        PostgresFlavor::QuestDb => None,
     }
 }
 
@@ -252,7 +319,7 @@ pub(crate) fn list_triggers_sql(flavor: PostgresFlavor) -> Option<&'static str> 
                     JOIN pg_trigger pt ON pt.tgrelid = i.inhparent AND pt.tgname = t.tgname \
                     WHERE i.inhrelid = c.oid))",
         ),
-        PostgresFlavor::Redshift => None,
+        PostgresFlavor::Redshift | PostgresFlavor::QuestDb => None,
     }
 }
 
@@ -267,7 +334,7 @@ pub(crate) fn list_sequences_sql(flavor: PostgresFlavor) -> Option<&'static str>
                AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = c.oid \
                                AND d.classid = 'pg_class'::regclass AND d.deptype = 'e')",
         ),
-        PostgresFlavor::Redshift => None,
+        PostgresFlavor::Redshift | PostgresFlavor::QuestDb => None,
     }
 }
 
@@ -281,37 +348,219 @@ pub(crate) fn declare_cursor_sql(flavor: PostgresFlavor, sql: &str) -> Option<St
                 None
             }
         }
+        PostgresFlavor::QuestDb => None,
     }
 }
 
-pub(crate) fn close_cursor_sql(flavor: PostgresFlavor) -> String {
+pub(crate) fn close_cursor_sql(flavor: PostgresFlavor) -> Option<String> {
     match flavor {
-        PostgresFlavor::Postgres => format!("CLOSE {CURSOR}; RELEASE SAVEPOINT manta_decl"),
-        PostgresFlavor::Redshift => format!("CLOSE {CURSOR}"),
+        PostgresFlavor::Postgres => Some(format!("CLOSE {CURSOR}; RELEASE SAVEPOINT manta_decl")),
+        PostgresFlavor::Redshift => Some(format!("CLOSE {CURSOR}")),
+        PostgresFlavor::QuestDb => None,
     }
 }
 
-pub(crate) fn attach_origins_sql(flavor: PostgresFlavor, oids: &[i64]) -> String {
+pub(crate) fn attach_origins_sql(flavor: PostgresFlavor, oids: &[i64]) -> Option<String> {
     match flavor {
-        PostgresFlavor::Postgres => {
+        PostgresFlavor::Postgres => Some(
             "SELECT c.oid::int8, n.nspname::text, c.relname::text, a.attnum, a.attname::text \
              FROM pg_class c \
              JOIN pg_namespace n ON n.oid = c.relnamespace \
              JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 \
              WHERE c.oid::int8 = ANY($1)"
-                .to_string()
-        }
+                .to_string(),
+        ),
         PostgresFlavor::Redshift => {
             let in_list = oid_in_list(oids);
-            format!(
+            Some(format!(
                 "SELECT c.oid::int8, n.nspname::text, c.relname::text, a.attnum, a.attname::text \
                  FROM pg_class c \
                  JOIN pg_namespace n ON n.oid = c.relnamespace \
                  JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 \
                  WHERE c.oid::int8 IN ({in_list})"
-            )
+            ))
+        }
+        PostgresFlavor::QuestDb => None,
+    }
+}
+
+/// Quotes a string literal in standard SQL / QuestDB format (`'` -> `''`, strips NUL).
+pub(crate) fn quote_pg_literal(s: &str) -> String {
+    let sanitized = s.replace('\0', "");
+    format!("'{}'", sanitized.replace('\'', "''"))
+}
+
+pub(crate) fn questdb_tables_sql(object: Option<&str>) -> String {
+    match object {
+        Some(name) => format!(
+            "SELECT table_name, designatedTimestamp, partitionBy FROM tables() \
+             WHERE table_name = {} ORDER BY table_name",
+            quote_pg_literal(name)
+        ),
+        None => "SELECT table_name, designatedTimestamp, partitionBy FROM tables() \
+                 ORDER BY table_name"
+            .to_string(),
+    }
+}
+
+pub(crate) fn questdb_table_columns_sql(table_name: &str) -> String {
+    format!(
+        "SELECT \"column\", type, indexed, designated FROM table_columns({})",
+        quote_pg_literal(table_name)
+    )
+}
+
+fn parse_pg_bool_text(raw: Option<&str>) -> bool {
+    raw.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "t" | "true" | "1"))
+}
+
+pub(crate) fn parse_questdb_columns(
+    rows: &[(String, String, bool, bool)],
+) -> (Vec<ColumnInfo>, Vec<IndexInfo>) {
+    let mut columns = Vec::with_capacity(rows.len());
+    let mut indexes = Vec::new();
+    for (name, data_type, indexed, designated) in rows {
+        columns.push(ColumnInfo {
+            name: name.clone(),
+            data_type: data_type.clone(),
+            nullable: !*designated,
+            is_primary_key: false,
+            default_value: None,
+            is_auto_generated: false,
+            origin: None,
+            is_generated: false,
+            on_update_expr: None,
+            enum_values: Vec::new(),
+        });
+        if *indexed {
+            indexes.push(IndexInfo {
+                name: format!("idx_{name}"),
+                columns: vec![name.clone()],
+                is_unique: false,
+                is_primary: false,
+                constraint_name: None,
+                is_immutable: true,
+            });
         }
     }
+    (columns, indexes)
+}
+
+pub(crate) fn build_page_sql_for_flavor(
+    flavor: PostgresFlavor,
+    engine: EngineKind,
+    schema: Option<&str>,
+    req: &PageRequest,
+) -> (String, String) {
+    match flavor {
+        PostgresFlavor::Postgres | PostgresFlavor::Redshift => {
+            build_page_sql_in(engine, schema, req)
+        }
+        PostgresFlavor::QuestDb => {
+            let (select_sql, count_sql) = questdb_select_and_count_sql(engine, req);
+            // QuestDB does not support SQL `OFFSET`; pagination uses `LIMIT n` or `LIMIT lo, hi`.
+            let page_sql = if req.offset == 0 {
+                format!("{select_sql} LIMIT {}", req.limit)
+            } else {
+                let upper = req.offset.saturating_add(req.limit as u64);
+                format!("{select_sql} LIMIT {}, {upper}", req.offset)
+            };
+            (page_sql, count_sql)
+        }
+    }
+}
+
+fn questdb_select_and_count_sql(engine: EngineKind, req: &PageRequest) -> (String, String) {
+    let select_sql = build_select_sql_in(
+        engine,
+        None,
+        &req.object,
+        req.filter.as_deref(),
+        &req.sort,
+    );
+    let mut count_sql = format!("SELECT COUNT(*) FROM {}", quote_ident(engine, &req.object));
+    if let Some(filter) = req.filter.as_deref().filter(|f| !f.trim().is_empty()) {
+        count_sql.push_str(&format!(" WHERE ({filter})"));
+    }
+    (select_sql, count_sql)
+}
+
+fn value_to_questdb_literal(v: &Value) -> Result<String> {
+    use std::fmt::Write;
+    match v {
+        Value::Null => Ok("NULL".into()),
+        Value::Bool(b) => Ok(if *b { "true" } else { "false" }.into()),
+        Value::Int(i) => Ok(i.to_string()),
+        Value::Float(f) => Ok(if f.is_finite() {
+            f.to_string()
+        } else {
+            "NULL".into()
+        }),
+        Value::Text(s) => {
+            if s.contains('\0') {
+                return Err(MantaError::QueryRejected(
+                    "QuestDB SQL string literal cannot contain NUL bytes".into(),
+                ));
+            }
+            Ok(format!("'{}'", s.replace('\'', "''")))
+        }
+        Value::Bytes(b) => {
+            let mut s = String::with_capacity(b.len() * 2 + 4);
+            s.push_str("'\\x");
+            for byte in b {
+                let _ = write!(s, "{byte:02x}");
+            }
+            s.push('\'');
+            Ok(s)
+        }
+        Value::Json(j) => {
+            let s = j.to_string();
+            if s.contains('\0') {
+                return Err(MantaError::QueryRejected(
+                    "QuestDB JSON string literal cannot contain NUL bytes".into(),
+                ));
+            }
+            Ok(format!("'{}'", s.replace('\'', "''")))
+        }
+    }
+}
+
+pub(crate) fn build_questdb_batch_insert_sql(
+    table: &str,
+    columns: &[String],
+    rows: &[&[Value]],
+) -> Result<String> {
+    if columns.is_empty() {
+        return Err(MantaError::QueryRejected(
+            "batch insert requires at least one column".into(),
+        ));
+    }
+    if rows.is_empty() {
+        return Err(MantaError::QueryRejected(
+            "batch insert requires at least one row".into(),
+        ));
+    }
+    let target = quote_ident(EngineKind::QuestDb, table);
+    let cols: Vec<String> = columns
+        .iter()
+        .map(|c| quote_ident(EngineKind::QuestDb, c))
+        .collect();
+    let mut sql = format!("INSERT INTO {target} ({}) VALUES ", cols.join(", "));
+    for (r_idx, row) in rows.iter().enumerate() {
+        if r_idx > 0 {
+            sql.push_str(", ");
+        }
+        sql.push('(');
+        for c_idx in 0..columns.len() {
+            if c_idx > 0 {
+                sql.push_str(", ");
+            }
+            let val = row.get(c_idx).unwrap_or(&Value::Null);
+            sql.push_str(&value_to_questdb_literal(val)?);
+        }
+        sql.push(')');
+    }
+    Ok(sql)
 }
 
 pub(crate) fn validate_read_query(
@@ -338,7 +587,7 @@ pub(crate) fn should_resolve_redshift_iam(
     secrets: &ResolvedSecrets,
 ) -> bool {
     match flavor {
-        PostgresFlavor::Postgres => false,
+        PostgresFlavor::Postgres | PostgresFlavor::QuestDb => false,
         PostgresFlavor::Redshift => {
             let password_empty = secrets.password.as_deref().is_none_or(str::is_empty);
             match cfg.engine_options.as_ref() {
@@ -506,7 +755,11 @@ fn from_text(ty: &Type, text: Option<&str>) -> Value {
         return Value::Null;
     };
     let parsed = if *ty == Type::BOOL {
-        Some(Value::Bool(t == "t"))
+        match t.trim().to_ascii_lowercase().as_str() {
+            "t" | "true" => Some(Value::Bool(true)),
+            "f" | "false" => Some(Value::Bool(false)),
+            _ => None,
+        }
     } else if *ty == Type::INT2 || *ty == Type::INT4 || *ty == Type::INT8 || *ty == Type::OID {
         t.parse().ok().map(Value::Int)
     } else if *ty == Type::FLOAT4 || *ty == Type::FLOAT8 {
@@ -559,6 +812,9 @@ impl Conn {
 
     /// Ends any open transaction; on success the connection may go back to the pool.
     async fn rollback(&mut self) -> Result<()> {
+        if !self.flavor.capabilities().supports_transactions {
+            return Ok(());
+        }
         self.client()
             .simple_query("ROLLBACK")
             .await
@@ -608,7 +864,14 @@ impl PostgresDriver {
         ssh: Arc<SshTunnelManager>,
     ) -> Result<Self> {
         let flavor = PostgresFlavor::from_engine(cfg.engine)?;
-        let host = cfg.host.clone().unwrap_or_else(|| "localhost".into());
+        let host = cfg
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| cfg.engine.spec().default_host.map(str::to_string))
+            .unwrap_or_else(|| "localhost".into());
         let port = cfg.port.or(cfg.engine.spec().default_port).unwrap_or(5432);
         let mut base = tokio_postgres::Config::new();
 
@@ -618,7 +881,13 @@ impl PostgresDriver {
             base.user(&iam_user);
             base.password(&iam_pw);
         } else {
-            base.user(cfg.username.as_deref().unwrap_or("postgres"));
+            base.user(
+                cfg.username
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| flavor.default_username()),
+            );
             if let Some(pw) = &secrets.password {
                 base.password(pw);
             }
@@ -735,7 +1004,14 @@ impl PostgresDriver {
 
     /// Fetches the backend pid (optionally after `prefix`, in the same round trip) and
     /// registers this execution; dropping the guard before `finish` cancels it server-side.
-    async fn track(&self, conn: &Conn, prefix: Option<&str>) -> Result<ExecGuard> {
+    /// Returns `Ok(None)` when `supports_cancel` is `false` (QuestDB).
+    async fn track(&self, conn: &Conn, prefix: Option<&str>) -> Result<Option<ExecGuard>> {
+        if !self.flavor.capabilities().supports_cancel {
+            if let Some(p) = prefix {
+                conn.client().simple_query(p).await.map_err(pg_err)?;
+            }
+            return Ok(None);
+        }
         let sql = match prefix {
             Some(p) => format!("{p}; SELECT pg_backend_pid()"),
             None => "SELECT pg_backend_pid()".to_string(),
@@ -751,31 +1027,36 @@ impl PostgresDriver {
         let token = conn.client().cancel_token();
         let tls = self.tls.clone();
         let (server_name, host, port) = self.cancel_target.clone();
-        Ok(ExecGuard::begin(&self.execs, pid, move |reg, key, seq| {
-            Box::pin(async move {
-                // Open the side channel first, then re-check the execution is still current.
-                if let Ok(stream) = tokio::net::TcpStream::connect((host.as_str(), port)).await
-                    && reg.is_current(&key, seq)
-                {
-                    let _ = match tls {
-                        Tls::None => token.cancel_query_raw(stream, NoTls).await,
-                        Tls::Rustls(mut t) => {
-                            match MakeTlsConnect::<tokio::net::TcpStream>::make_tls_connect(
-                                &mut t,
-                                &server_name,
-                            ) {
-                                Ok(c) => token.cancel_query_raw(stream, c).await,
-                                Err(_) => Ok(()),
+        Ok(Some(ExecGuard::begin(
+            &self.execs,
+            pid,
+            move |reg, key, seq| {
+                Box::pin(async move {
+                    // Open the side channel first, then re-check the execution is still current.
+                    if let Ok(stream) = tokio::net::TcpStream::connect((host.as_str(), port)).await
+                        && reg.is_current(&key, seq)
+                    {
+                        let _ = match tls {
+                            Tls::None => token.cancel_query_raw(stream, NoTls).await,
+                            Tls::Rustls(mut t) => {
+                                match MakeTlsConnect::<tokio::net::TcpStream>::make_tls_connect(
+                                    &mut t,
+                                    &server_name,
+                                ) {
+                                    Ok(c) => token.cancel_query_raw(stream, c).await,
+                                    Err(_) => Ok(()),
+                                }
                             }
-                        }
-                    };
-                }
-                reg.end(&key, seq);
-            })
-        }))
+                        };
+                    }
+                    reg.end(&key, seq);
+                })
+            },
+        )))
     }
 
-    /// Runs `queries` (each with an optional row limit) inside one read-only transaction.
+    /// Runs `queries` (each with an optional row limit) inside one read-only wrapper.
+    /// Callers must validate user-supplied SQL/filters via `validate_read_query` first.
     async fn read_only(
         &self,
         database: &str,
@@ -784,7 +1065,12 @@ impl PostgresDriver {
     ) -> Result<Vec<QueryResult>> {
         let mut conn = self.acquire(database).await?;
         conn.dirty = true;
-        let mut exec = self.track(&conn, Some("BEGIN READ ONLY")).await?;
+        let prefix = self
+            .flavor
+            .capabilities()
+            .supports_transactions
+            .then_some("BEGIN READ ONLY");
+        let mut exec = self.track(&conn, prefix).await?;
         let mut out = Vec::new();
         let mut failure = None;
         let mut plain = true;
@@ -798,7 +1084,7 @@ impl PostgresDriver {
                 }
             }
         }
-        exec.finish();
+        finish_exec(&mut exec);
         let rolled_back = conn.reset_read(plain).await;
         if let Some(e) = failure {
             return Err(e);
@@ -806,6 +1092,181 @@ impl PostgresDriver {
         rolled_back?;
         Ok(out)
     }
+}
+
+fn finish_exec(exec: &mut Option<ExecGuard>) {
+    if let Some(guard) = exec.as_mut() {
+        guard.finish();
+    }
+}
+
+fn simple_columns_to_info(cols: &[tokio_postgres::SimpleColumn]) -> Vec<ColumnInfo> {
+    cols.iter()
+        .map(|c| ColumnInfo {
+            name: c.name().to_string(),
+            data_type: String::new(),
+            nullable: true,
+            is_primary_key: false,
+            default_value: None,
+            is_auto_generated: false,
+            origin: None,
+            is_generated: false,
+            on_update_expr: None,
+            enum_values: Vec::new(),
+        })
+        .collect()
+}
+
+fn questdb_row_values(
+    types: &[Type],
+    col_count: usize,
+    row: &tokio_postgres::SimpleQueryRow,
+) -> Vec<Value> {
+    if types.len() == col_count && !types.is_empty() {
+        row_values(types, row)
+    } else {
+        (0..col_count)
+            .map(|i| row.get(i).map_or(Value::Null, |s| Value::Text(s.to_string())))
+            .collect()
+    }
+}
+
+/// Runs one read statement on QuestDB using simple query protocol without `BEGIN READ ONLY` or
+/// cursors. Performs best-effort `prepare` for column type metadata, falling back safely to text
+/// decoding on unsupported commands (`SHOW`, `EXPLAIN`) or unknown PG OIDs.
+async fn run_questdb_query(
+    client: &Client,
+    sql: &str,
+    limit: Option<usize>,
+    plain: &mut bool,
+) -> Result<QueryResult> {
+    let start = Instant::now();
+    let sql = sql.trim().trim_end_matches(';').trim_end();
+    let prepared = client.prepare(sql).await.ok().map(|s| describe(&s));
+    let (types, mut columns) = match prepared {
+        Some((t, c)) => (t, c),
+        None => (Vec::new(), Vec::new()),
+    };
+    let mut rows = Vec::new();
+    let mut truncated = false;
+    let stream = client.simple_query_raw(sql).await.map_err(pg_err)?;
+    let mut stream = std::pin::pin!(stream);
+    while let Some(msg) = stream.next().await {
+        match msg.map_err(pg_err)? {
+            SimpleQueryMessage::RowDescription(cols) => {
+                if columns.is_empty() {
+                    columns = simple_columns_to_info(cols.as_ref());
+                }
+            }
+            SimpleQueryMessage::Row(r) => {
+                if columns.is_empty() {
+                    columns = simple_columns_to_info(r.columns());
+                }
+                if limit.is_some_and(|l| rows.len() >= l) {
+                    truncated = true;
+                    *plain = false;
+                    break;
+                }
+                rows.push(questdb_row_values(&types, columns.len(), &r));
+            }
+            SimpleQueryMessage::CommandComplete(_) => {}
+            _ => {}
+        }
+    }
+    Ok(QueryResult {
+        columns,
+        rows,
+        rows_affected: 0,
+        execution_time_ms: start.elapsed().as_millis() as u64,
+        truncated,
+        total_count: None,
+        row_ids: Vec::new(),
+    })
+}
+
+/// Streams one QuestDB statement in `batch`-sized chunks over `simple_query_raw` without
+/// `BEGIN READ ONLY` or `DECLARE CURSOR`. Marks `*plain = false` if the receiver drops early so
+/// the connection is discarded rather than returning unread packets to the pool.
+async fn run_questdb_stream(
+    client: &Client,
+    sql: &str,
+    batch: usize,
+    tx: &tokio::sync::mpsc::Sender<ReadBatch>,
+    plain: &mut bool,
+) -> Result<u64> {
+    let sql = sql.trim().trim_end_matches(';').trim_end();
+    let prepared = client.prepare(sql).await.ok().map(|s| describe(&s));
+    let (types, prepared_cols) = match prepared {
+        Some((t, c)) => (t, Some(c)),
+        None => (Vec::new(), None),
+    };
+    let stream = client.simple_query_raw(sql).await.map_err(pg_err)?;
+    let mut stream = std::pin::pin!(stream);
+    let mut sent = 0u64;
+    let mut sent_columns = false;
+    let mut col_count = 0usize;
+    let mut rows = Vec::with_capacity(batch);
+
+    while let Some(msg) = stream.next().await {
+        match msg.map_err(pg_err)? {
+            SimpleQueryMessage::RowDescription(cols) => {
+                if !sent_columns {
+                    let columns = prepared_cols
+                        .as_ref()
+                        .filter(|c| c.len() == cols.len())
+                        .cloned()
+                        .unwrap_or_else(|| simple_columns_to_info(cols.as_ref()));
+                    col_count = columns.len();
+                    sent_columns = true;
+                    if tx.send(ReadBatch::Columns(columns)).await.is_err() {
+                        *plain = false;
+                        return Ok(sent);
+                    }
+                }
+            }
+            SimpleQueryMessage::Row(r) => {
+                if !sent_columns {
+                    let columns = prepared_cols
+                        .as_ref()
+                        .filter(|c| c.len() == r.columns().len())
+                        .cloned()
+                        .unwrap_or_else(|| simple_columns_to_info(r.columns()));
+                    col_count = columns.len();
+                    sent_columns = true;
+                    if tx.send(ReadBatch::Columns(columns)).await.is_err() {
+                        *plain = false;
+                        return Ok(sent);
+                    }
+                }
+                rows.push(questdb_row_values(&types, col_count, &r));
+                if rows.len() == batch {
+                    let n = rows.len() as u64;
+                    let full = std::mem::replace(&mut rows, Vec::with_capacity(batch));
+                    if tx.send(ReadBatch::Rows(full)).await.is_err() {
+                        *plain = false;
+                        return Ok(sent);
+                    }
+                    sent += n;
+                }
+            }
+            SimpleQueryMessage::CommandComplete(_) => {}
+            _ => {}
+        }
+    }
+
+    if !sent_columns {
+        let columns = prepared_cols.unwrap_or_default();
+        if tx.send(ReadBatch::Columns(columns)).await.is_err() {
+            return Ok(sent);
+        }
+    }
+    if !rows.is_empty() {
+        let n = rows.len() as u64;
+        if tx.send(ReadBatch::Rows(rows)).await.is_ok() {
+            sent += n;
+        }
+    }
+    Ok(sent)
 }
 
 /// Runs one statement on a connection already inside a read-only transaction.
@@ -824,6 +1285,9 @@ async fn run_query(
     with_origin: bool,
     plain: &mut bool,
 ) -> Result<QueryResult> {
+    if flavor.uses_simple_protocol_only() {
+        return run_questdb_query(client, sql, limit, plain).await;
+    }
     let start = Instant::now();
     let sql = sql.trim().trim_end_matches(';').trim_end();
     let stmt = client.prepare(sql).await.map_err(pg_err)?;
@@ -912,12 +1376,15 @@ async fn declare_cursor_for_read(
                 Ok(false)
             }
         },
+        PostgresFlavor::QuestDb => Ok(false),
     }
 }
 
 /// Closes the cursor from [`declare_cursor_for_read`] (and releases its savepoint on Postgres).
 async fn close_cursor(client: &Client, flavor: PostgresFlavor) -> Result<()> {
-    let sql = close_cursor_sql(flavor);
+    let Some(sql) = close_cursor_sql(flavor) else {
+        return Ok(());
+    };
     client.simple_query(&sql).await.map_err(pg_err)?;
     Ok(())
 }
@@ -939,10 +1406,13 @@ async fn attach_origins(
     if oids.is_empty() {
         return Ok(());
     }
-    let sql = attach_origins_sql(flavor, &oids);
+    let Some(sql) = attach_origins_sql(flavor, &oids) else {
+        return Ok(());
+    };
     let rows = match flavor {
         PostgresFlavor::Postgres => client.query(&sql, &[&oids]).await.map_err(pg_err)?,
         PostgresFlavor::Redshift => client.query(&sql, &[]).await.map_err(pg_err)?,
+        PostgresFlavor::QuestDb => return Ok(()),
     };
     let mut map: HashMap<(i64, i16), (String, String)> = HashMap::with_capacity(rows.len());
     for r in &rows {
@@ -1040,6 +1510,9 @@ async fn run_stream(
     tx: &tokio::sync::mpsc::Sender<ReadBatch>,
     plain: &mut bool,
 ) -> Result<u64> {
+    if flavor.uses_simple_protocol_only() {
+        return run_questdb_stream(client, sql, batch, tx, plain).await;
+    }
     let sql = sql.trim().trim_end_matches(';').trim_end();
     let stmt = client.prepare(sql).await.map_err(pg_err)?;
     let (types, columns) = describe(&stmt);
@@ -1154,6 +1627,7 @@ async fn objects_schema(
     match flavor {
         PostgresFlavor::Postgres => pg_objects_schema(client, rels).await,
         PostgresFlavor::Redshift => redshift_objects_schema(client, rels).await,
+        PostgresFlavor::QuestDb => Ok(Vec::new()),
     }
 }
 
@@ -1163,7 +1637,8 @@ async fn pg_objects_schema(
 ) -> Result<Vec<ObjectSchema>> {
     let oids: Vec<i64> = rels.iter().map(|r| r.0).collect();
     let params: &[&(dyn ToSql + Sync)] = &[&oids];
-    let col_query = columns_sql(PostgresFlavor::Postgres, &oids);
+    let col_query = columns_sql(PostgresFlavor::Postgres, &oids)
+        .ok_or_else(|| MantaError::Driver("missing Postgres columns query".into()))?;
     let (columns, indexes, foreign_keys) = tokio::try_join!(
         client.query(&col_query, params),
         client.query(
@@ -1274,7 +1749,8 @@ async fn redshift_objects_schema(
     use std::collections::HashSet;
 
     let oids: Vec<i64> = rels.iter().map(|r| r.0).collect();
-    let col_query = columns_sql(PostgresFlavor::Redshift, &oids);
+    let col_query = columns_sql(PostgresFlavor::Redshift, &oids)
+        .ok_or_else(|| MantaError::Driver("missing Redshift columns query".into()))?;
     let (columns, constraints, foreign_keys) = tokio::try_join!(
         client.query(&col_query, &[]),
         client.query(
@@ -1449,30 +1925,51 @@ impl DriverAdapter for PostgresDriver {
     }
 
     async fn list_databases(&self) -> Result<Vec<String>> {
-        let conn = self.acquire("").await?;
-        let rows = conn
-            .client()
-            .query(
-                "SELECT datname::text FROM pg_database \
-                 WHERE NOT datistemplate AND datallowconn ORDER BY 1",
-                &[],
-            )
-            .await
-            .map_err(pg_err)?;
-        Ok(rows.iter().map(|r| r.get(0)).collect())
+        match self.flavor {
+            PostgresFlavor::Postgres | PostgresFlavor::Redshift => {
+                let conn = self.acquire("").await?;
+                let rows = conn
+                    .client()
+                    .query(
+                        "SELECT datname::text FROM pg_database \
+                         WHERE NOT datistemplate AND datallowconn ORDER BY 1",
+                        &[],
+                    )
+                    .await
+                    .map_err(pg_err)?;
+                Ok(rows.iter().map(|r| r.get(0)).collect())
+            }
+            PostgresFlavor::QuestDb => {
+                if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(MantaError::Connection("connection is closed".into()));
+                }
+                Ok(vec![self.default_db.clone()])
+            }
+        }
     }
 
     /// `object` is a table name, or `schema.table` to disambiguate.
     async fn get_schema(&self, database: &str, object: Option<&str>) -> Result<SchemaSummary> {
         let conn = self.acquire(database).await?;
         let client = conn.client();
-        let sql = list_relations_sql(self.flavor, object.is_some());
+        let resolved_db = if database.is_empty() {
+            self.default_db.clone()
+        } else {
+            database.to_string()
+        };
+        match self.flavor {
+            PostgresFlavor::QuestDb => return questdb_get_schema(client, &resolved_db, object).await,
+            PostgresFlavor::Postgres | PostgresFlavor::Redshift => {}
+        }
+        let sql = list_relations_sql(self.flavor, object.is_some())
+            .ok_or_else(|| MantaError::Driver("missing relations query".into()))?;
         let found = match (self.flavor, object) {
             (PostgresFlavor::Postgres, _) => {
                 client.query(sql, &[&object]).await.map_err(pg_err)?
             }
             (PostgresFlavor::Redshift, Some(o)) => client.query(sql, &[&o]).await.map_err(pg_err)?,
             (PostgresFlavor::Redshift, None) => client.query(sql, &[]).await.map_err(pg_err)?,
+            (PostgresFlavor::QuestDb, _) => unreachable!("handled above"),
         };
         if let Some(o) = object
             && found.is_empty()
@@ -1487,22 +1984,22 @@ impl DriverAdapter for PostgresDriver {
             })
             .collect();
         let objects = objects_schema(client, self.flavor, rels).await?;
-        let database = if database.is_empty() {
-            self.default_db.clone()
-        } else {
-            database.to_string()
-        };
-        Ok(SchemaSummary { database, objects })
+        Ok(SchemaSummary {
+            database: resolved_db,
+            objects,
+        })
     }
 
     async fn list_routines(&self, database: &str) -> Result<Vec<RoutineInfo>> {
+        if !self.flavor.supports_routines() {
+            return Ok(Vec::new());
+        }
+        let fn_sql = list_functions_sql(self.flavor)
+            .ok_or_else(|| MantaError::Driver("missing functions query".into()))?;
         let conn = self.acquire(database).await?;
         let client = conn.client();
         let mut out = Vec::new();
-        let rows = client
-            .query(list_functions_sql(self.flavor), &[])
-            .await
-            .map_err(pg_err)?;
+        let rows = client.query(fn_sql, &[]).await.map_err(pg_err)?;
         for r in &rows {
             let prokind: String = r.get(0);
             out.push(RoutineInfo {
@@ -1558,6 +2055,9 @@ impl DriverAdapter for PostgresDriver {
         schema: Option<&str>,
         name: &str,
     ) -> Result<Option<String>> {
+        if !self.flavor.supports_views() {
+            return Ok(None);
+        }
         let conn = self.acquire(database).await?;
         let client = conn.client();
         let schema = schema.filter(|s| !s.is_empty()).unwrap_or("public");
@@ -1583,6 +2083,9 @@ impl DriverAdapter for PostgresDriver {
         database: &str,
         routine: &RoutineInfo,
     ) -> Result<Option<RoutineDefinition>> {
+        if !self.flavor.supports_routines() {
+            return Ok(None);
+        }
         let conn = self.acquire(database).await?;
         let client = conn.client();
         let schema = routine.schema.as_deref().unwrap_or_default();
@@ -1613,6 +2116,7 @@ impl DriverAdapter for PostgresDriver {
                          WHERE n.nspname = $1 AND p.proname = $2 AND NOT p.proisagg \
                            AND oidvectortypes(p.proargtypes)::text = $3"
                     }
+                    PostgresFlavor::QuestDb => unreachable!("handled by supports_routines"),
                 };
                 let Some(r) = client
                     .query_opt(sql, &[&schema, &routine.name, &sig])
@@ -1741,11 +2245,15 @@ impl DriverAdapter for PostgresDriver {
             | (
                 PostgresFlavor::Postgres | PostgresFlavor::Redshift,
                 RoutineKind::Event | RoutineKind::Macro,
-            ) => Ok(None),
+            )
+            | (PostgresFlavor::QuestDb, _) => Ok(None),
         }
     }
 
     async fn referencing_keys(&self, database: &str, object: &str) -> Result<Vec<ReferencingKey>> {
+        if !self.flavor.supports_foreign_keys() {
+            return Ok(Vec::new());
+        }
         let (schema, table) = split_object(object);
         let conn = self.acquire(database).await?;
         match self.flavor {
@@ -1837,38 +2345,68 @@ impl DriverAdapter for PostgresDriver {
                 }
                 Ok(out)
             }
+            PostgresFlavor::QuestDb => Ok(Vec::new()),
         }
     }
 
     async fn fetch_page(&self, database: &str, req: PageRequest) -> Result<QueryResult> {
-        let (schema, table) = split_object(&req.object);
+        let (schema, table) = if self.flavor.capabilities().supports_schemas {
+            split_object(&req.object)
+        } else {
+            (None, req.object.as_str())
+        };
         let table = table.to_string();
         let schema = schema.map(str::to_string);
         let req = PageRequest {
             object: table,
             ..req
         };
+        let has_ctid = self
+            .engine
+            .spec()
+            .sql
+            .is_some_and(|s| s.hidden_row_id == HiddenRowId::PostgresCtid);
+        // Validate the unpaginated SELECT (and COUNT) before executing because QuestDB's native
+        // `LIMIT lo, hi` pagination syntax is outside sqlparser's PostgreSqlDialect grammar.
+        let select_sql = match self.flavor {
+            PostgresFlavor::QuestDb => questdb_select_and_count_sql(self.engine, &req).0,
+            PostgresFlavor::Postgres | PostgresFlavor::Redshift => build_select_sql_in(
+                self.engine,
+                schema.as_deref(),
+                &req.object,
+                req.filter.as_deref(),
+                &req.sort,
+            ),
+        };
         // The raw `filter` is embedded in the SQL: only ever run it read-only.
-        let (sql, count_sql) = build_page_sql_in(self.engine, schema.as_deref(), &req);
+        let (sql, count_sql) =
+            build_page_sql_for_flavor(self.flavor, self.engine, schema.as_deref(), &req);
+        validate_read_query(self.flavor, self.engine, &select_sql)?;
+        validate_read_query(self.flavor, self.engine, &count_sql)?;
         let mut results = match self
             .read_only(database, &[(sql, None), (count_sql.clone(), None)], false)
             .await
         {
             Ok(mut res) => {
-                if req.include_row_id
+                if has_ctid
+                    && req.include_row_id
                     && let Some(page) = res.first_mut()
                 {
                     strip_hidden_row_id(page, PG_CTID_COL);
                 }
                 res
             }
-            Err(_) if req.include_row_id => {
+            Err(_) if has_ctid && req.include_row_id => {
                 let fallback = PageRequest {
                     include_row_id: false,
                     ..req
                 };
-                let (fallback_sql, _) =
-                    build_page_sql_in(self.engine, schema.as_deref(), &fallback);
+                let (fallback_sql, _) = build_page_sql_for_flavor(
+                    self.flavor,
+                    self.engine,
+                    schema.as_deref(),
+                    &fallback,
+                );
                 self.read_only(database, &[(fallback_sql, None), (count_sql, None)], false)
                     .await?
             }
@@ -1877,7 +2415,8 @@ impl DriverAdapter for PostgresDriver {
         let count = results.pop().expect("two results");
         let mut page = results.pop().expect("two results");
         page.total_count = match count.rows.first().and_then(|r| r.first()) {
-            Some(Value::Int(n)) => Some(*n as u64),
+            Some(Value::Int(n)) if *n >= 0 => Some(*n as u64),
+            Some(Value::Text(s)) => s.parse::<u64>().ok(),
             _ => None,
         };
         Ok(page)
@@ -1892,25 +2431,32 @@ impl DriverAdapter for PostgresDriver {
     ) -> Result<u64> {
         let batch = batch.max(1);
         let sql = match source {
-            ReadSource::Query(sql) => {
-                validate_read_query(self.flavor, self.engine, &sql)?;
-                sql
-            }
+            ReadSource::Query(sql) => sql,
             ReadSource::Object {
                 object,
                 filter,
                 sort,
             } => {
-                let (schema, table) = split_object(&object);
+                let (schema, table) = if self.flavor.capabilities().supports_schemas {
+                    split_object(&object)
+                } else {
+                    (None, object.as_str())
+                };
                 build_select_sql_in(self.engine, schema, table, filter.as_deref(), &sort)
             }
         };
+        validate_read_query(self.flavor, self.engine, &sql)?;
         let mut conn = self.acquire(database).await?;
         conn.dirty = true;
-        let mut exec = self.track(&conn, Some("BEGIN READ ONLY")).await?;
+        let prefix = self
+            .flavor
+            .capabilities()
+            .supports_transactions
+            .then_some("BEGIN READ ONLY");
+        let mut exec = self.track(&conn, prefix).await?;
         let mut plain = true;
         let result = run_stream(conn.client(), self.flavor, &sql, batch, &tx, &mut plain).await;
-        exec.finish();
+        finish_exec(&mut exec);
         let rolled_back = conn.reset_read(plain).await;
         let sent = result?;
         rolled_back?;
@@ -1933,17 +2479,20 @@ impl DriverAdapter for PostgresDriver {
     /// `rows_affected` is the sum of the command counts of every statement in the batch
     /// (a `SELECT` in the batch contributes the number of rows it returned).
     async fn execute_write(&self, database: &str, statement: &str) -> Result<QueryResult> {
+        let supports_tx = self.flavor.capabilities().supports_transactions;
         let mut conn = self.acquire(database).await?;
         conn.dirty = true;
         let mut exec = self.track(&conn, None).await?;
         let start = Instant::now();
         let batch = conn.client().simple_query(statement).await;
-        exec.finish();
+        finish_exec(&mut exec);
         let msgs = match batch {
             Ok(m) => m,
             Err(e) => {
-                // Success makes the connection clean again; failure keeps it discarded.
-                let _ = conn.rollback().await;
+                if supports_tx {
+                    // Success makes the connection clean again; failure keeps it discarded.
+                    let _ = conn.rollback().await;
+                }
                 return Err(pg_err(e));
             }
         };
@@ -1954,9 +2503,16 @@ impl DriverAdapter for PostgresDriver {
                 _ => None,
             })
             .sum();
+        let Some(probe_sql) = open_transaction_probe_sql(self.flavor) else {
+            return Ok(QueryResult {
+                rows_affected,
+                execution_time_ms: start.elapsed().as_millis() as u64,
+                ..Default::default()
+            });
+        };
         let probe = conn
             .client()
-            .simple_query(open_transaction_probe_sql(self.flavor))
+            .simple_query(probe_sql)
             .await
             .map_err(pg_err)
             .and_then(|msgs| {
@@ -1994,6 +2550,13 @@ impl DriverAdapter for PostgresDriver {
         wrap_tx: bool,
         row_limit: Option<usize>,
     ) -> Result<ScriptRunResult> {
+        let supports_tx = self.flavor.capabilities().supports_transactions;
+        if wrap_tx && !supports_tx {
+            return Err(MantaError::Unsupported(format!(
+                "{} does not support transactional script execution",
+                self.engine.spec().label
+            )));
+        }
         if statements.is_empty() {
             return Ok(ScriptRunResult::default());
         }
@@ -2037,14 +2600,18 @@ impl DriverAdapter for PostgresDriver {
                     match (fetched, closed) {
                         (Ok(m), Ok(())) => m,
                         (Err(e), _) => {
-                            let _ = client.batch_execute("ROLLBACK").await;
+                            if supports_tx {
+                                let _ = client.batch_execute("ROLLBACK").await;
+                            }
                             return Err(MantaError::Driver(format!(
                                 "Statement #{stmt_num} failed: {}",
                                 pg_err(e)
                             )));
                         }
                         (_, Err(e)) => {
-                            let _ = client.batch_execute("ROLLBACK").await;
+                            if supports_tx {
+                                let _ = client.batch_execute("ROLLBACK").await;
+                            }
                             return Err(MantaError::Driver(format!(
                                 "Statement #{stmt_num} failed: {e}"
                             )));
@@ -2054,7 +2621,9 @@ impl DriverAdapter for PostgresDriver {
                     match client.simple_query(sql).await {
                         Ok(m) => m,
                         Err(e) => {
-                            let _ = client.batch_execute("ROLLBACK").await;
+                            if supports_tx {
+                                let _ = client.batch_execute("ROLLBACK").await;
+                            }
                             return Err(MantaError::Driver(format!(
                                 "Statement #{stmt_num} failed: {}",
                                 pg_err(e)
@@ -2167,9 +2736,9 @@ impl DriverAdapter for PostgresDriver {
                     let _ = client.batch_execute("ROLLBACK").await;
                     return Err(pg_err(e));
                 }
-            } else {
+            } else if let Some(probe_sql) = open_transaction_probe_sql(self.flavor) {
                 let probe = client
-                    .simple_query(open_transaction_probe_sql(self.flavor))
+                    .simple_query(probe_sql)
                     .await
                     .map_err(pg_err)
                     .and_then(|msgs| {
@@ -2203,16 +2772,24 @@ impl DriverAdapter for PostgresDriver {
         }
         .await;
 
-        exec.finish();
+        finish_exec(&mut exec);
         out
     }
 
     async fn apply_edits(&self, database: &str, table: &str, edits: &[CellEdit]) -> Result<u64> {
         if !self.flavor.capabilities().supports_inline_edit {
-            return Err(MantaError::Unsupported(
-                "Redshift does not support inline cell editing; use the Query editor or staged row mutations"
-                    .into(),
-            ));
+            let msg = if self.flavor.capabilities().supports_transactions {
+                format!(
+                    "{} does not support inline cell editing; use the Query editor or staged row mutations",
+                    self.engine.spec().label
+                )
+            } else {
+                format!(
+                    "{} does not support inline cell editing; use the Query editor instead",
+                    self.engine.spec().label
+                )
+            };
+            return Err(MantaError::Unsupported(msg));
         }
         let mutations: Vec<RowMutation> = edits.iter().cloned().map(RowMutation::Update).collect();
         self.apply_mutations(database, table, &mutations).await
@@ -2224,6 +2801,12 @@ impl DriverAdapter for PostgresDriver {
         table: &str,
         mutations: &[RowMutation],
     ) -> Result<u64> {
+        if !self.flavor.capabilities().supports_transactions {
+            return Err(MantaError::Unsupported(format!(
+                "{} does not support transactional row mutations; use the Query editor instead",
+                self.engine.spec().label
+            )));
+        }
         let (schema, table) = split_object(table);
         let mut conn = self.acquire(database).await?;
         // Discarded (not recycled) unless it completes; dropping the future cancels the
@@ -2283,7 +2866,7 @@ impl DriverAdapter for PostgresDriver {
             Ok(affected)
         }
         .await;
-        exec.finish();
+        finish_exec(&mut exec);
         if out.is_ok() {
             conn.dirty = false;
         }
@@ -2297,6 +2880,21 @@ impl DriverAdapter for PostgresDriver {
         mut rx: tokio::sync::mpsc::Receiver<ImportBatchMsg>,
         progress_tx: tokio::sync::mpsc::Sender<RowImportProgress>,
     ) -> Result<RowImportOutcome> {
+        let supports_tx = self.flavor.capabilities().supports_transactions;
+        if !supports_tx {
+            if plan.single_transaction {
+                return Err(MantaError::Unsupported(format!(
+                    "{} does not support single-transaction row import",
+                    self.engine.spec().label
+                )));
+            }
+            if plan.on_error == RowErrorPolicy::Rollback {
+                return Err(MantaError::Unsupported(format!(
+                    "{} does not support rollback row-import policy without transactions",
+                    self.engine.spec().label
+                )));
+            }
+        }
         if plan.columns.is_empty() {
             return Err(MantaError::QueryRejected(
                 "import requires at least one column".into(),
@@ -2306,15 +2904,29 @@ impl DriverAdapter for PostgresDriver {
             && !self.flavor.supports_savepoints()
             && matches!(plan.on_error, RowErrorPolicy::Skip)
         {
-            return Err(MantaError::Unsupported(
-                "Redshift does not support SAVEPOINT; disable single-transaction mode for Skip error policy"
-                    .into(),
-            ));
+            return Err(MantaError::Unsupported(format!(
+                "{} does not support SAVEPOINT; disable single-transaction mode for Skip error policy",
+                self.engine.spec().label
+            )));
         }
-        let (schema, table) = split_object(&plan.target_table);
+        let (schema, table) = if self.flavor.capabilities().supports_schemas {
+            split_object(&plan.target_table)
+        } else {
+            (None, plan.target_table.as_str())
+        };
         let cap = batch_row_cap(self.engine, plan.columns.len(), 500);
-        let single_sql =
-            build_batch_insert_sql_in(self.engine, schema, table, &plan.columns, 1)?;
+        let simple_only = self.flavor.uses_simple_protocol_only();
+        let single_sql = if !simple_only {
+            Some(build_batch_insert_sql_in(
+                self.engine,
+                schema,
+                table,
+                &plan.columns,
+                1,
+            )?)
+        } else {
+            None
+        };
 
         let mut conn = self.acquire(database).await?;
         conn.dirty = true;
@@ -2335,14 +2947,17 @@ impl DriverAdapter for PostgresDriver {
                 return Err(pg_err(e));
             }
 
-            let single_stmt = match client.prepare(&single_sql).await {
-                Ok(s) => s,
-                Err(e) => {
-                    if plan.single_transaction {
-                        let _ = client.batch_execute("ROLLBACK").await;
+            let single_stmt = match single_sql.as_deref() {
+                Some(sql) => match client.prepare(sql).await {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        if plan.single_transaction {
+                            let _ = client.batch_execute("ROLLBACK").await;
+                        }
+                        return Err(pg_err(e));
                     }
-                    return Err(pg_err(e));
-                }
+                },
+                None => None,
             };
 
             let mut total_inserted = 0u64;
@@ -2381,16 +2996,20 @@ impl DriverAdapter for PostgresDriver {
                                     .await
                                     .map_err(pg_err)?;
                             }
-                            let batch_res = pg_exec_batch(
-                                client,
-                                self.engine,
-                                schema,
-                                table,
-                                &plan.columns,
-                                slice,
-                                &mut cached_batch,
-                            )
-                            .await;
+                            let batch_res = if simple_only {
+                                questdb_exec_batch(client, table, &plan.columns, slice).await
+                            } else {
+                                pg_exec_batch(
+                                    client,
+                                    self.engine,
+                                    schema,
+                                    table,
+                                    &plan.columns,
+                                    slice,
+                                    &mut cached_batch,
+                                )
+                                .await
+                            };
                             match batch_res {
                                 Ok(()) => {
                                     if use_sp {
@@ -2432,15 +3051,14 @@ impl DriverAdapter for PostgresDriver {
                                                 error: batch_err.to_string(),
                                             };
                                             if self.flavor.supports_savepoints()
+                                                && let Some(stmt) = single_stmt.as_ref()
                                                 && client
                                                     .batch_execute("SAVEPOINT manta_imp_probe")
                                                     .await
                                                     .is_ok()
                                             {
                                                 for row in slice {
-                                                    if let Err(e) =
-                                                        pg_exec_one(client, &single_stmt, row).await
-                                                    {
+                                                    if let Err(e) = pg_exec_one(client, stmt, row).await {
                                                         fatal = FailedRow {
                                                             row_number: row.row_number,
                                                             error: e.to_string(),
@@ -2471,7 +3089,18 @@ impl DriverAdapter for PostgresDriver {
                                             let mut batch_ok = 0u64;
                                             let mut last_rn = 0u64;
                                             for row in slice {
-                                                match pg_exec_one(client, &single_stmt, row).await {
+                                                let one_res = if let Some(stmt) = single_stmt.as_ref() {
+                                                    pg_exec_one(client, stmt, row).await
+                                                } else {
+                                                    questdb_exec_batch(
+                                                        client,
+                                                        table,
+                                                        &plan.columns,
+                                                        std::slice::from_ref(row),
+                                                    )
+                                                    .await
+                                                };
+                                                match one_res {
                                                     Ok(()) => {
                                                         batch_ok += 1;
                                                         last_rn = row.row_number;
@@ -2524,7 +3153,18 @@ impl DriverAdapter for PostgresDriver {
                                                         .await
                                                         .map_err(pg_err)?;
                                                 }
-                                                match pg_exec_one(client, &single_stmt, row).await {
+                                                let one_res = if let Some(stmt) = single_stmt.as_ref() {
+                                                    pg_exec_one(client, stmt, row).await
+                                                } else {
+                                                    questdb_exec_batch(
+                                                        client,
+                                                        table,
+                                                        &plan.columns,
+                                                        std::slice::from_ref(row),
+                                                    )
+                                                    .await
+                                                };
+                                                match one_res {
                                                     Ok(()) => {
                                                         if use_sp {
                                                             client
@@ -2578,7 +3218,7 @@ impl DriverAdapter for PostgresDriver {
         }
         .await;
 
-        exec.finish();
+        finish_exec(&mut exec);
         if clean_for_pool {
             conn.dirty = false;
         }
@@ -2593,6 +3233,13 @@ impl DriverAdapter for PostgresDriver {
         mut rx: tokio::sync::mpsc::Receiver<SqlStreamMsg>,
         progress_tx: tokio::sync::mpsc::Sender<SqlImportProgress>,
     ) -> Result<SqlImportOutcome> {
+        let supports_tx = self.flavor.capabilities().supports_transactions;
+        if single_transaction && !supports_tx {
+            return Err(MantaError::Unsupported(format!(
+                "{} does not support single-transaction SQL import",
+                self.engine.spec().label
+            )));
+        }
         let mut conn = self.acquire(database).await?;
         // Always discard this connection on drop so session directives inside SQL dumps
         // (`SET search_path`, `SET work_mem`, etc.) never leak back into the pool.
@@ -2610,7 +3257,9 @@ impl DriverAdapter for PostgresDriver {
             loop {
                 match rx.recv().await {
                     None => {
-                        let _ = client.batch_execute("ROLLBACK").await;
+                        if supports_tx {
+                            let _ = client.batch_execute("ROLLBACK").await;
+                        }
                         return Err(MantaError::Cancelled);
                     }
                     Some(SqlStreamMsg::Finish) => {
@@ -2636,7 +3285,9 @@ impl DriverAdapter for PostgresDriver {
                                     .await
                                     .is_err()
                                 {
-                                    let _ = client.batch_execute("ROLLBACK").await;
+                                    if supports_tx {
+                                        let _ = client.batch_execute("ROLLBACK").await;
+                                    }
                                     return Err(MantaError::Cancelled);
                                 }
                             }
@@ -2657,11 +3308,15 @@ impl DriverAdapter for PostgresDriver {
                                         .await
                                         .is_err()
                                     {
-                                        let _ = client.batch_execute("ROLLBACK").await;
+                                        if supports_tx {
+                                            let _ = client.batch_execute("ROLLBACK").await;
+                                        }
                                         return Err(MantaError::Cancelled);
                                     }
                                 } else {
-                                    let _ = client.batch_execute("ROLLBACK").await;
+                                    if supports_tx {
+                                        let _ = client.batch_execute("ROLLBACK").await;
+                                    }
                                     return Ok(SqlImportOutcome {
                                         executed: if single_transaction { 0 } else { executed },
                                         failed_count: failed_count + 1,
@@ -2677,7 +3332,7 @@ impl DriverAdapter for PostgresDriver {
         }
         .await;
 
-        exec.finish();
+        finish_exec(&mut exec);
         result
     }
 
@@ -2710,6 +3365,78 @@ fn pg_sql_snippet(sql: &str) -> String {
         out.push('…');
     }
     out
+}
+
+async fn questdb_get_schema(
+    client: &Client,
+    database: &str,
+    object: Option<&str>,
+) -> Result<SchemaSummary> {
+    let tables_sql = questdb_tables_sql(object);
+    let table_msgs = client.simple_query(&tables_sql).await.map_err(pg_err)?;
+    let mut table_rows = Vec::new();
+    for msg in &table_msgs {
+        if let SimpleQueryMessage::Row(r) = msg {
+            let name = r.get(0).unwrap_or_default().to_string();
+            let designated_ts = r
+                .get(1)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if !name.is_empty() {
+                table_rows.push((name, designated_ts));
+            }
+        }
+    }
+    if let Some(o) = object
+        && table_rows.is_empty()
+    {
+        return Err(MantaError::Driver(format!("object not found: {o}")));
+    }
+
+    let mut objects = Vec::with_capacity(table_rows.len());
+    for (table_name, designated_ts) in table_rows {
+        let cols_sql = questdb_table_columns_sql(&table_name);
+        let col_msgs = client.simple_query(&cols_sql).await.map_err(pg_err)?;
+        let mut raw_cols = Vec::new();
+        for msg in &col_msgs {
+            if let SimpleQueryMessage::Row(r) = msg {
+                let col_name = r.get(0).unwrap_or_default().to_string();
+                let col_type = r.get(1).unwrap_or_default().to_string();
+                let indexed = parse_pg_bool_text(r.get(2));
+                let designated = parse_pg_bool_text(r.get(3))
+                    || designated_ts.as_deref() == Some(col_name.as_str());
+                if !col_name.is_empty() {
+                    raw_cols.push((col_name, col_type, indexed, designated));
+                }
+            }
+        }
+        let (columns, indexes) = parse_questdb_columns(&raw_cols);
+        objects.push(ObjectSchema {
+            name: table_name,
+            schema: None,
+            kind: "table".to_string(),
+            columns,
+            indexes,
+            foreign_keys: Vec::new(),
+        });
+    }
+    Ok(SchemaSummary {
+        database: database.to_string(),
+        objects,
+    })
+}
+
+async fn questdb_exec_batch(
+    client: &Client,
+    table: &str,
+    columns: &[String],
+    rows: &[ImportedRow],
+) -> Result<()> {
+    let row_slices: Vec<&[Value]> = rows.iter().map(|r| r.values.as_slice()).collect();
+    let sql = build_questdb_batch_insert_sql(table, columns, &row_slices)?;
+    client.simple_query(&sql).await.map_err(pg_err)?;
+    Ok(())
 }
 
 async fn pg_exec_batch(
@@ -2781,10 +3508,15 @@ mod tests {
     #[test]
     fn open_transaction_probe_never_errors_on_idle_sessions() {
         // A plain SELECT is legal in and out of a transaction block, unlike SAVEPOINT (25P01).
-        for flavor in [PostgresFlavor::Postgres, PostgresFlavor::Redshift] {
-            let probe = open_transaction_probe_sql(flavor);
-            assert!(probe.starts_with("SELECT "));
-            assert!(!probe.to_ascii_uppercase().contains("SAVEPOINT"));
+        for flavor in [
+            PostgresFlavor::Postgres,
+            PostgresFlavor::Redshift,
+            PostgresFlavor::QuestDb,
+        ] {
+            if let Some(probe) = open_transaction_probe_sql(flavor) {
+                assert!(probe.starts_with("SELECT "));
+                assert!(!probe.to_ascii_uppercase().contains("SAVEPOINT"));
+            }
         }
     }
 
@@ -2821,7 +3553,7 @@ mod tests {
         assert!(!recycle_sql.contains("UNLISTEN"));
         assert!(!recycle_sql.contains("DISCARD"));
 
-        let cols_sql = columns_sql(PostgresFlavor::Redshift, &[101, 202]);
+        let cols_sql = columns_sql(PostgresFlavor::Redshift, &[101, 202]).unwrap();
         assert!(!cols_sql.contains("attgenerated"));
         assert!(!cols_sql.contains("attidentity"));
         assert!(!cols_sql.contains("pg_enum"));
@@ -2830,13 +3562,13 @@ mod tests {
         assert!(cols_sql.contains("pg_attribute"));
         assert!(cols_sql.contains("101, 202"));
 
-        let probe_sql = open_transaction_probe_sql(PostgresFlavor::Redshift);
+        let probe_sql = open_transaction_probe_sql(PostgresFlavor::Redshift).unwrap();
         assert!(!probe_sql.contains("statement_timestamp"));
         assert!(!probe_sql.to_ascii_uppercase().contains("SAVEPOINT"));
 
         assert!(list_triggers_sql(PostgresFlavor::Redshift).is_none());
         assert!(list_sequences_sql(PostgresFlavor::Redshift).is_none());
-        let fn_sql = list_functions_sql(PostgresFlavor::Redshift);
+        let fn_sql = list_functions_sql(PostgresFlavor::Redshift).unwrap();
         assert!(!fn_sql.contains("prokind"));
         assert!(!fn_sql.contains("relispartition"));
 
@@ -2855,9 +3587,9 @@ mod tests {
         let rs_decl = declare_cursor_sql(PostgresFlavor::Redshift, "SELECT * FROM sales").unwrap();
         assert!(!rs_decl.contains("NO SCROLL"));
         assert!(declare_cursor_sql(PostgresFlavor::Redshift, "EXPLAIN SELECT 1").is_none());
-        let rs_close = close_cursor_sql(PostgresFlavor::Redshift);
+        let rs_close = close_cursor_sql(PostgresFlavor::Redshift).unwrap();
         assert!(!rs_close.contains("SAVEPOINT"));
-        let rs_orig = attach_origins_sql(PostgresFlavor::Redshift, &[10, 20]);
+        let rs_orig = attach_origins_sql(PostgresFlavor::Redshift, &[10, 20]).unwrap();
         assert!(!rs_orig.contains("ANY("));
         assert!(rs_orig.contains("IN (10, 20)"));
 
@@ -3012,5 +3744,1028 @@ mod tests {
                 .await,
             Err(MantaError::QueryRejected(_))
         ));
+    }
+
+    #[test]
+    fn questdb_flavor_maps_table_columns_metadata_and_rejects_multi_statement_reads() {
+        let caps = PostgresFlavor::QuestDb.capabilities();
+        assert_eq!(caps.data_model, DataModel::Tabular);
+        assert!(!caps.supports_schemas);
+        assert!(!caps.supports_transactions);
+        assert!(caps.supports_explain);
+        assert!(!caps.supports_cancel);
+        assert!(!caps.supports_inline_edit);
+        assert!(caps.supports_pagination);
+
+        assert_eq!(read_reset_statements(PostgresFlavor::QuestDb), &[] as &[&str]);
+        let recycling = pool_recycling_method(PostgresFlavor::QuestDb);
+        assert_eq!(recycling.query(), Some("SELECT 1"));
+        assert!(open_transaction_probe_sql(PostgresFlavor::QuestDb).is_none());
+        assert!(declare_cursor_sql(PostgresFlavor::QuestDb, "SELECT * FROM trades").is_none());
+        assert!(close_cursor_sql(PostgresFlavor::QuestDb).is_none());
+        assert!(list_triggers_sql(PostgresFlavor::QuestDb).is_none());
+        assert!(list_sequences_sql(PostgresFlavor::QuestDb).is_none());
+        assert!(list_functions_sql(PostgresFlavor::QuestDb).is_none());
+
+        assert_eq!(
+            questdb_tables_sql(None),
+            "SELECT table_name, designatedTimestamp, partitionBy FROM tables() ORDER BY table_name"
+        );
+        assert_eq!(
+            questdb_tables_sql(Some("o'hare")),
+            "SELECT table_name, designatedTimestamp, partitionBy FROM tables() WHERE table_name = 'o''hare' ORDER BY table_name"
+        );
+        assert_eq!(
+            questdb_table_columns_sql("trades'; DROP TABLE x; --"),
+            "SELECT \"column\", type, indexed, designated FROM table_columns('trades''; DROP TABLE x; --')"
+        );
+
+        let (cols, idxs) = parse_questdb_columns(&[
+            ("ts".into(), "TIMESTAMP".into(), false, true),
+            ("sym".into(), "SYMBOL".into(), true, false),
+            ("qty".into(), "LONG".into(), false, false),
+            ("price".into(), "DOUBLE".into(), false, false),
+        ]);
+        assert_eq!(cols.len(), 4);
+        assert_eq!(cols[0].name, "ts");
+        assert_eq!(cols[0].data_type, "TIMESTAMP");
+        assert!(!cols[0].nullable);
+        assert!(!cols[0].is_primary_key);
+        assert_eq!(cols[1].name, "sym");
+        assert_eq!(cols[1].data_type, "SYMBOL");
+        assert!(cols[1].nullable);
+        assert_eq!(cols[2].data_type, "LONG");
+        assert_eq!(cols[3].data_type, "DOUBLE");
+        assert_eq!(idxs.len(), 1);
+        assert_eq!(idxs[0].columns, vec!["sym".to_string()]);
+        assert!(idxs[0].is_immutable);
+
+        for ok_sql in [
+            "SELECT 1",
+            "SHOW TABLES",
+            "SELECT * FROM table_columns('trades')",
+            "EXPLAIN SELECT * FROM trades",
+        ] {
+            assert!(
+                validate_read_query(PostgresFlavor::QuestDb, EngineKind::QuestDb, ok_sql).is_ok(),
+                "expected QuestDb read to pass: {ok_sql}"
+            );
+        }
+        for bad_sql in [
+            "BACKUP DATABASE",
+            "COPY trades FROM '/tmp/x.csv'",
+            "SELECT backup()",
+            "SELECT copy('trades')",
+            "SELECT 1; SELECT 2",
+            "INSERT INTO trades VALUES ('a')",
+            "",
+        ] {
+            assert!(
+                matches!(
+                    validate_read_query(PostgresFlavor::QuestDb, EngineKind::QuestDb, bad_sql),
+                    Err(MantaError::QueryRejected(_))
+                ),
+                "expected QuestDb read guard to reject: {bad_sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn questdb_flavor_page_sql_and_text_literal_builders() {
+        let req0 = PageRequest {
+            object: "trades".into(),
+            limit: 50,
+            offset: 0,
+            sort: vec![manta_core::driver::SortSpec {
+                column: "ts".into(),
+                direction: manta_core::driver::SortDirection::Desc,
+            }],
+            filter: Some("sym = 'BTC'".into()),
+            include_row_id: true,
+        };
+        let (page0, count0) =
+            build_page_sql_for_flavor(PostgresFlavor::QuestDb, EngineKind::QuestDb, None, &req0);
+        assert_eq!(
+            page0,
+            "SELECT * FROM \"trades\" WHERE (sym = 'BTC') ORDER BY \"ts\" DESC LIMIT 50"
+        );
+        assert_eq!(
+            count0,
+            "SELECT COUNT(*) FROM \"trades\" WHERE (sym = 'BTC')"
+        );
+
+        let req_off = PageRequest {
+            offset: 100,
+            ..req0
+        };
+        let (page_off, _) = build_page_sql_for_flavor(
+            PostgresFlavor::QuestDb,
+            EngineKind::QuestDb,
+            Some("ignored_schema"),
+            &req_off,
+        );
+        assert_eq!(
+            page_off,
+            "SELECT * FROM \"trades\" WHERE (sym = 'BTC') ORDER BY \"ts\" DESC LIMIT 100, 150"
+        );
+        assert!(!page_off.contains("OFFSET"));
+
+        let cols = vec!["sym".into(), "price".into(), "ok".into()];
+        let row1 = vec![
+            Value::Text("O'Reilly".into()),
+            Value::Float(12.5),
+            Value::Bool(true),
+        ];
+        let row2 = vec![
+            Value::Null,
+            Value::Float(f64::NAN),
+            Value::Bool(false),
+        ];
+        let sql = build_questdb_batch_insert_sql("trades", &cols, &[&row1, &row2]).unwrap();
+        assert_eq!(
+            sql,
+            "INSERT INTO \"trades\" (\"sym\", \"price\", \"ok\") VALUES ('O''Reilly', 12.5, true), (NULL, NULL, false)"
+        );
+
+        let bad_row = vec![Value::Text("bad\0nul".into()), Value::Int(1), Value::Bool(true)];
+        assert!(matches!(
+            build_questdb_batch_insert_sql("trades", &cols, &[&bad_row]),
+            Err(MantaError::QueryRejected(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn questdb_flavor_rejects_unsupported_writes_and_unsafe_reads() {
+        let driver = PostgresDriver {
+            engine: EngineKind::QuestDb,
+            flavor: PostgresFlavor::QuestDb,
+            base: tokio_postgres::Config::new(),
+            tls: Tls::None,
+            default_db: "qdb".into(),
+            pools: Mutex::new(HashMap::new()),
+            execs: Arc::new(Executions::default()),
+            cancel_target: ("127.0.0.1".into(), "127.0.0.1".into(), 8812),
+            tunnel: Mutex::new(None),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        };
+
+        assert_eq!(driver.list_databases().await.unwrap(), vec!["qdb"]);
+        assert!(driver.list_routines("qdb").await.unwrap().is_empty());
+        assert!(driver.view_definition("qdb", None, "v").await.unwrap().is_none());
+        assert!(driver.referencing_keys("qdb", "trades").await.unwrap().is_empty());
+
+        let edit = CellEdit {
+            primary_key: vec![("id".into(), Value::Int(1))],
+            column: "price".into(),
+            new_value: Value::Float(2.0),
+            extra_sets: vec![],
+            limit_one: false,
+        };
+        assert!(matches!(
+            driver.apply_edits("qdb", "trades", std::slice::from_ref(&edit)).await,
+            Err(MantaError::Unsupported(_))
+        ));
+        assert!(matches!(
+            driver
+                .apply_mutations("qdb", "trades", &[RowMutation::Update(edit)])
+                .await,
+            Err(MantaError::Unsupported(_))
+        ));
+
+        for bad_read in [
+            "BACKUP DATABASE",
+            "COPY trades FROM '/tmp/x'",
+            "SELECT backup()",
+            "SELECT copy('trades')",
+            "SELECT 1; SELECT 2",
+        ] {
+            assert!(
+                matches!(
+                    driver.execute_read("qdb", bad_read, None).await,
+                    Err(MantaError::QueryRejected(_))
+                ),
+                "execute_read must reject: {bad_read}"
+            );
+            let (tx, _rx) = tokio::sync::mpsc::channel(4);
+            assert!(
+                matches!(
+                    driver
+                        .stream_read("qdb", ReadSource::Query(bad_read.into()), 10, tx)
+                        .await,
+                    Err(MantaError::QueryRejected(_))
+                ),
+                "stream_read must reject: {bad_read}"
+            );
+        }
+
+        let (imp_tx, imp_rx) = tokio::sync::mpsc::channel(1);
+        let (prog_tx, _prog_rx) = tokio::sync::mpsc::channel(1);
+        drop(imp_tx);
+        assert!(matches!(
+            driver
+                .import_rows(
+                    "qdb",
+                    RowImportPlan {
+                        create_table_sql: None,
+                        target_table: "trades".into(),
+                        columns: vec!["sym".into()],
+                        single_transaction: true,
+                        on_error: RowErrorPolicy::StopKeep,
+                    },
+                    imp_rx,
+                    prog_tx,
+                )
+                .await,
+            Err(MantaError::Unsupported(_))
+        ));
+
+        let (imp_tx, imp_rx) = tokio::sync::mpsc::channel(1);
+        let (prog_tx, _prog_rx) = tokio::sync::mpsc::channel(1);
+        drop(imp_tx);
+        assert!(matches!(
+            driver
+                .import_rows(
+                    "qdb",
+                    RowImportPlan {
+                        create_table_sql: None,
+                        target_table: "trades".into(),
+                        columns: vec!["sym".into()],
+                        single_transaction: false,
+                        on_error: RowErrorPolicy::Rollback,
+                    },
+                    imp_rx,
+                    prog_tx,
+                )
+                .await,
+            Err(MantaError::Unsupported(_))
+        ));
+
+        assert!(matches!(
+            driver
+                .execute_script("qdb", &["INSERT INTO trades VALUES ('a')".into()], true, None)
+                .await,
+            Err(MantaError::Unsupported(_))
+        ));
+
+        let (sql_tx, sql_rx) = tokio::sync::mpsc::channel(1);
+        let (sql_prog_tx, _sql_prog_rx) = tokio::sync::mpsc::channel(1);
+        drop(sql_tx);
+        assert!(matches!(
+            driver
+                .import_sql("qdb", true, false, sql_rx, sql_prog_tx)
+                .await,
+            Err(MantaError::Unsupported(_))
+        ));
+    }
+
+    #[cfg(feature = "questdb")]
+    mod mock_questdb_pgwire {
+        use super::*;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        fn push_frame(out: &mut Vec<u8>, tag: u8, body: &[u8]) {
+            out.push(tag);
+            out.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+            out.extend_from_slice(body);
+        }
+
+        fn frame_auth_ok() -> Vec<u8> {
+            let mut out = Vec::new();
+            push_frame(&mut out, b'R', &0i32.to_be_bytes());
+            out
+        }
+
+        fn frame_param_status(k: &str, v: &str) -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(k.as_bytes());
+            body.push(0);
+            body.extend_from_slice(v.as_bytes());
+            body.push(0);
+            let mut out = Vec::new();
+            push_frame(&mut out, b'S', &body);
+            out
+        }
+
+        fn frame_backend_key(pid: i32, secret: i32) -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&pid.to_be_bytes());
+            body.extend_from_slice(&secret.to_be_bytes());
+            let mut out = Vec::new();
+            push_frame(&mut out, b'K', &body);
+            out
+        }
+
+        fn frame_ready() -> Vec<u8> {
+            let mut out = Vec::new();
+            push_frame(&mut out, b'Z', b"I");
+            out
+        }
+
+        fn frame_row_desc(cols: &[(&str, u32)]) -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&(cols.len() as i16).to_be_bytes());
+            for (name, oid) in cols {
+                body.extend_from_slice(name.as_bytes());
+                body.push(0);
+                body.extend_from_slice(&0i32.to_be_bytes()); // table oid
+                body.extend_from_slice(&0i16.to_be_bytes()); // col attr
+                body.extend_from_slice(&oid.to_be_bytes()); // type oid
+                body.extend_from_slice(&(-1i16).to_be_bytes()); // type len
+                body.extend_from_slice(&(-1i32).to_be_bytes()); // type mod
+                body.extend_from_slice(&0i16.to_be_bytes()); // text format
+            }
+            let mut out = Vec::new();
+            push_frame(&mut out, b'T', &body);
+            out
+        }
+
+        fn frame_data_row(vals: &[Option<&str>]) -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&(vals.len() as i16).to_be_bytes());
+            for val in vals {
+                match val {
+                    None => body.extend_from_slice(&(-1i32).to_be_bytes()),
+                    Some(s) => {
+                        body.extend_from_slice(&(s.len() as i32).to_be_bytes());
+                        body.extend_from_slice(s.as_bytes());
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            push_frame(&mut out, b'D', &body);
+            out
+        }
+
+        fn frame_cmd_complete(tag: &str) -> Vec<u8> {
+            let mut body = Vec::from(tag.as_bytes());
+            body.push(0);
+            let mut out = Vec::new();
+            push_frame(&mut out, b'C', &body);
+            out
+        }
+
+        fn frame_error(code: &str, msg: &str) -> Vec<u8> {
+            let mut body = Vec::new();
+            body.push(b'S');
+            body.extend_from_slice(b"ERROR\0");
+            body.push(b'C');
+            body.extend_from_slice(code.as_bytes());
+            body.push(0);
+            body.push(b'M');
+            body.extend_from_slice(msg.as_bytes());
+            body.push(0);
+            body.push(0);
+            let mut out = Vec::new();
+            push_frame(&mut out, b'E', &body);
+            out
+        }
+
+        fn read_cstr(buf: &[u8]) -> (&str, &[u8]) {
+            let pos = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let s = std::str::from_utf8(&buf[..pos]).unwrap_or("");
+            let rest = if pos < buf.len() { &buf[pos + 1..] } else { &[] };
+            (s, rest)
+        }
+
+        async fn spawn_mock_questdb() -> (
+            u16,
+            Arc<Mutex<Vec<HashMap<String, String>>>>,
+            Arc<Mutex<Vec<String>>>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let startups: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::default();
+            let queries: Arc<Mutex<Vec<String>>> = Arc::default();
+            let s_log = startups.clone();
+            let q_log = queries.clone();
+
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let s_log = s_log.clone();
+                    let q_log = q_log.clone();
+                    tokio::spawn(async move {
+                        let mut len_buf = [0u8; 4];
+                        if sock.read_exact(&mut len_buf).await.is_err() {
+                            return;
+                        }
+                        let len = i32::from_be_bytes(len_buf) as usize;
+                        if len < 8 {
+                            return;
+                        }
+                        let mut body = vec![0u8; len - 4];
+                        if sock.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        // Handle SSLRequest if sent.
+                        if body.len() >= 4
+                            && i32::from_be_bytes(body[0..4].try_into().unwrap()) == 80877103
+                        {
+                            let _ = sock.write_all(b"N").await;
+                            if sock.read_exact(&mut len_buf).await.is_err() {
+                                return;
+                            }
+                            let len2 = i32::from_be_bytes(len_buf) as usize;
+                            body = vec![0u8; len2 - 4];
+                            if sock.read_exact(&mut body).await.is_err() {
+                                return;
+                            }
+                        }
+                        let mut params = HashMap::new();
+                        let mut rest = &body[4..];
+                        while !rest.is_empty() && rest[0] != 0 {
+                            let (k, r1) = read_cstr(rest);
+                            let (v, r2) = read_cstr(r1);
+                            params.insert(k.to_string(), v.to_string());
+                            rest = r2;
+                        }
+                        s_log.lock().unwrap().push(params);
+
+                        let mut greeting = Vec::new();
+                        greeting.extend_from_slice(&frame_auth_ok());
+                        greeting.extend_from_slice(&frame_param_status("server_version", "12.0"));
+                        greeting.extend_from_slice(&frame_backend_key(1, 1));
+                        greeting.extend_from_slice(&frame_ready());
+                        if sock.write_all(&greeting).await.is_err() {
+                            return;
+                        }
+
+                        let mut prepared_sqls: HashMap<String, String> = HashMap::new();
+                        loop {
+                            let mut hdr = [0u8; 5];
+                            if sock.read_exact(&mut hdr).await.is_err() {
+                                break;
+                            }
+                            let tag = hdr[0];
+                            let msg_len = i32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+                            if msg_len < 4 {
+                                break;
+                            }
+                            let mut payload = vec![0u8; msg_len - 4];
+                            if sock.read_exact(&mut payload).await.is_err() {
+                                break;
+                            }
+
+                            match tag {
+                                b'X' => break,
+                                b'P' => {
+                                    let (stmt_name, r1) = read_cstr(&payload);
+                                    let (sql, _) = read_cstr(r1);
+                                    q_log.lock().unwrap().push(format!("PREPARE:{sql}"));
+                                    prepared_sqls.insert(stmt_name.to_string(), sql.to_string());
+                                    if sql.contains("SHOW TABLES") {
+                                        let mut resp = Vec::new();
+                                        resp.extend_from_slice(&frame_error(
+                                            "42601",
+                                            "SHOW TABLES cannot be prepared",
+                                        ));
+                                        let _ = sock.write_all(&resp).await;
+                                    } else {
+                                        let mut resp = Vec::new();
+                                        push_frame(&mut resp, b'1', &[]);
+                                        let _ = sock.write_all(&resp).await;
+                                    }
+                                }
+                                b'D' => {
+                                    let name = if payload.len() > 1 {
+                                        read_cstr(&payload[1..]).0.to_string()
+                                    } else {
+                                        String::new()
+                                    };
+                                    let sql = prepared_sqls
+                                        .get(&name)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    if sql.contains("SHOW TABLES") {
+                                        // Error already emitted on Parse.
+                                        continue;
+                                    }
+                                    let mut resp = Vec::new();
+                                    push_frame(&mut resp, b't', &0i16.to_be_bytes());
+                                    if sql.contains("unknown_oid_table") {
+                                        // Non-standard OID triggers pg_catalog.pg_range probe in tokio-postgres.
+                                        resp.extend_from_slice(&frame_row_desc(&[(
+                                            "val", 99_999,
+                                        )]));
+                                    } else if sql.contains("SELECT COUNT(*)") {
+                                        resp.extend_from_slice(&frame_row_desc(&[("count", 20)]));
+                                    } else if sql.contains("trades") {
+                                        resp.extend_from_slice(&frame_row_desc(&[
+                                            ("ts", 1114),
+                                            ("sym", 1043),
+                                            ("qty", 20),
+                                            ("price", 701),
+                                            ("uid", 2950),
+                                            ("ok", 16),
+                                        ]));
+                                    } else {
+                                        resp.extend_from_slice(&frame_row_desc(&[("x", 23)]));
+                                    }
+                                    let _ = sock.write_all(&resp).await;
+                                }
+                                b'C' => {
+                                    let mut resp = Vec::new();
+                                    push_frame(&mut resp, b'3', &[]);
+                                    let _ = sock.write_all(&resp).await;
+                                }
+                                b'S' => {
+                                    let _ = sock.write_all(&frame_ready()).await;
+                                }
+                                b'Q' => {
+                                    let (sql, _) = read_cstr(&payload);
+                                    q_log.lock().unwrap().push(sql.to_string());
+                                    let mut resp = Vec::new();
+                                    if sql == "SELECT 1" {
+                                        resp.extend_from_slice(&frame_row_desc(&[("?column?", 23)]));
+                                        resp.extend_from_slice(&frame_data_row(&[Some("1")]));
+                                        resp.extend_from_slice(&frame_cmd_complete("SELECT 1"));
+                                    } else if sql.contains("pg_catalog.pg_type") {
+                                        resp.extend_from_slice(&frame_error(
+                                            "42P01",
+                                            "table does not exist [table=pg_catalog.pg_range]",
+                                        ));
+                                    } else if sql.contains("FROM tables()") {
+                                        resp.extend_from_slice(&frame_row_desc(&[
+                                            ("table_name", 1043),
+                                            ("designatedTimestamp", 1043),
+                                            ("partitionBy", 1043),
+                                        ]));
+                                        if sql.contains("WHERE table_name = 'missing'") {
+                                            resp.extend_from_slice(&frame_cmd_complete("SELECT 0"));
+                                        } else if sql.contains("WHERE table_name = 'o''hare'") {
+                                            resp.extend_from_slice(&frame_data_row(&[
+                                                Some("o'hare"),
+                                                None,
+                                                Some("NONE"),
+                                            ]));
+                                            resp.extend_from_slice(&frame_cmd_complete("SELECT 1"));
+                                        } else {
+                                            resp.extend_from_slice(&frame_data_row(&[
+                                                Some("trades"),
+                                                Some("ts"),
+                                                Some("DAY"),
+                                            ]));
+                                            resp.extend_from_slice(&frame_cmd_complete("SELECT 1"));
+                                        }
+                                    } else if sql.contains("table_columns('trades')") {
+                                        resp.extend_from_slice(&frame_row_desc(&[
+                                            ("column", 1043),
+                                            ("type", 1043),
+                                            ("indexed", 16),
+                                            ("designated", 16),
+                                        ]));
+                                        resp.extend_from_slice(&frame_data_row(&[
+                                            Some("ts"),
+                                            Some("TIMESTAMP"),
+                                            Some("f"),
+                                            Some("t"),
+                                        ]));
+                                        resp.extend_from_slice(&frame_data_row(&[
+                                            Some("sym"),
+                                            Some("SYMBOL"),
+                                            Some("t"),
+                                            Some("f"),
+                                        ]));
+                                        resp.extend_from_slice(&frame_data_row(&[
+                                            Some("qty"),
+                                            Some("LONG"),
+                                            Some("f"),
+                                            Some("f"),
+                                        ]));
+                                        resp.extend_from_slice(&frame_data_row(&[
+                                            Some("price"),
+                                            Some("DOUBLE"),
+                                            Some("f"),
+                                            Some("f"),
+                                        ]));
+                                        resp.extend_from_slice(&frame_cmd_complete("SELECT 4"));
+                                    } else if sql.contains("table_columns('o''hare')") {
+                                        resp.extend_from_slice(&frame_row_desc(&[
+                                            ("column", 1043),
+                                            ("type", 1043),
+                                            ("indexed", 16),
+                                            ("designated", 16),
+                                        ]));
+                                        resp.extend_from_slice(&frame_data_row(&[
+                                            Some("x"),
+                                            Some("INT"),
+                                            Some("f"),
+                                            Some("f"),
+                                        ]));
+                                        resp.extend_from_slice(&frame_cmd_complete("SELECT 1"));
+                                    } else if sql == "SHOW TABLES" {
+                                        resp.extend_from_slice(&frame_row_desc(&[(
+                                            "table_name", 1043,
+                                        )]));
+                                        resp.extend_from_slice(&frame_data_row(&[Some("trades")]));
+                                        resp.extend_from_slice(&frame_cmd_complete("SELECT 1"));
+                                    } else if sql.contains("unknown_oid_table") {
+                                        resp.extend_from_slice(&frame_row_desc(&[("val", 99_999)]));
+                                        resp.extend_from_slice(&frame_data_row(&[Some(
+                                            "0xdeadbeef1234",
+                                        )]));
+                                        resp.extend_from_slice(&frame_cmd_complete("SELECT 1"));
+                                    } else if sql.contains("SELECT COUNT(*)") {
+                                        resp.extend_from_slice(&frame_row_desc(&[("count", 20)]));
+                                        resp.extend_from_slice(&frame_data_row(&[Some("3")]));
+                                        resp.extend_from_slice(&frame_cmd_complete("SELECT 1"));
+                                    } else if sql.contains("trades") && sql.starts_with("SELECT") {
+                                        resp.extend_from_slice(&frame_row_desc(&[
+                                            ("ts", 1114),
+                                            ("sym", 1043),
+                                            ("qty", 20),
+                                            ("price", 701),
+                                            ("uid", 2950),
+                                            ("ok", 16),
+                                        ]));
+                                        resp.extend_from_slice(&frame_data_row(&[
+                                            Some("2026-12-17T00:00:00.000000Z"),
+                                            Some("BTC-USD"),
+                                            Some("10"),
+                                            Some("99.5"),
+                                            Some("550e8400-e29b-41d4-a716-446655440000"),
+                                            Some("t"),
+                                        ]));
+                                        resp.extend_from_slice(&frame_data_row(&[
+                                            Some("2026-12-17T00:00:01.000000Z"),
+                                            Some("ETH-USD"),
+                                            Some("20"),
+                                            Some("3.25"),
+                                            None,
+                                            Some("f"),
+                                        ]));
+                                        resp.extend_from_slice(&frame_data_row(&[
+                                            Some("2026-12-17T00:00:02.000000Z"),
+                                            Some("SOL-USD"),
+                                            Some("30"),
+                                            Some("1.5"),
+                                            Some("550e8400-e29b-41d4-a716-446655440001"),
+                                            Some("t"),
+                                        ]));
+                                        resp.extend_from_slice(&frame_cmd_complete("SELECT 3"));
+                                    } else if sql.starts_with("INSERT INTO") {
+                                        if sql.contains("'bad'") {
+                                            resp.extend_from_slice(&frame_error(
+                                                "22P02",
+                                                "invalid row value",
+                                            ));
+                                        } else {
+                                            resp.extend_from_slice(&frame_cmd_complete("INSERT 0 1"));
+                                        }
+                                    } else if sql.contains("FAIL_STMT") {
+                                        resp.extend_from_slice(&frame_error(
+                                            "42000",
+                                            "statement failed",
+                                        ));
+                                    } else {
+                                        resp.extend_from_slice(&frame_cmd_complete("SELECT 0"));
+                                    }
+                                    resp.extend_from_slice(&frame_ready());
+                                    let _ = sock.write_all(&resp).await;
+                                }
+                                _ => {
+                                    let mut resp = Vec::new();
+                                    resp.extend_from_slice(&frame_error(
+                                        "0A000",
+                                        "unsupported protocol op",
+                                    ));
+                                    resp.extend_from_slice(&frame_ready());
+                                    let _ = sock.write_all(&resp).await;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            (port, startups, queries, handle)
+        }
+
+        #[tokio::test]
+        async fn questdb_wire_protocol_e2e_against_mock_pgwire() {
+            let (port, startups, queries, handle) = spawn_mock_questdb().await;
+            let mut cfg = ConnectionConfig::new(
+                "qd-mock",
+                EngineKind::QuestDb,
+                manta_core::connection::EnvTag::Local,
+            );
+            cfg.host = Some("127.0.0.1".into());
+            cfg.port = Some(port);
+            let ssh = Arc::new(SshTunnelManager::new(
+                Vec::new(),
+                std::env::temp_dir().join("manta-qd-mock-kh"),
+            ));
+            let drv = PostgresDriver::connect(&cfg, &ResolvedSecrets::default(), ssh)
+                .await
+                .unwrap();
+
+            assert_eq!(drv.engine(), EngineKind::QuestDb);
+            assert_eq!(drv.list_databases().await.unwrap(), vec!["qdb"]);
+
+            let startup_list = startups.lock().unwrap().clone();
+            assert!(!startup_list.is_empty());
+            assert_eq!(startup_list[0].get("user").map(String::as_str), Some("admin"));
+            assert_eq!(
+                startup_list[0].get("database").map(String::as_str),
+                Some("qdb")
+            );
+            assert!(!startup_list[0].contains_key("application_name"));
+
+            // get_schema with tables() + table_columns('...') and single-quote escaping
+            let schema = drv.get_schema("", None).await.unwrap();
+            assert_eq!(schema.database, "qdb");
+            assert_eq!(schema.objects.len(), 1);
+            assert_eq!(schema.objects[0].name, "trades");
+            assert_eq!(schema.objects[0].schema, None);
+            assert_eq!(schema.objects[0].columns.len(), 4);
+            assert!(!schema.objects[0].columns[0].nullable); // designated timestamp
+            assert_eq!(schema.objects[0].indexes.len(), 1);
+            assert_eq!(schema.objects[0].indexes[0].columns, vec!["sym".to_string()]);
+
+            let quoted = drv.get_schema("qdb", Some("o'hare")).await.unwrap();
+            assert_eq!(quoted.objects[0].name, "o'hare");
+            assert_eq!(quoted.objects[0].columns[0].name, "x");
+            assert!(drv.get_schema("qdb", Some("missing")).await.is_err());
+
+            // execute_read with limit truncation & typed values (TIMESTAMP/SYMBOL/LONG/DOUBLE/UUID/BOOL)
+            let qr = drv
+                .execute_read(
+                    "qdb",
+                    "SELECT ts, sym, qty, price, uid, ok FROM trades",
+                    Some(2),
+                )
+                .await
+                .unwrap();
+            assert!(qr.truncated);
+            assert_eq!(qr.rows.len(), 2);
+            assert_eq!(
+                qr.rows[0],
+                vec![
+                    Value::Text("2026-12-17T00:00:00.000000Z".into()),
+                    Value::Text("BTC-USD".into()),
+                    Value::Int(10),
+                    Value::Float(99.5),
+                    Value::Text("550e8400-e29b-41d4-a716-446655440000".into()),
+                    Value::Bool(true),
+                ]
+            );
+            assert_eq!(qr.rows[1][4], Value::Null);
+            assert_eq!(qr.rows[1][5], Value::Bool(false));
+
+            // SHOW TABLES (prepare fails -> seamless simple_query fallback)
+            let show = drv.execute_read("qdb", "SHOW TABLES", None).await.unwrap();
+            assert!(!show.truncated);
+            assert_eq!(show.rows, vec![vec![Value::Text("trades".into())]]);
+
+            // Unknown OID (prepare hits pg_catalog.pg_range error -> seamless text fallback)
+            let custom = drv
+                .execute_read("qdb", "SELECT val FROM unknown_oid_table", None)
+                .await
+                .unwrap();
+            assert_eq!(
+                custom.rows,
+                vec![vec![Value::Text("0xdeadbeef1234".into())]]
+            );
+
+            // stream_read without BEGIN READ ONLY or DECLARE CURSOR
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let sent = drv
+                .stream_read(
+                    "qdb",
+                    ReadSource::Object {
+                        object: "trades".into(),
+                        filter: None,
+                        sort: Vec::new(),
+                    },
+                    2,
+                    tx,
+                )
+                .await
+                .unwrap();
+            assert_eq!(sent, 3);
+            let mut batches = Vec::new();
+            while let Some(b) = rx.recv().await {
+                batches.push(b);
+            }
+            assert!(matches!(&batches[0], ReadBatch::Columns(c) if c.len() == 6));
+            assert!(matches!(&batches[1], ReadBatch::Rows(r) if r.len() == 2));
+            assert!(matches!(&batches[2], ReadBatch::Rows(r) if r.len() == 1));
+
+            // stream_read with early receiver drop
+            let (tx_drop, mut rx_drop) = tokio::sync::mpsc::channel(1);
+            let stream_fut = drv.stream_read(
+                "qdb",
+                ReadSource::Query("SELECT ts, sym, qty, price, uid, ok FROM trades".into()),
+                1,
+                tx_drop,
+            );
+            let recv_fut = async move {
+                let first = rx_drop.recv().await;
+                assert!(matches!(first, Some(ReadBatch::Columns(_))));
+                drop(rx_drop);
+            };
+            let (stream_res, ()) = tokio::join!(stream_fut, recv_fut);
+            assert!(stream_res.is_ok());
+
+            assert!(matches!(
+                drv.fetch_page(
+                    "qdb",
+                    PageRequest {
+                        object: "trades".into(),
+                        limit: 2,
+                        offset: 1,
+                        sort: Vec::new(),
+                        filter: Some("1=1); DROP TABLE trades; --".into()),
+                        include_row_id: false,
+                    },
+                )
+                .await,
+                Err(MantaError::QueryRejected(_))
+            ));
+
+            // fetch_page uses QuestDB LIMIT lo, hi and parses total_count
+            let page = drv
+                .fetch_page(
+                    "qdb",
+                    PageRequest {
+                        object: "trades".into(),
+                        limit: 2,
+                        offset: 1,
+                        sort: Vec::new(),
+                        filter: None,
+                        include_row_id: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(page.total_count, Some(3));
+            assert_eq!(page.rows.len(), 3);
+
+            // execute_write without transaction probe
+            let wr = drv
+                .execute_write("qdb", "INSERT INTO \"trades\" (\"sym\") VALUES ('BTC')")
+                .await
+                .unwrap();
+            assert_eq!(wr.rows_affected, 1);
+
+            // import_rows (StopKeep & Skip) via text literals without SAVEPOINT/BEGIN/ROLLBACK
+            let (imp_tx, imp_rx) = tokio::sync::mpsc::channel(4);
+            let (prog_tx, mut prog_rx) = tokio::sync::mpsc::channel(8);
+            tokio::spawn(async move {
+                let _ = imp_tx
+                    .send(ImportBatchMsg::Batch(vec![
+                        ImportedRow {
+                            row_number: 1,
+                            values: vec![Value::Text("ok".into())],
+                        },
+                        ImportedRow {
+                            row_number: 2,
+                            values: vec![Value::Text("bad".into())],
+                        },
+                    ]))
+                    .await;
+                let _ = imp_tx.send(ImportBatchMsg::Finish).await;
+            });
+            let imp_out = drv
+                .import_rows(
+                    "qdb",
+                    RowImportPlan {
+                        create_table_sql: None,
+                        target_table: "trades".into(),
+                        columns: vec!["sym".into()],
+                        single_transaction: false,
+                        on_error: RowErrorPolicy::Skip,
+                    },
+                    imp_rx,
+                    prog_tx,
+                )
+                .await
+                .unwrap();
+            while prog_rx.recv().await.is_some() {}
+            assert_eq!(imp_out.inserted, 1);
+            assert_eq!(imp_out.failed_count, 1);
+            assert!(!imp_out.rolled_back);
+
+            // import_rows (StopKeep) stops at first failing row after committing prior row
+            let (imp_tx, imp_rx) = tokio::sync::mpsc::channel(4);
+            let (prog_tx, mut prog_rx) = tokio::sync::mpsc::channel(8);
+            tokio::spawn(async move {
+                let _ = imp_tx
+                    .send(ImportBatchMsg::Batch(vec![
+                        ImportedRow {
+                            row_number: 1,
+                            values: vec![Value::Text("ok".into())],
+                        },
+                        ImportedRow {
+                            row_number: 2,
+                            values: vec![Value::Text("bad".into())],
+                        },
+                    ]))
+                    .await;
+                let _ = imp_tx.send(ImportBatchMsg::Finish).await;
+            });
+            let stop_out = drv
+                .import_rows(
+                    "qdb",
+                    RowImportPlan {
+                        create_table_sql: None,
+                        target_table: "trades".into(),
+                        columns: vec!["sym".into()],
+                        single_transaction: false,
+                        on_error: RowErrorPolicy::StopKeep,
+                    },
+                    imp_rx,
+                    prog_tx,
+                )
+                .await
+                .unwrap();
+            while prog_rx.recv().await.is_some() {}
+            assert_eq!(stop_out.inserted, 1);
+            assert_eq!(stop_out.failed_count, 1);
+            assert!(!stop_out.rolled_back);
+            assert_eq!(stop_out.fatal_error.as_ref().map(|f| f.row_number), Some(2));
+
+            // execute_script & import_sql (non-transactional)
+            let scr = drv
+                .execute_script(
+                    "qdb",
+                    &[
+                        "INSERT INTO \"trades\" (\"sym\") VALUES ('ETH')".into(),
+                        "SHOW TABLES".into(),
+                    ],
+                    false,
+                    Some(5),
+                )
+                .await
+                .unwrap();
+            assert_eq!(scr.statements_executed, 2);
+            assert_eq!(scr.total_rows_affected, 1);
+
+            let (sql_tx, sql_rx) = tokio::sync::mpsc::channel(4);
+            let (sql_prog_tx, mut sql_prog_rx) = tokio::sync::mpsc::channel(8);
+            tokio::spawn(async move {
+                let _ = sql_tx
+                    .send(SqlStreamMsg::Statement(SqlChunk {
+                        index: 1,
+                        line: 1,
+                        sql: "INSERT INTO \"trades\" (\"sym\") VALUES ('ADA')".into(),
+                    }))
+                    .await;
+                let _ = sql_tx
+                    .send(SqlStreamMsg::Statement(SqlChunk {
+                        index: 2,
+                        line: 2,
+                        sql: "FAIL_STMT".into(),
+                    }))
+                    .await;
+                let _ = sql_tx.send(SqlStreamMsg::Finish).await;
+            });
+            let sql_out = drv
+                .import_sql("qdb", false, true, sql_rx, sql_prog_tx)
+                .await
+                .unwrap();
+            while sql_prog_rx.recv().await.is_some() {}
+            assert_eq!(sql_out.executed, 1);
+            assert_eq!(sql_out.failed_count, 1);
+            assert!(!sql_out.rolled_back);
+            assert_eq!(drv.cancels_fired(), 0);
+
+            drv.close().await.unwrap();
+            handle.abort();
+
+            // Verify zero Postgres-only / transactional SQL crossed the wire on simple-query path.
+            let seen = queries.lock().unwrap().clone();
+            let simple_queries: Vec<&String> =
+                seen.iter().filter(|q| !q.starts_with("PREPARE:")).collect();
+            for forbidden in [
+                "BEGIN",
+                "COMMIT",
+                "ROLLBACK",
+                "SAVEPOINT",
+                "DECLARE",
+                "FETCH",
+                "OFFSET",
+                "pg_backend_pid",
+                "pg_advisory_unlock_all",
+                "pg_class",
+                "pg_attribute",
+                "pg_enum",
+                "pg_sequences",
+                "pg_proc",
+                "pg_database",
+                "DISCARD",
+                "UNLISTEN",
+            ] {
+                assert!(
+                    !simple_queries
+                        .iter()
+                        .any(|q| q.to_ascii_uppercase().contains(&forbidden.to_ascii_uppercase())),
+                    "QuestDB emitted forbidden SQL `{forbidden}`: {simple_queries:?}"
+                );
+            }
+        }
     }
 }

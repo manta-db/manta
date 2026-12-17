@@ -429,7 +429,8 @@ pub fn build_batch_insert_sql_in(
         feature = "sqlite",
         feature = "sqlcipher",
         feature = "postgres",
-        feature = "redshift"
+        feature = "redshift",
+        feature = "questdb"
     )),
     allow(dead_code)
 )]
