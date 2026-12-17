@@ -319,36 +319,54 @@ pub(crate) fn validate_read_query(
     engine: EngineKind,
     query: &str,
 ) -> Result<()> {
-    if flavor.enforces_classifier_on_read()
-        && !manta_core::classifier::QueryClassifier::classify(engine, query).is_read_only()
-    {
-        return Err(MantaError::QueryRejected(
-            "read-only execution rejected a non-read statement".into(),
-        ));
+    if flavor.enforces_classifier_on_read() {
+        let classification = manta_core::classifier::QueryClassifier::classify(engine, query);
+        if classification.kind != manta_core::classifier::StatementKind::Read
+            || classification.statement_count != 1
+        {
+            return Err(MantaError::QueryRejected(
+                "read-only execution rejected a non-read or multi-statement query".into(),
+            ));
+        }
     }
     Ok(())
 }
 
 pub(crate) fn should_resolve_redshift_iam(
+    flavor: PostgresFlavor,
     cfg: &ConnectionConfig,
     secrets: &ResolvedSecrets,
 ) -> bool {
-    if cfg.engine != EngineKind::Redshift {
-        return false;
-    }
-    let password_empty = secrets.password.as_deref().is_none_or(str::is_empty);
-    match cfg.engine_options.as_ref() {
-        Some(EngineOptions::Redshift {
-            auth_mode,
-            cluster_id,
-            workgroup,
-            ..
-        }) => {
-            *auth_mode == RedshiftAuthMode::AwsIam
-                || ((cluster_id.is_some() || workgroup.is_some()) && password_empty)
-                || (cfg.aws_iam.is_some() && password_empty)
+    match flavor {
+        PostgresFlavor::Postgres => false,
+        PostgresFlavor::Redshift => {
+            let password_empty = secrets.password.as_deref().is_none_or(str::is_empty);
+            match cfg.engine_options.as_ref() {
+                Some(EngineOptions::Redshift {
+                    auth_mode,
+                    cluster_id,
+                    workgroup,
+                    ..
+                }) => {
+                    let has_cluster = cluster_id.as_deref().is_some_and(|s| !s.trim().is_empty());
+                    let has_workgroup = workgroup.as_deref().is_some_and(|s| !s.trim().is_empty());
+                    *auth_mode == RedshiftAuthMode::AwsIam
+                        || ((has_cluster || has_workgroup) && password_empty)
+                        || (cfg.aws_iam.is_some() && password_empty)
+                }
+                None
+                | Some(
+                    EngineOptions::ClickHouse { .. }
+                    | EngineOptions::TrinoPresto { .. }
+                    | EngineOptions::Druid { .. }
+                    | EngineOptions::Pinot { .. }
+                    | EngineOptions::Snowflake { .. }
+                    | EngineOptions::BigQuery { .. }
+                    | EngineOptions::Databricks { .. }
+                    | EngineOptions::Athena { .. },
+                ) => cfg.aws_iam.is_some() && password_empty,
+            }
         }
-        _ => cfg.aws_iam.is_some() && password_empty,
     }
 }
 
@@ -594,7 +612,7 @@ impl PostgresDriver {
         let port = cfg.port.or(cfg.engine.spec().default_port).unwrap_or(5432);
         let mut base = tokio_postgres::Config::new();
 
-        if should_resolve_redshift_iam(cfg, secrets) {
+        if should_resolve_redshift_iam(flavor, cfg, secrets) {
             let (iam_user, iam_pw) =
                 crate::cloud_auth::resolve_redshift_iam_credentials(cfg, secrets).await?;
             base.user(&iam_user);
@@ -1622,7 +1640,7 @@ impl DriverAdapter for PostgresDriver {
                 }
                 properties.push(prop("owner", r.get(4)));
                 Ok(Some(RoutineDefinition {
-                    ddl: Some(r.get(0)),
+                    ddl: r.get::<_, Option<String>>(0),
                     properties,
                 }))
             }
@@ -1719,7 +1737,11 @@ impl DriverAdapter for PostgresDriver {
                     properties,
                 }))
             }
-            _ => Ok(None),
+            (PostgresFlavor::Redshift, RoutineKind::Trigger | RoutineKind::Sequence)
+            | (
+                PostgresFlavor::Postgres | PostgresFlavor::Redshift,
+                RoutineKind::Event | RoutineKind::Macro,
+            ) => Ok(None),
         }
     }
 
@@ -1870,7 +1892,10 @@ impl DriverAdapter for PostgresDriver {
     ) -> Result<u64> {
         let batch = batch.max(1);
         let sql = match source {
-            ReadSource::Query(sql) => sql,
+            ReadSource::Query(sql) => {
+                validate_read_query(self.flavor, self.engine, &sql)?;
+                sql
+            }
             ReadSource::Object {
                 object,
                 filter,
@@ -2854,6 +2879,18 @@ mod tests {
             ),
             Err(MantaError::QueryRejected(_))
         ));
+        assert!(matches!(
+            validate_read_query(
+                PostgresFlavor::Redshift,
+                EngineKind::Redshift,
+                "SELECT 1; SELECT 2"
+            ),
+            Err(MantaError::QueryRejected(_))
+        ));
+        assert!(matches!(
+            validate_read_query(PostgresFlavor::Redshift, EngineKind::Redshift, ""),
+            Err(MantaError::QueryRejected(_))
+        ));
     }
 
     #[test]
@@ -2868,7 +2905,16 @@ mod tests {
             cluster_id: Some("prod-rs".into()),
             workgroup: None,
         });
-        assert!(should_resolve_redshift_iam(&cfg, &ResolvedSecrets::default()));
+        assert!(should_resolve_redshift_iam(
+            PostgresFlavor::Redshift,
+            &cfg,
+            &ResolvedSecrets::default()
+        ));
+        assert!(!should_resolve_redshift_iam(
+            PostgresFlavor::Postgres,
+            &cfg,
+            &ResolvedSecrets::default()
+        ));
 
         // Password mode with cluster_id and empty password still activates IAM fallback.
         cfg.engine_options = Some(EngineOptions::Redshift {
@@ -2878,14 +2924,43 @@ mod tests {
             cluster_id: Some("prod-rs".into()),
             workgroup: None,
         });
-        assert!(should_resolve_redshift_iam(&cfg, &ResolvedSecrets::default()));
+        assert!(should_resolve_redshift_iam(
+            PostgresFlavor::Redshift,
+            &cfg,
+            &ResolvedSecrets::default()
+        ));
+
+        // Blank/whitespace cluster_id or workgroup in Password mode must NOT trigger IAM auth.
+        cfg.engine_options = Some(EngineOptions::Redshift {
+            auth_mode: RedshiftAuthMode::Password,
+            aws_region: Some("us-east-1".into()),
+            aws_profile: None,
+            cluster_id: Some("   ".into()),
+            workgroup: Some("".into()),
+        });
+        assert!(!should_resolve_redshift_iam(
+            PostgresFlavor::Redshift,
+            &cfg,
+            &ResolvedSecrets::default()
+        ));
 
         // Password mode with non-empty password uses password auth.
+        cfg.engine_options = Some(EngineOptions::Redshift {
+            auth_mode: RedshiftAuthMode::Password,
+            aws_region: Some("us-east-1".into()),
+            aws_profile: None,
+            cluster_id: Some("prod-rs".into()),
+            workgroup: None,
+        });
         let with_pw = ResolvedSecrets {
             password: Some("secret-pw".into()),
             ..Default::default()
         };
-        assert!(!should_resolve_redshift_iam(&cfg, &with_pw));
+        assert!(!should_resolve_redshift_iam(
+            PostgresFlavor::Redshift,
+            &cfg,
+            &with_pw
+        ));
 
         // Hand-crafted config without engine_options falls back to cfg.aws_iam when password is empty.
         let mut legacy = ConnectionConfig::new("rs-legacy", EngineKind::Redshift, EnvTag::Prod);
@@ -2893,7 +2968,49 @@ mod tests {
             region: "us-west-2".into(),
             profile: None,
         });
-        assert!(should_resolve_redshift_iam(&legacy, &ResolvedSecrets::default()));
-        assert!(!should_resolve_redshift_iam(&legacy, &with_pw));
+        assert!(should_resolve_redshift_iam(
+            PostgresFlavor::Redshift,
+            &legacy,
+            &ResolvedSecrets::default()
+        ));
+        assert!(!should_resolve_redshift_iam(
+            PostgresFlavor::Redshift,
+            &legacy,
+            &with_pw
+        ));
+    }
+
+    #[tokio::test]
+    async fn redshift_stream_read_rejects_multi_statement_and_side_effecting_queries() {
+        let driver = PostgresDriver {
+            engine: EngineKind::Redshift,
+            flavor: PostgresFlavor::Redshift,
+            base: tokio_postgres::Config::new(),
+            tls: Tls::None,
+            default_db: "dev".into(),
+            pools: Mutex::new(HashMap::new()),
+            execs: Arc::new(Executions::default()),
+            cancel_target: ("127.0.0.1".into(), "127.0.0.1".into(), 5439),
+            tunnel: Mutex::new(None),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        assert!(matches!(
+            driver
+                .stream_read("dev", ReadSource::Query("SELECT 1; SELECT 2".into()), 10, tx.clone())
+                .await,
+            Err(MantaError::QueryRejected(_))
+        ));
+        assert!(matches!(
+            driver
+                .stream_read(
+                    "dev",
+                    ReadSource::Query("SELECT pg_terminate_backend(1)".into()),
+                    10,
+                    tx,
+                )
+                .await,
+            Err(MantaError::QueryRejected(_))
+        ));
     }
 }

@@ -283,17 +283,29 @@ pub fn sign_aws_v4_request(
     body: &str,
     creds: &AwsCredentials,
     unix_secs: u64,
-) -> SignedAwsRequest {
+) -> Result<SignedAwsRequest> {
+    validate_aws_region(region)?;
+    if url.contains('?') {
+        return Err(MantaError::Auth(
+            "SigV4 header signer does not accept query strings in URL".into(),
+        ));
+    }
     let (date_stamp, amz_date) = format_amz_timestamps(unix_secs);
     let credential_scope = format!("{date_stamp}/{region}/{service}/aws4_request");
     let canonical_uri = extract_url_path(url);
+
+    let session_token = creds
+        .session_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
 
     let mut sign_map: BTreeMap<String, String> = BTreeMap::new();
     sign_map.insert("content-type".into(), content_type.trim().to_string());
     sign_map.insert("host".into(), host.trim().to_string());
     sign_map.insert("x-amz-date".into(), amz_date.clone());
-    if let Some(ref tok) = creds.session_token {
-        sign_map.insert("x-amz-security-token".into(), tok.trim().to_string());
+    if let Some(tok) = session_token {
+        sign_map.insert("x-amz-security-token".into(), tok.to_string());
     }
     for (k, v) in extra_headers {
         sign_map.insert(k.to_ascii_lowercase(), v.trim().to_string());
@@ -327,21 +339,21 @@ pub fn sign_aws_v4_request(
     let mut headers = Vec::with_capacity(sign_map.len() + 1);
     headers.push(("Content-Type".to_string(), content_type.trim().to_string()));
     headers.push(("X-Amz-Date".to_string(), amz_date));
-    if let Some(ref tok) = creds.session_token {
-        headers.push(("X-Amz-Security-Token".to_string(), tok.trim().to_string()));
+    if let Some(tok) = session_token {
+        headers.push(("X-Amz-Security-Token".to_string(), tok.to_string()));
     }
     for (k, v) in extra_headers {
         headers.push(((*k).to_string(), v.trim().to_string()));
     }
     headers.push(("Authorization".to_string(), authorization));
 
-    SignedAwsRequest {
+    Ok(SignedAwsRequest {
         method: method.to_string(),
         url: url.to_string(),
         host: host.trim().to_string(),
         headers,
         body: body.to_string(),
-    }
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -368,6 +380,40 @@ enum InferredRedshiftHost {
     Serverless { workgroup: String, region: String },
 }
 
+/// Validates an AWS region identifier against strict hostname-safe syntax.
+pub(crate) fn validate_aws_region(region: &str) -> Result<&str> {
+    let bytes = region.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return Err(MantaError::Auth("invalid AWS region".into()));
+    }
+    let valid_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    if !valid_alnum(bytes[0]) || !valid_alnum(bytes[bytes.len() - 1]) {
+        return Err(MantaError::Auth("invalid AWS region".into()));
+    }
+    if !bytes.contains(&b'-') || !bytes.iter().all(|&b| valid_alnum(b) || b == b'-') {
+        return Err(MantaError::Auth("invalid AWS region".into()));
+    }
+    Ok(region)
+}
+
+#[cfg(any(feature = "http-driver", test))]
+fn aws_partition_domain(region: &str) -> &'static str {
+    if region.starts_with("cn-") {
+        "amazonaws.com.cn"
+    } else {
+        "amazonaws.com"
+    }
+}
+
+#[cfg(any(feature = "http-driver", test))]
+fn redshift_endpoint_host(target: &RedshiftIamTarget, region: &str) -> String {
+    let domain = aws_partition_domain(region);
+    match target {
+        RedshiftIamTarget::Provisioned { .. } => format!("redshift.{region}.{domain}"),
+        RedshiftIamTarget::Serverless { .. } => format!("redshift-serverless.{region}.{domain}"),
+    }
+}
+
 fn infer_redshift_host(host: &str) -> Option<InferredRedshiftHost> {
     let clean = host.trim().trim_end_matches('.');
     let labels: Vec<&str> = clean.split('.').collect();
@@ -385,7 +431,7 @@ fn infer_redshift_host(host: &str) -> Option<InferredRedshiftHost> {
     let service_idx = labels.len() - suffix_len - 1;
     let region_idx = service_idx.checked_sub(1)?;
     let region = lower[region_idx].clone();
-    if !region.contains('-') || region.is_empty() {
+    if validate_aws_region(&region).is_err() {
         return None;
     }
     let first = labels[0].trim();
@@ -425,7 +471,17 @@ pub(crate) fn resolve_redshift_iam_params(cfg: &ConnectionConfig) -> Result<Reds
             clean_opt(cluster_id.as_deref()),
             clean_opt(workgroup.as_deref()),
         ),
-        _ => (None, None, None, None),
+        None
+        | Some(
+            EngineOptions::ClickHouse { .. }
+            | EngineOptions::TrinoPresto { .. }
+            | EngineOptions::Druid { .. }
+            | EngineOptions::Pinot { .. }
+            | EngineOptions::Snowflake { .. }
+            | EngineOptions::BigQuery { .. }
+            | EngineOptions::Databricks { .. }
+            | EngineOptions::Athena { .. },
+        ) => (None, None, None, None),
     };
 
     if opt_cluster.is_some() && opt_workgroup.is_some() {
@@ -453,6 +509,7 @@ pub(crate) fn resolve_redshift_iam_params(cfg: &ConnectionConfig) -> Result<Reds
                     .into(),
             )
         })?;
+    validate_aws_region(&region)?;
 
     let profile = opt_profile.or_else(|| {
         cfg.aws_iam
@@ -502,19 +559,10 @@ pub(crate) fn build_redshift_iam_request(
     params: &RedshiftIamParams,
     creds: &AwsCredentials,
     unix_secs: u64,
-) -> SignedAwsRequest {
-    let (default_host, default_url) = match &params.target {
-        RedshiftIamTarget::Provisioned { .. } => {
-            let host = format!("redshift.{}.amazonaws.com", params.region);
-            let url = format!("https://{host}/");
-            (host, url)
-        }
-        RedshiftIamTarget::Serverless { .. } => {
-            let host = format!("redshift-serverless.{}.amazonaws.com", params.region);
-            let url = format!("https://{host}/");
-            (host, url)
-        }
-    };
+) -> Result<SignedAwsRequest> {
+    validate_aws_region(&params.region)?;
+    let default_host = redshift_endpoint_host(&params.target, &params.region);
+    let default_url = format!("https://{default_host}/");
     build_redshift_iam_request_for_endpoint(params, &default_url, &default_host, creds, unix_secs)
 }
 
@@ -525,7 +573,8 @@ fn build_redshift_iam_request_for_endpoint(
     host_header: &str,
     creds: &AwsCredentials,
     unix_secs: u64,
-) -> SignedAwsRequest {
+) -> Result<SignedAwsRequest> {
+    validate_aws_region(&params.region)?;
     match &params.target {
         RedshiftIamTarget::Provisioned {
             cluster_id,
@@ -644,14 +693,7 @@ async fn send_redshift_iam_http(
     creds: &AwsCredentials,
     endpoint_override: Option<&str>,
 ) -> Result<(String, String)> {
-    let default_host = match &params.target {
-        RedshiftIamTarget::Provisioned { .. } => {
-            format!("redshift.{}.amazonaws.com", params.region)
-        }
-        RedshiftIamTarget::Serverless { .. } => {
-            format!("redshift-serverless.{}.amazonaws.com", params.region)
-        }
-    };
+    let default_host = redshift_endpoint_host(&params.target, &params.region);
 
     let (remote_host, remote_port, tls_enabled, endpoint_url, host_header) =
         if let Some(base) = endpoint_override {
@@ -694,9 +736,9 @@ async fn send_redshift_iam_http(
         .unwrap_or_default()
         .as_secs();
     let signed = if endpoint_override.is_some() {
-        build_redshift_iam_request_for_endpoint(params, &endpoint_url, &host_header, creds, now)
+        build_redshift_iam_request_for_endpoint(params, &endpoint_url, &host_header, creds, now)?
     } else {
-        build_redshift_iam_request(params, creds, now)
+        build_redshift_iam_request(params, creds, now)?
     };
 
     let mut builder = client.client().post(&signed.url).body(signed.body);
@@ -747,53 +789,66 @@ fn parse_host_port_authority(authority: &str, default_port: u16) -> Result<(Stri
     Ok((authority.to_string(), default_port))
 }
 
-fn resolve_redshift_iam_via_cli(params: &RedshiftIamParams) -> Result<(String, String)> {
-    let mut cmd = Command::new("aws");
-    if let Some(profile) = params.profile.as_deref() {
-        cmd.args(["--profile", profile]);
+fn validate_cli_arg<'a>(name: &str, value: &'a str) -> Result<&'a str> {
+    if value.is_empty()
+        || value.trim_start().starts_with('-')
+        || value.chars().any(char::is_control)
+    {
+        return Err(MantaError::Auth(format!(
+            "invalid Redshift CLI parameter '{name}'"
+        )));
     }
-    cmd.args(["--region", &params.region]);
+    Ok(value)
+}
+
+pub(crate) fn build_redshift_cli_args(params: &RedshiftIamParams) -> Result<Vec<String>> {
+    validate_aws_region(&params.region)?;
+    let region = validate_cli_arg("region", &params.region)?;
+    let mut args = Vec::new();
+    if let Some(profile) = params.profile.as_deref() {
+        let p = validate_cli_arg("aws_profile", profile)?;
+        args.push(format!("--profile={p}"));
+    }
+    args.push(format!("--region={region}"));
     match &params.target {
         RedshiftIamTarget::Provisioned {
             cluster_id,
             db_user,
         } => {
+            let cid = validate_cli_arg("cluster_id", cluster_id)?;
+            args.push("redshift".into());
             if let Some(user) = db_user.as_deref() {
-                cmd.args([
-                    "redshift",
-                    "get-cluster-credentials",
-                    "--cluster-identifier",
-                    cluster_id,
-                    "--db-user",
-                    user,
-                ]);
+                let u = validate_cli_arg("username", user)?;
+                args.push("get-cluster-credentials".into());
+                args.push(format!("--cluster-identifier={cid}"));
+                args.push(format!("--db-user={u}"));
             } else {
-                cmd.args([
-                    "redshift",
-                    "get-cluster-credentials-with-iam",
-                    "--cluster-identifier",
-                    cluster_id,
-                ]);
+                args.push("get-cluster-credentials-with-iam".into());
+                args.push(format!("--cluster-identifier={cid}"));
             }
             if let Some(db) = params.db_name.as_deref() {
-                cmd.args(["--db-name", db]);
+                let d = validate_cli_arg("default_database", db)?;
+                args.push(format!("--db-name={d}"));
             }
         }
         RedshiftIamTarget::Serverless { workgroup } => {
-            cmd.args([
-                "redshift-serverless",
-                "get-credentials",
-                "--workgroup-name",
-                workgroup,
-            ]);
+            let wg = validate_cli_arg("workgroup", workgroup)?;
+            args.push("redshift-serverless".into());
+            args.push("get-credentials".into());
+            args.push(format!("--workgroup-name={wg}"));
             if let Some(db) = params.db_name.as_deref() {
-                cmd.args(["--db-name", db]);
+                let d = validate_cli_arg("default_database", db)?;
+                args.push(format!("--db-name={d}"));
             }
         }
     }
-    cmd.args(["--output", "json"]);
+    args.push("--output=json".into());
+    Ok(args)
+}
 
-    let out = cmd.output().map_err(|e| {
+fn resolve_redshift_iam_via_cli(params: &RedshiftIamParams) -> Result<(String, String)> {
+    let args = build_redshift_cli_args(params)?;
+    let out = Command::new("aws").args(&args).output().map_err(|e| {
         MantaError::Auth(format!(
             "No AWS credentials found in secrets/env/~/.aws/credentials and `aws` CLI failed: {e}"
         ))
@@ -898,7 +953,8 @@ fn extract_xml_tag_text(xml: &str, tag: &str) -> Option<String> {
         }
         let close_angle = xml[after_name..].find('>')? + after_name;
         if xml[..close_angle].ends_with('/') {
-            return None;
+            search_from = close_angle + 1;
+            continue;
         }
         let content_start = close_angle + 1;
         let close_tag = format!("</{tag}>");
@@ -1321,7 +1377,7 @@ mod tests {
         });
 
         let params = resolve_redshift_iam_params(&cfg).unwrap();
-        let req = build_redshift_iam_request(&params, &creds, 1_736_944_200);
+        let req = build_redshift_iam_request(&params, &creds, 1_736_944_200).unwrap();
         assert_eq!(req.method, "POST");
         assert_eq!(req.url, "https://redshift.us-east-1.amazonaws.com/");
         assert_eq!(req.host, "redshift.us-east-1.amazonaws.com");
@@ -1352,7 +1408,7 @@ mod tests {
             workgroup: None,
         });
         let sl_params = resolve_redshift_iam_params(&sl_cfg).unwrap();
-        let sl_req = build_redshift_iam_request(&sl_params, &creds, 1_736_944_200);
+        let sl_req = build_redshift_iam_request(&sl_params, &creds, 1_736_944_200).unwrap();
         assert_eq!(
             sl_req.url,
             "https://redshift-serverless.us-west-2.amazonaws.com/"
@@ -1466,7 +1522,7 @@ mod tests {
         let params = resolve_redshift_iam_params(&legacy_cfg).unwrap();
         assert_eq!(params.region, "eu-west-1");
         assert_eq!(params.profile.as_deref(), Some("analytics"));
-        let req = build_redshift_iam_request(&params, &creds, 1_736_944_200);
+        let req = build_redshift_iam_request(&params, &creds, 1_736_944_200).unwrap();
         assert!(req.body.contains("Action=GetClusterCredentialsWithIAM"));
         assert!(req.body.contains("ClusterIdentifier=dw-prod"));
         assert!(!req.body.contains("DbUser="));
@@ -1500,6 +1556,162 @@ mod tests {
         });
         let err2 = resolve_redshift_iam_params(&local_cfg).unwrap_err();
         assert!(matches!(err2, MantaError::Auth(_)));
+    }
+
+    #[test]
+    fn redshift_iam_rejects_malicious_regions_cli_flag_injection_and_polishes_sigv4_xml() {
+        use manta_core::connection::{EngineOptions, RedshiftAuthMode};
+
+        for bad_region in [
+            "",
+            "useast1",
+            "US-EAST-1",
+            "-us-east-1",
+            "us-east-1-",
+            "us east-1",
+            "us-east-1\n",
+            "us-east-1@evil.com:8443#",
+            "us-east-1/../../meta-data",
+        ] {
+            let err = validate_aws_region(bad_region).unwrap_err();
+            assert!(
+                matches!(err, MantaError::Auth(_)),
+                "region {bad_region:?} must fail with Auth, got {err:?}"
+            );
+        }
+        assert_eq!(validate_aws_region("us-east-1").unwrap(), "us-east-1");
+        assert_eq!(validate_aws_region("cn-north-1").unwrap(), "cn-north-1");
+
+        // Malicious region in EngineOptions is rejected.
+        let mut evil_cfg = ConnectionConfig::new("rs-evil", EngineKind::Redshift, EnvTag::Prod);
+        evil_cfg.engine_options = Some(EngineOptions::Redshift {
+            auth_mode: RedshiftAuthMode::AwsIam,
+            aws_region: Some("us-east-1@evil.com:8443#".into()),
+            aws_profile: None,
+            cluster_id: Some("my-cluster".into()),
+            workgroup: None,
+        });
+        assert!(matches!(
+            resolve_redshift_iam_params(&evil_cfg),
+            Err(MantaError::Auth(_))
+        ));
+
+        // Malicious region smuggled in Redshift hostname is never inferred.
+        let mut ssrf_host_cfg =
+            ConnectionConfig::new("rs-ssrf-host", EngineKind::Redshift, EnvTag::Prod);
+        ssrf_host_cfg.host = Some("c.x.us-1@169.254.169.254#.redshift.amazonaws.com".into());
+        ssrf_host_cfg.engine_options = Some(EngineOptions::Redshift {
+            auth_mode: RedshiftAuthMode::AwsIam,
+            aws_region: None,
+            aws_profile: None,
+            cluster_id: None,
+            workgroup: None,
+        });
+        assert!(matches!(
+            resolve_redshift_iam_params(&ssrf_host_cfg),
+            Err(MantaError::Auth(_))
+        ));
+
+        // CLI argument validation rejects leading '-' and NUL/control chars.
+        let base_params = RedshiftIamParams {
+            target: RedshiftIamTarget::Provisioned {
+                cluster_id: "prod-rs".into(),
+                db_user: Some("alice".into()),
+            },
+            region: "us-east-1".into(),
+            profile: Some("analytics".into()),
+            db_name: Some("dev".into()),
+        };
+        let valid_args = build_redshift_cli_args(&base_params).unwrap();
+        assert!(valid_args.contains(&"--profile=analytics".to_string()));
+        assert!(valid_args.contains(&"--region=us-east-1".to_string()));
+        assert!(valid_args.contains(&"--cluster-identifier=prod-rs".to_string()));
+        assert!(valid_args.contains(&"--db-user=alice".to_string()));
+        assert!(valid_args.contains(&"--db-name=dev".to_string()));
+
+        for bad_params in [
+            RedshiftIamParams {
+                profile: Some("--output=text".into()),
+                ..base_params.clone()
+            },
+            RedshiftIamParams {
+                profile: Some("  --output=text".into()),
+                ..base_params.clone()
+            },
+            RedshiftIamParams {
+                db_name: Some("-bad".into()),
+                ..base_params.clone()
+            },
+            RedshiftIamParams {
+                target: RedshiftIamTarget::Provisioned {
+                    cluster_id: "-evil-cluster".into(),
+                    db_user: None,
+                },
+                ..base_params.clone()
+            },
+            RedshiftIamParams {
+                target: RedshiftIamTarget::Provisioned {
+                    cluster_id: "prod\0rs".into(),
+                    db_user: None,
+                },
+                ..base_params.clone()
+            },
+            RedshiftIamParams {
+                target: RedshiftIamTarget::Serverless {
+                    workgroup: "--endpoint-url=https://evil".into(),
+                },
+                ..base_params
+            },
+        ] {
+            assert!(
+                matches!(build_redshift_cli_args(&bad_params), Err(MantaError::Auth(_))),
+                "bad CLI params must be rejected: {bad_params:?}"
+            );
+        }
+
+        // Empty/whitespace session_token is omitted from signed headers, cn-* uses .amazonaws.com.cn,
+        // and URLs with query strings are explicitly rejected.
+        let creds_blank_tok = AwsCredentials {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+            session_token: Some("   ".into()),
+        };
+        let cn_params = RedshiftIamParams {
+            target: RedshiftIamTarget::Provisioned {
+                cluster_id: "cn-rs".into(),
+                db_user: Some("alice".into()),
+            },
+            region: "cn-north-1".into(),
+            profile: None,
+            db_name: None,
+        };
+        let cn_req = build_redshift_iam_request(&cn_params, &creds_blank_tok, 1_736_944_200).unwrap();
+        assert_eq!(cn_req.url, "https://redshift.cn-north-1.amazonaws.com.cn/");
+        assert!(!cn_req
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("x-amz-security-token")));
+
+        let qs_err = sign_aws_v4_request(
+            "POST",
+            "https://redshift.us-east-1.amazonaws.com/?Action=GetClusterCredentials",
+            "redshift.us-east-1.amazonaws.com",
+            "us-east-1",
+            "redshift",
+            "application/x-www-form-urlencoded",
+            &[],
+            "",
+            &creds_blank_tok,
+            1_736_944_200,
+        )
+        .unwrap_err();
+        assert!(matches!(qs_err, MantaError::Auth(_)));
+
+        // Self-closing tag before populated tag should not abort XML extraction.
+        let self_close_xml = "<GetClusterCredentialsResponse><DbUser/><DbUser>IAM:alice</DbUser><DbPassword>pw123</DbPassword></GetClusterCredentialsResponse>";
+        let (u, p) = parse_redshift_credentials_xml(self_close_xml).unwrap();
+        assert_eq!(u, "IAM:alice");
+        assert_eq!(p, "pw123");
     }
 
     #[cfg(feature = "http-driver")]
