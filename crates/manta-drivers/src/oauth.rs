@@ -487,9 +487,9 @@ fn spawn_system_browser_command(url: &str) -> Result<()> {
     };
 
     #[cfg(not(any(unix, target_os = "windows")))]
-    return Err(MantaError::Unsupported(format!(
-        "browser launch is not supported on this platform ({url})"
-    )));
+    return Err(MantaError::Unsupported(
+        "browser launch is not supported on this platform".into(),
+    ));
 
     // Reap the short-lived launcher process on a background thread so we do not leave zombies.
     #[cfg(any(unix, target_os = "windows"))]

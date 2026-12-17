@@ -14,12 +14,14 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use manta_core::connection::{
-    AwsIamAuthConfig, ConnectionConfig, EngineKind, EngineOptions, EnvTag, ResolvedSecrets,
-    TlsConfig, TunnelCommandConfig, default_tunnel_ready_timeout_secs,
+    AwsAuthMode, AwsIamAuthConfig, ConnectionConfig, EngineKind, EngineOptions, EnvTag,
+    ResolvedSecrets, TlsConfig, TunnelCommandConfig, default_tunnel_ready_timeout_secs,
 };
 use manta_core::{MantaError, Result};
 use ring::digest::{SHA256, digest};
 use ring::hmac;
+use ring::rand::SystemRandom;
+use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use serde::Deserialize;
 
 const RDS_TOKEN_EXPIRES_SECS: u32 = 900;
@@ -290,8 +292,6 @@ pub fn sign_aws_v4_request(
             "SigV4 header signer does not accept query strings in URL".into(),
         ));
     }
-    let (date_stamp, amz_date) = format_amz_timestamps(unix_secs);
-    let credential_scope = format!("{date_stamp}/{region}/{service}/aws4_request");
     let canonical_uri = extract_url_path(url);
 
     let session_token = creds
@@ -303,37 +303,24 @@ pub fn sign_aws_v4_request(
     let mut sign_map: BTreeMap<String, String> = BTreeMap::new();
     sign_map.insert("content-type".into(), content_type.trim().to_string());
     sign_map.insert("host".into(), host.trim().to_string());
-    sign_map.insert("x-amz-date".into(), amz_date.clone());
     if let Some(tok) = session_token {
         sign_map.insert("x-amz-security-token".into(), tok.to_string());
     }
     for (k, v) in extra_headers {
-        sign_map.insert(k.to_ascii_lowercase(), v.trim().to_string());
+        sign_map.insert(k.to_ascii_lowercase(), normalize_header_value(v));
     }
 
-    let mut canonical_headers = String::new();
-    let mut signed_names = Vec::with_capacity(sign_map.len());
-    for (k, v) in &sign_map {
-        canonical_headers.push_str(k);
-        canonical_headers.push(':');
-        canonical_headers.push_str(v);
-        canonical_headers.push('\n');
-        signed_names.push(k.as_str());
-    }
-    let signed_headers = signed_names.join(";");
     let payload_hash = hex_lower(digest(&SHA256, body.as_bytes()).as_ref());
-    let canonical_request = format!(
-        "{method}\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
-    );
-    let req_hash = hex_lower(digest(&SHA256, canonical_request.as_bytes()).as_ref());
-    let string_to_sign =
-        format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{req_hash}");
-
-    let k_signing = derive_sigv4_signing_key(&creds.secret_access_key, &date_stamp, region, service);
-    let signature = hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
-    let authorization = format!(
-        "AWS4-HMAC-SHA256 Credential={}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}",
-        creds.access_key_id
+    let (amz_date, authorization) = compute_sigv4_headers(
+        method,
+        &canonical_uri,
+        "",
+        &mut sign_map,
+        &payload_hash,
+        region,
+        service,
+        creds,
+        unix_secs,
     );
 
     let mut headers = Vec::with_capacity(sign_map.len() + 1);
@@ -354,6 +341,434 @@ pub fn sign_aws_v4_request(
         headers,
         body: body.to_string(),
     })
+}
+
+/// Signs an arbitrary AWS HTTP request (e.g. Amazon Athena JSON-RPC 1.1) using AWS SigV4.
+///
+/// Returns the merged headers to attach to the request (`X-Amz-Date`, `X-Amz-Content-Sha256`,
+/// optional `X-Amz-Security-Token`, `Authorization`, plus caller-supplied `headers`).
+pub fn sign_aws_http_request(
+    creds: &AwsCredentials,
+    region: &str,
+    service: &str,
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Result<Vec<(String, String)>> {
+    let unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    sign_aws_http_request_at(creds, region, service, method, url, headers, body, unix_secs)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sign_aws_http_request_at(
+    creds: &AwsCredentials,
+    region: &str,
+    service: &str,
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    unix_secs: u64,
+) -> Result<Vec<(String, String)>> {
+    validate_aws_region(region)?;
+    let service = service.trim();
+    if service.is_empty() {
+        return Err(MantaError::Auth("AWS SigV4 service cannot be empty".into()));
+    }
+    let method_upper = method.trim().to_ascii_uppercase();
+    if method_upper.is_empty() {
+        return Err(MantaError::Auth("HTTP method cannot be empty".into()));
+    }
+    let (host, canonical_uri, canonical_query) = parse_sigv4_url_parts(url)?;
+
+    let session_token = creds
+        .session_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+
+    let payload_hash = hex_lower(digest(&SHA256, body).as_ref());
+
+    let mut sign_map: BTreeMap<String, String> = BTreeMap::new();
+    sign_map.insert("host".into(), host);
+    sign_map.insert("x-amz-content-sha256".into(), payload_hash.clone());
+    if let Some(tok) = session_token {
+        sign_map.insert("x-amz-security-token".into(), tok.to_string());
+    }
+    for (k, v) in headers {
+        let lower = k.trim().to_ascii_lowercase();
+        if !lower.is_empty() {
+            sign_map.insert(lower, normalize_header_value(v));
+        }
+    }
+
+    let (amz_date, authorization) = compute_sigv4_headers(
+        &method_upper,
+        &canonical_uri,
+        &canonical_query,
+        &mut sign_map,
+        &payload_hash,
+        region,
+        service,
+        creds,
+        unix_secs,
+    );
+
+    let mut out = Vec::with_capacity(headers.len() + 4);
+    for (k, v) in headers {
+        let lower = k.trim().to_ascii_lowercase();
+        if !matches!(
+            lower.as_str(),
+            "x-amz-date" | "x-amz-content-sha256" | "x-amz-security-token" | "authorization"
+        ) {
+            out.push((k.trim().to_string(), normalize_header_value(v)));
+        }
+    }
+    out.push(("X-Amz-Date".to_string(), amz_date));
+    out.push(("X-Amz-Content-Sha256".to_string(), payload_hash));
+    if let Some(tok) = session_token {
+        out.push(("X-Amz-Security-Token".to_string(), tok.to_string()));
+    }
+    out.push(("Authorization".to_string(), authorization));
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_sigv4_headers(
+    method: &str,
+    canonical_uri: &str,
+    canonical_query: &str,
+    sign_map: &mut BTreeMap<String, String>,
+    payload_hash: &str,
+    region: &str,
+    service: &str,
+    creds: &AwsCredentials,
+    unix_secs: u64,
+) -> (String, String) {
+    let (date_stamp, amz_date) = format_amz_timestamps(unix_secs);
+    let credential_scope = format!("{date_stamp}/{region}/{service}/aws4_request");
+    sign_map.insert("x-amz-date".into(), amz_date.clone());
+
+    let mut canonical_headers = String::new();
+    let mut signed_names = Vec::with_capacity(sign_map.len());
+    for (k, v) in sign_map.iter() {
+        canonical_headers.push_str(k);
+        canonical_headers.push(':');
+        canonical_headers.push_str(v);
+        canonical_headers.push('\n');
+        signed_names.push(k.as_str());
+    }
+    let signed_headers = signed_names.join(";");
+    let canonical_request = format!(
+        "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    );
+    let req_hash = hex_lower(digest(&SHA256, canonical_request.as_bytes()).as_ref());
+    let string_to_sign =
+        format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{req_hash}");
+
+    let k_signing = derive_sigv4_signing_key(&creds.secret_access_key, &date_stamp, region, service);
+    let signature = hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}",
+        creds.access_key_id
+    );
+    (amz_date, authorization)
+}
+
+fn normalize_header_value(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn parse_sigv4_url_parts(url: &str) -> Result<(String, String, String)> {
+    let after_scheme = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .ok_or_else(|| MantaError::Auth("AWS SigV4 URL must include scheme".into()))?;
+    let (authority, path_and_query) = match after_scheme.find('/') {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, "/"),
+    };
+    let host = authority
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if host.is_empty() {
+        return Err(MantaError::Auth("AWS SigV4 URL missing host".into()));
+    }
+    let (raw_path, raw_query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (path_and_query, ""),
+    };
+    let canonical_uri = if raw_path.is_empty() {
+        "/".to_string()
+    } else {
+        raw_path.to_string()
+    };
+    let canonical_query = if raw_query.is_empty() {
+        String::new()
+    } else {
+        let mut pairs: Vec<(String, String)> = raw_query
+            .split('&')
+            .filter(|part| !part.is_empty())
+            .map(|part| match part.split_once('=') {
+                Some((k, v)) => (aws_uri_encode(k), aws_uri_encode(v)),
+                None => (aws_uri_encode(part), String::new()),
+            })
+            .collect();
+        pairs.sort();
+        pairs
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&")
+    };
+    Ok((host, canonical_uri, canonical_query))
+}
+
+/// Computes the Snowflake / RFC 5280 `SHA256:<base64>` SubjectPublicKeyInfo fingerprint
+/// from an unencrypted PKCS#8 RSA private key PEM (`-----BEGIN PRIVATE KEY-----`).
+pub fn rsa_spki_sha256_fingerprint(pkcs8_pem: &str) -> Result<String> {
+    let key_pair = parse_pkcs8_rsa_keypair(pkcs8_pem)?;
+    let pkcs1_pub = key_pair.public().as_ref();
+    let spki_der = wrap_rsa_pkcs1_pub_in_spki(pkcs1_pub);
+    let hash = digest(&SHA256, &spki_der);
+    Ok(format!("SHA256:{}", base64_standard_encode(hash.as_ref())))
+}
+
+/// Signs a JWT using `RS256` (`RSA_PKCS1_SHA256`) and an unencrypted PKCS#8 RSA private key PEM.
+pub fn sign_rs256_jwt(pkcs8_pem: &str, claims: &serde_json::Value) -> Result<String> {
+    let key_pair = parse_pkcs8_rsa_keypair(pkcs8_pem)?;
+    let header_b64 = base64url_encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+    let payload_bytes = serde_json::to_vec(claims)
+        .map_err(|e| MantaError::Auth(format!("Failed to serialize JWT claims: {e}")))?;
+    let payload_b64 = base64url_encode(&payload_bytes);
+    let signing_input = format!("{header_b64}.{payload_b64}");
+
+    let rng = SystemRandom::new();
+    let mut sig = vec![0u8; key_pair.public().modulus_len()];
+    key_pair
+        .sign(&RSA_PKCS1_SHA256, &rng, signing_input.as_bytes(), &mut sig)
+        .map_err(|_| MantaError::Auth("RS256 JWT signing failed".into()))?;
+    let sig_b64 = base64url_encode(&sig);
+    Ok(format!("{signing_input}.{sig_b64}"))
+}
+
+fn parse_pkcs8_rsa_keypair(pkcs8_pem: &str) -> Result<RsaKeyPair> {
+    if pkcs8_pem.contains("BEGIN RSA PRIVATE KEY") {
+        return Err(MantaError::Auth(
+            "RSA private key must be in unencrypted PKCS#8 PEM format (`-----BEGIN PRIVATE KEY-----`); convert PKCS#1 (`BEGIN RSA PRIVATE KEY`) with `openssl pkcs8 -topk8 -nocrypt`"
+                .into(),
+        ));
+    }
+    if pkcs8_pem.contains("BEGIN ENCRYPTED PRIVATE KEY") {
+        return Err(MantaError::Auth(
+            "Encrypted PKCS#8 private keys are not supported directly; provide an unencrypted PKCS#8 PEM (`-----BEGIN PRIVATE KEY-----`)"
+                .into(),
+        ));
+    }
+    let mut reader = pkcs8_pem.as_bytes();
+    while let Some(item) = rustls_pemfile::read_one(&mut reader).map_err(|_| {
+        MantaError::Auth("Failed to parse RSA private key PEM".into())
+    })? {
+        match item {
+            rustls_pemfile::Item::Pkcs8Key(der) => {
+                return RsaKeyPair::from_pkcs8(der.secret_pkcs8_der()).map_err(|_| {
+                    MantaError::Auth(
+                        "Invalid RSA PKCS#8 private key (expected 2048–4096 bit RSA key)".into(),
+                    )
+                });
+            }
+            rustls_pemfile::Item::Pkcs1Key(_) => {
+                return Err(MantaError::Auth(
+                    "RSA private key must be in unencrypted PKCS#8 PEM format (`-----BEGIN PRIVATE KEY-----`)"
+                        .into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Err(MantaError::Auth(
+        "No unencrypted PKCS#8 private key (`-----BEGIN PRIVATE KEY-----`) found in PEM".into(),
+    ))
+}
+
+fn wrap_rsa_pkcs1_pub_in_spki(pkcs1_pub_der: &[u8]) -> Vec<u8> {
+    // AlgorithmIdentifier ::= SEQUENCE { OID 1.2.840.113549.1.1.1 (rsaEncryption), NULL }
+    const RSA_ALGO_ID: &[u8] = &[
+        0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
+    ];
+    let mut bit_string = Vec::with_capacity(4 + 1 + pkcs1_pub_der.len());
+    bit_string.push(0x03);
+    push_der_len(&mut bit_string, 1 + pkcs1_pub_der.len());
+    bit_string.push(0x00);
+    bit_string.extend_from_slice(pkcs1_pub_der);
+
+    let seq_len = RSA_ALGO_ID.len() + bit_string.len();
+    let mut spki = Vec::with_capacity(4 + seq_len);
+    spki.push(0x30);
+    push_der_len(&mut spki, seq_len);
+    spki.extend_from_slice(RSA_ALGO_ID);
+    spki.extend_from_slice(&bit_string);
+    spki
+}
+
+fn push_der_len(out: &mut Vec<u8>, len: usize) {
+    if len < 0x80 {
+        out.push(len as u8);
+    } else if len <= 0xff {
+        out.push(0x81);
+        out.push(len as u8);
+    } else if len <= 0xffff {
+        out.push(0x82);
+        out.push((len >> 8) as u8);
+        out.push(len as u8);
+    } else {
+        out.push(0x83);
+        out.push((len >> 16) as u8);
+        out.push((len >> 8) as u8);
+        out.push(len as u8);
+    }
+}
+
+/// Resolves AWS credentials for Athena / AWS services according to `mode`.
+pub fn resolve_aws_credentials(
+    mode: AwsAuthMode,
+    profile: Option<&str>,
+    secrets: &ResolvedSecrets,
+) -> Result<AwsCredentials> {
+    let cleaned_profile = match clean_opt(profile) {
+        Some(p) => {
+            validate_cli_arg("aws_profile", &p)?;
+            Some(p)
+        }
+        None => None,
+    };
+
+    match mode {
+        AwsAuthMode::StaticKeys => {
+            let ak = clean_opt(secrets.aws_access_key_id.as_deref());
+            let sk = clean_opt(secrets.aws_secret_access_key.as_deref());
+            match (ak, sk) {
+                (Some(access_key_id), Some(secret_access_key)) => Ok(AwsCredentials {
+                    access_key_id,
+                    secret_access_key,
+                    session_token: clean_opt(secrets.aws_session_token.as_deref()),
+                }),
+                _ => Err(MantaError::Auth(
+                    "AWS Access Key ID and Secret Access Key are required for static key authentication"
+                        .into(),
+                )),
+            }
+        }
+        AwsAuthMode::Env => {
+            let ak = std::env::var("AWS_ACCESS_KEY_ID")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let sk = std::env::var("AWS_SECRET_ACCESS_KEY")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            match (ak, sk) {
+                (Some(access_key_id), Some(secret_access_key)) => Ok(AwsCredentials {
+                    access_key_id,
+                    secret_access_key,
+                    session_token: std::env::var("AWS_SESSION_TOKEN")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                }),
+                _ => Err(MantaError::Auth(
+                    "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY environment variables are not set"
+                        .into(),
+                )),
+            }
+        }
+        AwsAuthMode::Profile => {
+            let section = cleaned_profile.as_deref().unwrap_or("default");
+            if let Some(creds) = load_aws_credentials_ini_only(section) {
+                return Ok(creds);
+            }
+            export_aws_cli_credentials(cleaned_profile.as_deref())
+        }
+        AwsAuthMode::CliSso => export_aws_cli_credentials(cleaned_profile.as_deref()),
+    }
+}
+
+fn export_aws_cli_credentials(profile: Option<&str>) -> Result<AwsCredentials> {
+    let mut args = vec![
+        "configure".to_string(),
+        "export-credentials".to_string(),
+        "--format".to_string(),
+        "process".to_string(),
+    ];
+    if let Some(p) = profile {
+        let valid = validate_cli_arg("aws_profile", p)?;
+        args.push(format!("--profile={valid}"));
+    }
+    let out = Command::new("aws").args(&args).output().map_err(|e| {
+        MantaError::Auth(format!(
+            "Failed to run `aws configure export-credentials`: {e}"
+        ))
+    })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let msg = stderr.trim();
+        let detail = if msg.is_empty() {
+            "command exited with non-zero status"
+        } else {
+            msg
+        };
+        return Err(MantaError::Auth(format!(
+            "`aws configure export-credentials` failed: {detail}"
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_aws_export_credentials_json(&stdout)
+}
+
+#[derive(Deserialize)]
+struct AwsExportCredentialsJson {
+    #[serde(rename = "AccessKeyId")]
+    access_key_id: Option<String>,
+    #[serde(rename = "SecretAccessKey")]
+    secret_access_key: Option<String>,
+    #[serde(rename = "SessionToken")]
+    session_token: Option<String>,
+}
+
+pub(crate) fn parse_aws_export_credentials_json(json: &str) -> Result<AwsCredentials> {
+    let parsed: AwsExportCredentialsJson = serde_json::from_str(json).map_err(|_| {
+        MantaError::Auth("Invalid JSON returned by `aws configure export-credentials`".into())
+    })?;
+    let ak = parsed
+        .access_key_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let sk = parsed
+        .secret_access_key
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match (ak, sk) {
+        (Some(access_key_id), Some(secret_access_key)) => Ok(AwsCredentials {
+            access_key_id,
+            secret_access_key,
+            session_token: parsed
+                .session_token
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        }),
+        _ => Err(MantaError::Auth(
+            "`aws configure export-credentials` output missing AccessKeyId or SecretAccessKey"
+                .into(),
+        )),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1146,12 +1561,16 @@ fn load_aws_credentials(profile: Option<&str>) -> Option<AwsCredentials> {
         });
     }
 
+    load_aws_credentials_ini_only(wanted_profile.unwrap_or("default"))
+}
+
+fn load_aws_credentials_ini_only(section: &str) -> Option<AwsCredentials> {
     let path = std::env::var("AWS_SHARED_CREDENTIALS_FILE")
         .ok()
         .map(std::path::PathBuf::from)
         .or_else(|| dirs::home_dir().map(|h| h.join(".aws").join("credentials")))?;
     let content = std::fs::read_to_string(path).ok()?;
-    parse_aws_credentials_ini(&content, wanted_profile.unwrap_or("default"))
+    parse_aws_credentials_ini(&content, section)
 }
 
 fn parse_aws_credentials_ini(content: &str, section: &str) -> Option<AwsCredentials> {
@@ -1224,6 +1643,39 @@ fn extract_url_path(url: &str) -> String {
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     let k = hmac::Key::new(hmac::HMAC_SHA256, key);
     hmac::sign(&k, data).as_ref().to_vec()
+}
+
+fn base64_encode_with_table(input: &[u8], table: &[u8; 64], pad: bool) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+
+        out.push(table[(b0 >> 2) as usize] as char);
+        out.push(table[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(table[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else if pad {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(table[(b2 & 0x3f) as usize] as char);
+        } else if pad {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn base64_standard_encode(input: &[u8]) -> String {
+    const STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    base64_encode_with_table(input, STD, true)
+}
+
+fn base64url_encode(input: &[u8]) -> String {
+    const URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    base64_encode_with_table(input, URL, false)
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -1798,5 +2250,170 @@ mod tests {
         assert_eq!(sp, "wg-mock-password");
 
         srv.abort();
+    }
+
+    const TEST_RSA_PKCS8_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDNmDQ60JWgAupK\n\
+AKPNXEz0kVjeVV3E9I2l6utjR+bRE80ybWiLtSSRRWdKAjlIaRSSFE4xpDIkO4Ur\n\
+ohzImJ3SkdVa6sTw+vT4XzumlAu9hSQrBw+krRrJMAf5T0sLp4lKjWMN8m2Rt02t\n\
+aobdYrQvDsKECZPJvHoS95puupSK9p+NLnqYIi4URpm9W5r30+0oTqxV/TBsyTPs\n\
+7xgjR+jQjWsC4yM0S9BvmYrIrtP0qArmWbtiQpcVPNJf/YhpUwgl2uLizf1KIezN\n\
+gVRAHW4DZ1u6Lf/bU719GGLZZ6dbUnI86G+uTxzTxe65ZOZRiGYey0q8wKsj+Rme\n\
+PrDR+8rnAgMBAAECggEAHMkqxvFdgcHmu+XLCX3a6INRRg/9yQ3Up151BrmSf8Od\n\
+/2mCMc1zCUQGaj5VduX/k1R0fk7XFmufAbT5Ar0bm9f/X3Nvj64TjpMG7xPbcPWr\n\
+UrryXcQ+89xdwXJwt3kFqAKT0+gVn0li/tzjdSvUvqH6ajJNFvnkvbMdVFObaLlO\n\
+z/c1Y+p5EJk2p8ReR4fAE867rnctYzons8VcC0FFWbXX60XYzgrTG6HeIW02sfui\n\
+t7x768Zed4H8vY8iyLPpuM6IUtHjpmVfGGkJtqHc9OEKiHy2XZY0E/OL7se99oOp\n\
+H0YDGJmuVjL0sEOosgDQQAUEHB8Gjgcxz9jwbIxjAQKBgQD0BHAONODg98JcXJml\n\
+IT34YpOnlFlGhmmGvI5PZR2954Rl18R9cLFPazVMxQfxStkoImSvUWANuLXg4RbH\n\
+00yQy6VDN4JGsqMM+nnLTwZZVgDqHQOCBaTPOZXohahe8l2MT9bgRQqvJqrmKUlY\n\
+quBxWfhLlOYTLLV4UF9vSOhnFwKBgQDXsMAPOtyAzlYPX46uTvDOSMbcqQJwar0c\n\
+nn5AIgGHrK9AgY6TWpo/qk6LJXvOYBcRip6R+SmsA+hb+G6qfqBmezwQkOXB93Bv\n\
+2Ci7Kz5DItq+IDM6XezubUHBdcr6yca1MEXxp2d/wgyrLeTYQxIh1IYak5FP9RhV\n\
+5HMANeocsQKBgCGdSuJqHmBfQQMALpo0zhidW8HGCdZRRdAtwVzmjQZQEkkFRCgT\n\
+khlip2D/82wl52xD8KLGDvlU7Jkh6MV2MiHwK7/qsaOTkCqFhqmfJTzBQDb/8C/F\n\
+H0L8p830O5F4ybI+fVc/q40dQoWaQmRYhbqXrkCbLmaNziHY0Iy/+mPZAoGAHEiv\n\
+Rs//LlzgaC+ttCnh5gshGLqI+Vjl56TZBWvwK2x3psvWeHg/Fe4tUo3dyFhNbh1x\n\
+Yc78qfPxOm4/hNgKDKZIYBvAJUlfUytTXAf1qDQf3yK11QeQFEv7fXUG4xAmoIfu\n\
+BBxhtB0sMB5ajgltjUYjN8T2HzgSsuC8O+DWDGECgYEA13FQ0lFJ5vLgiEYjUfvy\n\
+UhnnaHwk0w3EijNKgBrV2U5gXUI41dcmjTUqOhV4IYkxfVDfhHbBeUC0ylJ3pFM7\n\
++i7mweADXn7F/e5yOFKnrqqu9GlLXqwV1XDYu0cjorGhPj5VVJqzR2CJH6ZlS8xm\n\
+6WUA+VmxEghiQr2gOVpjo70=\n\
+-----END PRIVATE KEY-----\n";
+
+    #[test]
+    fn rs256_jwt_signer_and_sigv4_http_request_signer_match_known_test_vectors() {
+        let fp = rsa_spki_sha256_fingerprint(TEST_RSA_PKCS8_PEM).unwrap();
+        assert_eq!(fp, "SHA256:WLnjpO8zTeIZwChD0sJpXosDZvlKfBFSpFReqUl/Bzo=");
+
+        let claims = serde_json::json!({
+            "iss": format!("MYORG-MYACCT.ALICE.{fp}"),
+            "sub": "MYORG-MYACCT.ALICE",
+            "iat": 1_736_944_200,
+            "exp": 1_736_947_740,
+        });
+        let jwt = sign_rs256_jwt(TEST_RSA_PKCS8_PEM, &claims).unwrap();
+        let parts: Vec<&str> = jwt.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        assert!(!jwt.contains('='));
+
+        // Verify header, claims, and RS256 cryptographic signature using ring's public key verifier.
+        let header_json: serde_json::Value =
+            serde_json::from_slice(&base64url_decode_test(parts[0])).unwrap();
+        assert_eq!(header_json, serde_json::json!({"alg": "RS256", "typ": "JWT"}));
+        let payload_json: serde_json::Value =
+            serde_json::from_slice(&base64url_decode_test(parts[1])).unwrap();
+        assert_eq!(payload_json, claims);
+        let kp = parse_pkcs8_rsa_keypair(TEST_RSA_PKCS8_PEM).unwrap();
+        let pub_key = ring::signature::UnparsedPublicKey::new(
+            &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+            kp.public().as_ref(),
+        );
+        let signing_input = format!("{}.{}", parts[0], parts[1]);
+        let sig = base64url_decode_test(parts[2]);
+        pub_key
+            .verify(signing_input.as_bytes(), &sig)
+            .expect("RS256 JWT signature must verify cryptographically");
+
+        // Reject PKCS#1 with explicit PKCS#8 guidance and zero key-material echoing.
+        let pkcs1_err = sign_rs256_jwt(
+            "-----BEGIN RSA PRIVATE KEY-----\nSECRET_KEY_MATERIAL\n-----END RSA PRIVATE KEY-----",
+            &claims,
+        )
+        .unwrap_err();
+        assert!(pkcs1_err.to_string().contains("PKCS#8"));
+        assert!(!pkcs1_err.to_string().contains("SECRET_KEY_MATERIAL"));
+
+        let creds = AwsCredentials {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+            session_token: Some("session-tok-123".into()),
+        };
+        let body = br#"{"QueryString":"SELECT 1","WorkGroup":"primary"}"#;
+        let headers = vec![
+            ("Content-Type".into(), "application/x-amz-json-1.1".into()),
+            ("X-Amz-Target".into(), "AmazonAthena.StartQueryExecution".into()),
+        ];
+        let signed = sign_aws_http_request_at(
+            &creds,
+            "us-east-1",
+            "athena",
+            "POST",
+            "https://athena.us-east-1.amazonaws.com/",
+            &headers,
+            body,
+            1_736_944_200,
+        )
+        .unwrap();
+        let find_h = |name: &str| {
+            signed
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(find_h("x-amz-date"), Some("20250115T123000Z"));
+        assert!(find_h("x-amz-content-sha256").is_some_and(|h| h.len() == 64));
+        assert_eq!(find_h("x-amz-security-token"), Some("session-tok-123"));
+        let auth = find_h("authorization").unwrap();
+        assert!(auth.contains(
+            "Credential=AKIAIOSFODNN7EXAMPLE/20250115/us-east-1/athena/aws4_request"
+        ));
+        assert!(auth.contains("SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token;x-amz-target"));
+    }
+
+    #[test]
+    fn resolve_aws_credentials_supports_static_env_and_export_json() {
+        use manta_core::connection::AwsAuthMode;
+
+        let secrets = ResolvedSecrets {
+            aws_access_key_id: Some("AKIASTATIC".into()),
+            aws_secret_access_key: Some("STATICSECRET".into()),
+            aws_session_token: Some("STATICTOK".into()),
+            ..Default::default()
+        };
+        let resolved = resolve_aws_credentials(AwsAuthMode::StaticKeys, None, &secrets).unwrap();
+        assert_eq!(resolved.access_key_id, "AKIASTATIC");
+        assert_eq!(resolved.secret_access_key, "STATICSECRET");
+        assert_eq!(resolved.session_token.as_deref(), Some("STATICTOK"));
+
+        let missing_err =
+            resolve_aws_credentials(AwsAuthMode::StaticKeys, None, &ResolvedSecrets::default())
+                .unwrap_err();
+        assert!(matches!(missing_err, MantaError::Auth(_)));
+
+        let exported = parse_aws_export_credentials_json(
+            r#"{"Version":1,"AccessKeyId":"AKIASSO","SecretAccessKey":"SSOSECRET","SessionToken":"SSOTOK"}"#,
+        )
+        .unwrap();
+        assert_eq!(exported.access_key_id, "AKIASSO");
+        assert_eq!(exported.secret_access_key, "SSOSECRET");
+        assert_eq!(exported.session_token.as_deref(), Some("SSOTOK"));
+
+        let bad_export =
+            parse_aws_export_credentials_json(r#"{"SecretAccessKey":"DO_NOT_LEAK"}"#).unwrap_err();
+        assert!(!bad_export.to_string().contains("DO_NOT_LEAK"));
+    }
+
+    fn base64url_decode_test(input: &str) -> Vec<u8> {
+        let mut val = 0u32;
+        let mut valb = -8i32;
+        let mut out = Vec::new();
+        for &b in input.as_bytes() {
+            let d = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'-' => 62,
+                b'_' => 63,
+                _ => panic!("unexpected base64url byte {b}"),
+            };
+            val = (val << 6) | u32::from(d);
+            valb += 6;
+            if valb >= 0 {
+                out.push(((val >> valb) & 0xff) as u8);
+                valb -= 8;
+            }
+        }
+        out
     }
 }

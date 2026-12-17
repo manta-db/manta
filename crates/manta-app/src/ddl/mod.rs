@@ -230,6 +230,10 @@ pub fn ddl_dialect(engine: EngineKind) -> DialectSupport<dyn DdlDialect> {
         EngineKind::Pinot => DialectSupport::NotApplicable(
             "Apache Pinot manages table schemas via controller JSON configs rather than SQL DDL",
         ),
+        EngineKind::Snowflake
+        | EngineKind::BigQuery
+        | EngineKind::Databricks
+        | EngineKind::Athena => DialectSupport::Todo("Wave 3 Task 6"),
         EngineKind::MongoDb | EngineKind::Redis => {
             DialectSupport::NotApplicable("Non-relational engine has no SQL table DDL")
         }

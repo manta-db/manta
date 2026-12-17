@@ -352,6 +352,10 @@ pub fn explain_dialect(engine: EngineKind) -> DialectSupport<dyn ExplainDialect>
         | EngineKind::QuestDb => DialectSupport::Supported(&TABULAR_EXPLAIN),
         EngineKind::Trino | EngineKind::Presto => DialectSupport::Supported(&TRINO_EXPLAIN),
         EngineKind::Druid | EngineKind::Pinot => DialectSupport::Supported(&EXPLAIN_PLAN_FOR),
+        EngineKind::Snowflake
+        | EngineKind::BigQuery
+        | EngineKind::Databricks
+        | EngineKind::Athena => DialectSupport::Todo("Wave 3 Task 6"),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB .explain() plan parser"),
         EngineKind::Redis => DialectSupport::NotApplicable("Redis has no query execution plan"),
     }

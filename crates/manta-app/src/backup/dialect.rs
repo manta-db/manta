@@ -814,6 +814,10 @@ pub fn backup_dialect(engine: EngineKind) -> DialectSupport<dyn BackupDialect> {
         EngineKind::Pinot => DialectSupport::NotApplicable(
             "Apache Pinot stores immutable segments in deep storage and controller configs rather than client-side SQL dumps",
         ),
+        EngineKind::Snowflake
+        | EngineKind::BigQuery
+        | EngineKind::Databricks
+        | EngineKind::Athena => DialectSupport::Todo("Wave 3 Task 6"),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB mongodump/mongorestore"),
         EngineKind::Redis => DialectSupport::Todo("Redis RDB/AOF backup & restore"),
     }
@@ -840,6 +844,10 @@ pub fn interactive_cli_dialect(engine: EngineKind) -> DialectSupport<dyn Interac
         EngineKind::Pinot => DialectSupport::NotApplicable(
             "Apache Pinot is queried via broker HTTP SQL API and does not ship a standard interactive SQL CLI",
         ),
+        EngineKind::Snowflake
+        | EngineKind::BigQuery
+        | EngineKind::Databricks
+        | EngineKind::Athena => DialectSupport::Todo("Wave 3 Task 6"),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB mongosh interactive CLI"),
         EngineKind::Redis => DialectSupport::Todo("Redis redis-cli interactive CLI"),
     }

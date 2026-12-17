@@ -165,6 +165,11 @@ pub fn parse_connection_url(text: &str) -> Result<UrlFill, UrlError> {
             | "prestos"
             | "druids"
             | "pinots"
+            | "snowflake"
+            | "bigquery"
+            | "bq"
+            | "databricks"
+            | "athena"
             | "rediss"
             | "mongodb+srv"
     );

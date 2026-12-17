@@ -17,7 +17,7 @@ use manta_drivers::sql_util::quote_ident;
 #[test]
 fn engine_kind_all_covers_every_variant() {
     let mut seen = HashSet::new();
-    let mut counts = [0usize; 17];
+    let mut counts = [0usize; 21];
 
     for &engine in EngineKind::ALL {
         let slot = match engine {
@@ -36,8 +36,12 @@ fn engine_kind_all_covers_every_variant() {
             EngineKind::Presto => 12,
             EngineKind::Druid => 13,
             EngineKind::Pinot => 14,
-            EngineKind::MongoDb => 15,
-            EngineKind::Redis => 16,
+            EngineKind::Snowflake => 15,
+            EngineKind::BigQuery => 16,
+            EngineKind::Databricks => 17,
+            EngineKind::Athena => 18,
+            EngineKind::MongoDb => 19,
+            EngineKind::Redis => 20,
         };
         counts[slot] += 1;
         assert!(
@@ -73,12 +77,22 @@ fn spec_features_match_domain_dialect_resolvers() {
             | EngineKind::Presto
             | EngineKind::Druid
             | EngineKind::Pinot
+            | EngineKind::Snowflake
+            | EngineKind::BigQuery
+            | EngineKind::Databricks
+            | EngineKind::Athena
             | EngineKind::MongoDb
             | EngineKind::Redis => {}
         }
 
         let spec = engine.spec();
         let features = spec.features;
+        if let ConnectionFormKind::Cloud(cloud) = spec.form_kind {
+            assert_eq!(
+                cloud.supports_tunnel, features.supports_ssh_tunnel,
+                "{engine:?} cloud.supports_tunnel drift"
+            );
+        }
 
         let explain = explain_dialect(engine);
         assert_eq!(
@@ -202,6 +216,10 @@ fn release_complete_engines_have_zero_todo_dialects() {
             | EngineKind::Presto
             | EngineKind::Druid
             | EngineKind::Pinot
+            | EngineKind::Snowflake
+            | EngineKind::BigQuery
+            | EngineKind::Databricks
+            | EngineKind::Athena
             | EngineKind::MongoDb
             | EngineKind::Redis => {}
         }
@@ -264,6 +282,10 @@ fn every_engine_has_brand_form_skill_url_and_safe_classifier() {
             | EngineKind::Presto
             | EngineKind::Druid
             | EngineKind::Pinot
+            | EngineKind::Snowflake
+            | EngineKind::BigQuery
+            | EngineKind::Databricks
+            | EngineKind::Athena
             | EngineKind::MongoDb
             | EngineKind::Redis => {}
         }

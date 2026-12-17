@@ -84,6 +84,9 @@ pub fn coerce_and_format_literal(
                 | SqlParserDialectKind::Redshift
                 | SqlParserDialectKind::DuckDb
                 | SqlParserDialectKind::Trino
+                | SqlParserDialectKind::Snowflake
+                | SqlParserDialectKind::BigQuery
+                | SqlParserDialectKind::Databricks
         )
     }) && is_pg_bool_type(&target_col.data_type)
     {

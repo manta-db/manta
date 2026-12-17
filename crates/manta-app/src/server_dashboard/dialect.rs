@@ -132,6 +132,10 @@ pub fn dashboard_dialect(engine: EngineKind) -> DialectSupport<dyn DashboardDial
         EngineKind::Pinot => DialectSupport::NotApplicable(
             "Apache Pinot brokers do not expose server session or cluster workload system tables over SQL",
         ),
+        EngineKind::Snowflake
+        | EngineKind::BigQuery
+        | EngineKind::Databricks
+        | EngineKind::Athena => DialectSupport::Todo("Wave 3 Task 6"),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB server dashboard and maintenance"),
         EngineKind::Redis => DialectSupport::Todo("Redis server dashboard and maintenance"),
     }

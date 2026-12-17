@@ -519,8 +519,14 @@ fn compile_rule(
                 Some(SqlParserDialectKind::MySql) => {
                     Ok(format!("{} REGEXP {pat}", cast_as_text(engine, &col)))
                 }
-                Some(SqlParserDialectKind::Trino | SqlParserDialectKind::Generic) => {
-                    Ok(format!("REGEXP_LIKE({}, {pat})", cast_as_text(engine, &col)))
+                Some(
+                    SqlParserDialectKind::Trino
+                    | SqlParserDialectKind::Snowflake
+                    | SqlParserDialectKind::Databricks
+                    | SqlParserDialectKind::Generic,
+                ) => Ok(format!("REGEXP_LIKE({}, {pat})", cast_as_text(engine, &col))),
+                Some(SqlParserDialectKind::BigQuery) => {
+                    Ok(format!("REGEXP_CONTAINS({}, {pat})", cast_as_text(engine, &col)))
                 }
                 Some(
                     SqlParserDialectKind::Sqlite
@@ -544,8 +550,16 @@ fn is_mysql_dialect(engine: EngineKind) -> bool {
 fn cast_as_text(engine: EngineKind, quoted_col: &str) -> String {
     match parser_dialect(engine) {
         Some(SqlParserDialectKind::MySql) => format!("CAST({quoted_col} AS CHAR)"),
-        Some(SqlParserDialectKind::Trino | SqlParserDialectKind::Generic) => {
+        Some(
+            SqlParserDialectKind::Trino
+            | SqlParserDialectKind::Snowflake
+            | SqlParserDialectKind::Databricks
+            | SqlParserDialectKind::Generic,
+        ) => {
             format!("CAST({quoted_col} AS VARCHAR)")
+        }
+        Some(SqlParserDialectKind::BigQuery) => {
+            format!("CAST({quoted_col} AS STRING)")
         }
         Some(
             SqlParserDialectKind::Postgres
@@ -643,6 +657,9 @@ fn format_bool_literal(engine: EngineKind, b: bool) -> String {
             | SqlParserDialectKind::DuckDb
             | SqlParserDialectKind::ClickHouse
             | SqlParserDialectKind::Trino
+            | SqlParserDialectKind::Snowflake
+            | SqlParserDialectKind::BigQuery
+            | SqlParserDialectKind::Databricks
             | SqlParserDialectKind::Generic,
         )
         | None => false,

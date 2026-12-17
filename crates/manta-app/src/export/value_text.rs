@@ -21,6 +21,9 @@ pub(crate) fn sql_literal(engine: EngineKind, v: &Value, exact: bool) -> String 
                 | SqlParserDialectKind::DuckDb
                 | SqlParserDialectKind::ClickHouse
                 | SqlParserDialectKind::Trino
+                | SqlParserDialectKind::Snowflake
+                | SqlParserDialectKind::BigQuery
+                | SqlParserDialectKind::Databricks
                 | SqlParserDialectKind::Generic
         )
     });

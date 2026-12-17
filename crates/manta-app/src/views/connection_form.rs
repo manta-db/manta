@@ -1268,8 +1268,29 @@ impl ConnectionFormView {
             }) else {
                 return;
             };
+            const MAX_SECRET_FILE_BYTES: u64 = 1024 * 1024;
             let contents = runtime
-                .spawn_blocking(move || std::fs::read_to_string(&path))
+                .spawn_blocking(move || -> std::io::Result<String> {
+                    use std::io::Read as _;
+                    let meta = std::fs::metadata(&path)?;
+                    if meta.len() > MAX_SECRET_FILE_BYTES {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "Selected file exceeds the 1 MiB limit",
+                        ));
+                    }
+                    let file = std::fs::File::open(&path)?;
+                    let mut buf = Vec::new();
+                    file.take(MAX_SECRET_FILE_BYTES + 1).read_to_end(&mut buf)?;
+                    if buf.len() as u64 > MAX_SECRET_FILE_BYTES {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "Selected file exceeds the 1 MiB limit",
+                        ));
+                    }
+                    String::from_utf8(buf)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                })
                 .await;
             this.update_in(cx, |view, window, cx| {
                 match contents {
@@ -1621,50 +1642,64 @@ impl ConnectionFormView {
         }
 
         let input_for_browse = input.clone();
-        let row = div()
+        div()
             .flex()
-            .items_end()
-            .gap_2()
-            .child(self.field(p, label, input, Some(field)).flex_1().min_w_0())
-            .when(file_picker, |d| {
-                let target = input_for_browse.clone();
-                d.child(
-                    ghost_button(
-                        SharedString::from(format!("browse-{id}")),
-                        "Browse…",
-                        Some(IconName::FolderOpen),
+            .flex_col()
+            .gap_1()
+            .child(field_label(label, p))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(input).manta_input(InputSize::Regular)),
                     )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        let target = target.clone();
-                        this.pick_path(
-                            false,
-                            "Select file",
-                            window,
-                            cx,
-                            move |_, path, window, cx| {
-                                let path = path.display().to_string();
-                                target.update(cx, |state, cx| state.set_value(path, window, cx));
-                            },
-                        );
-                    })),
-                )
-            });
-
-        if let Some(msg) = help {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(row)
-                .child(
+                    .when(file_picker, |d| {
+                        let target = input_for_browse.clone();
+                        d.child(
+                            ghost_button(
+                                SharedString::from(format!("browse-{id}")),
+                                "Browse…",
+                                Some(IconName::FolderOpen),
+                            )
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                let target = target.clone();
+                                this.pick_path(
+                                    false,
+                                    "Select file",
+                                    window,
+                                    cx,
+                                    move |_, path, window, cx| {
+                                        let path = path.display().to_string();
+                                        target.update(cx, |state, cx| {
+                                            state.set_value(path, window, cx)
+                                        });
+                                    },
+                                );
+                            })),
+                        )
+                    }),
+            )
+            .when_some(help, |d, msg| {
+                d.child(
                     div()
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child(msg),
                 )
-        } else {
-            row
-        }
+            })
+            .when_some(error, |d, msg| {
+                d.child(
+                    div()
+                        .type_role(TypeRole::Secondary)
+                        .text_color(rgb(p.danger))
+                        .child(msg),
+                )
+            })
     }
 
     /// Environment as one joined control: each part is a coloured dot and its label.

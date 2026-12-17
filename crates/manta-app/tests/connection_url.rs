@@ -49,6 +49,14 @@ fn schemes_map_to_engines() {
     assert!(ok("druids://h/druid").tls);
     assert_eq!(ok("pinot://h/default").engine, EngineKind::Pinot);
     assert!(ok("pinots://h/default").tls);
+    assert_eq!(ok("snowflake://acct.snowflakecomputing.com/ANALYTICS").engine, EngineKind::Snowflake);
+    assert!(ok("snowflake://acct.snowflakecomputing.com/ANALYTICS").tls);
+    assert_eq!(ok("bigquery://my-proj/dataset").engine, EngineKind::BigQuery);
+    assert!(ok("bq://my-proj/dataset").tls);
+    assert_eq!(ok("databricks://adb-123.azuredatabricks.net/main").engine, EngineKind::Databricks);
+    assert!(ok("databricks://adb-123.azuredatabricks.net/main").tls);
+    assert_eq!(ok("athena://us-east-1/primary").engine, EngineKind::Athena);
+    assert!(ok("athena://us-east-1/primary").tls);
     assert_eq!(ok("redis://h/0").engine, EngineKind::Redis);
     assert!(ok("rediss://h/2").tls);
     assert_eq!(ok("mongodb://h/app").engine, EngineKind::MongoDb);
