@@ -206,11 +206,11 @@ Type mapping to `Value`:
     ```
     docker run -d --name manta-test-trino -p 127.0.0.1:18080:8080 trinodb/trino
     docker run -d --name manta-test-presto -p 127.0.0.1:18081:8080 prestodb/presto
-    docker run -d --name manta-test-druid -p 127.0.0.1:18888:8888 apache/druid:31.0.0
     docker run -d --name manta-test-pinot -p 127.0.0.1:18099:8099 -p 127.0.0.1:19001:9000 \
       apachepinot/pinot:latest QuickStart -type batch
     ```
-    Wait for the coordinators/brokers to become ready, then run:
+    Apache Druid runs as a multi-service stack (coordinator, broker, router on port `8888`, historical, middlemanager, zookeeper, metadata DB) rather than a bare `docker run apache/druid`; start it with the official Druid Docker Compose quickstart (`curl -O https://raw.githubusercontent.com/apache/druid/master/distribution/docker/docker-compose.yml && docker compose up -d`, or map the router port to `127.0.0.1:18888:8888`).
+    Wait for the coordinators/brokers/routers to become ready, then run:
     ```
     MANTA_TEST_TRINO_PORT=18080 \
     MANTA_TEST_PRESTO_PORT=18081 \

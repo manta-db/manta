@@ -1537,6 +1537,67 @@ mod tests {
                 })
                 .is_err()
             );
+
+            // Whitespace and URL delimiters in host are rejected cleanly.
+            for bad_host in ["host name", "host/path", "user@host", "host?q=1", "host#frag"] {
+                let mut bad_h = cfg.clone();
+                bad_h.host = Some(bad_host.into());
+                assert!(
+                    cli.build_cli_command(&mut CliCommandContext {
+                        tool: &tool,
+                        cfg: &bad_h,
+                        secrets: &ResolvedSecrets::default(),
+                        database: "hive",
+                        tunnel_port: None,
+                        temp_dir: &mut tmp,
+                    })
+                    .is_err(),
+                    "malformed host {bad_host:?} must be rejected"
+                );
+            }
+
+            // IPv6 host is bracketed cleanly in `--server=`.
+            let mut ipv6 = ConnectionConfig::new("olap-v6", engine, EnvTag::Local);
+            ipv6.host = Some("::1".into());
+            ipv6.port = Some(8080);
+            ipv6.tls.enabled = false;
+            let ipv6_spec = cli
+                .build_cli_command(&mut CliCommandContext {
+                    tool: &tool,
+                    cfg: &ipv6,
+                    secrets: &ResolvedSecrets::default(),
+                    database: "",
+                    tunnel_port: None,
+                    temp_dir: &mut tmp,
+                })
+                .unwrap();
+            assert!(ipv6_spec.args.contains(&"--server=http://[::1]:8080".into()));
+
+            // BearerToken auth mode must NOT pass `--password` or password env var.
+            let mut bearer_cfg = cfg.clone();
+            bearer_cfg.engine_options = Some(EngineOptions::TrinoPresto {
+                catalog: Some("hive".into()),
+                schema: None,
+                auth_mode: HttpAuthMode::BearerToken,
+            });
+            let bearer_spec = cli
+                .build_cli_command(&mut CliCommandContext {
+                    tool: &tool,
+                    cfg: &bearer_cfg,
+                    secrets: &ResolvedSecrets {
+                        password: Some("stale-basic-pw".into()),
+                        access_token: Some("jwt-token".into()),
+                        ..Default::default()
+                    },
+                    database: "",
+                    tunnel_port: None,
+                    temp_dir: &mut tmp,
+                })
+                .unwrap();
+            assert!(!bearer_spec.args.contains(&"--password".into()));
+            assert!(bearer_spec.env_additions.is_empty());
+            assert!(!bearer_spec.args.iter().any(|a| a.contains("jwt-token")));
+            assert!(!bearer_spec.args.iter().any(|a| a.contains("stale-basic-pw")));
         }
     }
 }

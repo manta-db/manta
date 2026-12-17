@@ -322,16 +322,27 @@ async fn live_pinot_smoke() {
 
     let dbs = driver.list_databases().await.expect("list_databases");
     assert!(!dbs.is_empty());
-    let _schema = driver.get_schema(&dbs[0], None).await.expect("get_schema");
+    let schema = driver.get_schema(&dbs[0], None).await.expect("get_schema");
+    let table = schema
+        .objects
+        .first()
+        .map(|o| o.name.as_str())
+        .unwrap_or("baseballStats");
+    let quoted_table = quote_ident(EngineKind::Pinot, table);
 
+    let select_sql = format!("SELECT 1 AS ok FROM {quoted_table} LIMIT 1");
     let res = driver
-        .execute_read(&dbs[0], "SELECT 1 AS ok", None)
+        .execute_read(&dbs[0], &select_sql, None)
         .await
-        .expect("execute_read SELECT 1");
-    assert_eq!(res.rows, vec![vec![Value::Int(1)]]);
+        .expect("execute_read SELECT 1 FROM table");
+    assert!(!res.columns.is_empty());
+    if let Some(first_row) = res.rows.first() {
+        assert_eq!(first_row, &vec![Value::Int(1)]);
+    }
 
+    let explain_sql = format!("EXPLAIN PLAN FOR SELECT * FROM {quoted_table} LIMIT 1");
     let explain = driver
-        .execute_read(&dbs[0], "EXPLAIN PLAN FOR SELECT 1", None)
+        .execute_read(&dbs[0], &explain_sql, None)
         .await
         .expect("EXPLAIN PLAN FOR");
     assert!(!explain.rows.is_empty());

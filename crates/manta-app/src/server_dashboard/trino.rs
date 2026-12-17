@@ -56,7 +56,7 @@ impl DashboardDialect for TrinoDashboard {
                 COALESCE(source, '') AS database_name, \
                 state, \
                 COALESCE(source, 'Query') AS command, \
-                date_diff('millisecond', created, current_timestamp) / 1000.0 AS duration_secs, \
+                date_diff('millisecond', CAST(created AS TIMESTAMP WITH TIME ZONE), current_timestamp) / 1000.0 AS duration_secs, \
                 query, \
                 (query LIKE '%system.runtime.queries%') AS is_self \
              FROM system.runtime.queries \

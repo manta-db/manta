@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EngineOptions, ResolvedSecrets};
+use manta_core::connection::{
+    AccessMode, ConnectionConfig, EngineKind, EngineOptions, HttpAuthMode, ResolvedSecrets,
+};
 
 use super::dialect::{CliCommandContext, backup_dialect, interactive_cli_dialect};
 use super::temp_secrets::TempSecretDir;
@@ -1044,6 +1046,12 @@ pub(super) fn append_trino_presto_connection(
         ),
     };
     let host = validate_cli_value("Host", raw_host)?;
+    if host
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '/' | '@' | '?' | '#'))
+    {
+        return Err("Host contains disallowed whitespace or URL delimiter characters".into());
+    }
     let scheme = if cfg.tls.enabled { "https" } else { "http" };
     let host_fmt = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]")
@@ -1061,14 +1069,17 @@ pub(super) fn append_trino_presto_connection(
     let user = validate_cli_value("Username", raw_user)?;
     args.push(format!("--user={user}"));
 
-    let (opt_catalog, opt_schema) = match &cfg.engine_options {
+    let (opt_catalog, opt_schema, auth_mode) = match &cfg.engine_options {
         Some(EngineOptions::TrinoPresto {
-            catalog, schema, ..
+            catalog,
+            schema,
+            auth_mode,
         }) => (
             catalog.as_deref().map(str::trim).filter(|s| !s.is_empty()),
             schema.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            *auth_mode,
         ),
-        _ => (None, None),
+        _ => (None, None, HttpAuthMode::None),
     };
 
     let catalog = if !database.trim().is_empty() {
@@ -1095,7 +1106,9 @@ pub(super) fn append_trino_presto_connection(
         args.push("--insecure".to_string());
     }
 
-    if let Some(pw) = secrets.password.as_deref().filter(|p| !p.is_empty()) {
+    if auth_mode != HttpAuthMode::BearerToken
+        && let Some(pw) = secrets.password.as_deref().filter(|p| !p.is_empty())
+    {
         args.push("--password".to_string());
         env.push((password_env_var.to_string(), pw.to_string()));
     }

@@ -51,8 +51,8 @@ impl DashboardDialect for DruidDashboard {
         Some(
             "SELECT \
                 COUNT(*) AS total_servers, \
-                SUM(CASE WHEN server_type = 'historical' THEN 1 ELSE 0 END) AS historicals, \
-                SUM(CASE WHEN server_type = 'broker' THEN 1 ELSE 0 END) AS brokers, \
+                SUM(CASE WHEN LOWER(server_type) = 'historical' THEN 1 ELSE 0 END) AS historicals, \
+                SUM(CASE WHEN LOWER(server_type) = 'broker' THEN 1 ELSE 0 END) AS brokers, \
                 SUM(curr_size) AS used_bytes, \
                 SUM(max_size) AS max_bytes \
              FROM sys.servers",
@@ -129,7 +129,7 @@ impl DashboardDialect for DruidDashboard {
                 let duration_secs = i_dur_secs
                     .and_then(|i| val_f64(row, i))
                     .or_else(|| i_dur_ms.and_then(|i| val_f64(row, i)).map(|ms| ms / 1000.0))
-                    .map(|d| d.max(0.0));
+                    .filter(|d| *d >= 0.0);
                 Some(ServerSession {
                     id,
                     user: String::new(),
@@ -333,7 +333,7 @@ mod tests {
                     Value::Text("wikipedia".into()),
                     Value::Text("RUNNING".into()),
                     Value::Text("query_controller".into()),
-                    Value::Int(2500),
+                    Value::Int(-1),
                     Value::Text("127.0.0.1:8100".into()),
                     Value::Text("group-1".into()),
                 ],
@@ -355,9 +355,10 @@ mod tests {
         assert_eq!(sessions[0].database, "wikipedia");
         assert_eq!(sessions[0].state, "RUNNING");
         assert_eq!(sessions[0].command, "query_controller");
-        assert_eq!(sessions[0].duration_secs, Some(2.5));
+        assert_eq!(sessions[0].duration_secs, None);
         assert_eq!(sessions[0].client_addr.as_deref(), Some("127.0.0.1:8100"));
         assert!(sessions[0].is_active);
+        assert_eq!(sessions[1].duration_secs, Some(14.0));
         assert!(!sessions[1].is_active);
 
         let servers_res = QueryResult {
