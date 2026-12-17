@@ -10,7 +10,7 @@ use super::duckdb::is_duckdb_magic;
 use super::temp_secrets::TempSecretDir;
 use super::tools::{
     CommandSpec, MysqlFlavor, ToolInfo, ToolKind, append_clickhouse_connection,
-    append_mysql_connection, append_pg_connection_with_user,
+    append_mysql_connection, append_pg_connection_with_user, append_trino_presto_connection,
     build_mysql_dump_command_with_flavor, build_mysql_restore_command_with_flavor,
     build_pg_dump_command, build_pg_restore_command, clickhouse_native_port, default_env_removals,
 };
@@ -142,6 +142,10 @@ pub struct MysqlCli {
 pub struct SqliteCli;
 pub struct DuckDbCli;
 pub struct ClickHouseCli;
+pub struct TrinoCli {
+    tool: ToolKind,
+    password_env_var: &'static str,
+}
 
 pub static POSTGRES_CLI: PostgresCli = PostgresCli {
     default_user: "postgres",
@@ -164,6 +168,14 @@ pub static MARIADB_CLI: MysqlCli = MysqlCli {
 pub static SQLITE_CLI: SqliteCli = SqliteCli;
 pub static DUCKDB_CLI: DuckDbCli = DuckDbCli;
 pub static CLICKHOUSE_CLI: ClickHouseCli = ClickHouseCli;
+pub static TRINO_CLI: TrinoCli = TrinoCli {
+    tool: ToolKind::TrinoCli,
+    password_env_var: "TRINO_PASSWORD",
+};
+pub static PRESTO_CLI: TrinoCli = TrinoCli {
+    tool: ToolKind::PrestoCli,
+    password_env_var: "PRESTO_PASSWORD",
+};
 
 impl InteractiveCliDialect for PostgresCli {
     fn cli_tool(&self) -> ToolKind {
@@ -357,6 +369,40 @@ impl InteractiveCliDialect for ClickHouseCli {
             program: ctx.tool.path.clone(),
             args,
             env_additions: Vec::new(),
+            env_removals: default_env_removals(),
+        })
+    }
+}
+
+impl InteractiveCliDialect for TrinoCli {
+    fn cli_tool(&self) -> ToolKind {
+        self.tool
+    }
+
+    fn display_name(&self) -> &'static str {
+        self.tool.display_name_for(false)
+    }
+
+    fn install_hint(&self) -> &'static str {
+        self.tool.install_hint_for(false)
+    }
+
+    fn build_cli_command(&self, ctx: &mut CliCommandContext<'_>) -> Result<CommandSpec, String> {
+        let mut args = Vec::new();
+        let mut env = Vec::new();
+        append_trino_presto_connection(
+            ctx.cfg,
+            ctx.secrets,
+            ctx.database,
+            ctx.tunnel_port,
+            self.password_env_var,
+            &mut args,
+            &mut env,
+        )?;
+        Ok(CommandSpec {
+            program: ctx.tool.path.clone(),
+            args,
+            env_additions: env,
             env_removals: default_env_removals(),
         })
     }
@@ -759,10 +805,15 @@ pub fn backup_dialect(engine: EngineKind) -> DialectSupport<dyn BackupDialect> {
         EngineKind::QuestDb => DialectSupport::NotApplicable(
             "QuestDB uses server-managed filesystem checkpoints (/chkpt) rather than client-side SQL dumps",
         ),
-        EngineKind::Trino
-        | EngineKind::Presto
-        | EngineKind::Druid
-        | EngineKind::Pinot => DialectSupport::Todo("Wave 2 Task 5"),
+        EngineKind::Trino | EngineKind::Presto => DialectSupport::NotApplicable(
+            "Trino and Presto are stateless federated query engines over external storage and do not support client-side local dumps",
+        ),
+        EngineKind::Druid => DialectSupport::NotApplicable(
+            "Apache Druid stores immutable segments in deep storage and does not support client-side SQL dumps",
+        ),
+        EngineKind::Pinot => DialectSupport::NotApplicable(
+            "Apache Pinot stores immutable segments in deep storage and controller configs rather than client-side SQL dumps",
+        ),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB mongodump/mongorestore"),
         EngineKind::Redis => DialectSupport::Todo("Redis RDB/AOF backup & restore"),
     }
@@ -781,10 +832,14 @@ pub fn interactive_cli_dialect(engine: EngineKind) -> DialectSupport<dyn Interac
         EngineKind::Redshift => DialectSupport::Supported(&REDSHIFT_CLI),
         EngineKind::QuestDb => DialectSupport::Supported(&QUESTDB_CLI),
         EngineKind::Doris | EngineKind::StarRocks => DialectSupport::Supported(&MYSQL_CLI),
-        EngineKind::Trino
-        | EngineKind::Presto
-        | EngineKind::Druid
-        | EngineKind::Pinot => DialectSupport::Todo("Wave 2 Task 5"),
+        EngineKind::Trino => DialectSupport::Supported(&TRINO_CLI),
+        EngineKind::Presto => DialectSupport::Supported(&PRESTO_CLI),
+        EngineKind::Druid => DialectSupport::NotApplicable(
+            "Apache Druid is queried via HTTP SQL API and does not ship a standard interactive SQL CLI",
+        ),
+        EngineKind::Pinot => DialectSupport::NotApplicable(
+            "Apache Pinot is queried via broker HTTP SQL API and does not ship a standard interactive SQL CLI",
+        ),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB mongosh interactive CLI"),
         EngineKind::Redis => DialectSupport::Todo("Redis redis-cli interactive CLI"),
     }
@@ -875,6 +930,10 @@ mod tests {
             EngineKind::Doris,
             EngineKind::StarRocks,
             EngineKind::QuestDb,
+            EngineKind::Trino,
+            EngineKind::Presto,
+            EngineKind::Druid,
+            EngineKind::Pinot,
         ] {
             assert!(
                 matches!(backup_dialect(engine), DialectSupport::NotApplicable(_)),
@@ -901,6 +960,28 @@ mod tests {
             assert_eq!(olap.cli_tool(), ToolKind::MysqlClient);
             assert_eq!(olap.display_name(), "mysql");
             assert_eq!(olap.mysql_flavor(), Some(MysqlFlavor::OracleMysql));
+        }
+
+        let trino = interactive_cli_dialect(EngineKind::Trino)
+            .as_supported()
+            .expect("Trino CLI supported");
+        assert_eq!(trino.cli_tool(), ToolKind::TrinoCli);
+        assert_eq!(trino.display_name(), "trino");
+
+        let presto = interactive_cli_dialect(EngineKind::Presto)
+            .as_supported()
+            .expect("Presto CLI supported");
+        assert_eq!(presto.cli_tool(), ToolKind::PrestoCli);
+        assert_eq!(presto.display_name(), "presto");
+
+        for engine in [EngineKind::Druid, EngineKind::Pinot] {
+            assert!(
+                matches!(
+                    interactive_cli_dialect(engine),
+                    DialectSupport::NotApplicable(_)
+                ),
+                "{engine:?} interactive CLI should be NotApplicable"
+            );
         }
 
         for engine in [
@@ -982,6 +1063,28 @@ mod tests {
             assert_eq!(olap.cli_tool(), ToolKind::MysqlClient);
             assert_eq!(olap.display_name(), "mysql");
             assert_eq!(olap.mysql_flavor(), Some(MysqlFlavor::OracleMysql));
+        }
+
+        let trino = interactive_cli_dialect(EngineKind::Trino)
+            .as_supported()
+            .expect("Trino CLI supported");
+        assert_eq!(trino.cli_tool(), ToolKind::TrinoCli);
+        assert_eq!(trino.display_name(), "trino");
+
+        let presto = interactive_cli_dialect(EngineKind::Presto)
+            .as_supported()
+            .expect("Presto CLI supported");
+        assert_eq!(presto.cli_tool(), ToolKind::PrestoCli);
+        assert_eq!(presto.display_name(), "presto");
+
+        for engine in [EngineKind::Druid, EngineKind::Pinot] {
+            assert!(
+                matches!(
+                    interactive_cli_dialect(engine),
+                    DialectSupport::NotApplicable(_)
+                ),
+                "{engine:?} interactive CLI should be NotApplicable"
+            );
         }
 
         for engine in [
@@ -1340,6 +1443,99 @@ mod tests {
             assert_eq!(
                 crate::backup::tools::interactive_cli_remote_port(&cfg),
                 Some(9030)
+            );
+        }
+    }
+
+    #[test]
+    fn wave2_trino_and_presto_cli_build_safe_args_and_env_without_secret_leaks() {
+        use manta_core::connection::{EngineOptions, EnvTag, HttpAuthMode};
+
+        let base = tempfile::tempdir().unwrap();
+        let mut tmp = TempSecretDir::new(base.path()).unwrap();
+
+        for (engine, bin, env_var) in [
+            (EngineKind::Trino, "trino", "TRINO_PASSWORD"),
+            (EngineKind::Presto, "presto", "PRESTO_PASSWORD"),
+        ] {
+            let cli = interactive_cli_dialect(engine).as_supported().unwrap();
+            let tool = ToolInfo {
+                path: PathBuf::from(format!("/usr/bin/{bin}")),
+                version_line: None,
+                mysql_flavor: None,
+            };
+
+            let mut cfg = ConnectionConfig::new("olap", engine, EnvTag::Prod);
+            cfg.host = Some("coord.internal".into());
+            cfg.port = Some(8443);
+            cfg.username = Some("-weird-user".into());
+            cfg.tls.enabled = true;
+            cfg.tls.danger_accept_invalid_certs = true;
+            cfg.engine_options = Some(EngineOptions::TrinoPresto {
+                catalog: Some("hive".into()),
+                schema: Some("analytics".into()),
+                auth_mode: HttpAuthMode::Basic,
+            });
+            let secrets = ResolvedSecrets {
+                password: Some("top-secret-trino-pw".into()),
+                ..Default::default()
+            };
+
+            let spec = cli
+                .build_cli_command(&mut CliCommandContext {
+                    tool: &tool,
+                    cfg: &cfg,
+                    secrets: &secrets,
+                    database: "",
+                    tunnel_port: None,
+                    temp_dir: &mut tmp,
+                })
+                .unwrap();
+
+            assert!(spec.args.contains(&"--server=https://coord.internal:8443".into()));
+            assert!(spec.args.contains(&"--user=-weird-user".into()));
+            assert!(spec.args.contains(&"--catalog=hive".into()));
+            assert!(spec.args.contains(&"--schema=analytics".into()));
+            assert!(spec.args.contains(&"--insecure".into()));
+            assert!(spec.args.contains(&"--password".into()));
+            assert!(!spec.args.iter().any(|a| a.contains("top-secret-trino-pw")));
+            assert!(!format!("{spec:?}").contains("top-secret-trino-pw"));
+            assert!(
+                spec.env_additions
+                    .contains(&(env_var.into(), "top-secret-trino-pw".into()))
+            );
+            assert!(spec.env_removals.contains(&"TRINO_PASSWORD".into()));
+            assert!(spec.env_removals.contains(&"PRESTO_PASSWORD".into()));
+
+            // Tunnel overrides host/port to 127.0.0.1:<tunnel_port> and active database overrides catalog.
+            let tunneled = cli
+                .build_cli_command(&mut CliCommandContext {
+                    tool: &tool,
+                    cfg: &cfg,
+                    secrets: &ResolvedSecrets::default(),
+                    database: "iceberg",
+                    tunnel_port: Some(48080),
+                    temp_dir: &mut tmp,
+                })
+                .unwrap();
+            assert!(tunneled.args.contains(&"--server=https://127.0.0.1:48080".into()));
+            assert!(tunneled.args.contains(&"--catalog=iceberg".into()));
+            assert!(!tunneled.args.contains(&"--password".into()));
+            assert!(tunneled.env_additions.is_empty());
+
+            // Control characters in fields are rejected cleanly.
+            let mut bad = cfg.clone();
+            bad.username = Some("bad\nuser".into());
+            assert!(
+                cli.build_cli_command(&mut CliCommandContext {
+                    tool: &tool,
+                    cfg: &bad,
+                    secrets: &ResolvedSecrets::default(),
+                    database: "hive",
+                    tunnel_port: None,
+                    temp_dir: &mut tmp,
+                })
+                .is_err()
             );
         }
     }

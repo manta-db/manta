@@ -26,6 +26,8 @@ pub enum ToolKind {
     Sqlite3,
     DuckDbCli,
     ClickHouseClient,
+    TrinoCli,
+    PrestoCli,
 }
 
 fn is_mariadb_flavor(engine: EngineKind) -> bool {
@@ -52,6 +54,8 @@ impl ToolKind {
             (Self::Sqlite3, _) => "sqlite3",
             (Self::DuckDbCli, _) => "duckdb",
             (Self::ClickHouseClient, _) => "clickhouse-client",
+            (Self::TrinoCli, _) => "trino",
+            (Self::PrestoCli, _) => "presto",
         }
     }
 
@@ -79,6 +83,12 @@ impl ToolKind {
             (Self::ClickHouseClient, _) => {
                 "Install ClickHouse client tools (e.g. `brew install clickhouse` or `curl https://clickhouse.com/ | sh`) or set a custom binary path."
             }
+            (Self::TrinoCli, _) => {
+                "Install the Trino CLI (e.g. `brew install trino` or download from trino.io) or set a custom binary path."
+            }
+            (Self::PrestoCli, _) => {
+                "Install the Presto CLI (e.g. `brew install presto` or download from prestodb.io) or set a custom binary path."
+            }
         }
     }
 
@@ -98,6 +108,8 @@ impl ToolKind {
             (Self::Sqlite3, _) => &["sqlite3"],
             (Self::DuckDbCli, _) => &["duckdb"],
             (Self::ClickHouseClient, _) => &["clickhouse-client"],
+            (Self::TrinoCli, _) => &["trino"],
+            (Self::PrestoCli, _) => &["presto"],
         }
     }
 }
@@ -144,6 +156,8 @@ const AMBIENT_ENV_SCRUB: &[&str] = &[
     "MYSQL_HOST",
     "MYSQL_TCP_PORT",
     "CLICKHOUSE_PASSWORD",
+    "TRINO_PASSWORD",
+    "PRESTO_PASSWORD",
 ];
 
 /// Pure, testable process specification built before spawning a database CLI.
@@ -991,6 +1005,99 @@ pub(super) fn append_clickhouse_connection(
             xml.as_bytes(),
         )?;
         args.push(format!("--config-file={}", cfg_path.display()));
+    }
+
+    Ok(())
+}
+
+fn validate_cli_value<'a>(field: &str, value: &'a str) -> Result<&'a str, String> {
+    let trimmed = value.trim();
+    if trimmed.chars().any(char::is_control) {
+        return Err(format!("{field} contains disallowed control characters"));
+    }
+    Ok(trimmed)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_trino_presto_connection(
+    cfg: &ConnectionConfig,
+    secrets: &ResolvedSecrets,
+    database: &str,
+    tunnel_port: Option<u16>,
+    password_env_var: &str,
+    args: &mut Vec<String>,
+    env: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    let spec = cfg.engine.spec();
+    let (raw_host, port) = match tunnel_port {
+        Some(lp) => ("127.0.0.1", lp),
+        None => (
+            cfg.host
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+                .or(spec.default_host)
+                .unwrap_or("127.0.0.1"),
+            cfg.port
+                .or_else(|| default_port(cfg.engine))
+                .unwrap_or(8080),
+        ),
+    };
+    let host = validate_cli_value("Host", raw_host)?;
+    let scheme = if cfg.tls.enabled { "https" } else { "http" };
+    let host_fmt = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    args.push(format!("--server={scheme}://{host_fmt}:{port}"));
+
+    let raw_user = cfg
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .unwrap_or("manta");
+    let user = validate_cli_value("Username", raw_user)?;
+    args.push(format!("--user={user}"));
+
+    let (opt_catalog, opt_schema) = match &cfg.engine_options {
+        Some(EngineOptions::TrinoPresto {
+            catalog, schema, ..
+        }) => (
+            catalog.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            schema.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        ),
+        _ => (None, None),
+    };
+
+    let catalog = if !database.trim().is_empty() {
+        Some(database.trim())
+    } else {
+        opt_catalog.or_else(|| {
+            cfg.default_database
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+        })
+    };
+    if let Some(cat) = catalog {
+        let cat = validate_cli_value("Catalog", cat)?;
+        args.push(format!("--catalog={cat}"));
+    }
+
+    if let Some(sc) = opt_schema {
+        let sc = validate_cli_value("Schema", sc)?;
+        args.push(format!("--schema={sc}"));
+    }
+
+    if cfg.tls.enabled && cfg.tls.danger_accept_invalid_certs {
+        args.push("--insecure".to_string());
+    }
+
+    if let Some(pw) = secrets.password.as_deref().filter(|p| !p.is_empty()) {
+        args.push("--password".to_string());
+        env.push((password_env_var.to_string(), pw.to_string()));
     }
 
     Ok(())

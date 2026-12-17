@@ -267,6 +267,9 @@ pub enum TypeFamilyGroup {
     MsSql,
     ClickHouse,
     QuestDb,
+    Trino,
+    Druid,
+    Pinot,
 }
 
 /// Release readiness state enforced by the dialect completeness contract.
@@ -1094,7 +1097,7 @@ const TRINO_PRESTO_SQL: SqlSyntaxSpec = SqlSyntaxSpec {
     parser_dialect: SqlParserDialectKind::Trino,
     ddl_transactional: false,
     ddl_sync_group: None,
-    type_family_group: None,
+    type_family_group: Some(TypeFamilyGroup::Trino),
     case_insensitive_unquoted_idents: true,
     json_stored_as_text: false,
     supports_ilike: false,
@@ -1105,9 +1108,28 @@ const TRINO_PRESTO_SQL: SqlSyntaxSpec = SqlSyntaxSpec {
     extra_dangerous_functions: &[],
 };
 
+const TRINO_PRESTO_FEATURES: EngineFeatures = EngineFeatures {
+    supports_ddl_editor: true,
+    supports_schema_sync: false,
+    supports_row_sync: false,
+    supports_explain: true,
+    supports_explain_analyze: true,
+    supports_sessions: true,
+    supports_users_roles: false,
+    supports_maintenance: false,
+    supports_backup_restore: false,
+    supports_interactive_cli: true,
+    supports_sql_import: true,
+    supports_transfer: true,
+    supports_tls: true,
+    supports_ssh_tunnel: true,
+    supports_aws_iam: false,
+    supports_file_encryption: false,
+};
+
 pub(crate) const TRINO_SPEC: EngineSpec = EngineSpec {
     kind: EngineKind::Trino,
-    release_status: ReleaseStatus::InProgress,
+    release_status: ReleaseStatus::ReleaseComplete,
     label: "Trino",
     short_badge: "TR",
     category: EngineCategory::Analytics,
@@ -1125,12 +1147,12 @@ pub(crate) const TRINO_SPEC: EngineSpec = EngineSpec {
     sql: Some(TRINO_PRESTO_SQL),
     server_extra_fields: TRINO_PRESTO_EXTRA_FIELDS,
     options_kind: EngineOptionsKind::TrinoPresto,
-    features: NON_SQL_SERVER_FEATURES,
+    features: TRINO_PRESTO_FEATURES,
 };
 
 pub(crate) const PRESTO_SPEC: EngineSpec = EngineSpec {
     kind: EngineKind::Presto,
-    release_status: ReleaseStatus::InProgress,
+    release_status: ReleaseStatus::ReleaseComplete,
     label: "Presto",
     short_badge: "PR",
     category: EngineCategory::Analytics,
@@ -1148,12 +1170,12 @@ pub(crate) const PRESTO_SPEC: EngineSpec = EngineSpec {
     sql: Some(TRINO_PRESTO_SQL),
     server_extra_fields: TRINO_PRESTO_EXTRA_FIELDS,
     options_kind: EngineOptionsKind::TrinoPresto,
-    features: NON_SQL_SERVER_FEATURES,
+    features: TRINO_PRESTO_FEATURES,
 };
 
 pub(crate) const DRUID_SPEC: EngineSpec = EngineSpec {
     kind: EngineKind::Druid,
-    release_status: ReleaseStatus::InProgress,
+    release_status: ReleaseStatus::ReleaseComplete,
     label: "Druid",
     short_badge: "DU",
     category: EngineCategory::Analytics,
@@ -1179,7 +1201,7 @@ pub(crate) const DRUID_SPEC: EngineSpec = EngineSpec {
         parser_dialect: SqlParserDialectKind::Generic,
         ddl_transactional: false,
         ddl_sync_group: None,
-        type_family_group: None,
+        type_family_group: Some(TypeFamilyGroup::Druid),
         case_insensitive_unquoted_idents: false,
         json_stored_as_text: false,
         supports_ilike: false,
@@ -1191,12 +1213,29 @@ pub(crate) const DRUID_SPEC: EngineSpec = EngineSpec {
     }),
     server_extra_fields: DRUID_EXTRA_FIELDS,
     options_kind: EngineOptionsKind::Druid,
-    features: NON_SQL_SERVER_FEATURES,
+    features: EngineFeatures {
+        supports_ddl_editor: false,
+        supports_schema_sync: false,
+        supports_row_sync: false,
+        supports_explain: true,
+        supports_explain_analyze: false,
+        supports_sessions: true,
+        supports_users_roles: false,
+        supports_maintenance: false,
+        supports_backup_restore: false,
+        supports_interactive_cli: false,
+        supports_sql_import: true,
+        supports_transfer: true,
+        supports_tls: true,
+        supports_ssh_tunnel: true,
+        supports_aws_iam: false,
+        supports_file_encryption: false,
+    },
 };
 
 pub(crate) const PINOT_SPEC: EngineSpec = EngineSpec {
     kind: EngineKind::Pinot,
-    release_status: ReleaseStatus::InProgress,
+    release_status: ReleaseStatus::ReleaseComplete,
     label: "Pinot",
     short_badge: "PN",
     category: EngineCategory::Analytics,
@@ -1222,7 +1261,7 @@ pub(crate) const PINOT_SPEC: EngineSpec = EngineSpec {
         parser_dialect: SqlParserDialectKind::Generic,
         ddl_transactional: false,
         ddl_sync_group: None,
-        type_family_group: None,
+        type_family_group: Some(TypeFamilyGroup::Pinot),
         case_insensitive_unquoted_idents: false,
         json_stored_as_text: false,
         supports_ilike: false,
@@ -1234,7 +1273,24 @@ pub(crate) const PINOT_SPEC: EngineSpec = EngineSpec {
     }),
     server_extra_fields: PINOT_EXTRA_FIELDS,
     options_kind: EngineOptionsKind::Pinot,
-    features: NON_SQL_SERVER_FEATURES,
+    features: EngineFeatures {
+        supports_ddl_editor: false,
+        supports_schema_sync: false,
+        supports_row_sync: false,
+        supports_explain: true,
+        supports_explain_analyze: false,
+        supports_sessions: false,
+        supports_users_roles: false,
+        supports_maintenance: false,
+        supports_backup_restore: false,
+        supports_interactive_cli: false,
+        supports_sql_import: false,
+        supports_transfer: true,
+        supports_tls: true,
+        supports_ssh_tunnel: true,
+        supports_aws_iam: false,
+        supports_file_encryption: false,
+    },
 };
 
 pub(crate) const MONGODB_SPEC: EngineSpec = EngineSpec {
@@ -1494,18 +1550,14 @@ mod tests {
             EngineKind::Doris,
             EngineKind::StarRocks,
             EngineKind::QuestDb,
-        ] {
-            assert_eq!(e.spec().release_status, ReleaseStatus::ReleaseComplete);
-        }
-        for e in [
-            EngineKind::MsSql,
             EngineKind::Trino,
             EngineKind::Presto,
             EngineKind::Druid,
             EngineKind::Pinot,
-            EngineKind::MongoDb,
-            EngineKind::Redis,
         ] {
+            assert_eq!(e.spec().release_status, ReleaseStatus::ReleaseComplete);
+        }
+        for e in [EngineKind::MsSql, EngineKind::MongoDb, EngineKind::Redis] {
             assert_eq!(e.spec().release_status, ReleaseStatus::InProgress);
         }
 
@@ -1631,9 +1683,13 @@ mod tests {
             EngineKind::Doris,
             EngineKind::StarRocks,
             EngineKind::QuestDb,
+            EngineKind::Trino,
+            EngineKind::Presto,
+            EngineKind::Druid,
         ] {
             assert!(e.spec().features.supports_sql_import, "{e:?}");
         }
+        assert!(!EngineKind::Pinot.spec().features.supports_sql_import);
 
         // MongoDB & Redis
         assert_eq!(
@@ -1869,7 +1925,7 @@ mod tests {
             ),
         ] {
             let spec = engine.spec();
-            assert_eq!(spec.release_status, ReleaseStatus::InProgress);
+            assert_eq!(spec.release_status, ReleaseStatus::ReleaseComplete);
             assert_eq!(spec.category, EngineCategory::Analytics);
             assert_eq!(spec.label, label);
             assert_eq!(spec.short_badge, badge);
@@ -1890,24 +1946,29 @@ mod tests {
             assert!(spec.features.supports_tls);
             assert!(spec.features.supports_ssh_tunnel);
             assert!(!spec.features.supports_aws_iam);
-            assert!(!spec.features.supports_ddl_editor);
+            assert!(spec.features.supports_ddl_editor);
             assert!(!spec.features.supports_schema_sync);
-            assert!(!spec.features.supports_explain);
-            assert!(!spec.features.supports_sessions);
+            assert!(!spec.features.supports_row_sync);
+            assert!(spec.features.supports_explain);
+            assert!(spec.features.supports_explain_analyze);
+            assert!(spec.features.supports_sessions);
+            assert!(!spec.features.supports_users_roles);
+            assert!(!spec.features.supports_maintenance);
             assert!(!spec.features.supports_backup_restore);
-            assert!(!spec.features.supports_interactive_cli);
-            assert!(!spec.features.supports_transfer);
+            assert!(spec.features.supports_interactive_cli);
+            assert!(spec.features.supports_sql_import);
+            assert!(spec.features.supports_transfer);
             let sql = spec.sql.unwrap();
             assert_eq!(sql.parser_dialect, SqlParserDialectKind::Trino);
             assert_eq!(sql.quote_style, IdentQuoteStyle::DoubleQuote);
             assert_eq!(sql.param_style, BindParamStyle::QuestionMark);
             assert_eq!(sql.ddl_sync_group, None);
-            assert_eq!(sql.type_family_group, None);
+            assert_eq!(sql.type_family_group, Some(TypeFamilyGroup::Trino));
             assert!(!sql.supports_ilike);
         }
 
         let du = EngineKind::Druid.spec();
-        assert_eq!(du.release_status, ReleaseStatus::InProgress);
+        assert_eq!(du.release_status, ReleaseStatus::ReleaseComplete);
         assert_eq!(du.category, EngineCategory::Analytics);
         assert_eq!(du.label, "Druid");
         assert_eq!(du.short_badge, "DU");
@@ -1925,16 +1986,27 @@ mod tests {
         assert_eq!(du.server_extra_fields[0].label, "Bearer Token (optional)");
         assert!(du.features.supports_tls);
         assert!(du.features.supports_ssh_tunnel);
+        assert!(!du.features.supports_ddl_editor);
+        assert!(!du.features.supports_schema_sync);
+        assert!(du.features.supports_explain);
+        assert!(!du.features.supports_explain_analyze);
+        assert!(du.features.supports_sessions);
+        assert!(!du.features.supports_users_roles);
+        assert!(!du.features.supports_maintenance);
+        assert!(!du.features.supports_backup_restore);
+        assert!(!du.features.supports_interactive_cli);
+        assert!(du.features.supports_sql_import);
+        assert!(du.features.supports_transfer);
         let du_sql = du.sql.unwrap();
         assert_eq!(du_sql.parser_dialect, SqlParserDialectKind::Generic);
         assert_eq!(du_sql.quote_style, IdentQuoteStyle::DoubleQuote);
         assert_eq!(du_sql.param_style, BindParamStyle::QuestionMark);
         assert_eq!(du_sql.ddl_sync_group, None);
-        assert_eq!(du_sql.type_family_group, None);
+        assert_eq!(du_sql.type_family_group, Some(TypeFamilyGroup::Druid));
         assert_eq!(du_sql.extra_dangerous_functions, &["extern"]);
 
         let pn = EngineKind::Pinot.spec();
-        assert_eq!(pn.release_status, ReleaseStatus::InProgress);
+        assert_eq!(pn.release_status, ReleaseStatus::ReleaseComplete);
         assert_eq!(pn.category, EngineCategory::Analytics);
         assert_eq!(pn.label, "Pinot");
         assert_eq!(pn.short_badge, "PN");
@@ -1957,11 +2029,22 @@ mod tests {
         assert_eq!(pn.server_extra_fields[1].label, "Bearer Token (optional)");
         assert!(pn.features.supports_tls);
         assert!(pn.features.supports_ssh_tunnel);
+        assert!(!pn.features.supports_ddl_editor);
+        assert!(!pn.features.supports_schema_sync);
+        assert!(pn.features.supports_explain);
+        assert!(!pn.features.supports_explain_analyze);
+        assert!(!pn.features.supports_sessions);
+        assert!(!pn.features.supports_users_roles);
+        assert!(!pn.features.supports_maintenance);
+        assert!(!pn.features.supports_backup_restore);
+        assert!(!pn.features.supports_interactive_cli);
+        assert!(!pn.features.supports_sql_import);
+        assert!(pn.features.supports_transfer);
         let pn_sql = pn.sql.unwrap();
         assert_eq!(pn_sql.parser_dialect, SqlParserDialectKind::Generic);
         assert_eq!(pn_sql.quote_style, IdentQuoteStyle::DoubleQuote);
         assert_eq!(pn_sql.param_style, BindParamStyle::QuestionMark);
         assert_eq!(pn_sql.ddl_sync_group, None);
-        assert_eq!(pn_sql.type_family_group, None);
+        assert_eq!(pn_sql.type_family_group, Some(TypeFamilyGroup::Pinot));
     }
 }

@@ -63,7 +63,10 @@ pub(crate) fn sql_literal(engine: EngineKind, v: &Value, exact: bool) -> String 
                     | TypeFamilyGroup::Sqlite
                     | TypeFamilyGroup::DuckDb
                     | TypeFamilyGroup::MsSql
-                    | TypeFamilyGroup::ClickHouse,
+                    | TypeFamilyGroup::ClickHouse
+                    | TypeFamilyGroup::Trino
+                    | TypeFamilyGroup::Druid
+                    | TypeFamilyGroup::Pinot,
                 )
                 | None => format!("X'{hex}'"),
             }
@@ -98,7 +101,7 @@ pub fn unique_names(columns: &[ColumnInfo]) -> Vec<String> {
 /// True for column types whose values must keep their exact digits.
 pub fn is_exact_number_type(data_type: &str) -> bool {
     let base = data_type.split('(').next().unwrap_or("").trim();
-    ["numeric", "decimal", "newdecimal", "longlong"]
+    ["numeric", "decimal", "newdecimal", "longlong", "big_decimal"]
         .iter()
         .any(|t| base.eq_ignore_ascii_case(t))
 }
@@ -153,5 +156,9 @@ mod tests {
         assert_eq!(sql_literal(EngineKind::Doris, &bytes, false), "X'dead'");
         assert_eq!(sql_literal(EngineKind::StarRocks, &bytes, false), "X'dead'");
         assert_eq!(sql_literal(EngineKind::MySql, &bytes, false), "X'dead'");
+        assert_eq!(sql_literal(EngineKind::Trino, &bytes, false), "X'dead'");
+        assert_eq!(sql_literal(EngineKind::Presto, &bytes, false), "X'dead'");
+        assert_eq!(sql_literal(EngineKind::Druid, &bytes, false), "X'dead'");
+        assert_eq!(sql_literal(EngineKind::Pinot, &bytes, false), "X'dead'");
     }
 }

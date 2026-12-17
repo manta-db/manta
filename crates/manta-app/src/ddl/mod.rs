@@ -9,6 +9,7 @@ pub mod postgres;
 pub mod questdb;
 pub mod redshift;
 pub mod sqlite;
+pub mod trino;
 
 use manta_core::connection::EngineKind;
 use manta_core::engine_spec::{DdlSyncGroup, DialectSupport};
@@ -222,10 +223,13 @@ pub fn ddl_dialect(engine: EngineKind) -> DialectSupport<dyn DdlDialect> {
             DialectSupport::Supported(&olap_mysql::OLAP_MYSQL_DDL)
         }
         EngineKind::QuestDb => DialectSupport::Supported(&questdb::QUESTDB_DDL),
-        EngineKind::Trino
-        | EngineKind::Presto
-        | EngineKind::Druid
-        | EngineKind::Pinot => DialectSupport::Todo("Wave 2 Task 5"),
+        EngineKind::Trino | EngineKind::Presto => DialectSupport::Supported(&trino::TRINO_DDL),
+        EngineKind::Druid => DialectSupport::NotApplicable(
+            "Apache Druid manages datasource schemas via ingestion specs rather than SQL DDL",
+        ),
+        EngineKind::Pinot => DialectSupport::NotApplicable(
+            "Apache Pinot manages table schemas via controller JSON configs rather than SQL DDL",
+        ),
         EngineKind::MongoDb | EngineKind::Redis => {
             DialectSupport::NotApplicable("Non-relational engine has no SQL table DDL")
         }
@@ -678,6 +682,28 @@ mod tests {
         assert!(!questdb.transactional_ddl());
         assert!(!questdb.schema_capabilities(false).can_alter_column_def);
 
+        let trino = ddl_dialect(EngineKind::Trino)
+            .as_supported()
+            .expect("Trino should be Supported");
+        let presto = ddl_dialect(EngineKind::Presto)
+            .as_supported()
+            .expect("Presto should be Supported");
+        assert!(std::ptr::addr_eq(trino, presto));
+        assert_eq!(trino.sync_group(), None);
+        assert!(!trino.transactional_ddl());
+        assert!(!trino.schema_capabilities(true).can_edit_pk);
+        assert!(!trino.schema_capabilities(true).can_edit_auto);
+        assert!(!trino.schema_capabilities(true).can_alter_indexes);
+        assert!(!trino.schema_capabilities(true).can_alter_foreign_keys);
+        assert!(!trino.schema_capabilities(false).can_alter_column_def);
+
+        for engine in [EngineKind::Druid, EngineKind::Pinot] {
+            assert!(
+                matches!(ddl_dialect(engine), DialectSupport::NotApplicable(_)),
+                "{engine:?} should be NotApplicable"
+            );
+        }
+
         assert!(
             matches!(ddl_dialect(EngineKind::MsSql), DialectSupport::Todo(_)),
             "MsSql should be Todo"
@@ -781,6 +807,8 @@ mod tests {
             EngineKind::Doris,
             EngineKind::StarRocks,
             EngineKind::QuestDb,
+            EngineKind::Trino,
+            EngineKind::Presto,
         ] {
             let mut state = SchemaEditorState::new_create(engine, None);
             state.set_table_name("events");

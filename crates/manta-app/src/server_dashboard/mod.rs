@@ -3,12 +3,14 @@
 
 mod clickhouse;
 pub mod dialect;
+mod druid;
 mod duckdb;
 mod mysql;
 mod olap_mysql;
 mod postgres;
 mod redshift;
 mod sqlite;
+mod trino;
 
 pub use dialect::{DashboardDialect, dashboard_dialect};
 
