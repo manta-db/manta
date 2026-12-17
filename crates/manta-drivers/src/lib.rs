@@ -32,6 +32,8 @@ pub mod sqlite;
 pub mod ssh;
 pub mod store;
 pub mod tls;
+#[cfg(any(feature = "trino", feature = "presto"))]
+pub mod trino_presto;
 
 use std::sync::Arc;
 
@@ -40,11 +42,11 @@ use manta_core::driver::DriverRegistry;
 use crate::ssh::SshTunnelManager;
 
 /// Registers every driver whose cargo feature is enabled. Drivers that can tunnel
-/// (PostgreSQL, Redshift, QuestDB, MySQL, MariaDB, Doris, StarRocks, ClickHouse, MSSQL, Redis, MongoDB)
+/// (PostgreSQL, Redshift, QuestDB, MySQL, MariaDB, Doris, StarRocks, ClickHouse, Trino, Presto, MSSQL, Redis, MongoDB)
 /// share `ssh`; each driver owns its tunnel for its lifetime.
 // Without a tunnelling driver `ssh` (and, with no driver at all, `reg`) goes unused.
 #[cfg_attr(
-    not(any(feature = "postgres", feature = "redshift", feature = "questdb", feature = "mysql", feature = "doris", feature = "starrocks", feature = "clickhouse", feature = "mssql", feature = "redis", feature = "mongodb")),
+    not(any(feature = "postgres", feature = "redshift", feature = "questdb", feature = "mysql", feature = "doris", feature = "starrocks", feature = "clickhouse", feature = "trino", feature = "presto", feature = "mssql", feature = "redis", feature = "mongodb")),
     allow(unused_variables)
 )]
 pub fn register_builtin_drivers(reg: &mut DriverRegistry, ssh: Arc<SshTunnelManager>) {
@@ -140,6 +142,29 @@ pub fn register_builtin_drivers(reg: &mut DriverRegistry, ssh: Arc<SshTunnelMana
                 })
             }),
         );
+    }
+    #[cfg(any(feature = "trino", feature = "presto"))]
+    {
+        let engines: &[manta_core::connection::EngineKind] = &[
+            #[cfg(feature = "trino")]
+            manta_core::connection::EngineKind::Trino,
+            #[cfg(feature = "presto")]
+            manta_core::connection::EngineKind::Presto,
+        ];
+        for &engine in engines {
+            let ssh = ssh.clone();
+            reg.register(
+                engine,
+                Arc::new(move |(cfg, secrets)| {
+                    let ssh = ssh.clone();
+                    Box::pin(async move {
+                        let drv =
+                            trino_presto::TrinoPrestoDriver::connect(&cfg, &secrets, ssh).await?;
+                        Ok(Arc::new(drv) as Arc<dyn manta_core::driver::DriverAdapter>)
+                    })
+                }),
+            );
+        }
     }
     #[cfg(feature = "mssql")]
     {
