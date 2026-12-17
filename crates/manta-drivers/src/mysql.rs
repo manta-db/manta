@@ -20,11 +20,11 @@ use manta_core::classifier::{QueryClassifier, StatementKind};
 use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::driver::{
     CellEdit, ColumnInfo, ColumnOrigin, DataModel, DriverAdapter, DriverCapabilities, FailedRow,
-    FailedStatement, ForeignKeyInfo, ImportBatchMsg, IndexInfo, ObjectSchema, PageRequest,
-    QueryResult, ReadBatch, ReadSource, ReferencingKey, RoutineDefinition, RoutineInfo,
-    RoutineKind, RowErrorPolicy, RowImportOutcome, RowImportPlan, RowImportProgress, RowMutation,
-    SchemaSummary, ScriptRunResult, ScriptStatementOutcome, SqlChunk, SqlImportOutcome,
-    SqlImportProgress, SqlStreamMsg, Value, script_sql_preview,
+    FailedStatement, ForeignKeyInfo, ImportBatchMsg, ImportedRow, IndexInfo, ObjectSchema,
+    PageRequest, QueryResult, ReadBatch, ReadSource, ReferencingKey, RoutineDefinition,
+    RoutineInfo, RoutineKind, RowErrorPolicy, RowImportOutcome, RowImportPlan, RowImportProgress,
+    RowMutation, SchemaSummary, ScriptRunResult, ScriptStatementOutcome, SqlChunk,
+    SqlImportOutcome, SqlImportProgress, SqlStreamMsg, Value, script_sql_preview,
 };
 use manta_core::{MantaError, Result};
 use mysql_async::consts::{ColumnFlags, ColumnType};
@@ -215,12 +215,108 @@ pub(crate) fn validate_read_query(
     Ok(())
 }
 
-fn quote_mysql_literal(s: &str) -> String {
+pub(crate) fn quote_mysql_literal(s: &str) -> String {
     let escaped = s
         .replace('\\', "\\\\")
         .replace('\'', "''")
-        .replace('\0', "\\0");
+        .replace('\0', "\\0")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\x1a', "\\Z");
     format!("'{escaped}'")
+}
+
+pub(crate) fn value_to_mysql_literal(v: &Value) -> String {
+    use std::fmt::Write;
+    match v {
+        Value::Null => "NULL".into(),
+        Value::Bool(b) => if *b { "1" } else { "0" }.into(),
+        Value::Int(i) => i.to_string(),
+        Value::Float(f) => {
+            if f.is_finite() {
+                f.to_string()
+            } else {
+                "NULL".into()
+            }
+        }
+        Value::Text(s) => quote_mysql_literal(s),
+        Value::Bytes(b) => {
+            let mut hex = String::with_capacity(b.len() * 2 + 3);
+            hex.push_str("X'");
+            for byte in b {
+                let _ = write!(hex, "{byte:02x}");
+            }
+            hex.push('\'');
+            hex
+        }
+        Value::Json(j) => quote_mysql_literal(&j.to_string()),
+    }
+}
+
+pub(crate) fn build_batch_insert_text_sql_in(
+    engine: EngineKind,
+    schema: Option<&str>,
+    table: &str,
+    columns: &[String],
+    rows: &[&[Value]],
+) -> Result<String> {
+    if columns.is_empty() {
+        return Err(MantaError::QueryRejected(
+            "batch insert requires at least one column".into(),
+        ));
+    }
+    if rows.is_empty() {
+        return Err(MantaError::QueryRejected(
+            "batch insert requires at least one row".into(),
+        ));
+    }
+    let target = quote_qualified(engine, schema, table);
+    let cols: Vec<String> = columns.iter().map(|c| quote_ident(engine, c)).collect();
+    let mut sql = format!("INSERT INTO {target} ({}) VALUES ", cols.join(", "));
+    for (r_idx, row) in rows.iter().enumerate() {
+        if r_idx > 0 {
+            sql.push_str(", ");
+        }
+        sql.push('(');
+        for c_idx in 0..columns.len() {
+            if c_idx > 0 {
+                sql.push_str(", ");
+            }
+            let val = row.get(c_idx).unwrap_or(&Value::Null);
+            sql.push_str(&value_to_mysql_literal(val));
+        }
+        sql.push(')');
+    }
+    Ok(sql)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn exec_import_rows(
+    flavor: MySqlFlavor,
+    engine: EngineKind,
+    conn: &mut Conn,
+    schema: Option<&str>,
+    table: &str,
+    columns: &[String],
+    prepared_sql: Option<&str>,
+    rows: &[ImportedRow],
+) -> Result<()> {
+    if flavor.uses_prepared_read() {
+        let params: Vec<MyValue> = rows
+            .iter()
+            .flat_map(|r| r.values.iter().map(to_my))
+            .collect();
+        let sql = prepared_sql.ok_or_else(|| {
+            MantaError::Driver("missing prepared SQL template for row import".into())
+        })?;
+        conn.exec_drop(sql, Params::Positional(params))
+            .await
+            .map_err(my_err)
+    } else {
+        let row_slices: Vec<&[Value]> = rows.iter().map(|r| r.values.as_slice()).collect();
+        let sql = build_batch_insert_text_sql_in(engine, schema, table, columns, &row_slices)?;
+        conn.query_drop(sql).await.map_err(my_err)
+    }
 }
 
 fn schema_object_predicate(db: &str, object: Option<&str>) -> String {
@@ -1619,13 +1715,17 @@ impl DriverAdapter for MySqlDriver {
             Err(e) => {
                 if self.flavor.supports_transactions() {
                     let _ = conn.query_drop("ROLLBACK").await;
-                } else {
+                }
+                if !self.flavor.resets_connection() || !self.flavor.supports_transactions() {
                     let _ = conn.disconnect().await;
                 }
                 return Err(e);
             }
         };
         if !self.flavor.supports_transactions() {
+            if !self.flavor.resets_connection() {
+                let _ = conn.disconnect().await;
+            }
             return Ok(QueryResult {
                 rows_affected,
                 execution_time_ms: start.elapsed().as_millis() as u64,
@@ -1634,7 +1734,7 @@ impl DriverAdapter for MySqlDriver {
         }
         // Changing transaction characteristics is an error exactly while a transaction is open
         // (MySQL and MariaDB alike); READ WRITE is the default, so the idle case is a no-op.
-        match conn.query_drop("SET TRANSACTION READ WRITE").await {
+        let out = match conn.query_drop("SET TRANSACTION READ WRITE").await {
             Ok(()) => Ok(QueryResult {
                 rows_affected,
                 execution_time_ms: start.elapsed().as_millis() as u64,
@@ -1650,7 +1750,11 @@ impl DriverAdapter for MySqlDriver {
                 let _ = conn.query_drop("ROLLBACK").await;
                 Err(my_err(e))
             }
+        };
+        if !self.flavor.resets_connection() {
+            let _ = conn.disconnect().await;
         }
+        out
     }
 
     async fn execute_script(
@@ -1912,11 +2016,20 @@ impl DriverAdapter for MySqlDriver {
         mut rx: tokio::sync::mpsc::Receiver<ImportBatchMsg>,
         progress_tx: tokio::sync::mpsc::Sender<RowImportProgress>,
     ) -> Result<RowImportOutcome> {
-        if plan.single_transaction && !self.flavor.supports_transactions() {
-            return Err(MantaError::Unsupported(format!(
-                "{} does not support single-transaction row import",
-                self.engine.spec().label
-            )));
+        let supports_tx = self.flavor.supports_transactions();
+        if !supports_tx {
+            if plan.single_transaction {
+                return Err(MantaError::Unsupported(format!(
+                    "{} does not support single-transaction row import",
+                    self.engine.spec().label
+                )));
+            }
+            if plan.on_error == RowErrorPolicy::Rollback {
+                return Err(MantaError::Unsupported(format!(
+                    "{} does not support rollback row-import policy without transactions",
+                    self.engine.spec().label
+                )));
+            }
         }
         if plan.columns.is_empty() {
             return Err(MantaError::QueryRejected(
@@ -1926,13 +2039,17 @@ impl DriverAdapter for MySqlDriver {
         let (mut conn, mut exec) = self.acquire(database).await?;
         let schema = self.effective_db(database).map(str::to_string);
         let cap = batch_row_cap(self.engine, plan.columns.len(), 500);
-        let single_sql = build_batch_insert_sql_in(
-            self.engine,
-            schema.as_deref(),
-            &plan.target_table,
-            &plan.columns,
-            1,
-        )?;
+        let single_sql = if self.flavor.uses_prepared_read() {
+            Some(build_batch_insert_sql_in(
+                self.engine,
+                schema.as_deref(),
+                &plan.target_table,
+                &plan.columns,
+                1,
+            )?)
+        } else {
+            None
+        };
         let drop_sql = drop_table_if_exists_sql(self.engine, schema.as_deref(), &plan.target_table);
         let mut created_table = false;
 
@@ -1981,18 +2098,29 @@ impl DriverAdapter for MySqlDriver {
                                     .await
                                     .map_err(my_err)?;
                             }
-                            let batch_sql = build_batch_insert_sql_in(
+                            let batch_sql = if self.flavor.uses_prepared_read() {
+                                Some(build_batch_insert_sql_in(
+                                    self.engine,
+                                    schema.as_deref(),
+                                    &plan.target_table,
+                                    &plan.columns,
+                                    slice.len(),
+                                )?)
+                            } else {
+                                None
+                            };
+                            match exec_import_rows(
+                                self.flavor,
                                 self.engine,
+                                &mut conn,
                                 schema.as_deref(),
                                 &plan.target_table,
                                 &plan.columns,
-                                slice.len(),
-                            )?;
-                            let params: Vec<MyValue> = slice
-                                .iter()
-                                .flat_map(|r| r.values.iter().map(to_my))
-                                .collect();
-                            match conn.exec_drop(&batch_sql, Params::Positional(params)).await {
+                                batch_sql.as_deref(),
+                                slice,
+                            )
+                            .await
+                            {
                                 Ok(()) => {
                                     if use_sp {
                                         conn.query_drop("RELEASE SAVEPOINT manta_imp_batch")
@@ -2033,27 +2161,30 @@ impl DriverAdapter for MySqlDriver {
                                         RowErrorPolicy::Rollback => {
                                             let mut fatal = FailedRow {
                                                 row_number: slice[0].row_number,
-                                                error: my_err(batch_err).to_string(),
+                                                error: batch_err.to_string(),
                                             };
-                                            if self.flavor.supports_transactions()
+                                            if supports_tx
                                                 && conn
                                                     .query_drop("SAVEPOINT manta_imp_probe")
                                                     .await
                                                     .is_ok()
                                             {
                                                 for row in slice {
-                                                    let p: Vec<MyValue> =
-                                                        row.values.iter().map(to_my).collect();
-                                                    if let Err(e) = conn
-                                                        .exec_drop(
-                                                            &single_sql,
-                                                            Params::Positional(p),
-                                                        )
-                                                        .await
+                                                    if let Err(e) = exec_import_rows(
+                                                        self.flavor,
+                                                        self.engine,
+                                                        &mut conn,
+                                                        schema.as_deref(),
+                                                        &plan.target_table,
+                                                        &plan.columns,
+                                                        single_sql.as_deref(),
+                                                        std::slice::from_ref(row),
+                                                    )
+                                                    .await
                                                     {
                                                         fatal = FailedRow {
                                                             row_number: row.row_number,
-                                                            error: my_err(e).to_string(),
+                                                            error: e.to_string(),
                                                         };
                                                         break;
                                                     }
@@ -2076,7 +2207,7 @@ impl DriverAdapter for MySqlDriver {
                                             return Ok(RowImportOutcome {
                                                 inserted: 0,
                                                 failed_count: 1,
-                                                rolled_back: true,
+                                                rolled_back: supports_tx,
                                                 fatal_error: Some(fatal),
                                             });
                                         }
@@ -2084,11 +2215,17 @@ impl DriverAdapter for MySqlDriver {
                                             let mut batch_ok = 0u64;
                                             let mut last_rn = 0u64;
                                             for row in slice {
-                                                let p: Vec<MyValue> =
-                                                    row.values.iter().map(to_my).collect();
-                                                match conn
-                                                    .exec_drop(&single_sql, Params::Positional(p))
-                                                    .await
+                                                match exec_import_rows(
+                                                    self.flavor,
+                                                    self.engine,
+                                                    &mut conn,
+                                                    schema.as_deref(),
+                                                    &plan.target_table,
+                                                    &plan.columns,
+                                                    single_sql.as_deref(),
+                                                    std::slice::from_ref(row),
+                                                )
+                                                .await
                                                 {
                                                     Ok(()) => {
                                                         batch_ok += 1;
@@ -2111,7 +2248,7 @@ impl DriverAdapter for MySqlDriver {
                                                             rolled_back: false,
                                                             fatal_error: Some(FailedRow {
                                                                 row_number: row.row_number,
-                                                                error: my_err(e).to_string(),
+                                                                error: e.to_string(),
                                                             }),
                                                         });
                                                     }
@@ -2140,11 +2277,17 @@ impl DriverAdapter for MySqlDriver {
                                                         .await
                                                         .map_err(my_err)?;
                                                 }
-                                                let p: Vec<MyValue> =
-                                                    row.values.iter().map(to_my).collect();
-                                                match conn
-                                                    .exec_drop(&single_sql, Params::Positional(p))
-                                                    .await
+                                                match exec_import_rows(
+                                                    self.flavor,
+                                                    self.engine,
+                                                    &mut conn,
+                                                    schema.as_deref(),
+                                                    &plan.target_table,
+                                                    &plan.columns,
+                                                    single_sql.as_deref(),
+                                                    std::slice::from_ref(row),
+                                                )
+                                                .await
                                                 {
                                                     Ok(()) => {
                                                         if use_sp {
@@ -2173,7 +2316,7 @@ impl DriverAdapter for MySqlDriver {
                                                         total_failed += 1;
                                                         failed_rows.push(FailedRow {
                                                             row_number: row.row_number,
-                                                            error: my_err(e).to_string(),
+                                                            error: e.to_string(),
                                                         });
                                                     }
                                                 }
@@ -2207,7 +2350,7 @@ impl DriverAdapter for MySqlDriver {
         .await;
 
         exec.finish();
-        if out.is_err() {
+        if out.is_err() || !self.flavor.resets_connection() {
             let _ = conn.disconnect().await;
         }
         out
@@ -2721,7 +2864,71 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
+
+            let (imp_tx, imp_rx) = tokio::sync::mpsc::channel(1);
+            drop(imp_tx);
+            let (prog_tx, _prog_rx) = tokio::sync::mpsc::channel(1);
+            let rollback_plan = RowImportPlan {
+                create_table_sql: None,
+                target_table: "events".into(),
+                columns: vec!["id".into()],
+                single_transaction: false,
+                on_error: RowErrorPolicy::Rollback,
+            };
+            assert!(matches!(
+                driver
+                    .import_rows("analytics", rollback_plan, imp_rx, prog_tx)
+                    .await,
+                Err(MantaError::Unsupported(_))
+            ));
         }
+    }
+
+    #[test]
+    fn olap_mysql_value_to_mysql_literal_and_batch_insert_text_sql() {
+        assert_eq!(value_to_mysql_literal(&Value::Null), "NULL");
+        assert_eq!(value_to_mysql_literal(&Value::Bool(true)), "1");
+        assert_eq!(value_to_mysql_literal(&Value::Bool(false)), "0");
+        assert_eq!(value_to_mysql_literal(&Value::Int(-42)), "-42");
+        assert_eq!(value_to_mysql_literal(&Value::Float(3.5)), "3.5");
+        assert_eq!(value_to_mysql_literal(&Value::Float(f64::NAN)), "NULL");
+        assert_eq!(
+            value_to_mysql_literal(&Value::Float(f64::INFINITY)),
+            "NULL"
+        );
+        assert_eq!(
+            value_to_mysql_literal(&Value::Text("a'b\\c\0d\ne\rf\x1ag".into())),
+            "'a''b\\\\c\\0d\\ne\\rf\\Zg'"
+        );
+        assert_eq!(
+            value_to_mysql_literal(&Value::Bytes(vec![0x01, 0xab, 0xff])),
+            "X'01abff'"
+        );
+        assert_eq!(value_to_mysql_literal(&Value::Bytes(vec![])), "X''");
+        assert_eq!(
+            value_to_mysql_literal(&Value::Json(serde_json::json!({"k": "v'1"}))),
+            "'{\"k\":\"v''1\"}'"
+        );
+
+        let cols = vec!["id".into(), "note".into(), "raw".into()];
+        let r1 = [
+            Value::Int(1),
+            Value::Text("O'Brien".into()),
+            Value::Bytes(vec![0xde, 0xad]),
+        ];
+        let r2 = [Value::Int(2), Value::Null, Value::Bool(true)];
+        let sql = build_batch_insert_text_sql_in(
+            EngineKind::Doris,
+            Some("analytics"),
+            "events",
+            &cols,
+            &[&r1, &r2],
+        )
+        .unwrap();
+        assert_eq!(
+            sql,
+            "INSERT INTO `analytics`.`events` (`id`, `note`, `raw`) VALUES (1, 'O''Brien', X'dead'), (2, NULL, 1)"
+        );
     }
 
     #[test]
@@ -2995,6 +3202,13 @@ mod tests {
                                             &[vec![Some(b"1")]],
                                         )
                                         .await
+                                    } else if sql.starts_with("INSERT ") && sql.contains("'bad'") {
+                                        send_mysql_packet(
+                                            &mut sock,
+                                            1,
+                                            &err_packet(1064, "simulated bad row"),
+                                        )
+                                        .await
                                     } else if sql.starts_with("USE ")
                                         || sql.starts_with("INSERT ")
                                         || sql.starts_with("KILL QUERY ")
@@ -3228,11 +3442,25 @@ mod tests {
                 assert!(matches!(rx.recv().await, Some(ReadBatch::Rows(_))));
                 assert!(rx.recv().await.is_none());
 
+                let quits_before_write = opcodes.lock().unwrap().iter().filter(|&&b| b == 0x01).count();
                 let wr = drv
                     .execute_write("analytics", "INSERT INTO `events` VALUES (12, 1.0, 'x')")
                     .await
                     .unwrap();
                 assert_eq!(wr.rows_affected, 3);
+                for _ in 0..20 {
+                    if opcodes.lock().unwrap().iter().filter(|&&b| b == 0x01).count()
+                        > quits_before_write
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let quits_after_write = opcodes.lock().unwrap().iter().filter(|&&b| b == 0x01).count();
+                assert!(
+                    quits_after_write > quits_before_write,
+                    "{engine:?} execute_write must disconnect (COM_QUIT) to prevent session leakage"
+                );
 
                 let view_ddl = drv
                     .view_definition("analytics", None, "events_v")
@@ -3242,6 +3470,79 @@ mod tests {
                     view_ddl.as_deref(),
                     Some("CREATE VIEW `events_v` AS SELECT * FROM `events`")
                 );
+
+                // Row import (StopKeep) via text-protocol COM_QUERY with batch + single-row fallback.
+                let (imp_tx, imp_rx) = tokio::sync::mpsc::channel(4);
+                let (prog_tx, mut prog_rx) = tokio::sync::mpsc::channel(8);
+                let stop_plan = RowImportPlan {
+                    create_table_sql: None,
+                    target_table: "events".into(),
+                    columns: vec!["id".into(), "score".into(), "note".into()],
+                    single_transaction: false,
+                    on_error: RowErrorPolicy::StopKeep,
+                };
+                tokio::spawn(async move {
+                    let _ = imp_tx
+                        .send(ImportBatchMsg::Batch(vec![
+                            ImportedRow {
+                                row_number: 1,
+                                values: vec![Value::Int(1), Value::Float(1.5), Value::Text("ok".into())],
+                            },
+                            ImportedRow {
+                                row_number: 2,
+                                values: vec![Value::Int(2), Value::Float(2.5), Value::Text("bad".into())],
+                            },
+                        ]))
+                        .await;
+                    let _ = imp_tx.send(ImportBatchMsg::Finish).await;
+                });
+                let stop_out = drv
+                    .import_rows("analytics", stop_plan, imp_rx, prog_tx)
+                    .await
+                    .unwrap();
+                while prog_rx.recv().await.is_some() {}
+                assert_eq!(stop_out.inserted, 1);
+                assert_eq!(stop_out.failed_count, 1);
+                assert!(!stop_out.rolled_back);
+                assert_eq!(stop_out.fatal_error.as_ref().map(|f| f.row_number), Some(2));
+
+                // Row import (Skip) via text-protocol COM_QUERY with special-character escaping.
+                let (imp_tx, imp_rx) = tokio::sync::mpsc::channel(4);
+                let (prog_tx, mut prog_rx) = tokio::sync::mpsc::channel(8);
+                let skip_plan = RowImportPlan {
+                    create_table_sql: None,
+                    target_table: "events".into(),
+                    columns: vec!["id".into(), "score".into(), "note".into()],
+                    single_transaction: false,
+                    on_error: RowErrorPolicy::Skip,
+                };
+                tokio::spawn(async move {
+                    let _ = imp_tx
+                        .send(ImportBatchMsg::Batch(vec![
+                            ImportedRow {
+                                row_number: 1,
+                                values: vec![
+                                    Value::Int(3),
+                                    Value::Float(f64::NAN),
+                                    Value::Text("it's\\ok\0".into()),
+                                ],
+                            },
+                            ImportedRow {
+                                row_number: 2,
+                                values: vec![Value::Int(4), Value::Float(4.5), Value::Text("bad".into())],
+                            },
+                        ]))
+                        .await;
+                    let _ = imp_tx.send(ImportBatchMsg::Finish).await;
+                });
+                let skip_out = drv
+                    .import_rows("analytics", skip_plan, imp_rx, prog_tx)
+                    .await
+                    .unwrap();
+                while prog_rx.recv().await.is_some() {}
+                assert_eq!(skip_out.inserted, 1);
+                assert_eq!(skip_out.failed_count, 1);
+                assert!(!skip_out.rolled_back);
 
                 let scr = drv
                     .execute_script(
@@ -3275,11 +3576,18 @@ mod tests {
                 );
 
                 let seen_sql = queries.lock().unwrap().clone();
+                assert!(
+                    seen_sql.iter().any(|q| q.contains(
+                        "INSERT INTO `analytics`.`events` (`id`, `score`, `note`) VALUES (3, NULL, 'it''s\\\\ok\\0')"
+                    )),
+                    "{engine:?} missing escaped text-protocol batch/row INSERT: {seen_sql:?}"
+                );
                 for bad_kw in [
                     "TRANSACTION READ ONLY",
                     "TRANSACTION READ WRITE",
                     "START TRANSACTION",
                     "ROLLBACK",
+                    "SAVEPOINT",
                     "KEY_COLUMN_USAGE",
                     "GENERATION_EXPRESSION",
                     "SRS_ID",
