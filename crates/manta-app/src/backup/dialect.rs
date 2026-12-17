@@ -147,6 +147,10 @@ pub static POSTGRES_CLI: PostgresCli = PostgresCli {
     default_user: "postgres",
     supports_read_only_tx_guc: true,
 };
+pub static REDSHIFT_CLI: PostgresCli = PostgresCli {
+    default_user: "postgres",
+    supports_read_only_tx_guc: false,
+};
 pub static QUESTDB_CLI: PostgresCli = PostgresCli {
     default_user: "admin",
     supports_read_only_tx_guc: false,
@@ -770,7 +774,7 @@ pub fn interactive_cli_dialect(engine: EngineKind) -> DialectSupport<dyn Interac
         EngineKind::DuckDb => DialectSupport::Supported(&DUCKDB_CLI),
         EngineKind::MsSql => DialectSupport::Todo("SQL Server sqlcmd interactive CLI"),
         EngineKind::ClickHouse => DialectSupport::Supported(&CLICKHOUSE_CLI),
-        EngineKind::Redshift => DialectSupport::Supported(&POSTGRES_CLI),
+        EngineKind::Redshift => DialectSupport::Supported(&REDSHIFT_CLI),
         EngineKind::QuestDb => DialectSupport::Supported(&QUESTDB_CLI),
         EngineKind::Doris | EngineKind::StarRocks => DialectSupport::Supported(&MYSQL_CLI),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB mongosh interactive CLI"),
@@ -1251,7 +1255,7 @@ mod tests {
             mysql_flavor: Some(MysqlFlavor::OracleMysql),
         };
 
-        // Redshift defaults: port 5439, database dev, ReadOnly sets PGOPTIONS.
+        // Redshift defaults: port 5439, database dev, ReadOnly must NOT send PGOPTIONS default_transaction_read_only.
         let mut rs = ConnectionConfig::new("rs", EngineKind::Redshift, EnvTag::Prod);
         rs.host = Some("rs.us-east-1.redshift.amazonaws.com".into());
         rs.access_mode = AccessMode::ReadOnly;
@@ -1270,9 +1274,10 @@ mod tests {
         assert!(rs_spec.args.windows(2).any(|w| w == ["-p", "5439"]));
         assert!(rs_spec.args.contains(&"--dbname=dev".to_string()));
         assert!(
-            rs_spec
+            !rs_spec
                 .env_additions
-                .contains(&("PGOPTIONS".into(), "-c default_transaction_read_only=on".into()))
+                .iter()
+                .any(|(k, v)| k == "PGOPTIONS" && v.contains("default_transaction_read_only"))
         );
         assert_eq!(
             crate::backup::tools::interactive_cli_remote_port(&rs),

@@ -69,12 +69,29 @@ fn wave1_olap_engines_are_registered_with_expected_sql_quoting() {
     let (dr_page, dr_count) = build_page_sql_in(EngineKind::Doris, None, &req);
     assert_eq!(dr_page, "SELECT * FROM `events` LIMIT 25 OFFSET 50");
     assert_eq!(dr_count, "SELECT COUNT(*) FROM `events`");
+
+    #[cfg(feature = "redshift")]
+    {
+        let (cfg, _) = config_from_pg_url(
+            "redshift://u:p@rs.us-east-1.redshift.amazonaws.com:5439/analytics?sslmode=require",
+            EngineKind::Redshift,
+        );
+        assert_eq!(cfg.default_database.as_deref(), Some("analytics"));
+        assert_eq!(cfg.port, Some(5439));
+        let (cfg_no_db, _) = config_from_pg_url(
+            "redshift://u:p@rs.us-east-1.redshift.amazonaws.com:5439?sslmode=require",
+            EngineKind::Redshift,
+        );
+        assert_eq!(cfg_no_db.host.as_deref(), Some("rs.us-east-1.redshift.amazonaws.com"));
+        assert_eq!(cfg_no_db.default_database.as_deref(), Some("dev"));
+    }
 }
 
 #[cfg(feature = "redshift")]
 fn config_from_pg_url(url: &str, engine: EngineKind) -> (ConnectionConfig, ResolvedSecrets) {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let (auth, hostdb) = rest.split_once('@').expect("user:pass@host:port/db");
+    let (auth, hostdb_raw) = rest.split_once('@').expect("user:pass@host:port/db");
+    let hostdb = hostdb_raw.split_once('?').map_or(hostdb_raw, |(h, _)| h);
     let (user, pass) = auth.split_once(':').unwrap_or((auth, ""));
     let (hostport, db) = hostdb.split_once('/').unwrap_or((hostdb, "dev"));
     let (host, port) = hostport

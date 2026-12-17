@@ -55,6 +55,7 @@ impl DashboardDialect for RedshiftDashboard {
                 TRIM(query) AS query, \
                 (pid = pg_backend_pid()) AS is_self \
              FROM stv_recents \
+             WHERE pid > 0 \
              ORDER BY (TRIM(status) = 'Running') DESC, starttime DESC \
              LIMIT 200",
         )
@@ -345,8 +346,10 @@ mod tests {
 
     #[test]
     fn redshift_dashboard_queries_pass_classifier_and_parse_sessions_and_metrics() {
+        let sess_sql = REDSHIFT_DASHBOARD.sessions_query().unwrap();
+        assert!(sess_sql.contains("pid > 0"), "{sess_sql}");
         for sql in [
-            REDSHIFT_DASHBOARD.sessions_query().unwrap(),
+            sess_sql,
             REDSHIFT_DASHBOARD.metrics_query().unwrap(),
             REDSHIFT_DASHBOARD.optional_status_query().unwrap(),
             REDSHIFT_DASHBOARD.roles_query().unwrap(),

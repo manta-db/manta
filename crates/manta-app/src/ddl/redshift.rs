@@ -153,6 +153,12 @@ impl DdlDialect for RedshiftDdl {
         )
     }
 
+    fn add_not_null_without_default_reason(&self) -> Option<&'static str> {
+        Some(
+            "Amazon Redshift ALTER TABLE ... ADD COLUMN ... NOT NULL requires a DEFAULT expression.",
+        )
+    }
+
     fn alter_limitation_banner(&self) -> Option<&'static str> {
         Some(
             "Redshift ALTER TABLE supports one action per statement: ADD/DROP/RENAME COLUMN and widening column TYPE (NULL and DEFAULT changes are not supported).",
@@ -208,7 +214,17 @@ impl DdlDialect for RedshiftDdl {
             }
         }
 
-        // 3. Added columns.
+        // 3. Dropped columns before added columns so drop + re-add with the same name works.
+        for col in state.columns.iter().filter(|c| c.dropped) {
+            if let Some(orig) = &col.original {
+                statements.push(format!(
+                    "ALTER TABLE {table_sql} DROP COLUMN {};",
+                    quote_ident(engine, orig.name.trim())
+                ));
+            }
+        }
+
+        // 4. Added columns.
         for col in state
             .columns
             .iter()
@@ -218,16 +234,6 @@ impl DdlDialect for RedshiftDdl {
                 "ALTER TABLE {table_sql} {};",
                 format_add_column_clause(engine, col)
             ));
-        }
-
-        // 4. Dropped columns.
-        for col in state.columns.iter().filter(|c| c.dropped) {
-            if let Some(orig) = &col.original {
-                statements.push(format!(
-                    "ALTER TABLE {table_sql} DROP COLUMN {};",
-                    quote_ident(engine, orig.name.trim())
-                ));
-            }
         }
 
         statements
@@ -344,11 +350,11 @@ mod tests {
         );
         assert_eq!(
             alter_stmts[2],
-            r#"ALTER TABLE "analytics"."events" ADD COLUMN "region" varchar(32);"#
+            r#"ALTER TABLE "analytics"."events" DROP COLUMN "obsolete";"#
         );
         assert_eq!(
             alter_stmts[3],
-            r#"ALTER TABLE "analytics"."events" DROP COLUMN "obsolete";"#
+            r#"ALTER TABLE "analytics"."events" ADD COLUMN "region" varchar(32);"#
         );
         for s in &alter_stmts {
             assert_eq!(
@@ -357,5 +363,33 @@ mod tests {
                 "{s}"
             );
         }
+
+        // Adding a NOT NULL column without DEFAULT on Redshift fails validation.
+        let mut bad_add = SchemaEditorState::new_alter(
+            EngineKind::Redshift,
+            ObjectSchema {
+                name: "events".into(),
+                schema: Some("analytics".into()),
+                kind: "table".into(),
+                columns: vec![ColumnInfo {
+                    name: "id".into(),
+                    data_type: "bigint".into(),
+                    nullable: false,
+                    is_primary_key: true,
+                    ..Default::default()
+                }],
+                indexes: Vec::new(),
+                foreign_keys: Vec::new(),
+            },
+        );
+        let new_id = bad_add.add_column();
+        bad_add.update_column_name(new_id, "required_flag");
+        bad_add.update_column_type(new_id, "boolean");
+        bad_add.toggle_column_nullable(new_id);
+        let issues = crate::schema_edit::validate::validate(&bad_add);
+        assert!(
+            issues.iter().any(|i| i.message.contains("DEFAULT")),
+            "expected Redshift NOT NULL without DEFAULT validation issue: {issues:?}"
+        );
     }
 }

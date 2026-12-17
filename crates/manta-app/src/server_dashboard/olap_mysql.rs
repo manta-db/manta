@@ -9,39 +9,99 @@ use manta_drivers::sql_util::{quote_ident, quote_qualified};
 use super::dialect::{DashboardDialect, base_metrics};
 use super::{
     GrantAction, GrantScopeKind, MaintenanceOp, MaintenanceScope, OpScopeKind, Privilege,
-    ServerMetrics, ServerRole, ServerSession, SessionAction, build_grant_sql_with,
-    parse_roles_with_default_login, quote_sql_string, resolve_table_ref, val_bool, val_f64,
-    val_non_empty_str, val_str,
+    ServerMetrics, ServerRole, ServerSession, SessionAction, parse_roles_with_default_login,
+    quote_sql_string, resolve_table_ref, val_bool, val_f64, val_non_empty_str, val_str,
 };
 use crate::grid::split_object_ref;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OlapMySqlFlavor {
+    Doris,
+    StarRocks,
+}
+
 pub struct OlapMySqlDashboard {
     engine: EngineKind,
+    flavor: OlapMySqlFlavor,
 }
 
 pub(crate) static DORIS_DASHBOARD: OlapMySqlDashboard = OlapMySqlDashboard {
     engine: EngineKind::Doris,
+    flavor: OlapMySqlFlavor::Doris,
 };
 pub(crate) static STARROCKS_DASHBOARD: OlapMySqlDashboard = OlapMySqlDashboard {
     engine: EngineKind::StarRocks,
+    flavor: OlapMySqlFlavor::StarRocks,
 };
 
 const OLAP_OPS: &[MaintenanceOp] = &[MaintenanceOp::Analyze];
 
-const OLAP_DB_PRIVILEGES: &[Privilege] = &[
+const DORIS_DB_PRIVILEGES: &[Privilege] = &[
     Privilege::All,
     Privilege::Select,
     Privilege::Insert,
     Privilege::Create,
 ];
 
-const OLAP_TABLE_PRIVILEGES: &[Privilege] = &[
+const DORIS_TABLE_PRIVILEGES: &[Privilege] = &[
+    Privilege::All,
+    Privilege::Select,
+    Privilege::Insert,
+    Privilege::Create,
+];
+
+const STARROCKS_DB_PRIVILEGES: &[Privilege] = &[
+    Privilege::All,
+    Privilege::Select,
+    Privilege::Insert,
+    Privilege::Update,
+    Privilege::Delete,
+    Privilege::Create,
+];
+
+const STARROCKS_TABLE_PRIVILEGES: &[Privilege] = &[
     Privilege::All,
     Privilege::Select,
     Privilege::Insert,
     Privilege::Update,
     Privilege::Delete,
 ];
+
+fn dedup_valid_privileges(privileges: &[Privilege], valid: &[Privilege]) -> Result<Vec<Privilege>, String> {
+    let mut chosen = Vec::new();
+    for &p in privileges {
+        if valid.contains(&p) && !chosen.contains(&p) {
+            chosen.push(p);
+        }
+    }
+    if chosen.is_empty() {
+        return Err("Select at least one privilege.".into());
+    }
+    Ok(chosen)
+}
+
+fn format_grantee_literal(role: &ServerRole) -> String {
+    let host = role.host.as_deref().unwrap_or("%");
+    format!(
+        "{}@{}",
+        quote_sql_string(&role.name),
+        quote_sql_string(host)
+    )
+}
+
+fn resolve_table_target(
+    engine: EngineKind,
+    database: &str,
+    table: Option<&str>,
+) -> Result<String, String> {
+    let tbl = table
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| "Select a target table.".to_string())?;
+    let (schema, name) = split_object_ref(engine, tbl);
+    let db = schema.or_else(|| (!database.trim().is_empty()).then_some(database.trim()));
+    Ok(quote_qualified(engine, db, name))
+}
 
 fn col_idx(result: &QueryResult, candidates: &[&str]) -> Option<usize> {
     candidates.iter().find_map(|name| {
@@ -100,49 +160,50 @@ impl DashboardDialect for OlapMySqlDashboard {
     }
 
     fn parse_sessions(&self, result: &QueryResult) -> Vec<ServerSession> {
+        // Doris/StarRocks SHOW FULL PROCESSLIST defaults to CurrentConnected/Server first, then Id, User, Host, Db, Command, Time, State, Info.
         let named = !result.columns.is_empty();
+        let i_self = if named {
+            col_idx(result, &["CurrentConnected", "is_self"])
+        } else {
+            Some(0)
+        };
         let i_id = if named {
             col_idx(result, &["Id", "id"])
         } else {
-            Some(0)
+            Some(1)
         };
         let i_user = if named {
             col_idx(result, &["User", "user", "username"])
         } else {
-            Some(1)
-        };
-        let i_db = if named {
-            col_idx(result, &["Db", "db", "database_name"])
-        } else {
             Some(2)
-        };
-        let i_state = if named {
-            col_idx(result, &["State", "state"])
-        } else {
-            Some(3)
-        };
-        let i_cmd = if named {
-            col_idx(result, &["Command", "command"])
-        } else {
-            Some(4)
-        };
-        let i_dur = if named {
-            col_idx(result, &["Time", "time", "duration_secs"])
-        } else {
-            Some(5)
         };
         let i_addr = if named {
             col_idx(result, &["Host", "host", "client_addr"])
         } else {
+            Some(3)
+        };
+        let i_db = if named {
+            col_idx(result, &["Db", "db", "database_name"])
+        } else {
+            Some(4)
+        };
+        let i_cmd = if named {
+            col_idx(result, &["Command", "command"])
+        } else {
+            Some(5)
+        };
+        let i_dur = if named {
+            col_idx(result, &["Time", "time", "duration_secs"])
+        } else {
             Some(6)
         };
-        let i_query = if named {
-            col_idx(result, &["Info", "info", "query"])
+        let i_state = if named {
+            col_idx(result, &["State", "state"])
         } else {
             Some(7)
         };
-        let i_self = if named {
-            col_idx(result, &["CurrentConnected", "is_self"])
+        let i_query = if named {
+            col_idx(result, &["Info", "info", "query"])
         } else {
             Some(8)
         };
@@ -285,15 +346,28 @@ impl DashboardDialect for OlapMySqlDashboard {
     }
 
     fn roles_query(&self) -> Option<&'static str> {
-        Some(
-            "SELECT \
-                GRANTEE AS grantee, \
-                MAX(CASE WHEN PRIVILEGE_TYPE IN ('ADMIN_PRIV', 'GRANT_PRIV', 'SUPER') THEN 1 ELSE 0 END) AS is_superuser \
-             FROM information_schema.user_privileges \
-             GROUP BY GRANTEE \
-             ORDER BY GRANTEE ASC \
-             LIMIT 500",
-        )
+        match self.flavor {
+            OlapMySqlFlavor::Doris => Some(
+                "SELECT \
+                    GRANTEE AS grantee, \
+                    MAX(CASE WHEN PRIVILEGE_TYPE IN ('ADMIN_PRIV', 'GRANT_PRIV', 'SUPER') THEN 1 ELSE 0 END) AS is_superuser \
+                 FROM information_schema.user_privileges \
+                 GROUP BY GRANTEE \
+                 ORDER BY GRANTEE ASC \
+                 LIMIT 500",
+            ),
+            OlapMySqlFlavor::StarRocks => Some(
+                "SELECT \
+                    GRANTEE AS grantee, \
+                    MAX(CASE WHEN PRIVILEGE_TYPE IN ('USER_ADMIN', 'GRANT_PRIV', 'ADMIN_PRIV', 'SUPER') \
+                        OR (OBJECT_TYPE = 'SYSTEM' AND PRIVILEGE_TYPE IN ('ALL', 'GRANT', 'OPERATE')) \
+                        THEN 1 ELSE 0 END) AS is_superuser \
+                 FROM sys.grants_to_users \
+                 GROUP BY GRANTEE \
+                 ORDER BY GRANTEE ASC \
+                 LIMIT 500",
+            ),
+        }
     }
 
     fn parse_roles(&self, result: &QueryResult) -> Vec<ServerRole> {
@@ -325,35 +399,53 @@ impl DashboardDialect for OlapMySqlDashboard {
     }
 
     fn role_grants_query(&self, role: &ServerRole) -> Option<String> {
-        let host = role.host.as_deref().unwrap_or("%");
-        let grantee = format!(
-            "{}@{}",
-            quote_sql_string(&role.name),
-            quote_sql_string(host)
-        );
-        let g = quote_sql_string(&grantee);
-        Some(format!(
-            "SELECT CONCAT(PRIVILEGE_TYPE, ' ON *.*') AS grant_line \
-             FROM information_schema.user_privileges \
-             WHERE GRANTEE = {g} \
-             UNION ALL \
-             SELECT CONCAT(PRIVILEGE_TYPE, ' ON ', TABLE_SCHEMA, '.*') AS grant_line \
-             FROM information_schema.schema_privileges \
-             WHERE GRANTEE = {g} \
-             UNION ALL \
-             SELECT CONCAT(PRIVILEGE_TYPE, ' ON ', TABLE_SCHEMA, '.', TABLE_NAME) AS grant_line \
-             FROM information_schema.table_privileges \
-             WHERE GRANTEE = {g} \
-             ORDER BY grant_line ASC \
-             LIMIT 300"
-        ))
+        let g = quote_sql_string(&format_grantee_literal(role));
+        match self.flavor {
+            OlapMySqlFlavor::Doris => Some(format!(
+                "SELECT CONCAT(PRIVILEGE_TYPE, ' ON *.*') AS grant_line \
+                 FROM information_schema.user_privileges \
+                 WHERE GRANTEE = {g} \
+                 UNION ALL \
+                 SELECT CONCAT(PRIVILEGE_TYPE, ' ON ', TABLE_SCHEMA, '.*') AS grant_line \
+                 FROM information_schema.schema_privileges \
+                 WHERE GRANTEE = {g} \
+                 UNION ALL \
+                 SELECT CONCAT(PRIVILEGE_TYPE, ' ON ', TABLE_SCHEMA, '.', TABLE_NAME) AS grant_line \
+                 FROM information_schema.table_privileges \
+                 WHERE GRANTEE = {g} \
+                 ORDER BY grant_line ASC \
+                 LIMIT 300"
+            )),
+            OlapMySqlFlavor::StarRocks => Some(format!(
+                "SELECT CONCAT( \
+                    PRIVILEGE_TYPE, \
+                    ' ON ', \
+                    COALESCE(NULLIF(OBJECT_TYPE, ''), 'OBJECT'), \
+                    CASE \
+                        WHEN COALESCE(OBJECT_DATABASE, '') <> '' AND COALESCE(OBJECT_NAME, '') <> '' \
+                            THEN CONCAT(' ', OBJECT_DATABASE, '.', OBJECT_NAME) \
+                        WHEN COALESCE(OBJECT_DATABASE, '') <> '' \
+                            THEN CONCAT(' ', OBJECT_DATABASE) \
+                        WHEN COALESCE(OBJECT_NAME, '') <> '' \
+                            THEN CONCAT(' ', OBJECT_NAME) \
+                        ELSE '' \
+                    END \
+                 ) AS grant_line \
+                 FROM sys.grants_to_users \
+                 WHERE GRANTEE = {g} \
+                 ORDER BY grant_line ASC \
+                 LIMIT 300"
+            )),
+        }
     }
 
     fn available_privileges(&self, scope: GrantScopeKind) -> &'static [Privilege] {
-        match scope {
-            GrantScopeKind::Database => OLAP_DB_PRIVILEGES,
-            GrantScopeKind::Table => OLAP_TABLE_PRIVILEGES,
-            GrantScopeKind::Columns => &[],
+        match (self.flavor, scope) {
+            (OlapMySqlFlavor::Doris, GrantScopeKind::Database) => DORIS_DB_PRIVILEGES,
+            (OlapMySqlFlavor::Doris, GrantScopeKind::Table) => DORIS_TABLE_PRIVILEGES,
+            (OlapMySqlFlavor::StarRocks, GrantScopeKind::Database) => STARROCKS_DB_PRIVILEGES,
+            (OlapMySqlFlavor::StarRocks, GrantScopeKind::Table) => STARROCKS_TABLE_PRIVILEGES,
+            (OlapMySqlFlavor::Doris | OlapMySqlFlavor::StarRocks, GrantScopeKind::Columns) => &[],
         }
     }
 
@@ -364,47 +456,109 @@ impl DashboardDialect for OlapMySqlDashboard {
         scope: GrantScopeKind,
         database: &str,
         table: Option<&str>,
-        columns_csv: &str,
+        _columns_csv: &str,
         privileges: &[Privilege],
     ) -> Result<String, String> {
+        if scope == GrantScopeKind::Columns {
+            return Err("Column-level privileges are not supported on this engine.".into());
+        }
         let valid = self.available_privileges(scope);
-        build_grant_sql_with(
-            self.engine,
-            valid,
-            action,
-            scope,
-            columns_csv,
-            privileges,
-            || match scope {
-                GrantScopeKind::Database => {
-                    if database.trim().is_empty() {
-                        return Err("No active database selected.".into());
+        let chosen = dedup_valid_privileges(privileges, valid)?;
+        let principal = format_grantee_literal(role);
+        let (verb, prep) = match action {
+            GrantAction::Grant => ("GRANT", "TO"),
+            GrantAction::Revoke => ("REVOKE", "FROM"),
+        };
+
+        match self.flavor {
+            OlapMySqlFlavor::Doris => {
+                let priv_list = if chosen.contains(&Privilege::All) {
+                    "ALL".to_string()
+                } else {
+                    chosen
+                        .iter()
+                        .filter_map(|p| match p {
+                            Privilege::All => Some("ALL"),
+                            Privilege::Select => Some("SELECT_PRIV"),
+                            Privilege::Insert => Some("LOAD_PRIV"),
+                            Privilege::Create => Some("CREATE_PRIV"),
+                            Privilege::Update
+                            | Privilege::Delete
+                            | Privilege::References
+                            | Privilege::Connect => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                if priv_list.is_empty() {
+                    return Err("Select at least one valid Doris privilege.".into());
+                }
+                let target = match scope {
+                    GrantScopeKind::Database => {
+                        let db = database.trim();
+                        if db.is_empty() {
+                            return Err("No active database selected.".into());
+                        }
+                        format!("{}.*", quote_ident(self.engine, db))
                     }
-                    Ok(format!(
-                        "{}.*",
-                        quote_ident(self.engine, database.trim())
-                    ))
+                    GrantScopeKind::Table => resolve_table_target(self.engine, database, table)?,
+                    GrantScopeKind::Columns => unreachable!(),
+                };
+                Ok(format!("{verb} {priv_list} ON {target} {prep} {principal};"))
+            }
+            OlapMySqlFlavor::StarRocks => {
+                let starrocks_privs = |list: &[Privilege]| -> String {
+                    if list.contains(&Privilege::All) {
+                        "ALL".to_string()
+                    } else {
+                        list.iter()
+                            .filter_map(|p| match p {
+                                Privilege::All => Some("ALL"),
+                                Privilege::Select => Some("SELECT"),
+                                Privilege::Insert => Some("INSERT"),
+                                Privilege::Update => Some("UPDATE"),
+                                Privilege::Delete => Some("DELETE"),
+                                Privilege::Create => Some("CREATE TABLE"),
+                                Privilege::References | Privilege::Connect => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    }
+                };
+                let target = match scope {
+                    GrantScopeKind::Database => {
+                        let db = database.trim();
+                        if db.is_empty() {
+                            return Err("No active database selected.".into());
+                        }
+                        let db_q = quote_ident(self.engine, db);
+                        if chosen.contains(&Privilege::Create) {
+                            if chosen.len() > 1 {
+                                return Err(
+                                    "StarRocks grants CREATE TABLE on DATABASE separately from table privileges on ALL TABLES IN DATABASE. Select either CREATE or table privileges.".into(),
+                                );
+                            }
+                            return Ok(format!(
+                                "{verb} CREATE TABLE ON DATABASE {db_q} {prep} USER {principal};"
+                            ));
+                        }
+                        format!("ALL TABLES IN DATABASE {db_q}")
+                    }
+                    GrantScopeKind::Table => {
+                        let tbl = resolve_table_target(self.engine, database, table)?;
+                        format!("TABLE {tbl}")
+                    }
+                    GrantScopeKind::Columns => unreachable!(),
+                };
+                let priv_list = starrocks_privs(&chosen);
+                if priv_list.is_empty() {
+                    return Err("Select at least one valid StarRocks privilege.".into());
                 }
-                GrantScopeKind::Table | GrantScopeKind::Columns => {
-                    let tbl = table
-                        .map(str::trim)
-                        .filter(|t| !t.is_empty())
-                        .ok_or_else(|| "Select a target table.".to_string())?;
-                    let (schema, name) = split_object_ref(self.engine, tbl);
-                    let db =
-                        schema.or_else(|| (!database.trim().is_empty()).then_some(database.trim()));
-                    Ok(quote_qualified(self.engine, db, name))
-                }
-            },
-            || {
-                let host = role.host.as_deref().unwrap_or("%");
-                format!(
-                    "{}@{}",
-                    quote_sql_string(&role.name),
-                    quote_sql_string(host)
-                )
-            },
-        )
+                Ok(format!(
+                    "{verb} {priv_list} ON {target} {prep} USER {principal};"
+                ))
+            }
+        }
     }
 }
 
@@ -501,6 +655,47 @@ mod tests {
         assert_eq!(sessions[0].client_addr.as_deref(), Some("10.0.0.5:41234"));
         assert!(sessions[0].is_active && !sessions[0].is_self);
         assert!(!sessions[1].is_active && sessions[1].is_self);
+
+        let unnamed_proc = QueryResult {
+            columns: Vec::new(),
+            rows: vec![
+                vec![
+                    Value::Text(String::new()),
+                    Value::Int(77),
+                    Value::Text("etl".into()),
+                    Value::Text("10.0.0.9:51000".into()),
+                    Value::Text("dw".into()),
+                    Value::Text("Query".into()),
+                    Value::Int(3),
+                    Value::Text("RUNNING".into()),
+                    Value::Text("SELECT 1".into()),
+                ],
+                vec![
+                    Value::Text("Yes".into()),
+                    Value::Int(78),
+                    Value::Text("root".into()),
+                    Value::Text("127.0.0.1:51001".into()),
+                    Value::Text("dw".into()),
+                    Value::Text("Sleep".into()),
+                    Value::Int(0),
+                    Value::Text(String::new()),
+                    Value::Text(String::new()),
+                ],
+            ],
+            ..Default::default()
+        };
+        let unnamed_sessions = DORIS_DASHBOARD.parse_sessions(&unnamed_proc);
+        assert_eq!(unnamed_sessions.len(), 2);
+        assert_eq!(unnamed_sessions[0].id, "77");
+        assert_eq!(unnamed_sessions[0].user, "etl");
+        assert_eq!(unnamed_sessions[0].client_addr.as_deref(), Some("10.0.0.9:51000"));
+        assert_eq!(unnamed_sessions[0].database, "dw");
+        assert_eq!(unnamed_sessions[0].command, "Query");
+        assert_eq!(unnamed_sessions[0].duration_secs, Some(3.0));
+        assert_eq!(unnamed_sessions[0].state, "RUNNING");
+        assert_eq!(unnamed_sessions[0].query, "SELECT 1");
+        assert!(unnamed_sessions[0].is_active && !unnamed_sessions[0].is_self);
+        assert!(unnamed_sessions[1].is_self && !unnamed_sessions[1].is_active);
 
         let metrics_res = QueryResult {
             columns: vec![
@@ -600,6 +795,13 @@ mod tests {
             can_create_role: false,
             connection_limit: None,
         };
+        // Doris: SELECT_PRIV, LOAD_PRIV, CREATE_PRIV, ALL, and `'user'@'host'` principals.
+        assert!(
+            DORIS_DASHBOARD
+                .roles_query()
+                .unwrap()
+                .contains("information_schema.user_privileges")
+        );
         assert_eq!(
             DORIS_DASHBOARD
                 .build_grant_sql(
@@ -609,10 +811,114 @@ mod tests {
                     "analytics",
                     None,
                     "",
-                    &[Privilege::Select],
+                    &[Privilege::Select, Privilege::Insert, Privilege::Select, Privilege::Create],
                 )
                 .unwrap(),
-            "GRANT SELECT ON `analytics`.* TO 'analyst'@'%';"
+            "GRANT SELECT_PRIV, LOAD_PRIV, CREATE_PRIV ON `analytics`.* TO 'analyst'@'%';"
+        );
+        assert_eq!(
+            DORIS_DASHBOARD
+                .build_grant_sql(
+                    GrantAction::Revoke,
+                    &role,
+                    GrantScopeKind::Table,
+                    "analytics",
+                    Some("orders"),
+                    "",
+                    &[Privilege::All, Privilege::Select],
+                )
+                .unwrap(),
+            "REVOKE ALL ON `analytics`.`orders` FROM 'analyst'@'%';"
+        );
+
+        // StarRocks 3.x: queries sys.grants_to_users and emits ON TABLE / ON ALL TABLES IN DATABASE / ON DATABASE ... TO USER.
+        let sr_roles_sql = STARROCKS_DASHBOARD.roles_query().unwrap();
+        assert!(sr_roles_sql.contains("sys.grants_to_users"), "{sr_roles_sql}");
+        let sr_grants_sql = STARROCKS_DASHBOARD.role_grants_query(&role).unwrap();
+        assert!(sr_grants_sql.contains("sys.grants_to_users"), "{sr_grants_sql}");
+        let sr_roles = parse_roles(
+            EngineKind::StarRocks,
+            &QueryResult {
+                columns: vec![
+                    ColumnInfo { name: "grantee".into(), ..Default::default() },
+                    ColumnInfo { name: "is_superuser".into(), ..Default::default() },
+                ],
+                rows: vec![vec![Value::Text("'root'@'%'".into()), Value::Int(1)]],
+                ..Default::default()
+            },
+        );
+        assert_eq!(sr_roles.len(), 1);
+        assert_eq!(sr_roles[0].name, "root");
+        assert!(sr_roles[0].is_superuser);
+
+        assert_eq!(
+            STARROCKS_DASHBOARD
+                .build_grant_sql(
+                    GrantAction::Grant,
+                    &role,
+                    GrantScopeKind::Table,
+                    "analytics",
+                    Some("orders"),
+                    "",
+                    &[Privilege::Select, Privilege::Update, Privilege::Select],
+                )
+                .unwrap(),
+            "GRANT SELECT, UPDATE ON TABLE `analytics`.`orders` TO USER 'analyst'@'%';"
+        );
+        assert_eq!(
+            STARROCKS_DASHBOARD
+                .build_grant_sql(
+                    GrantAction::Revoke,
+                    &role,
+                    GrantScopeKind::Database,
+                    "analytics",
+                    None,
+                    "",
+                    &[Privilege::Select, Privilege::Delete],
+                )
+                .unwrap(),
+            "REVOKE SELECT, DELETE ON ALL TABLES IN DATABASE `analytics` FROM USER 'analyst'@'%';"
+        );
+        assert_eq!(
+            STARROCKS_DASHBOARD
+                .build_grant_sql(
+                    GrantAction::Grant,
+                    &role,
+                    GrantScopeKind::Database,
+                    "analytics",
+                    None,
+                    "",
+                    &[Privilege::All],
+                )
+                .unwrap(),
+            "GRANT ALL ON ALL TABLES IN DATABASE `analytics` TO USER 'analyst'@'%';"
+        );
+        assert_eq!(
+            STARROCKS_DASHBOARD
+                .build_grant_sql(
+                    GrantAction::Grant,
+                    &role,
+                    GrantScopeKind::Database,
+                    "analytics",
+                    None,
+                    "",
+                    &[Privilege::Create],
+                )
+                .unwrap(),
+            "GRANT CREATE TABLE ON DATABASE `analytics` TO USER 'analyst'@'%';"
+        );
+        assert!(
+            STARROCKS_DASHBOARD
+                .build_grant_sql(
+                    GrantAction::Grant,
+                    &role,
+                    GrantScopeKind::Database,
+                    "analytics",
+                    None,
+                    "",
+                    &[Privilege::Create, Privilege::Select],
+                )
+                .is_err()
         );
         assert!(
             STARROCKS_DASHBOARD
