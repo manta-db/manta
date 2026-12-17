@@ -393,17 +393,46 @@ pub(crate) fn sign_aws_http_request_at(
 
     let payload_hash = hex_lower(digest(&SHA256, body).as_ref());
 
+    let mut custom_headers: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+    for (k, v) in headers {
+        let trimmed_name = k.trim();
+        if trimmed_name.is_empty()
+            || trimmed_name.contains(':')
+            || trimmed_name
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(MantaError::Auth(
+                "Invalid HTTP header name for AWS SigV4 signing".into(),
+            ));
+        }
+        if v.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+            return Err(MantaError::Auth(
+                "Invalid HTTP header value for AWS SigV4 signing".into(),
+            ));
+        }
+        let lower = trimmed_name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host" | "x-amz-date" | "x-amz-content-sha256" | "x-amz-security-token" | "authorization"
+        ) {
+            continue;
+        }
+        let normalized_val = normalize_header_value(v);
+        custom_headers
+            .entry(lower)
+            .and_modify(|(_, vals)| vals.push(normalized_val.clone()))
+            .or_insert_with(|| (trimmed_name.to_string(), vec![normalized_val]));
+    }
+
     let mut sign_map: BTreeMap<String, String> = BTreeMap::new();
     sign_map.insert("host".into(), host);
     sign_map.insert("x-amz-content-sha256".into(), payload_hash.clone());
     if let Some(tok) = session_token {
         sign_map.insert("x-amz-security-token".into(), tok.to_string());
     }
-    for (k, v) in headers {
-        let lower = k.trim().to_ascii_lowercase();
-        if !lower.is_empty() {
-            sign_map.insert(lower, normalize_header_value(v));
-        }
+    for (lower, (_, vals)) in &custom_headers {
+        sign_map.insert(lower.clone(), vals.join(","));
     }
 
     let (amz_date, authorization) = compute_sigv4_headers(
@@ -418,15 +447,9 @@ pub(crate) fn sign_aws_http_request_at(
         unix_secs,
     );
 
-    let mut out = Vec::with_capacity(headers.len() + 4);
-    for (k, v) in headers {
-        let lower = k.trim().to_ascii_lowercase();
-        if !matches!(
-            lower.as_str(),
-            "x-amz-date" | "x-amz-content-sha256" | "x-amz-security-token" | "authorization"
-        ) {
-            out.push((k.trim().to_string(), normalize_header_value(v)));
-        }
+    let mut out = Vec::with_capacity(custom_headers.len() + 4);
+    for (_, (orig_name, vals)) in custom_headers {
+        out.push((orig_name, vals.join(",")));
     }
     out.push(("X-Amz-Date".to_string(), amz_date));
     out.push(("X-Amz-Content-Sha256".to_string(), payload_hash));
@@ -484,43 +507,51 @@ fn normalize_header_value(raw: &str) -> String {
 }
 
 fn parse_sigv4_url_parts(url: &str) -> Result<(String, String, String)> {
-    let after_scheme = url
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(MantaError::Auth(
+            "AWS SigV4 URL cannot contain whitespace or control characters".into(),
+        ));
+    }
+    if url.contains('#') {
+        return Err(MantaError::Auth(
+            "AWS SigV4 URL cannot contain a fragment".into(),
+        ));
+    }
+    let (scheme, after_scheme) = url
         .split_once("://")
-        .map(|(_, rest)| rest)
         .ok_or_else(|| MantaError::Auth("AWS SigV4 URL must include scheme".into()))?;
-    let (authority, path_and_query) = match after_scheme.find('/') {
-        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
-        None => (after_scheme, "/"),
-    };
-    let host = authority
-        .split('?')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")) {
+        return Err(MantaError::Auth(
+            "AWS SigV4 URL scheme must be http or https".into(),
+        ));
+    }
+    let split_idx = after_scheme.find(['/', '?']).unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..split_idx];
+    let rest = &after_scheme[split_idx..];
+    if authority.contains('@') {
+        return Err(MantaError::Auth(
+            "AWS SigV4 URL cannot contain userinfo".into(),
+        ));
+    }
+    let host = authority.trim().to_string();
     if host.is_empty() {
         return Err(MantaError::Auth("AWS SigV4 URL missing host".into()));
     }
-    let (raw_path, raw_query) = match path_and_query.split_once('?') {
+    let (raw_path, raw_query) = match rest.split_once('?') {
         Some((p, q)) => (p, q),
-        None => (path_and_query, ""),
+        None => (rest, ""),
     };
-    let canonical_uri = if raw_path.is_empty() {
-        "/".to_string()
-    } else {
-        raw_path.to_string()
-    };
+    let canonical_uri = canonicalize_sigv4_path(raw_path)?;
     let canonical_query = if raw_query.is_empty() {
         String::new()
     } else {
-        let mut pairs: Vec<(String, String)> = raw_query
-            .split('&')
-            .filter(|part| !part.is_empty())
-            .map(|part| match part.split_once('=') {
-                Some((k, v)) => (aws_uri_encode(k), aws_uri_encode(v)),
-                None => (aws_uri_encode(part), String::new()),
-            })
-            .collect();
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        for part in raw_query.split('&').filter(|part| !part.is_empty()) {
+            let (raw_k, raw_v) = part.split_once('=').unwrap_or((part, ""));
+            let k = aws_uri_encode_bytes(&percent_decode_strict_bytes(raw_k)?);
+            let v = aws_uri_encode_bytes(&percent_decode_strict_bytes(raw_v)?);
+            pairs.push((k, v));
+        }
         pairs.sort();
         pairs
             .into_iter()
@@ -529,6 +560,68 @@ fn parse_sigv4_url_parts(url: &str) -> Result<(String, String, String)> {
             .join("&")
     };
     Ok((host, canonical_uri, canonical_query))
+}
+
+fn canonicalize_sigv4_path(raw_path: &str) -> Result<String> {
+    if raw_path.is_empty() || raw_path == "/" {
+        return Ok("/".to_string());
+    }
+    let trailing_slash =
+        raw_path.ends_with('/') || raw_path.ends_with("/.") || raw_path.ends_with("/..");
+    let mut segments: Vec<String> = Vec::new();
+    for seg in raw_path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => {
+                let decoded = percent_decode_strict_bytes(other)?;
+                segments.push(aws_uri_encode_bytes(&decoded));
+            }
+        }
+    }
+    if segments.is_empty() {
+        Ok("/".to_string())
+    } else {
+        let mut out = format!("/{}", segments.join("/"));
+        if trailing_slash {
+            out.push('/');
+        }
+        Ok(out)
+    }
+}
+
+fn percent_decode_strict_bytes(input: &str) -> Result<Vec<u8>> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(MantaError::Auth(
+                    "Invalid percent-encoding in AWS SigV4 URL".into(),
+                ));
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            match (hi, lo) {
+                (Some(h), Some(l)) => {
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                }
+                _ => {
+                    return Err(MantaError::Auth(
+                        "Invalid percent-encoding in AWS SigV4 URL".into(),
+                    ));
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Ok(out)
 }
 
 /// Computes the Snowflake / RFC 5280 `SHA256:<base64>` SubjectPublicKeyInfo fingerprint
@@ -543,6 +636,9 @@ pub fn rsa_spki_sha256_fingerprint(pkcs8_pem: &str) -> Result<String> {
 
 /// Signs a JWT using `RS256` (`RSA_PKCS1_SHA256`) and an unencrypted PKCS#8 RSA private key PEM.
 pub fn sign_rs256_jwt(pkcs8_pem: &str, claims: &serde_json::Value) -> Result<String> {
+    if !claims.is_object() {
+        return Err(MantaError::Auth("JWT claims must be a JSON object".into()));
+    }
     let key_pair = parse_pkcs8_rsa_keypair(pkcs8_pem)?;
     let header_b64 = base64url_encode(br#"{"alg":"RS256","typ":"JWT"}"#);
     let payload_bytes = serde_json::to_vec(claims)
@@ -1210,7 +1306,7 @@ fn validate_cli_arg<'a>(name: &str, value: &'a str) -> Result<&'a str> {
         || value.chars().any(char::is_control)
     {
         return Err(MantaError::Auth(format!(
-            "invalid Redshift CLI parameter '{name}'"
+            "invalid AWS CLI parameter '{name}'"
         )));
     }
     Ok(value)
@@ -1567,6 +1663,8 @@ fn load_aws_credentials(profile: Option<&str>) -> Option<AwsCredentials> {
 fn load_aws_credentials_ini_only(section: &str) -> Option<AwsCredentials> {
     let path = std::env::var("AWS_SHARED_CREDENTIALS_FILE")
         .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from)
         .or_else(|| dirs::home_dir().map(|h| h.join(".aws").join("credentials")))?;
     let content = std::fs::read_to_string(path).ok()?;
@@ -1594,11 +1692,12 @@ fn parse_aws_credentials_ini(content: &str, section: &str) -> Option<AwsCredenti
         }
         if let Some((k, v)) = line.split_once('=') {
             let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_string();
+            let val = v.trim();
+            let non_empty = (!val.is_empty()).then(|| val.to_string());
             match key.as_str() {
-                "aws_access_key_id" => ak = Some(val),
-                "aws_secret_access_key" => sk = Some(val),
-                "aws_session_token" => tok = Some(val),
+                "aws_access_key_id" => ak = non_empty,
+                "aws_secret_access_key" => sk = non_empty,
+                "aws_session_token" => tok = non_empty,
                 _ => {}
             }
         }
@@ -1606,7 +1705,7 @@ fn parse_aws_credentials_ini(content: &str, section: &str) -> Option<AwsCredenti
     Some(AwsCredentials {
         access_key_id: ak?,
         secret_access_key: sk?,
-        session_token: tok.filter(|t| !t.is_empty()),
+        session_token: tok,
     })
 }
 
@@ -1689,8 +1788,12 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 fn aws_uri_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
+    aws_uri_encode_bytes(s.as_bytes())
+}
+
+fn aws_uri_encode_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
         } else {
@@ -2392,6 +2495,176 @@ UhnnaHwk0w3EijNKgBrV2U5gXUI41dcmjTUqOhV4IYkxfVDfhHbBeUC0ylJ3pFM7\n\
         let bad_export =
             parse_aws_export_credentials_json(r#"{"SecretAccessKey":"DO_NOT_LEAK"}"#).unwrap_err();
         assert!(!bad_export.to_string().contains("DO_NOT_LEAK"));
+    }
+
+    #[test]
+    fn sigv4_http_signer_hardens_headers_urls_and_jwt_claims() {
+        let creds = AwsCredentials {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+            session_token: Some("real-tok".into()),
+        };
+
+        // 1. Protected headers passed by caller never override signed values or duplicate in output,
+        //    and duplicate case-insensitive custom headers are comma-joined consistently.
+        let dirty_headers = vec![
+            ("Host".into(), "evil.example.com".into()),
+            ("X-Amz-Date".into(), "19990101T000000Z".into()),
+            ("x-amz-content-sha256".into(), "deadbeef".into()),
+            ("X-Amz-Security-Token".into(), "stale-tok".into()),
+            ("Authorization".into(), "Bearer bogus".into()),
+            ("X-Foo".into(), "  alpha  ".into()),
+            ("x-foo".into(), "beta   gamma".into()),
+        ];
+        let signed = sign_aws_http_request_at(
+            &creds,
+            "us-east-1",
+            "athena",
+            "POST",
+            "https://athena.us-east-1.amazonaws.com/",
+            &dirty_headers,
+            b"{}",
+            1_736_944_200,
+        )
+        .unwrap();
+        let x_foo: Vec<&str> = signed
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("x-foo"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(x_foo, vec!["alpha,beta gamma"]);
+        assert!(
+            !signed.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")),
+            "host must not be emitted from caller headers"
+        );
+        assert_eq!(
+            signed
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .count(),
+            1
+        );
+        let auth = signed
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .unwrap()
+            .1
+            .as_str();
+        assert!(auth.starts_with("AWS4-HMAC-SHA256 "));
+        assert!(auth.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token;x-foo"));
+        let sha_vals: Vec<&str> = signed
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("x-amz-content-sha256"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(
+            sha_vals,
+            vec!["44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"]
+        );
+
+        // Compare signature against a clean call that passes pre-joined X-Foo: signature must match!
+        let clean = sign_aws_http_request_at(
+            &creds,
+            "us-east-1",
+            "athena",
+            "POST",
+            "https://athena.us-east-1.amazonaws.com/",
+            &[("X-Foo".into(), "alpha,beta gamma".into())],
+            b"{}",
+            1_736_944_200,
+        )
+        .unwrap();
+        assert_eq!(
+            clean
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .unwrap()
+                .1,
+            auth
+        );
+
+        // Invalid header names/values rejected.
+        for bad_hdr in [
+            ("", "v"),
+            ("   ", "v"),
+            ("X:Bad", "v"),
+            ("X Bad", "v"),
+            ("X\r\nBad", "v"),
+            ("X-Ok", "bad\r\nInjected: 1"),
+            ("X-Ok", "bad\0val"),
+        ] {
+            let err = sign_aws_http_request_at(
+                &creds,
+                "us-east-1",
+                "athena",
+                "POST",
+                "https://athena.us-east-1.amazonaws.com/",
+                &[(bad_hdr.0.into(), bad_hdr.1.into())],
+                b"{}",
+                1_736_944_200,
+            )
+            .unwrap_err();
+            assert!(matches!(err, MantaError::Auth(_)), "{bad_hdr:?}");
+        }
+
+        // 2. URL parsing & canonicalization
+        assert_eq!(
+            parse_sigv4_url_parts("https://sts.amazonaws.com?Action=GetCallerIdentity").unwrap(),
+            (
+                "sts.amazonaws.com".into(),
+                "/".into(),
+                "Action=GetCallerIdentity".into()
+            )
+        );
+        assert_eq!(
+            parse_sigv4_url_parts(
+                "https://athena.us-east-1.amazonaws.com/?NextToken=abc%3D%3D&b=hello%20world&a=1+2"
+            )
+            .unwrap(),
+            (
+                "athena.us-east-1.amazonaws.com".into(),
+                "/".into(),
+                "NextToken=abc%3D%3D&a=1%2B2&b=hello%20world".into()
+            )
+        );
+        assert_eq!(
+            parse_sigv4_url_parts("https://example.amazonaws.com/a/b%20c/../d").unwrap(),
+            ("example.amazonaws.com".into(), "/a/d".into(), String::new())
+        );
+        assert_eq!(
+            parse_sigv4_url_parts("https://example.amazonaws.com/a/b%20c/d/").unwrap(),
+            (
+                "example.amazonaws.com".into(),
+                "/a/b%20c/d/".into(),
+                String::new()
+            )
+        );
+        for bad_url in [
+            "ftp://athena.us-east-1.amazonaws.com/",
+            "https://user:pass@athena.us-east-1.amazonaws.com/",
+            "https://athena.us-east-1.amazonaws.com/#frag",
+            "https://athena.us-east-1.amazonaws.com/path with space",
+            "https://athena.us-east-1.amazonaws.com/?bad=%ZZ",
+        ] {
+            let err = parse_sigv4_url_parts(bad_url).unwrap_err();
+            assert!(matches!(err, MantaError::Auth(_)), "{bad_url}");
+        }
+
+        // 3. INI empty values ignored & generalized CLI validation message
+        let ini = "[prod]\naws_access_key_id = \naws_secret_access_key = secret\n";
+        assert!(parse_aws_credentials_ini(ini, "prod").is_none());
+        let cli_err = validate_cli_arg("aws_profile", "--bad").unwrap_err();
+        assert!(cli_err.to_string().contains("invalid AWS CLI parameter"));
+
+        // 4. RS256 JWT rejects non-object claims
+        for bad_claims in [
+            serde_json::json!(["not", "object"]),
+            serde_json::json!("string"),
+            serde_json::Value::Null,
+        ] {
+            let err = sign_rs256_jwt(TEST_RSA_PKCS8_PEM, &bad_claims).unwrap_err();
+            assert!(matches!(err, MantaError::Auth(_)));
+        }
     }
 
     fn base64url_decode_test(input: &str) -> Vec<u8> {
