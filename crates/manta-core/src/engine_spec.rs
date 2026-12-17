@@ -258,11 +258,14 @@ pub enum DdlSyncGroup {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TypeFamilyGroup {
     Postgres,
+    Redshift,
     MySql,
+    OlapMySql,
     Sqlite,
     DuckDb,
     MsSql,
     ClickHouse,
+    QuestDb,
 }
 
 /// Release readiness state enforced by the dialect completeness contract.
@@ -810,28 +813,9 @@ pub(crate) const CLICKHOUSE_SPEC: EngineSpec = EngineSpec {
     },
 };
 
-const WAVE1_UNWIRED_SERVER_FEATURES: EngineFeatures = EngineFeatures {
-    supports_ddl_editor: false,
-    supports_schema_sync: false,
-    supports_row_sync: false,
-    supports_explain: false,
-    supports_explain_analyze: false,
-    supports_sessions: false,
-    supports_users_roles: false,
-    supports_maintenance: false,
-    supports_backup_restore: false,
-    supports_interactive_cli: false,
-    supports_sql_import: false,
-    supports_transfer: false,
-    supports_tls: true,
-    supports_ssh_tunnel: true,
-    supports_aws_iam: false,
-    supports_file_encryption: false,
-};
-
 pub(crate) const REDSHIFT_SPEC: EngineSpec = EngineSpec {
     kind: EngineKind::Redshift,
-    release_status: ReleaseStatus::InProgress,
+    release_status: ReleaseStatus::ReleaseComplete,
     label: "Redshift",
     short_badge: "RS",
     category: EngineCategory::Analytics,
@@ -857,7 +841,7 @@ pub(crate) const REDSHIFT_SPEC: EngineSpec = EngineSpec {
         parser_dialect: SqlParserDialectKind::Redshift,
         ddl_transactional: true,
         ddl_sync_group: None,
-        type_family_group: None,
+        type_family_group: Some(TypeFamilyGroup::Redshift),
         case_insensitive_unquoted_idents: true,
         json_stored_as_text: false,
         supports_ilike: true,
@@ -871,12 +855,29 @@ pub(crate) const REDSHIFT_SPEC: EngineSpec = EngineSpec {
     options_kind: EngineOptionsKind::Redshift,
     // Redshift uses `REDSHIFT_EXTRA_FIELDS` / `EngineOptions::Redshift` (`aws_region`,
     // `aws_profile`, `cluster_id`, `workgroup`) for IAM credentials rather than RDS `AwsIamAuthConfig`.
-    features: WAVE1_UNWIRED_SERVER_FEATURES,
+    features: EngineFeatures {
+        supports_ddl_editor: true,
+        supports_schema_sync: false,
+        supports_row_sync: false,
+        supports_explain: true,
+        supports_explain_analyze: false,
+        supports_sessions: true,
+        supports_users_roles: true,
+        supports_maintenance: true,
+        supports_backup_restore: false,
+        supports_interactive_cli: true,
+        supports_sql_import: true,
+        supports_transfer: true,
+        supports_tls: true,
+        supports_ssh_tunnel: true,
+        supports_aws_iam: false,
+        supports_file_encryption: false,
+    },
 };
 
 pub(crate) const DORIS_SPEC: EngineSpec = EngineSpec {
     kind: EngineKind::Doris,
-    release_status: ReleaseStatus::InProgress,
+    release_status: ReleaseStatus::ReleaseComplete,
     label: "Doris",
     short_badge: "DR",
     category: EngineCategory::Analytics,
@@ -894,18 +895,35 @@ pub(crate) const DORIS_SPEC: EngineSpec = EngineSpec {
     sql: Some(SqlSyntaxSpec {
         supports_dml_limit_one: false,
         ddl_sync_group: None,
-        type_family_group: None,
+        type_family_group: Some(TypeFamilyGroup::OlapMySql),
         extra_dangerous_functions: &["export", "outfile", "s3", "hdfs", "broker_load"],
         ..MYSQL_FAMILY_SQL
     }),
     server_extra_fields: &[],
     options_kind: EngineOptionsKind::None,
-    features: WAVE1_UNWIRED_SERVER_FEATURES,
+    features: EngineFeatures {
+        supports_ddl_editor: true,
+        supports_schema_sync: false,
+        supports_row_sync: false,
+        supports_explain: true,
+        supports_explain_analyze: false,
+        supports_sessions: true,
+        supports_users_roles: true,
+        supports_maintenance: true,
+        supports_backup_restore: false,
+        supports_interactive_cli: true,
+        supports_sql_import: true,
+        supports_transfer: true,
+        supports_tls: true,
+        supports_ssh_tunnel: true,
+        supports_aws_iam: false,
+        supports_file_encryption: false,
+    },
 };
 
 pub(crate) const STARROCKS_SPEC: EngineSpec = EngineSpec {
     kind: EngineKind::StarRocks,
-    release_status: ReleaseStatus::InProgress,
+    release_status: ReleaseStatus::ReleaseComplete,
     label: "StarRocks",
     short_badge: "SR",
     category: EngineCategory::Analytics,
@@ -923,18 +941,18 @@ pub(crate) const STARROCKS_SPEC: EngineSpec = EngineSpec {
     sql: Some(SqlSyntaxSpec {
         supports_dml_limit_one: false,
         ddl_sync_group: None,
-        type_family_group: None,
+        type_family_group: Some(TypeFamilyGroup::OlapMySql),
         extra_dangerous_functions: &["export", "outfile", "s3", "hdfs", "broker_load"],
         ..MYSQL_FAMILY_SQL
     }),
     server_extra_fields: &[],
     options_kind: EngineOptionsKind::None,
-    features: WAVE1_UNWIRED_SERVER_FEATURES,
+    features: DORIS_SPEC.features,
 };
 
 pub(crate) const QUESTDB_SPEC: EngineSpec = EngineSpec {
     kind: EngineKind::QuestDb,
-    release_status: ReleaseStatus::InProgress,
+    release_status: ReleaseStatus::ReleaseComplete,
     label: "QuestDB",
     short_badge: "QD",
     category: EngineCategory::Analytics,
@@ -960,7 +978,7 @@ pub(crate) const QUESTDB_SPEC: EngineSpec = EngineSpec {
         parser_dialect: SqlParserDialectKind::Postgres,
         ddl_transactional: false,
         ddl_sync_group: None,
-        type_family_group: None,
+        type_family_group: Some(TypeFamilyGroup::QuestDb),
         case_insensitive_unquoted_idents: true,
         json_stored_as_text: false,
         supports_ilike: true,
@@ -972,7 +990,24 @@ pub(crate) const QUESTDB_SPEC: EngineSpec = EngineSpec {
     }),
     server_extra_fields: &[],
     options_kind: EngineOptionsKind::None,
-    features: WAVE1_UNWIRED_SERVER_FEATURES,
+    features: EngineFeatures {
+        supports_ddl_editor: true,
+        supports_schema_sync: false,
+        supports_row_sync: false,
+        supports_explain: true,
+        supports_explain_analyze: false,
+        supports_sessions: false,
+        supports_users_roles: false,
+        supports_maintenance: false,
+        supports_backup_restore: false,
+        supports_interactive_cli: true,
+        supports_sql_import: true,
+        supports_transfer: true,
+        supports_tls: true,
+        supports_ssh_tunnel: true,
+        supports_aws_iam: false,
+        supports_file_encryption: false,
+    },
 };
 
 pub(crate) const MONGODB_SPEC: EngineSpec = EngineSpec {
@@ -1208,18 +1243,14 @@ mod tests {
             EngineKind::Sqlite,
             EngineKind::DuckDb,
             EngineKind::ClickHouse,
-        ] {
-            assert_eq!(e.spec().release_status, ReleaseStatus::ReleaseComplete);
-        }
-        for e in [
-            EngineKind::MsSql,
             EngineKind::Redshift,
             EngineKind::Doris,
             EngineKind::StarRocks,
             EngineKind::QuestDb,
-            EngineKind::MongoDb,
-            EngineKind::Redis,
         ] {
+            assert_eq!(e.spec().release_status, ReleaseStatus::ReleaseComplete);
+        }
+        for e in [EngineKind::MsSql, EngineKind::MongoDb, EngineKind::Redis] {
             assert_eq!(e.spec().release_status, ReleaseStatus::InProgress);
         }
 
@@ -1341,6 +1372,10 @@ mod tests {
             EngineKind::MySql,
             EngineKind::MariaDb,
             EngineKind::DuckDb,
+            EngineKind::Redshift,
+            EngineKind::Doris,
+            EngineKind::StarRocks,
+            EngineKind::QuestDb,
         ] {
             assert!(e.spec().features.supports_sql_import, "{e:?}");
         }
@@ -1443,19 +1478,35 @@ mod tests {
             rs_extra_ids,
             ["aws_region", "aws_profile", "cluster_id", "workgroup"]
         );
+        assert_eq!(rs.release_status, ReleaseStatus::ReleaseComplete);
         assert!(rs.features.supports_tls);
         assert!(rs.features.supports_ssh_tunnel);
         assert!(!rs.features.supports_aws_iam);
+        assert!(rs.features.supports_ddl_editor);
+        assert!(!rs.features.supports_schema_sync);
+        assert!(!rs.features.supports_row_sync);
+        assert!(rs.features.supports_explain);
+        assert!(!rs.features.supports_explain_analyze);
+        assert!(rs.features.supports_sessions);
+        assert!(rs.features.supports_users_roles);
+        assert!(rs.features.supports_maintenance);
+        assert!(!rs.features.supports_backup_restore);
+        assert!(rs.features.supports_interactive_cli);
+        assert!(rs.features.supports_sql_import);
+        assert!(rs.features.supports_transfer);
         let rs_sql = rs.sql.unwrap();
         assert_eq!(rs_sql.parser_dialect, SqlParserDialectKind::Redshift);
         assert_eq!(rs_sql.quote_style, IdentQuoteStyle::DoubleQuote);
         assert_eq!(rs_sql.param_style, BindParamStyle::DollarNumbered);
+        assert_eq!(rs_sql.ddl_sync_group, None);
+        assert_eq!(rs_sql.type_family_group, Some(TypeFamilyGroup::Redshift));
 
         for (engine, badge, scheme) in [
             (EngineKind::Doris, "DR", "doris"),
             (EngineKind::StarRocks, "SR", "starrocks"),
         ] {
             let spec = engine.spec();
+            assert_eq!(spec.release_status, ReleaseStatus::ReleaseComplete);
             assert_eq!(spec.category, EngineCategory::Analytics);
             assert_eq!(spec.short_badge, badge);
             assert_eq!(spec.form_kind, ConnectionFormKind::Server);
@@ -1466,10 +1517,24 @@ mod tests {
             assert!(spec.features.supports_tls);
             assert!(spec.features.supports_ssh_tunnel);
             assert!(!spec.features.supports_aws_iam);
+            assert!(spec.features.supports_ddl_editor);
+            assert!(!spec.features.supports_schema_sync);
+            assert!(!spec.features.supports_row_sync);
+            assert!(spec.features.supports_explain);
+            assert!(!spec.features.supports_explain_analyze);
+            assert!(spec.features.supports_sessions);
+            assert!(spec.features.supports_users_roles);
+            assert!(spec.features.supports_maintenance);
+            assert!(!spec.features.supports_backup_restore);
+            assert!(spec.features.supports_interactive_cli);
+            assert!(spec.features.supports_sql_import);
+            assert!(spec.features.supports_transfer);
             let sql = spec.sql.unwrap();
             assert_eq!(sql.parser_dialect, SqlParserDialectKind::MySql);
             assert_eq!(sql.quote_style, IdentQuoteStyle::Backtick);
             assert_eq!(sql.param_style, BindParamStyle::QuestionMark);
+            assert_eq!(sql.ddl_sync_group, None);
+            assert_eq!(sql.type_family_group, Some(TypeFamilyGroup::OlapMySql));
             assert_eq!(
                 sql.extra_dangerous_functions,
                 &["export", "outfile", "s3", "hdfs", "broker_load"]
@@ -1477,6 +1542,7 @@ mod tests {
         }
 
         let qd = EngineKind::QuestDb.spec();
+        assert_eq!(qd.release_status, ReleaseStatus::ReleaseComplete);
         assert_eq!(qd.category, EngineCategory::Analytics);
         assert_eq!(qd.short_badge, "QD");
         assert_eq!(qd.form_kind, ConnectionFormKind::Server);
@@ -1487,10 +1553,24 @@ mod tests {
         assert!(qd.features.supports_tls);
         assert!(qd.features.supports_ssh_tunnel);
         assert!(!qd.features.supports_aws_iam);
+        assert!(qd.features.supports_ddl_editor);
+        assert!(!qd.features.supports_schema_sync);
+        assert!(!qd.features.supports_row_sync);
+        assert!(qd.features.supports_explain);
+        assert!(!qd.features.supports_explain_analyze);
+        assert!(!qd.features.supports_sessions);
+        assert!(!qd.features.supports_users_roles);
+        assert!(!qd.features.supports_maintenance);
+        assert!(!qd.features.supports_backup_restore);
+        assert!(qd.features.supports_interactive_cli);
+        assert!(qd.features.supports_sql_import);
+        assert!(qd.features.supports_transfer);
         let qd_sql = qd.sql.unwrap();
         assert_eq!(qd_sql.parser_dialect, SqlParserDialectKind::Postgres);
         assert_eq!(qd_sql.quote_style, IdentQuoteStyle::DoubleQuote);
         assert_eq!(qd_sql.param_style, BindParamStyle::DollarNumbered);
+        assert_eq!(qd_sql.ddl_sync_group, None);
+        assert_eq!(qd_sql.type_family_group, Some(TypeFamilyGroup::QuestDb));
         assert_eq!(qd_sql.extra_dangerous_functions, &["backup", "copy"]);
 
         let mut seen = HashSet::new();

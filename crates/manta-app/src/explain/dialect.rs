@@ -153,13 +153,13 @@ pub fn explain_dialect(engine: EngineKind) -> DialectSupport<dyn ExplainDialect>
         EngineKind::MySql => DialectSupport::Supported(&MYSQL_EXPLAIN),
         EngineKind::MariaDb => DialectSupport::Supported(&MARIADB_EXPLAIN),
         EngineKind::Sqlite => DialectSupport::Supported(&SQLITE_EXPLAIN),
-        EngineKind::DuckDb | EngineKind::ClickHouse | EngineKind::MsSql => {
-            DialectSupport::Supported(&TABULAR_EXPLAIN)
-        }
-        EngineKind::Redshift
+        EngineKind::DuckDb
+        | EngineKind::ClickHouse
+        | EngineKind::MsSql
+        | EngineKind::Redshift
         | EngineKind::Doris
         | EngineKind::StarRocks
-        | EngineKind::QuestDb => DialectSupport::Todo("Wave 1 Task 5"),
+        | EngineKind::QuestDb => DialectSupport::Supported(&TABULAR_EXPLAIN),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB .explain() plan parser"),
         EngineKind::Redis => DialectSupport::NotApplicable("Redis has no query execution plan"),
     }
@@ -236,7 +236,15 @@ mod tests {
             "EXPLAIN QUERY PLAN SELECT 1"
         );
 
-        for engine in [EngineKind::DuckDb, EngineKind::ClickHouse, EngineKind::MsSql] {
+        for engine in [
+            EngineKind::DuckDb,
+            EngineKind::ClickHouse,
+            EngineKind::MsSql,
+            EngineKind::Redshift,
+            EngineKind::Doris,
+            EngineKind::StarRocks,
+            EngineKind::QuestDb,
+        ] {
             let tabular = explain_dialect(engine)
                 .as_supported()
                 .unwrap_or_else(|| panic!("{engine:?} should use TabularExplain"));
@@ -285,7 +293,15 @@ mod tests {
                 Value::Text("SEQ_SCAN orders".into()),
             ]],
         );
-        for engine in [EngineKind::DuckDb, EngineKind::ClickHouse, EngineKind::MsSql] {
+        for engine in [
+            EngineKind::DuckDb,
+            EngineKind::ClickHouse,
+            EngineKind::MsSql,
+            EngineKind::Redshift,
+            EngineKind::Doris,
+            EngineKind::StarRocks,
+            EngineKind::QuestDb,
+        ] {
             let dialect = explain_dialect(engine).as_supported().unwrap();
             let plan = dialect.parse_plan(&qr).unwrap();
             assert_eq!(plan.roots.len(), 1);
@@ -293,6 +309,12 @@ mod tests {
             assert_eq!(plan.roots[0].severity, Severity::Low);
             assert!(plan.table.is_some());
             assert!(plan.raw.contains("SEQ_SCAN orders"));
+            let wrapped = dialect.wrap_explain_sql("SELECT 1", false);
+            assert_eq!(
+                manta_core::classifier::QueryClassifier::classify(engine, &wrapped).kind,
+                manta_core::classifier::StatementKind::Read,
+                "{engine:?}: {wrapped}"
+            );
         }
     }
 

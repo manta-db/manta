@@ -10,9 +10,9 @@ use super::duckdb::is_duckdb_magic;
 use super::temp_secrets::TempSecretDir;
 use super::tools::{
     CommandSpec, MysqlFlavor, ToolInfo, ToolKind, append_clickhouse_connection,
-    append_mysql_connection, append_pg_connection, build_mysql_dump_command_with_flavor,
-    build_mysql_restore_command_with_flavor, build_pg_dump_command, build_pg_restore_command,
-    clickhouse_native_port, default_env_removals,
+    append_mysql_connection, append_pg_connection_with_user,
+    build_mysql_dump_command_with_flavor, build_mysql_restore_command_with_flavor,
+    build_pg_dump_command, build_pg_restore_command, clickhouse_native_port, default_env_removals,
 };
 use crate::form::default_port;
 use super::{BackupFormat, BackupOptions, RestoreFileProbe, RestoreFormat, RestoreOptions};
@@ -132,7 +132,10 @@ pub trait BackupDialect: Send + Sync {
 
 // ------------------------------------------------------------------ Interactive CLI dialects
 
-pub struct PostgresCli;
+pub struct PostgresCli {
+    default_user: &'static str,
+    supports_read_only_tx_guc: bool,
+}
 pub struct MysqlCli {
     flavor: MysqlFlavor,
 }
@@ -140,7 +143,14 @@ pub struct SqliteCli;
 pub struct DuckDbCli;
 pub struct ClickHouseCli;
 
-pub static POSTGRES_CLI: PostgresCli = PostgresCli;
+pub static POSTGRES_CLI: PostgresCli = PostgresCli {
+    default_user: "postgres",
+    supports_read_only_tx_guc: true,
+};
+pub static QUESTDB_CLI: PostgresCli = PostgresCli {
+    default_user: "admin",
+    supports_read_only_tx_guc: false,
+};
 pub static MYSQL_CLI: MysqlCli = MysqlCli {
     flavor: MysqlFlavor::OracleMysql,
 };
@@ -167,16 +177,17 @@ impl InteractiveCliDialect for PostgresCli {
     fn build_cli_command(&self, ctx: &mut CliCommandContext<'_>) -> Result<CommandSpec, String> {
         let mut args = Vec::new();
         let mut env = Vec::new();
-        append_pg_connection(
+        append_pg_connection_with_user(
             ctx.cfg,
             ctx.secrets,
             ctx.database,
             ctx.tunnel_port,
+            self.default_user,
             ctx.temp_dir,
             &mut args,
             &mut env,
         )?;
-        if ctx.cfg.access_mode == AccessMode::ReadOnly {
+        if self.supports_read_only_tx_guc && ctx.cfg.access_mode == AccessMode::ReadOnly {
             env.push((
                 "PGOPTIONS".to_string(),
                 "-c default_transaction_read_only=on".to_string(),
@@ -220,8 +231,18 @@ impl InteractiveCliDialect for MysqlCli {
             &mut args,
         )?;
         args.push("--default-character-set=utf8mb4".to_string());
-        if !ctx.database.trim().is_empty() {
-            args.push(format!("--database={}", ctx.database));
+        let db = if ctx.database.trim().is_empty() {
+            ctx.cfg
+                .default_database
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .or(ctx.cfg.engine.spec().implicit_default_database)
+        } else {
+            Some(ctx.database.trim())
+        };
+        if let Some(db) = db {
+            args.push(format!("--database={db}"));
         }
         Ok(CommandSpec {
             program: ctx.tool.path.clone(),
@@ -725,10 +746,15 @@ pub fn backup_dialect(engine: EngineKind) -> DialectSupport<dyn BackupDialect> {
         EngineKind::ClickHouse => DialectSupport::NotApplicable(
             "Distributed ClickHouse uses server-side BACKUP ... TO S3/Disk or host-side clickhouse-backup rather than client-side local dumps",
         ),
-        EngineKind::Redshift
-        | EngineKind::Doris
-        | EngineKind::StarRocks
-        | EngineKind::QuestDb => DialectSupport::Todo("Wave 1 Task 5"),
+        EngineKind::Redshift => DialectSupport::NotApplicable(
+            "Amazon Redshift uses AWS-managed cluster snapshots and S3 UNLOAD/COPY rather than client-side pg_dump/pg_restore",
+        ),
+        EngineKind::Doris | EngineKind::StarRocks => DialectSupport::NotApplicable(
+            "Distributed OLAP clusters use server-side BACKUP SNAPSHOT to object storage rather than client-side local dumps",
+        ),
+        EngineKind::QuestDb => DialectSupport::NotApplicable(
+            "QuestDB uses server-managed filesystem checkpoints (/chkpt) rather than client-side SQL dumps",
+        ),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB mongodump/mongorestore"),
         EngineKind::Redis => DialectSupport::Todo("Redis RDB/AOF backup & restore"),
     }
@@ -744,10 +770,9 @@ pub fn interactive_cli_dialect(engine: EngineKind) -> DialectSupport<dyn Interac
         EngineKind::DuckDb => DialectSupport::Supported(&DUCKDB_CLI),
         EngineKind::MsSql => DialectSupport::Todo("SQL Server sqlcmd interactive CLI"),
         EngineKind::ClickHouse => DialectSupport::Supported(&CLICKHOUSE_CLI),
-        EngineKind::Redshift
-        | EngineKind::Doris
-        | EngineKind::StarRocks
-        | EngineKind::QuestDb => DialectSupport::Todo("Wave 1 Task 5"),
+        EngineKind::Redshift => DialectSupport::Supported(&POSTGRES_CLI),
+        EngineKind::QuestDb => DialectSupport::Supported(&QUESTDB_CLI),
+        EngineKind::Doris | EngineKind::StarRocks => DialectSupport::Supported(&MYSQL_CLI),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB mongosh interactive CLI"),
         EngineKind::Redis => DialectSupport::Todo("Redis redis-cli interactive CLI"),
     }
@@ -832,10 +857,39 @@ mod tests {
         assert!(duckdb.probe_restore_file(b"SELECT 1;\n", Path::new("snap.sql")).is_err());
         assert!(duckdb.probe_restore_file(b"NOT A DUCKDB FILE", Path::new("bad.duckdb")).is_err());
 
-        assert!(matches!(
-            backup_dialect(EngineKind::ClickHouse),
-            DialectSupport::NotApplicable(_)
-        ));
+        for engine in [
+            EngineKind::ClickHouse,
+            EngineKind::Redshift,
+            EngineKind::Doris,
+            EngineKind::StarRocks,
+            EngineKind::QuestDb,
+        ] {
+            assert!(
+                matches!(backup_dialect(engine), DialectSupport::NotApplicable(_)),
+                "{engine:?} backup should be NotApplicable"
+            );
+        }
+
+        let rs = interactive_cli_dialect(EngineKind::Redshift)
+            .as_supported()
+            .expect("Redshift CLI supported");
+        assert_eq!(rs.cli_tool(), ToolKind::Psql);
+        assert_eq!(rs.display_name(), "psql");
+
+        let qd = interactive_cli_dialect(EngineKind::QuestDb)
+            .as_supported()
+            .expect("QuestDb CLI supported");
+        assert_eq!(qd.cli_tool(), ToolKind::Psql);
+        assert_eq!(qd.display_name(), "psql");
+
+        for engine in [EngineKind::Doris, EngineKind::StarRocks] {
+            let olap = interactive_cli_dialect(engine)
+                .as_supported()
+                .unwrap_or_else(|| panic!("{engine:?} CLI should be Supported"));
+            assert_eq!(olap.cli_tool(), ToolKind::MysqlClient);
+            assert_eq!(olap.display_name(), "mysql");
+            assert_eq!(olap.mysql_flavor(), Some(MysqlFlavor::OracleMysql));
+        }
 
         for engine in [
             EngineKind::MsSql,
@@ -896,6 +950,27 @@ mod tests {
             .expect("ClickHouse CLI supported");
         assert_eq!(ch.cli_tool(), ToolKind::ClickHouseClient);
         assert_eq!(ch.display_name(), "clickhouse-client");
+
+        let rs = interactive_cli_dialect(EngineKind::Redshift)
+            .as_supported()
+            .expect("Redshift CLI supported");
+        assert_eq!(rs.cli_tool(), ToolKind::Psql);
+        assert_eq!(rs.display_name(), "psql");
+
+        let qd = interactive_cli_dialect(EngineKind::QuestDb)
+            .as_supported()
+            .expect("QuestDb CLI supported");
+        assert_eq!(qd.cli_tool(), ToolKind::Psql);
+        assert_eq!(qd.display_name(), "psql");
+
+        for engine in [EngineKind::Doris, EngineKind::StarRocks] {
+            let olap = interactive_cli_dialect(engine)
+                .as_supported()
+                .unwrap_or_else(|| panic!("{engine:?} CLI should be Supported"));
+            assert_eq!(olap.cli_tool(), ToolKind::MysqlClient);
+            assert_eq!(olap.display_name(), "mysql");
+            assert_eq!(olap.mysql_flavor(), Some(MysqlFlavor::OracleMysql));
+        }
 
         for engine in [
             EngineKind::MsSql,
@@ -1157,5 +1232,102 @@ mod tests {
         assert!(xml_body.contains("<password>pw&amp;&lt;1&gt;&quot;&apos;</password>"));
         assert!(xml_body.contains("<caConfig>/certs/ca.pem</caConfig>"));
         assert!(xml_body.contains("<verificationMode>relaxed</verificationMode>"));
+    }
+
+    #[test]
+    fn wave1_interactive_cli_uses_spec_defaults_and_read_only_guards() {
+        use manta_core::connection::EnvTag;
+
+        let base = tempfile::tempdir().unwrap();
+        let mut tmp = TempSecretDir::new(base.path()).unwrap();
+        let psql_tool = ToolInfo {
+            path: PathBuf::from("/usr/bin/psql"),
+            version_line: None,
+            mysql_flavor: None,
+        };
+        let mysql_tool = ToolInfo {
+            path: PathBuf::from("/usr/bin/mysql"),
+            version_line: None,
+            mysql_flavor: Some(MysqlFlavor::OracleMysql),
+        };
+
+        // Redshift defaults: port 5439, database dev, ReadOnly sets PGOPTIONS.
+        let mut rs = ConnectionConfig::new("rs", EngineKind::Redshift, EnvTag::Prod);
+        rs.host = Some("rs.us-east-1.redshift.amazonaws.com".into());
+        rs.access_mode = AccessMode::ReadOnly;
+        let rs_spec = interactive_cli_dialect(EngineKind::Redshift)
+            .as_supported()
+            .unwrap()
+            .build_cli_command(&mut CliCommandContext {
+                tool: &psql_tool,
+                cfg: &rs,
+                secrets: &ResolvedSecrets::default(),
+                database: "",
+                tunnel_port: None,
+                temp_dir: &mut tmp,
+            })
+            .unwrap();
+        assert!(rs_spec.args.windows(2).any(|w| w == ["-p", "5439"]));
+        assert!(rs_spec.args.contains(&"--dbname=dev".to_string()));
+        assert!(
+            rs_spec
+                .env_additions
+                .contains(&("PGOPTIONS".into(), "-c default_transaction_read_only=on".into()))
+        );
+        assert_eq!(
+            crate::backup::tools::interactive_cli_remote_port(&rs),
+            Some(5439)
+        );
+
+        // QuestDB defaults: host 127.0.0.1, port 8812, user admin, db qdb, no PGOPTIONS.
+        let mut qd = ConnectionConfig::new("qd", EngineKind::QuestDb, EnvTag::Local);
+        qd.access_mode = AccessMode::ReadOnly;
+        let qd_spec = interactive_cli_dialect(EngineKind::QuestDb)
+            .as_supported()
+            .unwrap()
+            .build_cli_command(&mut CliCommandContext {
+                tool: &psql_tool,
+                cfg: &qd,
+                secrets: &ResolvedSecrets::default(),
+                database: "",
+                tunnel_port: None,
+                temp_dir: &mut tmp,
+            })
+            .unwrap();
+        assert!(qd_spec.args.windows(2).any(|w| w == ["-h", "127.0.0.1"]));
+        assert!(qd_spec.args.windows(2).any(|w| w == ["-p", "8812"]));
+        assert!(qd_spec.args.windows(2).any(|w| w == ["-U", "admin"]));
+        assert!(qd_spec.args.contains(&"--dbname=qdb".to_string()));
+        assert!(!qd_spec.env_additions.iter().any(|(k, _)| k == "PGOPTIONS"));
+        assert_eq!(
+            crate::backup::tools::interactive_cli_remote_port(&qd),
+            Some(8812)
+        );
+
+        // Doris & StarRocks defaults: host 127.0.0.1, port 9030, user root.
+        for engine in [EngineKind::Doris, EngineKind::StarRocks] {
+            let mut cfg = ConnectionConfig::new("olap", engine, EnvTag::Local);
+            cfg.tls.enabled = false;
+            let spec = interactive_cli_dialect(engine)
+                .as_supported()
+                .unwrap()
+                .build_cli_command(&mut CliCommandContext {
+                    tool: &mysql_tool,
+                    cfg: &cfg,
+                    secrets: &ResolvedSecrets::default(),
+                    database: "analytics",
+                    tunnel_port: None,
+                    temp_dir: &mut tmp,
+                })
+                .unwrap();
+            assert!(spec.args.windows(2).any(|w| w == ["-h", "127.0.0.1"]));
+            assert!(spec.args.windows(2).any(|w| w == ["-P", "9030"]));
+            assert!(spec.args.windows(2).any(|w| w == ["-u", "root"]));
+            assert!(spec.args.contains(&"--database=analytics".to_string()));
+            assert_eq!(
+                crate::backup::tools::interactive_cli_remote_port(&cfg),
+                Some(9030)
+            );
+        }
     }
 }

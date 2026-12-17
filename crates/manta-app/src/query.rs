@@ -657,7 +657,8 @@ pub async fn run_script_with_limit(
         });
     }
 
-    let wrap_tx = !script_has_explicit_tx(engine, &non_empty)
+    let wrap_tx = driver.capabilities().supports_transactions
+        && !script_has_explicit_tx(engine, &non_empty)
         && !script_has_non_tx_statement(engine, &non_empty);
     let res = driver
         .execute_script(database, &non_empty, wrap_tx, Some(cap))
@@ -872,5 +873,182 @@ mod tests {
         assert!(!supports_driver_execute_script(EngineKind::ClickHouse));
         assert!(!supports_driver_execute_script(EngineKind::MsSql));
         assert!(supports_driver_execute_script(EngineKind::DuckDb));
+        assert!(supports_driver_execute_script(EngineKind::QuestDb));
+        assert!(supports_driver_execute_script(EngineKind::Doris));
+    }
+
+    #[tokio::test]
+    async fn run_script_disables_wrap_tx_when_driver_lacks_transactions() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::{Arc, Mutex};
+        use manta_core::driver::{
+            CellEdit, DriverCapabilities, PageRequest, SchemaSummary, ScriptRunResult,
+            ScriptStatementOutcome,
+        };
+
+        struct RecordingDriver {
+            engine: EngineKind,
+            supports_tx: bool,
+            wrap_tx_seen: Arc<Mutex<Option<bool>>>,
+        }
+
+        impl DriverAdapter for RecordingDriver {
+            fn engine(&self) -> EngineKind {
+                self.engine
+            }
+            fn capabilities(&self) -> DriverCapabilities {
+                DriverCapabilities {
+                    supports_transactions: self.supports_tx,
+                    ..Default::default()
+                }
+            }
+            fn list_databases<'a, 't>(
+                &'a self,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<String>>> + Send + 't>>
+            where
+                'a: 't,
+                Self: 't,
+            {
+                Box::pin(async { Ok(vec![]) })
+            }
+            fn get_schema<'a, 'b, 'c, 't>(
+                &'a self,
+                _: &'b str,
+                _: Option<&'c str>,
+            ) -> Pin<Box<dyn Future<Output = Result<SchemaSummary>> + Send + 't>>
+            where
+                'a: 't,
+                'b: 't,
+                'c: 't,
+                Self: 't,
+            {
+                Box::pin(async { Ok(SchemaSummary::default()) })
+            }
+            fn fetch_page<'a, 'b, 't>(
+                &'a self,
+                _: &'b str,
+                _: PageRequest,
+            ) -> Pin<Box<dyn Future<Output = Result<QueryResult>> + Send + 't>>
+            where
+                'a: 't,
+                'b: 't,
+                Self: 't,
+            {
+                Box::pin(async { unimplemented!() })
+            }
+            fn execute_read<'a, 'b, 'c, 't>(
+                &'a self,
+                _: &'b str,
+                _: &'c str,
+                _: Option<usize>,
+            ) -> Pin<Box<dyn Future<Output = Result<QueryResult>> + Send + 't>>
+            where
+                'a: 't,
+                'b: 't,
+                'c: 't,
+                Self: 't,
+            {
+                Box::pin(async { unimplemented!() })
+            }
+            fn execute_write<'a, 'b, 'c, 't>(
+                &'a self,
+                _: &'b str,
+                _: &'c str,
+            ) -> Pin<Box<dyn Future<Output = Result<QueryResult>> + Send + 't>>
+            where
+                'a: 't,
+                'b: 't,
+                'c: 't,
+                Self: 't,
+            {
+                Box::pin(async { Ok(QueryResult::default()) })
+            }
+            fn execute_script<'a, 'b, 'c, 't>(
+                &'a self,
+                _database: &'b str,
+                statements: &'c [String],
+                wrap_tx: bool,
+                _row_limit: Option<usize>,
+            ) -> Pin<Box<dyn Future<Output = Result<ScriptRunResult>> + Send + 't>>
+            where
+                'a: 't,
+                'b: 't,
+                'c: 't,
+                Self: 't,
+            {
+                *self.wrap_tx_seen.lock().unwrap() = Some(wrap_tx);
+                let outcomes = statements
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| ScriptStatementOutcome {
+                        index: i + 1,
+                        sql_preview: script_sql_preview(s),
+                        rows_affected: 1,
+                        execution_time_ms: 0,
+                        result: None,
+                    })
+                    .collect();
+                let count = statements.len() as u64;
+                Box::pin(async move {
+                    Ok(ScriptRunResult {
+                        statements_executed: count,
+                        outcomes,
+                        ..Default::default()
+                    })
+                })
+            }
+            fn apply_edits<'a, 'b, 'c, 'd, 't>(
+                &'a self,
+                _: &'b str,
+                _: &'c str,
+                _: &'d [CellEdit],
+            ) -> Pin<Box<dyn Future<Output = Result<u64>> + Send + 't>>
+            where
+                'a: 't,
+                'b: 't,
+                'c: 't,
+                'd: 't,
+                Self: 't,
+            {
+                Box::pin(async { unimplemented!() })
+            }
+            fn close<'a, 't>(
+                &'a self,
+            ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 't>>
+            where
+                'a: 't,
+                Self: 't,
+            {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let stmts = vec![
+            "INSERT INTO \"events\" VALUES (1)".to_string(),
+            "INSERT INTO \"events\" VALUES (2)".to_string(),
+        ];
+
+        let qd_seen = Arc::new(Mutex::new(None));
+        let qd = RecordingDriver {
+            engine: EngineKind::QuestDb,
+            supports_tx: false,
+            wrap_tx_seen: qd_seen.clone(),
+        };
+        run_script(&qd, EngineKind::QuestDb, AccessMode::AutoApprove, "qdb", &stmts)
+            .await
+            .unwrap();
+        assert_eq!(*qd_seen.lock().unwrap(), Some(false));
+
+        let rs_seen = Arc::new(Mutex::new(None));
+        let rs = RecordingDriver {
+            engine: EngineKind::Redshift,
+            supports_tx: true,
+            wrap_tx_seen: rs_seen.clone(),
+        };
+        run_script(&rs, EngineKind::Redshift, AccessMode::AutoApprove, "dev", &stmts)
+            .await
+            .unwrap();
+        assert_eq!(*rs_seen.lock().unwrap(), Some(true));
     }
 }

@@ -161,6 +161,10 @@ fn release_complete_engines_have_zero_todo_dialects() {
         EngineKind::Sqlite,
         EngineKind::DuckDb,
         EngineKind::ClickHouse,
+        EngineKind::Redshift,
+        EngineKind::Doris,
+        EngineKind::StarRocks,
+        EngineKind::QuestDb,
     ] {
         assert_eq!(
             expected_complete.spec().release_status,
