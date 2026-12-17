@@ -235,6 +235,7 @@ pub enum SqlParserDialectKind {
     MsSql,
     ClickHouse,
     DuckDb,
+    Trino,
     Generic,
 }
 
@@ -442,6 +443,67 @@ const REDSHIFT_EXTRA_FIELDS: &[ExtraFieldSpec] = &[
         placeholder: "default-workgroup",
         help: Some("Redshift Serverless workgroup name for IAM GetCredentials."),
         kind: CloudFieldKind::Text,
+        required: false,
+        default_value: None,
+    },
+];
+
+const TRINO_PRESTO_EXTRA_FIELDS: &[ExtraFieldSpec] = &[
+    ExtraFieldSpec {
+        id: "catalog",
+        label: "Catalog (optional)",
+        placeholder: "hive",
+        help: Some("Default catalog for queries (optional)."),
+        kind: CloudFieldKind::Text,
+        required: false,
+        default_value: None,
+    },
+    ExtraFieldSpec {
+        id: "schema",
+        label: "Schema (optional)",
+        placeholder: "default",
+        help: Some("Default schema within the catalog (optional)."),
+        kind: CloudFieldKind::Text,
+        required: false,
+        default_value: None,
+    },
+    ExtraFieldSpec {
+        id: "access_token",
+        label: "Bearer Token (optional)",
+        placeholder: "",
+        help: Some("Optional Bearer / JWT token (leave blank to use Basic password or no auth)."),
+        kind: CloudFieldKind::Secret,
+        required: false,
+        default_value: None,
+    },
+];
+
+const DRUID_EXTRA_FIELDS: &[ExtraFieldSpec] = &[ExtraFieldSpec {
+    id: "access_token",
+    label: "Bearer Token (optional)",
+    placeholder: "",
+    help: Some("Optional Bearer / JWT token (leave blank to use Basic password or no auth)."),
+    kind: CloudFieldKind::Secret,
+    required: false,
+    default_value: None,
+}];
+
+const PINOT_EXTRA_FIELDS: &[ExtraFieldSpec] = &[
+    ExtraFieldSpec {
+        id: "controller_url",
+        label: "Controller URL (optional)",
+        placeholder: "http://localhost:9000",
+        help: Some("Optional Pinot Controller HTTP base URL for richer schema/table discovery."),
+        kind: CloudFieldKind::Text,
+        required: false,
+        default_value: None,
+    },
+    ExtraFieldSpec {
+        id: "access_token",
+        label: "Bearer Token (optional)",
+        placeholder: "",
+        help: Some("Optional Bearer / JWT token (leave blank to use Basic password or no auth)."),
+        kind: CloudFieldKind::Secret,
         required: false,
         default_value: None,
     },
@@ -1021,6 +1083,160 @@ pub(crate) const QUESTDB_SPEC: EngineSpec = EngineSpec {
     },
 };
 
+const TRINO_PRESTO_SQL: SqlSyntaxSpec = SqlSyntaxSpec {
+    quote_style: IdentQuoteStyle::DoubleQuote,
+    pagination: PaginationStyle::LimitOffset,
+    hidden_row_id: HiddenRowId::None,
+    param_style: BindParamStyle::QuestionMark,
+    supports_dml_limit_one: false,
+    empty_insert_syntax: EmptyInsertSyntax::DefaultValues,
+    max_bind_params: 60_000,
+    parser_dialect: SqlParserDialectKind::Trino,
+    ddl_transactional: false,
+    ddl_sync_group: None,
+    type_family_group: None,
+    case_insensitive_unquoted_idents: true,
+    json_stored_as_text: false,
+    supports_ilike: false,
+    supports_dollar_quoting: false,
+    supports_delimiter_directive: false,
+    supports_hash_comments: false,
+    supports_truncate: true,
+    extra_dangerous_functions: &[],
+};
+
+pub(crate) const TRINO_SPEC: EngineSpec = EngineSpec {
+    kind: EngineKind::Trino,
+    release_status: ReleaseStatus::InProgress,
+    label: "Trino",
+    short_badge: "TR",
+    category: EngineCategory::Analytics,
+    aliases: &["trino", "tr"],
+    data_model: DataModel::Tabular,
+    classifier: ClassifierKind::Sql,
+    form_kind: ConnectionFormKind::Server,
+    default_port: Some(8080),
+    default_host: Some("127.0.0.1"),
+    implicit_default_database: None,
+    uses_schema_namespace: true,
+    default_schema: Some("default"),
+    url_schemes: &["trino", "trinos"],
+    filter_syntax: FilterSyntax::SqlWhere,
+    sql: Some(TRINO_PRESTO_SQL),
+    server_extra_fields: TRINO_PRESTO_EXTRA_FIELDS,
+    options_kind: EngineOptionsKind::TrinoPresto,
+    features: NON_SQL_SERVER_FEATURES,
+};
+
+pub(crate) const PRESTO_SPEC: EngineSpec = EngineSpec {
+    kind: EngineKind::Presto,
+    release_status: ReleaseStatus::InProgress,
+    label: "Presto",
+    short_badge: "PR",
+    category: EngineCategory::Analytics,
+    aliases: &["presto", "prestodb", "pr"],
+    data_model: DataModel::Tabular,
+    classifier: ClassifierKind::Sql,
+    form_kind: ConnectionFormKind::Server,
+    default_port: Some(8080),
+    default_host: Some("127.0.0.1"),
+    implicit_default_database: None,
+    uses_schema_namespace: true,
+    default_schema: Some("default"),
+    url_schemes: &["presto", "prestos"],
+    filter_syntax: FilterSyntax::SqlWhere,
+    sql: Some(TRINO_PRESTO_SQL),
+    server_extra_fields: TRINO_PRESTO_EXTRA_FIELDS,
+    options_kind: EngineOptionsKind::TrinoPresto,
+    features: NON_SQL_SERVER_FEATURES,
+};
+
+pub(crate) const DRUID_SPEC: EngineSpec = EngineSpec {
+    kind: EngineKind::Druid,
+    release_status: ReleaseStatus::InProgress,
+    label: "Druid",
+    short_badge: "DU",
+    category: EngineCategory::Analytics,
+    aliases: &["druid", "du"],
+    data_model: DataModel::Tabular,
+    classifier: ClassifierKind::Sql,
+    form_kind: ConnectionFormKind::Server,
+    default_port: Some(8888),
+    default_host: Some("127.0.0.1"),
+    implicit_default_database: Some("druid"),
+    uses_schema_namespace: false,
+    default_schema: None,
+    url_schemes: &["druid", "druids"],
+    filter_syntax: FilterSyntax::SqlWhere,
+    sql: Some(SqlSyntaxSpec {
+        quote_style: IdentQuoteStyle::DoubleQuote,
+        pagination: PaginationStyle::LimitOffset,
+        hidden_row_id: HiddenRowId::None,
+        param_style: BindParamStyle::QuestionMark,
+        supports_dml_limit_one: false,
+        empty_insert_syntax: EmptyInsertSyntax::DefaultValues,
+        max_bind_params: 60_000,
+        parser_dialect: SqlParserDialectKind::Generic,
+        ddl_transactional: false,
+        ddl_sync_group: None,
+        type_family_group: None,
+        case_insensitive_unquoted_idents: false,
+        json_stored_as_text: false,
+        supports_ilike: false,
+        supports_dollar_quoting: false,
+        supports_delimiter_directive: false,
+        supports_hash_comments: false,
+        supports_truncate: false,
+        extra_dangerous_functions: &["extern"],
+    }),
+    server_extra_fields: DRUID_EXTRA_FIELDS,
+    options_kind: EngineOptionsKind::Druid,
+    features: NON_SQL_SERVER_FEATURES,
+};
+
+pub(crate) const PINOT_SPEC: EngineSpec = EngineSpec {
+    kind: EngineKind::Pinot,
+    release_status: ReleaseStatus::InProgress,
+    label: "Pinot",
+    short_badge: "PN",
+    category: EngineCategory::Analytics,
+    aliases: &["pinot", "pn"],
+    data_model: DataModel::Tabular,
+    classifier: ClassifierKind::Sql,
+    form_kind: ConnectionFormKind::Server,
+    default_port: Some(8099),
+    default_host: Some("127.0.0.1"),
+    implicit_default_database: Some("default"),
+    uses_schema_namespace: false,
+    default_schema: None,
+    url_schemes: &["pinot", "pinots"],
+    filter_syntax: FilterSyntax::SqlWhere,
+    sql: Some(SqlSyntaxSpec {
+        quote_style: IdentQuoteStyle::DoubleQuote,
+        pagination: PaginationStyle::LimitOffset,
+        hidden_row_id: HiddenRowId::None,
+        param_style: BindParamStyle::QuestionMark,
+        supports_dml_limit_one: false,
+        empty_insert_syntax: EmptyInsertSyntax::DefaultValues,
+        max_bind_params: 60_000,
+        parser_dialect: SqlParserDialectKind::Generic,
+        ddl_transactional: false,
+        ddl_sync_group: None,
+        type_family_group: None,
+        case_insensitive_unquoted_idents: false,
+        json_stored_as_text: false,
+        supports_ilike: false,
+        supports_dollar_quoting: false,
+        supports_delimiter_directive: false,
+        supports_hash_comments: false,
+        supports_truncate: false,
+        extra_dangerous_functions: &[],
+    }),
+    server_extra_fields: PINOT_EXTRA_FIELDS,
+    options_kind: EngineOptionsKind::Pinot,
+    features: NON_SQL_SERVER_FEATURES,
+};
+
 pub(crate) const MONGODB_SPEC: EngineSpec = EngineSpec {
     kind: EngineKind::MongoDb,
     release_status: ReleaseStatus::InProgress,
@@ -1095,6 +1311,10 @@ mod tests {
                 EngineKind::Doris,
                 EngineKind::StarRocks,
                 EngineKind::QuestDb,
+                EngineKind::Trino,
+                EngineKind::Presto,
+                EngineKind::Druid,
+                EngineKind::Pinot,
                 EngineKind::MongoDb,
                 EngineKind::Redis,
             ]
@@ -1116,6 +1336,10 @@ mod tests {
                 | EngineKind::Doris
                 | EngineKind::StarRocks
                 | EngineKind::QuestDb
+                | EngineKind::Trino
+                | EngineKind::Presto
+                | EngineKind::Druid
+                | EngineKind::Pinot
                 | EngineKind::MongoDb
                 | EngineKind::Redis => covered += 1,
             }
@@ -1147,7 +1371,7 @@ mod tests {
             );
         }
 
-        assert_eq!(covered, 13);
+        assert_eq!(covered, 17);
     }
 
     #[test]
@@ -1164,6 +1388,10 @@ mod tests {
             (EngineKind::Doris, "\"Doris\""),
             (EngineKind::StarRocks, "\"StarRocks\""),
             (EngineKind::QuestDb, "\"QuestDb\""),
+            (EngineKind::Trino, "\"Trino\""),
+            (EngineKind::Presto, "\"Presto\""),
+            (EngineKind::Druid, "\"Druid\""),
+            (EngineKind::Pinot, "\"Pinot\""),
             (EngineKind::MongoDb, "\"MongoDb\""),
             (EngineKind::Redis, "\"Redis\""),
         ];
@@ -1189,6 +1417,12 @@ mod tests {
         assert!(mssql.uses_schema_namespace);
         assert_eq!(mssql.default_schema, Some("dbo"));
 
+        for engine in [EngineKind::Trino, EngineKind::Presto] {
+            let spec = engine.spec();
+            assert!(spec.uses_schema_namespace, "{engine:?}");
+            assert_eq!(spec.default_schema, Some("default"), "{engine:?}");
+        }
+
         for engine in [
             EngineKind::MySql,
             EngineKind::MariaDb,
@@ -1198,6 +1432,8 @@ mod tests {
             EngineKind::Doris,
             EngineKind::StarRocks,
             EngineKind::QuestDb,
+            EngineKind::Druid,
+            EngineKind::Pinot,
             EngineKind::MongoDb,
             EngineKind::Redis,
         ] {
@@ -1261,7 +1497,15 @@ mod tests {
         ] {
             assert_eq!(e.spec().release_status, ReleaseStatus::ReleaseComplete);
         }
-        for e in [EngineKind::MsSql, EngineKind::MongoDb, EngineKind::Redis] {
+        for e in [
+            EngineKind::MsSql,
+            EngineKind::Trino,
+            EngineKind::Presto,
+            EngineKind::Druid,
+            EngineKind::Pinot,
+            EngineKind::MongoDb,
+            EngineKind::Redis,
+        ] {
             assert_eq!(e.spec().release_status, ReleaseStatus::InProgress);
         }
 
@@ -1604,5 +1848,120 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wave2_specs_configure_namespaces_ports_and_extra_fields() {
+        use crate::engine_spec::{CloudFieldKind, EngineOptionsKind};
+
+        for (engine, label, badge, schemes) in [
+            (
+                EngineKind::Trino,
+                "Trino",
+                "TR",
+                &["trino", "trinos"][..],
+            ),
+            (
+                EngineKind::Presto,
+                "Presto",
+                "PR",
+                &["presto", "prestos"][..],
+            ),
+        ] {
+            let spec = engine.spec();
+            assert_eq!(spec.release_status, ReleaseStatus::InProgress);
+            assert_eq!(spec.category, EngineCategory::Analytics);
+            assert_eq!(spec.label, label);
+            assert_eq!(spec.short_badge, badge);
+            assert_eq!(spec.form_kind, ConnectionFormKind::Server);
+            assert_eq!(spec.default_port, Some(8080));
+            assert!(spec.uses_schema_namespace);
+            assert_eq!(spec.default_schema, Some("default"));
+            assert_eq!(spec.implicit_default_database, None);
+            assert_eq!(spec.url_schemes, schemes);
+            assert_eq!(spec.options_kind, EngineOptionsKind::TrinoPresto);
+            let extra_ids: Vec<&str> = spec.server_extra_fields.iter().map(|f| f.id).collect();
+            assert_eq!(extra_ids, ["catalog", "schema", "access_token"]);
+            assert_eq!(spec.server_extra_fields[2].kind, CloudFieldKind::Secret);
+            assert_eq!(
+                spec.server_extra_fields[2].label,
+                "Bearer Token (optional)"
+            );
+            assert!(spec.features.supports_tls);
+            assert!(spec.features.supports_ssh_tunnel);
+            assert!(!spec.features.supports_aws_iam);
+            assert!(!spec.features.supports_ddl_editor);
+            assert!(!spec.features.supports_schema_sync);
+            assert!(!spec.features.supports_explain);
+            assert!(!spec.features.supports_sessions);
+            assert!(!spec.features.supports_backup_restore);
+            assert!(!spec.features.supports_interactive_cli);
+            assert!(!spec.features.supports_transfer);
+            let sql = spec.sql.unwrap();
+            assert_eq!(sql.parser_dialect, SqlParserDialectKind::Trino);
+            assert_eq!(sql.quote_style, IdentQuoteStyle::DoubleQuote);
+            assert_eq!(sql.param_style, BindParamStyle::QuestionMark);
+            assert_eq!(sql.ddl_sync_group, None);
+            assert_eq!(sql.type_family_group, None);
+            assert!(!sql.supports_ilike);
+        }
+
+        let du = EngineKind::Druid.spec();
+        assert_eq!(du.release_status, ReleaseStatus::InProgress);
+        assert_eq!(du.category, EngineCategory::Analytics);
+        assert_eq!(du.label, "Druid");
+        assert_eq!(du.short_badge, "DU");
+        assert_eq!(du.form_kind, ConnectionFormKind::Server);
+        assert_eq!(du.default_port, Some(8888));
+        assert!(!du.uses_schema_namespace);
+        assert_eq!(du.default_schema, None);
+        assert_eq!(du.implicit_default_database, Some("druid"));
+        assert_eq!(du.url_schemes, &["druid", "druids"]);
+        assert!(!du.aliases.iter().any(|a| a.contains("ch")));
+        assert_eq!(du.options_kind, EngineOptionsKind::Druid);
+        let du_extra_ids: Vec<&str> = du.server_extra_fields.iter().map(|f| f.id).collect();
+        assert_eq!(du_extra_ids, ["access_token"]);
+        assert_eq!(du.server_extra_fields[0].kind, CloudFieldKind::Secret);
+        assert_eq!(du.server_extra_fields[0].label, "Bearer Token (optional)");
+        assert!(du.features.supports_tls);
+        assert!(du.features.supports_ssh_tunnel);
+        let du_sql = du.sql.unwrap();
+        assert_eq!(du_sql.parser_dialect, SqlParserDialectKind::Generic);
+        assert_eq!(du_sql.quote_style, IdentQuoteStyle::DoubleQuote);
+        assert_eq!(du_sql.param_style, BindParamStyle::QuestionMark);
+        assert_eq!(du_sql.ddl_sync_group, None);
+        assert_eq!(du_sql.type_family_group, None);
+        assert_eq!(du_sql.extra_dangerous_functions, &["extern"]);
+
+        let pn = EngineKind::Pinot.spec();
+        assert_eq!(pn.release_status, ReleaseStatus::InProgress);
+        assert_eq!(pn.category, EngineCategory::Analytics);
+        assert_eq!(pn.label, "Pinot");
+        assert_eq!(pn.short_badge, "PN");
+        assert_eq!(pn.form_kind, ConnectionFormKind::Server);
+        assert_eq!(pn.default_port, Some(8099));
+        assert!(!pn.uses_schema_namespace);
+        assert_eq!(pn.default_schema, None);
+        assert_eq!(pn.implicit_default_database, Some("default"));
+        assert_eq!(pn.url_schemes, &["pinot", "pinots"]);
+        assert!(!pn.aliases.iter().any(|a| a.contains("ch")));
+        assert_eq!(pn.options_kind, EngineOptionsKind::Pinot);
+        let pn_extra_ids: Vec<&str> = pn.server_extra_fields.iter().map(|f| f.id).collect();
+        assert_eq!(pn_extra_ids, ["controller_url", "access_token"]);
+        assert_eq!(pn.server_extra_fields[0].kind, CloudFieldKind::Text);
+        assert_eq!(
+            pn.server_extra_fields[0].placeholder,
+            "http://localhost:9000"
+        );
+        assert_eq!(pn.server_extra_fields[1].kind, CloudFieldKind::Secret);
+        assert_eq!(pn.server_extra_fields[1].label, "Bearer Token (optional)");
+        assert!(pn.features.supports_tls);
+        assert!(pn.features.supports_ssh_tunnel);
+        let pn_sql = pn.sql.unwrap();
+        assert_eq!(pn_sql.parser_dialect, SqlParserDialectKind::Generic);
+        assert_eq!(pn_sql.quote_style, IdentQuoteStyle::DoubleQuote);
+        assert_eq!(pn_sql.param_style, BindParamStyle::QuestionMark);
+        assert_eq!(pn_sql.ddl_sync_group, None);
+        assert_eq!(pn_sql.type_family_group, None);
     }
 }

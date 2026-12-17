@@ -125,6 +125,10 @@ pub fn dashboard_dialect(engine: EngineKind) -> DialectSupport<dyn DashboardDial
         EngineKind::QuestDb => DialectSupport::NotApplicable(
             "QuestDB does not expose server session or workload dashboard system tables over PGWire",
         ),
+        EngineKind::Trino
+        | EngineKind::Presto
+        | EngineKind::Druid
+        | EngineKind::Pinot => DialectSupport::Todo("Wave 2 Task 5"),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB server dashboard and maintenance"),
         EngineKind::Redis => DialectSupport::Todo("Redis server dashboard and maintenance"),
     }

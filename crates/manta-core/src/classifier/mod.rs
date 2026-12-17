@@ -14,6 +14,7 @@ use sqlparser::dialect::{
     PostgreSqlDialect, RedshiftSqlDialect, SQLiteDialect,
 };
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::connection::EngineKind;
 use crate::engine_spec::{ClassifierKind, EngineSpec, SqlParserDialectKind, SqlSyntaxSpec};
@@ -115,6 +116,12 @@ fn classify_sql(sql: &SqlSyntaxSpec, input: &str) -> Classification {
             {
                 return classification;
             }
+            if sql.parser_dialect == SqlParserDialectKind::Generic
+                && let Some(classification) =
+                    classify_explain_plan_for(dialect.as_ref(), sql, input, check_into_outfile)
+            {
+                return classification;
+            }
             return Classification {
                 kind: StatementKind::Unknown,
                 statement_count: 0,
@@ -185,6 +192,73 @@ fn classify_duckdb_summarize(
             reason: visitor.reason,
         })
     }
+}
+
+/// Apache Calcite / Druid / Pinot `EXPLAIN PLAN FOR <stmt>` is not natively parsed by `sqlparser`
+/// 0.64. Strip the leading unquoted `EXPLAIN PLAN FOR` keywords and classify the target statement(s).
+fn classify_explain_plan_for(
+    dialect: &dyn Dialect,
+    sql: &SqlSyntaxSpec,
+    input: &str,
+    check_into_outfile: bool,
+) -> Option<Classification> {
+    let tokens = Tokenizer::new(dialect, input)
+        .tokenize_with_location()
+        .ok()?;
+    let mut non_ws_indices = tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| !matches!(t.token, Token::Whitespace(_)));
+
+    let is_unquoted_kw = |idx: usize, expected: &str| -> bool {
+        matches!(
+            &tokens[idx].token,
+            Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(expected)
+        )
+    };
+
+    let (i0, _) = non_ws_indices.next()?;
+    let (i1, _) = non_ws_indices.next()?;
+    let (i2, _) = non_ws_indices.next()?;
+    if !is_unquoted_kw(i0, "EXPLAIN") || !is_unquoted_kw(i1, "PLAN") || !is_unquoted_kw(i2, "FOR")
+    {
+        return None;
+    }
+
+    let rest_tokens = tokens[i2 + 1..].to_vec();
+    let stmts = Parser::new(dialect)
+        .with_tokens_with_locations(rest_tokens)
+        .parse_statements()
+        .ok()?;
+    if stmts.is_empty()
+        || stmts
+            .iter()
+            .any(|s| matches!(s, Statement::Explain { .. } | Statement::ExplainTable { .. }))
+    {
+        return None;
+    }
+
+    let mut visitor = AstClassifierVisitor::new(sql);
+    let _ = stmts.visit(&mut visitor);
+    if check_into_outfile && contains_into_outfile(input, sql.supports_hash_comments) {
+        visitor.promote(
+            StatementKind::Write,
+            "`INTO OUTFILE` writes to local filesystem",
+        );
+    }
+    if stmts.len() != 1 && visitor.kind.is_read_only() {
+        return None;
+    }
+
+    Some(Classification {
+        kind: visitor.kind,
+        statement_count: stmts.len(),
+        reason: if visitor.kind.is_read_only() {
+            "read-only EXPLAIN PLAN FOR query".into()
+        } else {
+            visitor.reason
+        },
+    })
 }
 
 fn blocks_into_outfile(sql: &SqlSyntaxSpec) -> bool {
@@ -275,7 +349,7 @@ fn dialect_for_kind(kind: SqlParserDialectKind) -> Box<dyn Dialect> {
         SqlParserDialectKind::MsSql => Box::new(MsSqlDialect {}),
         SqlParserDialectKind::ClickHouse => Box::new(ClickHouseDialect {}),
         SqlParserDialectKind::DuckDb => Box::new(DuckDbDialect {}),
-        SqlParserDialectKind::Generic => Box::new(GenericDialect {}),
+        SqlParserDialectKind::Trino | SqlParserDialectKind::Generic => Box::new(GenericDialect {}),
     }
 }
 
@@ -295,6 +369,13 @@ impl<'a> AstClassifierVisitor<'a> {
     }
 
     fn check_function(&mut self, name: &ObjectName) {
+        if self.sql.parser_dialect == SqlParserDialectKind::Trino && is_trino_system_query(name) {
+            self.promote(
+                StatementKind::Write,
+                "Trino `system.query` passthrough table function may mutate data",
+            );
+            return;
+        }
         let Some(last) = name.0.last().and_then(|part| part.as_ident()) else {
             return;
         };
@@ -449,6 +530,14 @@ fn function_effect(sql: &SqlSyntaxSpec, name: &str) -> Option<StatementKind> {
     ];
 
     const REDSHIFT_EXTRA_WRITE: &[&str] = &["unload", "copy"];
+    const TRINO_WRITE: &[&str] = &[
+        "kill_query",
+        "flush_metadata_cache",
+        "register_table",
+        "unregister_table",
+        "drop_extended_stats",
+        "unload",
+    ];
 
     let (write, extra_write, session): (&[&str], &[&str], &[&str]) = match sql.parser_dialect {
         SqlParserDialectKind::Postgres => (PG_WRITE, &[], PG_SESSION),
@@ -458,6 +547,7 @@ fn function_effect(sql: &SqlSyntaxSpec, name: &str) -> Option<StatementKind> {
         SqlParserDialectKind::DuckDb => (DUCKDB_WRITE, &[], &[]),
         SqlParserDialectKind::ClickHouse => (CLICKHOUSE_WRITE, &[], &[]),
         SqlParserDialectKind::MsSql => (MSSQL_WRITE, &[], &[]),
+        SqlParserDialectKind::Trino => (TRINO_WRITE, &[], &[]),
         SqlParserDialectKind::Generic => (&[], &[], &[]),
     };
     if session.iter().any(|p| pattern_matches(p, name)) {
@@ -473,6 +563,17 @@ fn function_effect(sql: &SqlSyntaxSpec, name: &str) -> Option<StatementKind> {
     } else {
         None
     }
+}
+
+fn is_trino_system_query(name: &ObjectName) -> bool {
+    let mut parts = name.0.iter().rev();
+    let Some(last) = parts.next().and_then(|p| p.as_ident()) else {
+        return false;
+    };
+    let Some(prev) = parts.next().and_then(|p| p.as_ident()) else {
+        return false;
+    };
+    last.value.eq_ignore_ascii_case("query") && prev.value.eq_ignore_ascii_case("system")
 }
 
 /// Matches `name` (case-insensitively) against an exact entry, or a glob where `*` matches any run of characters.
@@ -1064,6 +1165,173 @@ mod tests {
         assert_eq!(
             QueryClassifier::classify(EngineKind::QuestDb, "SELECT /*c*/ PG_TERMINATE_BACKEND(1)")
                 .kind,
+            StatementKind::Write
+        );
+    }
+
+    #[test]
+    fn trino_classifier_allows_reads_and_blocks_system_procedures_and_unload() {
+        for engine in [EngineKind::Trino, EngineKind::Presto] {
+            for read_sql in [
+                "SELECT 1",
+                "SELECT * FROM \"hive\".\"default\".\"orders\" LIMIT 10",
+                "WITH cte AS (SELECT id FROM \"orders\") SELECT * FROM cte LIMIT 10",
+                "SHOW CATALOGS",
+                "SHOW SCHEMAS FROM \"hive\"",
+                "SHOW TABLES FROM \"hive\".\"default\"",
+                "DESCRIBE \"hive\".\"default\".\"orders\"",
+                "SHOW CREATE TABLE \"hive\".\"default\".\"orders\"",
+                "EXPLAIN SELECT * FROM \"orders\"",
+                "EXPLAIN (TYPE DISTRIBUTED) SELECT * FROM \"orders\"",
+                "EXPLAIN ANALYZE SELECT * FROM \"orders\"",
+                "SELECT * FROM system.runtime.queries LIMIT 20",
+                "SELECT * FROM system.runtime.nodes LIMIT 20",
+            ] {
+                assert_eq!(
+                    QueryClassifier::classify(engine, read_sql).kind,
+                    StatementKind::Read,
+                    "{engine:?} read should be allowed: {read_sql}"
+                );
+            }
+
+            for dangerous_sql in [
+                "CALL system.runtime.kill_query('q1')",
+                "CALL system.runtime.kill_query(query_id => 'q1')",
+                "CALL system.flush_metadata_cache()",
+                "CALL hive.system.register_table(schema_name => 'default', table_name => 't', table_location => 's3://b/t')",
+                "CALL hive.system.unregister_table('default', 't')",
+                "CALL hive.system.drop_extended_stats('default', 't')",
+                "SELECT system.runtime.kill_query('q1')",
+                "SELECT /*c*/ KILL_QUERY('q1')",
+                "SELECT flush_metadata_cache()",
+                "SELECT register_table('default', 't')",
+                "SELECT unregister_table('default', 't')",
+                "SELECT drop_extended_stats('default', 't')",
+                "SELECT unload('s3://b/k')",
+                "UNLOAD (SELECT * FROM orders) TO 's3://bucket/path'",
+                "EXPLAIN ANALYZE INSERT INTO orders SELECT * FROM src",
+                "EXPLAIN (TYPE IO) DELETE FROM orders",
+                "SELECT * FROM TABLE(pg.system.query(query => 'DELETE FROM users'))",
+                "WITH c AS (SELECT kill_query('q1')) SELECT * FROM c",
+                "SELECT * FROM (SELECT unload('x')) t",
+                "SELECT 1; CALL system.runtime.kill_query('q1')",
+                "INSERT INTO orders VALUES (1)",
+                "CREATE TABLE t (id INT)",
+                "USE hive.default",
+                "SET SESSION query_max_run_time = '5m'",
+            ] {
+                let res = QueryClassifier::classify(engine, dangerous_sql);
+                assert!(
+                    !res.is_read_only(),
+                    "{engine:?} dangerous construct must NOT classify as Read: {dangerous_sql} => {res:?}"
+                );
+            }
+
+            assert_eq!(
+                QueryClassifier::classify(engine, "CALL system.runtime.kill_query('q1')").kind,
+                StatementKind::Write
+            );
+            assert_eq!(
+                QueryClassifier::classify(engine, "CALL system.flush_metadata_cache()").kind,
+                StatementKind::Write
+            );
+            assert_eq!(
+                QueryClassifier::classify(engine, "SELECT /*c*/ KILL_QUERY('q1')").kind,
+                StatementKind::Write
+            );
+            assert_eq!(
+                QueryClassifier::classify(engine, "SELECT unload('s3://b/k')").kind,
+                StatementKind::Write
+            );
+            assert_eq!(
+                QueryClassifier::classify(
+                    engine,
+                    "EXPLAIN ANALYZE INSERT INTO orders SELECT * FROM src"
+                )
+                .kind,
+                StatementKind::Write
+            );
+            assert_eq!(
+                QueryClassifier::classify(
+                    engine,
+                    "SELECT * FROM TABLE(pg.system.query(query => 'DELETE FROM users'))"
+                )
+                .kind,
+                StatementKind::Write
+            );
+        }
+
+        for engine in [EngineKind::Druid, EngineKind::Pinot] {
+            for read_sql in [
+                "SELECT 1",
+                "SELECT * FROM \"wikipedia\" LIMIT 10",
+                "SELECT COUNT(*) FROM \"baseballStats\" WHERE \"yearID\" > 2000 LIMIT 10",
+                "SELECT * FROM INFORMATION_SCHEMA.TABLES",
+                "SELECT * FROM sys.tasks LIMIT 20",
+                "SHOW TABLES",
+                "DESCRIBE \"wikipedia\"",
+                "EXPLAIN PLAN FOR SELECT * FROM \"wikipedia\" LIMIT 10",
+                "/* comment */ EXPLAIN /* c */ PLAN FOR SELECT 1;",
+            ] {
+                assert_eq!(
+                    QueryClassifier::classify(engine, read_sql).kind,
+                    StatementKind::Read,
+                    "{engine:?} read should be allowed: {read_sql}"
+                );
+            }
+
+            for dangerous_sql in [
+                "EXPLAIN PLAN FOR DELETE FROM \"wikipedia\"",
+                "EXPLAIN PLAN FOR INSERT INTO \"wikipedia\" SELECT * FROM src",
+                "EXPLAIN PLAN FOR SELECT 1; DROP TABLE \"wikipedia\"",
+                "EXPLAIN PLAN FOR SELECT 1; SELECT 2",
+                "EXPLAIN PLAN FOR EXPLAIN SELECT 1",
+                "\"EXPLAIN\" PLAN FOR SELECT 1",
+                "INSERT INTO \"wikipedia\" VALUES (1)",
+                "DELETE FROM \"wikipedia\"",
+                "DROP TABLE \"wikipedia\"",
+                "CALL system.runtime.kill_query('q1')",
+            ] {
+                let res = QueryClassifier::classify(engine, dangerous_sql);
+                assert!(
+                    !res.is_read_only(),
+                    "{engine:?} dangerous construct must NOT classify as Read: {dangerous_sql} => {res:?}"
+                );
+            }
+
+            assert_eq!(
+                QueryClassifier::classify(engine, "EXPLAIN PLAN FOR DELETE FROM \"wikipedia\"")
+                    .kind,
+                StatementKind::Write
+            );
+            assert_eq!(
+                QueryClassifier::classify(
+                    engine,
+                    "EXPLAIN PLAN FOR SELECT 1; DROP TABLE \"wikipedia\""
+                )
+                .kind,
+                StatementKind::Ddl
+            );
+            assert_eq!(
+                QueryClassifier::classify(engine, "EXPLAIN PLAN FOR SELECT 1; SELECT 2").kind,
+                StatementKind::Unknown
+            );
+        }
+
+        assert_eq!(
+            QueryClassifier::classify(
+                EngineKind::Druid,
+                "SELECT * FROM TABLE(EXTERN('{\"type\":\"local\"}'))"
+            )
+            .kind,
+            StatementKind::Write
+        );
+        assert_eq!(
+            QueryClassifier::classify(
+                EngineKind::Druid,
+                "EXPLAIN PLAN FOR SELECT * FROM TABLE(EXTERN('{\"type\":\"local\"}'))"
+            )
+            .kind,
             StatementKind::Write
         );
     }

@@ -41,6 +41,14 @@ fn schemes_map_to_engines() {
     assert_eq!(ok("doris://h/db").engine, EngineKind::Doris);
     assert_eq!(ok("starrocks://h/db").engine, EngineKind::StarRocks);
     assert_eq!(ok("questdb://h/qdb").engine, EngineKind::QuestDb);
+    assert_eq!(ok("trino://h/hive").engine, EngineKind::Trino);
+    assert!(ok("trinos://h/hive").tls);
+    assert_eq!(ok("presto://h/hive").engine, EngineKind::Presto);
+    assert!(ok("prestos://h/hive").tls);
+    assert_eq!(ok("druid://h/druid").engine, EngineKind::Druid);
+    assert!(ok("druids://h/druid").tls);
+    assert_eq!(ok("pinot://h/default").engine, EngineKind::Pinot);
+    assert!(ok("pinots://h/default").tls);
     assert_eq!(ok("redis://h/0").engine, EngineKind::Redis);
     assert!(ok("rediss://h/2").tls);
     assert_eq!(ok("mongodb://h/app").engine, EngineKind::MongoDb);

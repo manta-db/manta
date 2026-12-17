@@ -222,6 +222,10 @@ pub fn ddl_dialect(engine: EngineKind) -> DialectSupport<dyn DdlDialect> {
             DialectSupport::Supported(&olap_mysql::OLAP_MYSQL_DDL)
         }
         EngineKind::QuestDb => DialectSupport::Supported(&questdb::QUESTDB_DDL),
+        EngineKind::Trino
+        | EngineKind::Presto
+        | EngineKind::Druid
+        | EngineKind::Pinot => DialectSupport::Todo("Wave 2 Task 5"),
         EngineKind::MongoDb | EngineKind::Redis => {
             DialectSupport::NotApplicable("Non-relational engine has no SQL table DDL")
         }

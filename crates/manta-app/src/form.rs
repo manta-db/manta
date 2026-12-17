@@ -1485,6 +1485,59 @@ impl ConnectionForm {
                 *auth_mode = RedshiftAuthMode::Password;
             }
         }
+        // When `auth_mode` is not an explicit UI widget on Wave 2 HTTP engines, infer
+        // `HttpAuthMode` from newly typed secrets or preserved stored secrets so
+        // `store::applicable_secrets` retains the active credential.
+        if !spec
+            .server_extra_fields
+            .iter()
+            .any(|ef| ef.id == "auth_mode")
+            && let Some(
+                EngineOptions::TrinoPresto { auth_mode, .. }
+                | EngineOptions::Druid { auth_mode }
+                | EngineOptions::Pinot { auth_mode, .. },
+            ) = &mut cfg.engine_options
+        {
+            let typed_token = self
+                .extra_fields
+                .get("access_token")
+                .and_then(|s| secret(s))
+                .is_some();
+            let typed_password = secret(&self.password).is_some();
+            let orig_auth = match &original.engine_options {
+                Some(
+                    EngineOptions::TrinoPresto { auth_mode, .. }
+                    | EngineOptions::Druid { auth_mode }
+                    | EngineOptions::Pinot { auth_mode, .. },
+                ) => Some(*auth_mode),
+                Some(
+                    EngineOptions::ClickHouse { .. }
+                    | EngineOptions::Redshift { .. }
+                    | EngineOptions::Snowflake { .. }
+                    | EngineOptions::BigQuery { .. }
+                    | EngineOptions::Databricks { .. }
+                    | EngineOptions::Athena { .. },
+                )
+                | None => None,
+            };
+            let keep_bearer = stored.access_token && !cleared.access_token;
+            let keep_basic = stored.password && !cleared.password;
+            *auth_mode = if typed_token {
+                HttpAuthMode::BearerToken
+            } else if typed_password {
+                HttpAuthMode::Basic
+            } else if orig_auth == Some(HttpAuthMode::BearerToken) && keep_bearer {
+                HttpAuthMode::BearerToken
+            } else if orig_auth == Some(HttpAuthMode::Basic) && keep_basic {
+                HttpAuthMode::Basic
+            } else if keep_bearer {
+                HttpAuthMode::BearerToken
+            } else if keep_basic {
+                HttpAuthMode::Basic
+            } else {
+                HttpAuthMode::None
+            };
+        }
         cfg.id = original.id.clone();
         cfg.secret_ref = original.secret_ref.clone();
         cfg.credential_source = original.credential_source.clone();
@@ -1675,6 +1728,34 @@ impl ConnectionForm {
         Ok((cfg, secrets))
     }
 
+    fn resolve_http_auth_mode<F>(&self, spec: &EngineSpec, get: &F) -> HttpAuthMode
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if spec
+            .server_extra_fields
+            .iter()
+            .any(|ef| ef.id == "auth_mode")
+        {
+            return get("auth_mode")
+                .as_deref()
+                .map(parse_http_auth_mode)
+                .unwrap_or_default();
+        }
+        if self
+            .extra_fields
+            .get("access_token")
+            .and_then(|s| secret(s))
+            .is_some()
+        {
+            HttpAuthMode::BearerToken
+        } else if secret(&self.password).is_some() {
+            HttpAuthMode::Basic
+        } else {
+            HttpAuthMode::None
+        }
+    }
+
     fn build_engine_options<F>(&self, spec: &EngineSpec, get: F) -> Option<EngineOptions>
     where
         F: Fn(&str) -> Option<String>,
@@ -1731,23 +1812,14 @@ impl ConnectionForm {
             EngineOptionsKind::TrinoPresto => Some(EngineOptions::TrinoPresto {
                 catalog: get("catalog"),
                 schema: get("schema"),
-                auth_mode: get("auth_mode")
-                    .as_deref()
-                    .map(parse_http_auth_mode)
-                    .unwrap_or_default(),
+                auth_mode: self.resolve_http_auth_mode(spec, &get),
             }),
             EngineOptionsKind::Druid => Some(EngineOptions::Druid {
-                auth_mode: get("auth_mode")
-                    .as_deref()
-                    .map(parse_http_auth_mode)
-                    .unwrap_or_default(),
+                auth_mode: self.resolve_http_auth_mode(spec, &get),
             }),
             EngineOptionsKind::Pinot => Some(EngineOptions::Pinot {
                 controller_url: get("controller_url"),
-                auth_mode: get("auth_mode")
-                    .as_deref()
-                    .map(parse_http_auth_mode)
-                    .unwrap_or_default(),
+                auth_mode: self.resolve_http_auth_mode(spec, &get),
             }),
             EngineOptionsKind::Snowflake => Some(EngineOptions::Snowflake {
                 account: get("account").unwrap_or_default(),
@@ -3069,5 +3141,250 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn wave2_http_auth_mode_round_trips_and_survives_applicable_secrets() {
+        use manta_drivers::store::applicable_secrets;
+
+        // 1. Trino / Presto: None, Basic, BearerToken in new mode + catalog/schema metadata.
+        for engine in [EngineKind::Trino, EngineKind::Presto] {
+            let mut none_form = ConnectionForm::new(engine);
+            none_form.name = "tr-none".into();
+            none_form.host = "trino.internal".into();
+            none_form.extra_fields.insert("catalog".into(), "hive".into());
+            none_form.extra_fields.insert("schema".into(), "analytics".into());
+            let (none_cfg, none_sec) = none_form.to_config_and_secrets().unwrap();
+            assert_eq!(
+                none_cfg.engine_options,
+                Some(EngineOptions::TrinoPresto {
+                    catalog: Some("hive".into()),
+                    schema: Some("analytics".into()),
+                    auth_mode: HttpAuthMode::None,
+                })
+            );
+            let kept_none = applicable_secrets(&none_cfg, none_sec);
+            assert!(kept_none.password.is_none());
+            assert!(kept_none.access_token.is_none());
+
+            let mut basic_form = ConnectionForm::new(engine);
+            basic_form.name = "tr-basic".into();
+            basic_form.host = "trino.internal".into();
+            basic_form.username = "alice".into();
+            basic_form.password = "pw-123".into();
+            let (basic_cfg, basic_sec) = basic_form.to_config_and_secrets().unwrap();
+            assert_eq!(
+                basic_cfg.engine_options,
+                Some(EngineOptions::TrinoPresto {
+                    catalog: None,
+                    schema: None,
+                    auth_mode: HttpAuthMode::Basic,
+                })
+            );
+            let kept_basic = applicable_secrets(&basic_cfg, basic_sec);
+            assert_eq!(kept_basic.password.as_deref(), Some("pw-123"));
+            assert!(kept_basic.access_token.is_none());
+
+            let mut bearer_form = ConnectionForm::new(engine);
+            bearer_form.name = "tr-bearer".into();
+            bearer_form.host = "trino.internal".into();
+            bearer_form
+                .extra_fields
+                .insert("access_token".into(), "jwt-abc".into());
+            let (bearer_cfg, bearer_sec) = bearer_form.to_config_and_secrets().unwrap();
+            assert_eq!(
+                bearer_cfg.engine_options,
+                Some(EngineOptions::TrinoPresto {
+                    catalog: None,
+                    schema: None,
+                    auth_mode: HttpAuthMode::BearerToken,
+                })
+            );
+            let kept_bearer = applicable_secrets(&bearer_cfg, bearer_sec);
+            assert_eq!(kept_bearer.access_token.as_deref(), Some("jwt-abc"));
+            assert!(kept_bearer.password.is_none());
+        }
+
+        // 2. Druid: None, Basic, BearerToken + edit-mode preservation & transitions.
+        let mut du_basic = ConnectionForm::new(EngineKind::Druid);
+        du_basic.name = "du-basic".into();
+        du_basic.host = "druid.internal".into();
+        du_basic.username = "admin".into();
+        du_basic.password = "druid-pw".into();
+        let (du_basic_cfg, du_basic_sec) = du_basic.to_config_and_secrets().unwrap();
+        assert_eq!(
+            du_basic_cfg.engine_options,
+            Some(EngineOptions::Druid {
+                auth_mode: HttpAuthMode::Basic
+            })
+        );
+        assert_eq!(
+            applicable_secrets(&du_basic_cfg, du_basic_sec)
+                .password
+                .as_deref(),
+            Some("druid-pw")
+        );
+
+        // Edit Druid Basic connection (rename without retyping password) -> preserves Basic.
+        let stored_basic = StoredSecrets {
+            password: true,
+            ..Default::default()
+        };
+        let mut du_rename = ConnectionForm::from_config(&du_basic_cfg);
+        du_rename.name = "du-renamed".into();
+        let (du_renamed_cfg, du_renamed_edits) = du_rename
+            .to_config_and_edits_with_stored(
+                &du_basic_cfg,
+                &stored_basic,
+                &StoredSecrets::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            du_renamed_cfg.engine_options,
+            Some(EngineOptions::Druid {
+                auth_mode: HttpAuthMode::Basic
+            })
+        );
+        assert_eq!(du_renamed_edits.password, SecretEdit::Keep);
+
+        // Edit Druid Basic -> type access_token -> switches to BearerToken & keeps access_token.
+        let mut du_to_bearer = ConnectionForm::from_config(&du_basic_cfg);
+        du_to_bearer
+            .extra_fields
+            .insert("access_token".into(), "new-jwt".into());
+        let (du_bearer_cfg, du_bearer_edits) = du_to_bearer
+            .to_config_and_edits_with_stored(
+                &du_basic_cfg,
+                &stored_basic,
+                &StoredSecrets::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            du_bearer_cfg.engine_options,
+            Some(EngineOptions::Druid {
+                auth_mode: HttpAuthMode::BearerToken
+            })
+        );
+        assert_eq!(
+            du_bearer_edits.access_token,
+            SecretEdit::Set("new-jwt".into())
+        );
+        let kept_du_bearer = applicable_secrets(
+            &du_bearer_cfg,
+            ResolvedSecrets {
+                password: Some("old-pw".into()),
+                access_token: Some("new-jwt".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(kept_du_bearer.access_token.as_deref(), Some("new-jwt"));
+        assert!(kept_du_bearer.password.is_none());
+
+        // 3. Pinot: None, Basic, BearerToken + controller_url + edit-mode keep/switch/clear.
+        let mut pn_bearer = ConnectionForm::new(EngineKind::Pinot);
+        pn_bearer.name = "pn-bearer".into();
+        pn_bearer.host = "pinot-broker.internal".into();
+        pn_bearer
+            .extra_fields
+            .insert("controller_url".into(), "http://pinot-ctrl:9000".into());
+        pn_bearer
+            .extra_fields
+            .insert("access_token".into(), "pn-tok".into());
+        let (pn_cfg, pn_sec) = pn_bearer.to_config_and_secrets().unwrap();
+        assert_eq!(
+            pn_cfg.engine_options,
+            Some(EngineOptions::Pinot {
+                controller_url: Some("http://pinot-ctrl:9000".into()),
+                auth_mode: HttpAuthMode::BearerToken,
+            })
+        );
+        assert_eq!(
+            applicable_secrets(&pn_cfg, pn_sec).access_token.as_deref(),
+            Some("pn-tok")
+        );
+
+        let stored_bearer = StoredSecrets {
+            access_token: true,
+            ..Default::default()
+        };
+        // Edit Pinot BearerToken (update controller_url without retyping token) -> preserves BearerToken.
+        let mut pn_edit = ConnectionForm::from_config(&pn_cfg);
+        pn_edit
+            .extra_fields
+            .insert("controller_url".into(), "http://pinot-ctrl-2:9000".into());
+        let (pn_kept_cfg, pn_kept_edits) = pn_edit
+            .to_config_and_edits_with_stored(&pn_cfg, &stored_bearer, &StoredSecrets::default())
+            .unwrap();
+        assert_eq!(
+            pn_kept_cfg.engine_options,
+            Some(EngineOptions::Pinot {
+                controller_url: Some("http://pinot-ctrl-2:9000".into()),
+                auth_mode: HttpAuthMode::BearerToken,
+            })
+        );
+        assert_eq!(pn_kept_edits.access_token, SecretEdit::Keep);
+
+        // Edit Pinot BearerToken -> type password -> switches to Basic & keeps password.
+        let mut pn_to_basic = ConnectionForm::from_config(&pn_cfg);
+        pn_to_basic.password = "pn-pw".into();
+        let (pn_basic_cfg, pn_basic_edits) = pn_to_basic
+            .to_config_and_edits_with_stored(&pn_cfg, &stored_bearer, &StoredSecrets::default())
+            .unwrap();
+        assert_eq!(
+            pn_basic_cfg.engine_options,
+            Some(EngineOptions::Pinot {
+                controller_url: Some("http://pinot-ctrl:9000".into()),
+                auth_mode: HttpAuthMode::Basic,
+            })
+        );
+        assert_eq!(pn_basic_edits.password, SecretEdit::Set("pn-pw".into()));
+        let kept_pn_basic = applicable_secrets(
+            &pn_basic_cfg,
+            ResolvedSecrets {
+                password: Some("pn-pw".into()),
+                access_token: Some("old-tok".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(kept_pn_basic.password.as_deref(), Some("pn-pw"));
+        assert!(kept_pn_basic.access_token.is_none());
+
+        // Edit Pinot BearerToken -> clear access_token -> switches to None & emits Clear.
+        let pn_clear = ConnectionForm::from_config(&pn_cfg);
+        let cleared_bearer = StoredSecrets {
+            access_token: true,
+            ..Default::default()
+        };
+        let (pn_none_cfg, pn_none_edits) = pn_clear
+            .to_config_and_edits_with_stored(&pn_cfg, &stored_bearer, &cleared_bearer)
+            .unwrap();
+        assert_eq!(
+            pn_none_cfg.engine_options,
+            Some(EngineOptions::Pinot {
+                controller_url: Some("http://pinot-ctrl:9000".into()),
+                auth_mode: HttpAuthMode::None,
+            })
+        );
+        assert_eq!(pn_none_edits.access_token, SecretEdit::Clear);
+
+        // Edit Trino Basic -> clear password -> switches to None & emits Clear.
+        let mut tr_basic = ConnectionForm::new(EngineKind::Trino);
+        tr_basic.name = "tr-b".into();
+        tr_basic.host = "trino.internal".into();
+        tr_basic.password = "tr-pw".into();
+        let (tr_cfg, _) = tr_basic.to_config_and_secrets().unwrap();
+        let tr_clear = ConnectionForm::from_config(&tr_cfg);
+        let (tr_none_cfg, tr_none_edits) = tr_clear
+            .to_config_and_edits_with_stored(&tr_cfg, &stored_basic, &stored_basic)
+            .unwrap();
+        assert_eq!(
+            tr_none_cfg.engine_options,
+            Some(EngineOptions::TrinoPresto {
+                catalog: None,
+                schema: None,
+                auth_mode: HttpAuthMode::None,
+            })
+        );
+        assert_eq!(tr_none_edits.password, SecretEdit::Clear);
     }
 }

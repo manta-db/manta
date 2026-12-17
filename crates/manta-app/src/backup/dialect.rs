@@ -759,6 +759,10 @@ pub fn backup_dialect(engine: EngineKind) -> DialectSupport<dyn BackupDialect> {
         EngineKind::QuestDb => DialectSupport::NotApplicable(
             "QuestDB uses server-managed filesystem checkpoints (/chkpt) rather than client-side SQL dumps",
         ),
+        EngineKind::Trino
+        | EngineKind::Presto
+        | EngineKind::Druid
+        | EngineKind::Pinot => DialectSupport::Todo("Wave 2 Task 5"),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB mongodump/mongorestore"),
         EngineKind::Redis => DialectSupport::Todo("Redis RDB/AOF backup & restore"),
     }
@@ -777,6 +781,10 @@ pub fn interactive_cli_dialect(engine: EngineKind) -> DialectSupport<dyn Interac
         EngineKind::Redshift => DialectSupport::Supported(&REDSHIFT_CLI),
         EngineKind::QuestDb => DialectSupport::Supported(&QUESTDB_CLI),
         EngineKind::Doris | EngineKind::StarRocks => DialectSupport::Supported(&MYSQL_CLI),
+        EngineKind::Trino
+        | EngineKind::Presto
+        | EngineKind::Druid
+        | EngineKind::Pinot => DialectSupport::Todo("Wave 2 Task 5"),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB mongosh interactive CLI"),
         EngineKind::Redis => DialectSupport::Todo("Redis redis-cli interactive CLI"),
     }

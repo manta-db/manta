@@ -20,6 +20,8 @@ pub(crate) fn sql_literal(engine: EngineKind, v: &Value, exact: bool) -> String 
                 | SqlParserDialectKind::MySql
                 | SqlParserDialectKind::DuckDb
                 | SqlParserDialectKind::ClickHouse
+                | SqlParserDialectKind::Trino
+                | SqlParserDialectKind::Generic
         )
     });
     match v {

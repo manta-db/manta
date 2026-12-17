@@ -136,6 +136,10 @@ pub fn type_mapper(engine: EngineKind) -> DialectSupport<dyn TypeMapper> {
         EngineKind::MsSql => DialectSupport::Supported(&MSSQL_TYPE_MAPPER),
         EngineKind::ClickHouse => DialectSupport::Supported(&CLICKHOUSE_TYPE_MAPPER),
         EngineKind::QuestDb => DialectSupport::Supported(&QUESTDB_TYPE_MAPPER),
+        EngineKind::Trino
+        | EngineKind::Presto
+        | EngineKind::Druid
+        | EngineKind::Pinot => DialectSupport::Todo("Wave 2 Task 5"),
         EngineKind::MongoDb => {
             DialectSupport::NotApplicable("MongoDB is schemaless and has no SQL DDL types")
         }
@@ -1682,6 +1686,12 @@ mod tests {
                 | EngineKind::StarRocks
                 | EngineKind::QuestDb => {
                     assert!(matches!(support, DialectSupport::Supported(_)), "{engine:?}");
+                }
+                EngineKind::Trino
+                | EngineKind::Presto
+                | EngineKind::Druid
+                | EngineKind::Pinot => {
+                    assert!(matches!(support, DialectSupport::Todo(_)), "{engine:?}");
                 }
                 EngineKind::MongoDb | EngineKind::Redis => {
                     assert!(
