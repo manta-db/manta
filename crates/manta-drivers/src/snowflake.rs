@@ -2493,12 +2493,23 @@ impl SessionV1Transport {
             login_query_params,
         } = &self.pw_fallback
         {
+            let mut effective_params: Vec<(String, String)> = login_query_params
+                .iter()
+                .filter(|(k, _)| k != "databaseName" && k != "schemaName")
+                .cloned()
+                .collect();
+            if let Some(db) = guard.current_database.as_deref() {
+                effective_params.push(("databaseName".to_string(), db.to_string()));
+            }
+            if let Some(sc) = guard.current_schema.as_deref() {
+                effective_params.push(("schemaName".to_string(), sc.to_string()));
+            }
             login_v1_password(
                 &self.http,
                 account_name,
                 username,
                 password,
-                login_query_params,
+                &effective_params,
             )
             .await?
         } else {
@@ -4231,8 +4242,9 @@ fn build_snowflake_select_sql(
     let target = quote_snowflake_target(db, schema, table);
     let mut sql = format!("SELECT * FROM {target}");
     if let Some(f) = filter.map(str::trim).filter(|s| !s.is_empty()) {
-        sql.push_str(" WHERE ");
+        sql.push_str(" WHERE (");
         sql.push_str(f);
+        sql.push(')');
     }
     if !sort.is_empty() {
         let clauses: Vec<String> = sort
@@ -4262,8 +4274,9 @@ fn build_snowflake_page_sql(
     let target = quote_snowflake_target(db, schema, table);
     let mut count = format!("SELECT COUNT(*) FROM {target}");
     if let Some(f) = req.filter.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        count.push_str(" WHERE ");
+        count.push_str(" WHERE (");
         count.push_str(f);
+        count.push(')');
     }
     (page, count)
 }
@@ -5688,6 +5701,8 @@ UhnnaHwk0w3EijNKgBrV2U5gXUI41dcmjTUqOhV4IYkxfVDfhHbBeUC0ylJ3pFM7\n\
         let seen_sqls_srv = seen_sqls.clone();
         let login_calls = Arc::new(AtomicUsize::new(0));
         let login_calls_srv = login_calls.clone();
+        let login_targets = Arc::new(Mutex::new(Vec::<String>::new()));
+        let login_targets_srv = login_targets.clone();
         let renew_calls = Arc::new(AtomicUsize::new(0));
         let renew_calls_srv = renew_calls.clone();
 
@@ -5698,8 +5713,28 @@ UhnnaHwk0w3EijNKgBrV2U5gXUI41dcmjTUqOhV4IYkxfVDfhHbBeUC0ylJ3pFM7\n\
 
         let (port, _rec, srv) = spawn_mock_http(move |req, _| {
             if req.method == "POST" && req.target.starts_with("/session/v1/login-request") {
+                login_targets_srv.lock().unwrap().push(req.target.clone());
                 let n = login_calls_srv.fetch_add(1, Ordering::SeqCst);
-                let tok = if n == 0 { "sess-1" } else { "sess-relogin-2" };
+                let (tok, db_name) = if n == 0 {
+                    ("sess-1", "ANALYTICS")
+                } else {
+                    assert!(
+                        req.target.contains("databaseName=OTHER_DB"),
+                        "expected re-login to preserve OTHER_DB, got {}",
+                        req.target
+                    );
+                    assert!(
+                        req.target.contains("schemaName=PUBLIC"),
+                        "expected re-login to preserve PUBLIC, got {}",
+                        req.target
+                    );
+                    assert!(
+                        !req.target.contains("databaseName=ANALYTICS"),
+                        "re-login unexpectedly sent stale ANALYTICS: {}",
+                        req.target
+                    );
+                    ("sess-relogin-2", "OTHER_DB")
+                };
                 return MockHttpReply::json(
                     "200 OK",
                     serde_json::json!({
@@ -5709,7 +5744,7 @@ UhnnaHwk0w3EijNKgBrV2U5gXUI41dcmjTUqOhV4IYkxfVDfhHbBeUC0ylJ3pFM7\n\
                             "masterToken": "master-1",
                             "validityInSeconds": 3600,
                             "sessionInfo": {
-                                "databaseName": "ANALYTICS",
+                                "databaseName": db_name,
                                 "schemaName": "PUBLIC"
                             }
                         }
@@ -5827,7 +5862,8 @@ UhnnaHwk0w3EijNKgBrV2U5gXUI41dcmjTUqOhV4IYkxfVDfhHbBeUC0ylJ3pFM7\n\
             assert_eq!(tail, &["BEGIN", "INSERT INTO T VALUES (1)", "COMMIT"]);
         }
 
-        // 4. Master-token renewal failure falls back to V1PasswordFallback::Password re-login.
+        // 4. Master-token renewal failure falls back to V1PasswordFallback::Password re-login
+        // while preserving switched `(OTHER_DB, PUBLIC)` session context.
         let r2 = drv
             .execute_read("OTHER_DB", "SELECT TRIGGER_RELOGIN AS V", None)
             .await
@@ -5835,6 +5871,22 @@ UhnnaHwk0w3EijNKgBrV2U5gXUI41dcmjTUqOhV4IYkxfVDfhHbBeUC0ylJ3pFM7\n\
         assert_eq!(r2.rows[0][0], Value::Int(42));
         assert_eq!(renew_calls.load(Ordering::SeqCst), 1);
         assert_eq!(login_calls.load(Ordering::SeqCst), 2);
+        {
+            let targets = login_targets.lock().unwrap();
+            assert_eq!(targets.len(), 2);
+            assert!(targets[1].contains("databaseName=OTHER_DB"), "{}", targets[1]);
+            assert!(targets[1].contains("schemaName=PUBLIC"), "{}", targets[1]);
+            assert!(!targets[1].contains("databaseName=ANALYTICS"), "{}", targets[1]);
+        }
+        // Subsequent query on OTHER_DB after re-login must still not need USE DATABASE.
+        let _ = drv
+            .execute_read("OTHER_DB", "SELECT 3 AS V", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            seen_sqls.lock().unwrap().last().unwrap(),
+            "SELECT 3 AS V"
+        );
 
         // 5. Presigned S3 chunk download errors strip query credentials.
         let err = drv
@@ -6058,6 +6110,7 @@ UhnnaHwk0w3EijNKgBrV2U5gXUI41dcmjTUqOhV4IYkxfVDfhHbBeUC0ylJ3pFM7\n\
             }
             assert!(req.header("authorization").is_none());
             assert!(req.header("cookie").is_none());
+            assert_ne!(req.header("host"), Some("evil.example.com"));
             assert_eq!(
                 req.header("x-amz-server-side-encryption-customer-algorithm"),
                 Some("AES256")
