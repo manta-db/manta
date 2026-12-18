@@ -58,6 +58,7 @@ const MAX_CREDENTIAL_FILE_BYTES: usize = 1024 * 1024; // 1 MiB
 const DEFAULT_QUERY_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_PAGE_RESULTS: usize = 10_000;
 const MAX_METADATA_PAGES: usize = 100;
+const MAX_TABLEDATA_PAGES: usize = 64;
 const IMPORT_BATCH_ROWS: usize = 500;
 const IMPORT_BATCH_MAX_SQL_BYTES: usize = 512 * 1024;
 const MAX_ERROR_SNIPPET_CHARS: usize = 400;
@@ -677,6 +678,19 @@ impl BigQueryDriver {
                 .await
                 .is_err()
             {
+                if first.page_token.is_some()
+                    && let Some((jproj, jid, jloc)) = job_ref_tuple.as_ref()
+                {
+                    send_bq_cancel(
+                        &self.client.http,
+                        &self.client.auth,
+                        jproj,
+                        jid,
+                        jloc.as_deref(),
+                        &self.client.cancels_fired,
+                    )
+                    .await;
+                }
                 return Ok(0);
             }
             columns_sent = true;
@@ -684,6 +698,19 @@ impl BigQueryDriver {
                 && !emit_bq_stream_rows(&tx, &fields, raw_rows, batch_size, &mut pending, &mut sent)
                     .await
             {
+                if first.page_token.is_some()
+                    && let Some((jproj, jid, jloc)) = job_ref_tuple.as_ref()
+                {
+                    send_bq_cancel(
+                        &self.client.http,
+                        &self.client.auth,
+                        jproj,
+                        jid,
+                        jloc.as_deref(),
+                        &self.client.cancels_fired,
+                    )
+                    .await;
+                }
                 return Ok(sent);
             }
             if first.page_token.is_none() || job_ref_tuple.is_none() {
@@ -1086,11 +1113,12 @@ impl DriverAdapter for BigQueryDriver {
                 MantaError::Driver(format!("BigQuery table metadata missing for {table}"))
             })?;
 
-            let is_logical_view = meta
-                .table_type
-                .as_deref()
-                .is_some_and(|t| t.eq_ignore_ascii_case("VIEW"));
-            if is_logical_view {
+            let requires_query_fallback = meta.table_type.as_deref().is_some_and(|t| {
+                t.eq_ignore_ascii_case("VIEW")
+                    || t.eq_ignore_ascii_case("MATERIALIZED_VIEW")
+                    || t.eq_ignore_ascii_case("EXTERNAL")
+            });
+            if requires_query_fallback {
                 return self.fetch_page_via_query(&project, &dataset, &table, &req).await;
             }
 
@@ -1116,34 +1144,59 @@ impl DriverAdapter for BigQueryDriver {
                 });
             }
 
-            let (data_status, data_resp) = self
-                .list_tabledata(&project, &dataset, &table, req.offset, req.limit, None)
-                .await?;
-
-            // BigQuery returns 400 on tabledata.list for views/external tables; fall back cleanly.
-            if data_status == StatusCode::BAD_REQUEST
-                && is_tabledata_unsupported_error(&data_resp)
-            {
-                return self.fetch_page_via_query(&project, &dataset, &table, &req).await;
-            }
-            check_bq_http_status(&data_resp, "BigQuery tabledata.list failed")?;
-            let parsed: BqTableDataListResponse = data_resp.json()?;
-
             let mut rows = Vec::new();
             let mut truncated = false;
-            if let Some(raw_rows) = parsed.rows {
-                append_bq_rows(&fields, raw_rows, Some(req.limit), &mut rows, &mut truncated);
+            let mut page_token: Option<String> = None;
+            let mut data_total_rows: Option<u64> = None;
+
+            for page_idx in 0..MAX_TABLEDATA_PAGES {
+                let remaining = req.limit.saturating_sub(rows.len());
+                if remaining == 0 {
+                    break;
+                }
+                let (data_status, data_resp) = self
+                    .list_tabledata(
+                        &project,
+                        &dataset,
+                        &table,
+                        req.offset,
+                        remaining,
+                        page_token.as_deref(),
+                    )
+                    .await?;
+
+                // BigQuery returns 400 on tabledata.list for views/external tables; fall back cleanly.
+                if page_idx == 0
+                    && data_status == StatusCode::BAD_REQUEST
+                    && is_tabledata_unsupported_error(&data_resp)
+                {
+                    return self.fetch_page_via_query(&project, &dataset, &table, &req).await;
+                }
+                check_bq_http_status(&data_resp, "BigQuery tabledata.list failed")?;
+                let parsed: BqTableDataListResponse = data_resp.json()?;
+
+                if data_total_rows.is_none() {
+                    data_total_rows = parsed
+                        .total_rows
+                        .as_deref()
+                        .and_then(|s| s.trim().parse::<u64>().ok());
+                }
+                let before_len = rows.len();
+                if let Some(raw_rows) = parsed.rows {
+                    append_bq_rows(&fields, raw_rows, Some(req.limit), &mut rows, &mut truncated);
+                }
+                page_token = clean_opt(parsed.page_token.as_deref()).map(str::to_string);
+
+                if rows.len() >= req.limit || page_token.is_none() || rows.len() == before_len {
+                    break;
+                }
             }
-            let total_count = meta_num_rows.or_else(|| {
-                parsed
-                    .total_rows
-                    .as_deref()
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-            });
+
+            let total_count = meta_num_rows.or(data_total_rows);
             if !truncated {
                 truncated = match total_count {
                     Some(total) => req.offset.saturating_add(rows.len() as u64) < total,
-                    None => clean_opt(parsed.page_token.as_deref()).is_some(),
+                    None => page_token.is_some(),
                 };
             }
 
@@ -2135,12 +2188,7 @@ fn parse_service_account_json(
             MantaError::Auth("Google Service Account JSON missing `private_key`".into())
         })?
         .to_string();
-    let token_uri = token_uri_override
-        .and_then(|s| clean_opt(Some(s)))
-        .or_else(|| clean_opt(parsed.token_uri.as_deref()))
-        .unwrap_or(GOOGLE_TOKEN_URI)
-        .to_string();
-    validate_endpoint_url(&token_uri)?;
+    let token_uri = resolve_credential_token_uri(parsed.token_uri.as_deref(), token_uri_override)?;
 
     Ok(ServiceAccountCreds {
         client_email,
@@ -2183,12 +2231,8 @@ fn parse_adc_json(raw: &str, token_uri_override: Option<&str>) -> Result<BigQuer
                     )
                 })?
                 .to_string();
-            let token_uri = token_uri_override
-                .and_then(|s| clean_opt(Some(s)))
-                .or_else(|| clean_opt(parsed.token_uri.as_deref()))
-                .unwrap_or(GOOGLE_TOKEN_URI)
-                .to_string();
-            validate_endpoint_url(&token_uri)?;
+            let token_uri =
+                resolve_credential_token_uri(parsed.token_uri.as_deref(), token_uri_override)?;
             Ok(BigQueryAuth::AuthorizedUser {
                 creds: AuthorizedUserCreds {
                     client_id,
@@ -2203,6 +2247,71 @@ fn parse_adc_json(raw: &str, token_uri_override: Option<&str>) -> Result<BigQuer
             "Unsupported Google ADC credential type `{other}`; expected `service_account` or `authorized_user`"
         ))),
     }
+}
+
+fn resolve_credential_token_uri(
+    json_token_uri: Option<&str>,
+    override_uri: Option<&str>,
+) -> Result<String> {
+    if let Some(ovr) = override_uri.and_then(|s| clean_opt(Some(s))) {
+        validate_endpoint_url(ovr)?;
+        return Ok(ovr.to_string());
+    }
+    let uri = clean_opt(json_token_uri).unwrap_or(GOOGLE_TOKEN_URI);
+    validate_google_token_uri(uri)?;
+    Ok(uri.to_string())
+}
+
+/// Validates a `token_uri` read from untrusted Service Account / ADC credential JSON against
+/// an HTTPS-only allowlist of trusted Google OAuth token hosts (preventing SSRF and credential
+/// exfiltration to attacker-controlled, loopback, or cloud-metadata endpoints).
+fn validate_google_token_uri(url: &str) -> Result<()> {
+    validate_endpoint_url(url)?;
+    let parsed = Url::parse(url)
+        .map_err(|e| MantaError::Auth(format!("Invalid Google OAuth `token_uri`: {e}")))?;
+    if parsed.scheme() != "https" {
+        return Err(MantaError::Auth(
+            "Google credential `token_uri` must use `https://`".into(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(MantaError::Auth(
+            "Google credential `token_uri` cannot contain embedded userinfo".into(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| MantaError::Auth("Google credential `token_uri` missing host".into()))?;
+    let host_lower = host.to_ascii_lowercase();
+    let unbracketed = host_lower.trim_start_matches('[').trim_end_matches(']');
+    if unbracketed.parse::<IpAddr>().is_ok() || is_loopback_host(unbracketed) {
+        return Err(MantaError::Auth(
+            "Google credential `token_uri` cannot target IP literals or loopback hosts".into(),
+        ));
+    }
+    let allowed = matches!(
+        host_lower.as_str(),
+        "oauth2.googleapis.com" | "accounts.google.com" | "sts.googleapis.com"
+    ) || host_lower
+        .strip_suffix(".googleapis.com")
+        .is_some_and(|prefix| {
+            !prefix.is_empty()
+                && !prefix.starts_with('.')
+                && !prefix.ends_with('.')
+                && !prefix.starts_with('-')
+                && !prefix.ends_with('-')
+                && !prefix.contains("..")
+                && prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
+        });
+    if !allowed {
+        return Err(MantaError::Auth(format!(
+            "Google credential `token_uri` host `{host}` is not an allowed Google OAuth token endpoint"
+        )));
+    }
+    Ok(())
 }
 
 async fn exchange_service_account_token(
@@ -2293,7 +2402,8 @@ async fn fetch_gcloud_access_token(program: &str) -> Result<CachedBearerToken> {
     cmd.args(["auth", "print-access-token"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     let output = tokio::time::timeout(GCLOUD_CMD_TIMEOUT, cmd.output())
         .await
@@ -4444,7 +4554,7 @@ UhnnaHwk0w3EijNKgBrV2U5gXUI41dcmjTUqOhV4IYkxfVDfhHbBeUC0ylJ3pFM7\n\
                 "type": "service_account",
                 "client_email": "file-sa@my-proj.iam.gserviceaccount.com",
                 "private_key": TEST_RSA_PKCS8_PEM,
-                "token_uri": token_uri,
+                "token_uri": "https://oauth2.googleapis.com/token",
             })
             .to_string(),
         )
@@ -4467,6 +4577,7 @@ UhnnaHwk0w3EijNKgBrV2U5gXUI41dcmjTUqOhV4IYkxfVDfhHbBeUC0ylJ3pFM7\n\
             None,
             ConnectOverrides {
                 base_url: Some(&base_url),
+                token_uri: Some(&token_uri),
                 ..Default::default()
             },
         )
@@ -5448,7 +5559,226 @@ UhnnaHwk0w3EijNKgBrV2U5gXUI41dcmjTUqOhV4IYkxfVDfhHbBeUC0ylJ3pFM7\n\
         assert!(matches!(err, MantaError::QueryRejected(_)));
         assert_eq!(recorded.lock().unwrap().len(), before);
 
+        // Early receiver drop mid-stream triggers server-side POST /jobs/{jobId}/cancel.
+        let (tx_drop, mut rx_drop) = tokio::sync::mpsc::channel(1);
+        let stream_task = tokio::spawn(async move {
+            drv.stream_read(
+                "analytics",
+                ReadSource::Query("SELECT id FROM events".into()),
+                1,
+                tx_drop,
+            )
+            .await
+        });
+        assert!(matches!(rx_drop.recv().await, Some(ReadBatch::Columns(_))));
+        assert!(matches!(rx_drop.recv().await, Some(ReadBatch::Rows(_))));
+        drop(rx_drop);
+
+        let sent_before_drop = stream_task.await.unwrap().unwrap();
+        assert_eq!(sent_before_drop, 1);
+        assert!(
+            recorded.lock().unwrap().iter().any(|r| {
+                r.method == "POST"
+                    && r.target == "/bigquery/v2/projects/my-proj/jobs/job-stream-1/cancel?location=US"
+            }),
+            "dropping stream receiver mid-pagination must dispatch jobs.cancel"
+        );
+
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn bigquery_tabledata_list_follows_page_token_on_short_responses_without_queries() {
+        let (base_url, recorded, srv) = spawn_mock_server(|req| {
+            if req.method == "POST" && req.target == "/oauth2/token" {
+                return MockHttpReply::json(
+                    "200 OK",
+                    serde_json::json!({ "access_token": "tok", "expires_in": 3600 }),
+                );
+            }
+            if req.method == "GET" && req.target.ends_with("/datasets?maxResults=1") {
+                return MockHttpReply::json("200 OK", serde_json::json!({ "datasets": [] }));
+            }
+            if req.method == "GET"
+                && req.target == "/bigquery/v2/projects/my-proj/datasets/analytics/tables/wide_tbl"
+            {
+                return MockHttpReply::json(
+                    "200 OK",
+                    serde_json::json!({
+                        "type": "TABLE",
+                        "numRows": "100",
+                        "schema": {
+                            "fields": [{ "name": "id", "type": "INT64", "mode": "REQUIRED" }]
+                        }
+                    }),
+                );
+            }
+            if req.method == "GET"
+                && req
+                    .target
+                    .starts_with("/bigquery/v2/projects/my-proj/datasets/analytics/tables/wide_tbl/data")
+            {
+                if req.target.contains("pageToken=td-p2") {
+                    return MockHttpReply::json(
+                        "200 OK",
+                        serde_json::json!({
+                            "totalRows": "100",
+                            "pageToken": "td-p3",
+                            "rows": [
+                                { "f": [{ "v": "3" }] },
+                                { "f": [{ "v": "4" }] }
+                            ]
+                        }),
+                    );
+                }
+                return MockHttpReply::json(
+                    "200 OK",
+                    serde_json::json!({
+                        "totalRows": "100",
+                        "pageToken": "td-p2",
+                        "rows": [
+                            { "f": [{ "v": "1" }] },
+                            { "f": [{ "v": "2" }] }
+                        ]
+                    }),
+                );
+            }
+            MockHttpReply::json("404 Not Found", serde_json::json!({}))
+        })
+        .await;
+
+        let token_uri = format!("{base_url}/oauth2/token");
+        let (cfg, secrets) = sa_config("my-proj");
+        let drv = BigQueryDriver::connect_with_overrides(
+            &cfg,
+            &secrets,
+            test_ssh(),
+            None,
+            ConnectOverrides {
+                base_url: Some(&base_url),
+                token_uri: Some(&token_uri),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let page = drv
+            .fetch_page(
+                "analytics",
+                PageRequest {
+                    object: "wide_tbl".into(),
+                    limit: 4,
+                    offset: 0,
+                    sort: Vec::new(),
+                    filter: None,
+                    include_row_id: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.total_count, Some(100));
+        assert!(page.truncated);
+        assert_eq!(
+            page.rows,
+            vec![
+                vec![Value::Int(1)],
+                vec![Value::Int(2)],
+                vec![Value::Int(3)],
+                vec![Value::Int(4)],
+            ]
+        );
+
+        let reqs = recorded.lock().unwrap();
+        assert!(
+            !reqs
+                .iter()
+                .any(|r| r.method == "POST" && r.target.ends_with("/queries")),
+            "paginated tabledata.list must NEVER call POST /queries"
+        );
+        let data_reqs: Vec<&RecordedRequest> = reqs
+            .iter()
+            .filter(|r| r.target.contains("/tables/wide_tbl/data"))
+            .collect();
+        assert_eq!(data_reqs.len(), 2);
+        assert!(data_reqs[0].target.contains("startIndex=0"));
+        assert!(data_reqs[0].target.contains("maxResults=4"));
+        assert!(data_reqs[1].target.contains("pageToken=td-p2"));
+        assert!(data_reqs[1].target.contains("maxResults=2"));
+
+        srv.abort();
+    }
+
+    #[test]
+    fn bigquery_credential_token_uri_rejects_ssrf_and_allows_trusted_google_hosts() {
+        for allowed in [
+            "https://oauth2.googleapis.com/token",
+            "https://accounts.google.com/o/oauth2/token",
+            "https://sts.googleapis.com/v1/token",
+            "https://iamcredentials.googleapis.com/v1/token",
+        ] {
+            let sa = serde_json::json!({
+                "type": "service_account",
+                "client_email": "bot@proj.iam.gserviceaccount.com",
+                "private_key": TEST_RSA_PKCS8_PEM,
+                "token_uri": allowed,
+            })
+            .to_string();
+            assert!(
+                parse_service_account_json(&sa, None).is_ok(),
+                "expected allowed token_uri `{allowed}`"
+            );
+
+            let adc = serde_json::json!({
+                "type": "authorized_user",
+                "client_id": "cid",
+                "client_secret": "csec",
+                "refresh_token": "rtok",
+                "token_uri": allowed,
+            })
+            .to_string();
+            assert!(
+                parse_adc_json(&adc, None).is_ok(),
+                "expected allowed ADC token_uri `{allowed}`"
+            );
+        }
+
+        for rejected in [
+            "https://evil.example.com/token",
+            "https://169.254.169.254/token",
+            "http://127.0.0.1:9999/token",
+            "https://127.0.0.1:9999/token",
+            "https://localhost/token",
+            "http://oauth2.googleapis.com/token",
+            "https://user:pass@oauth2.googleapis.com/token",
+            "https://evil-googleapis.com/token",
+            "https://oauth2.googleapis.com.evil.com/token",
+        ] {
+            let sa = serde_json::json!({
+                "type": "service_account",
+                "client_email": "bot@proj.iam.gserviceaccount.com",
+                "private_key": TEST_RSA_PKCS8_PEM,
+                "token_uri": rejected,
+            })
+            .to_string();
+            assert!(
+                matches!(parse_service_account_json(&sa, None), Err(MantaError::Auth(_))),
+                "expected SSRF rejection in SA JSON for `{rejected}`"
+            );
+
+            let adc = serde_json::json!({
+                "type": "authorized_user",
+                "client_id": "cid",
+                "client_secret": "csec",
+                "refresh_token": "rtok",
+                "token_uri": rejected,
+            })
+            .to_string();
+            assert!(
+                matches!(parse_adc_json(&adc, None), Err(MantaError::Auth(_))),
+                "expected SSRF rejection in ADC JSON for `{rejected}`"
+            );
+        }
     }
 
     #[tokio::test]
