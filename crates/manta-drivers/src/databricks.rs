@@ -160,18 +160,7 @@ impl DatabricksDriver {
         // Separate client for EXTERNAL_LINKS presigned cloud storage chunks:
         // - no redirects (Policy::none())
         // - never sends client certs or Databricks Authorization headers
-        let mut chunk_tls_cfg = crate::tls::build_rustls_config(&cfg_eff.tls, None)?;
-        if chunk_tls_cfg.alpn_protocols.is_empty() {
-            chunk_tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        }
-        let chunk_client = Client::builder()
-            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .use_preconfigured_tls(chunk_tls_cfg)
-            .build()
-            .map_err(|e| {
-                MantaError::Connection(format!("failed to build Databricks chunk HTTP client: {e}"))
-            })?;
+        let chunk_client = build_chunk_client(&cfg_eff.tls)?;
 
         let auth = Arc::new(
             DatabricksAuth::resolve(&http, &opts, secrets, token_persist, overrides.token_url)
@@ -422,13 +411,16 @@ impl DatabricksDriver {
         let mut rows: Vec<Vec<Value>> = Vec::new();
         let mut highest_chunk_seen: Option<usize> = None;
 
-        let mut current_result = completed.result;
+        let mut current_result = completed.result.map(|r| (0usize, r));
         let mut chunks_fetched = 0usize;
 
-        while let Some(res_data) = current_result.take() {
-            if let Some(ci) = res_data.chunk_index {
-                highest_chunk_seen = Some(highest_chunk_seen.map_or(ci, |prev| prev.max(ci)));
-            }
+        while let Some((logical_chunk_idx, res_data)) = current_result.take() {
+            let effective_idx = res_data
+                .chunk_index
+                .unwrap_or(logical_chunk_idx)
+                .max(logical_chunk_idx);
+            highest_chunk_seen =
+                Some(highest_chunk_seen.map_or(effective_idx, |prev| prev.max(effective_idx)));
 
             let mut link_next_idx = res_data.next_chunk_index;
             let mut link_next_internal = res_data.next_chunk_internal_link.clone();
@@ -437,6 +429,12 @@ impl DatabricksDriver {
                 && !links.is_empty()
             {
                 for link in links {
+                    if let Some(lim) = limit
+                        && rows.len() >= lim
+                    {
+                        truncated = true;
+                        break;
+                    }
                     if let Some(ci) = link.chunk_index {
                         highest_chunk_seen =
                             Some(highest_chunk_seen.map_or(ci, |prev| prev.max(ci)));
@@ -446,13 +444,6 @@ impl DatabricksDriver {
                     }
                     if link.next_chunk_internal_link.is_some() {
                         link_next_internal = link.next_chunk_internal_link.clone();
-                    }
-
-                    if let Some(lim) = limit
-                        && rows.len() >= lim
-                    {
-                        truncated = true;
-                        break;
                     }
 
                     let ext_url = match link.external_link.as_deref().and_then(|s| clean_opt(Some(s))) {
@@ -474,9 +465,6 @@ impl DatabricksDriver {
                         }
                     };
                     append_rows(&col_specs, raw_rows, limit, &mut rows, &mut truncated);
-                    if truncated {
-                        break;
-                    }
                 }
             } else if let Some(data_array) = res_data.data_array {
                 append_rows(&col_specs, data_array, limit, &mut rows, &mut truncated);
@@ -514,7 +502,7 @@ impl DatabricksDriver {
             };
 
             match self.client.get_result_chunk(id, next_chunk).await {
-                Ok(next_data) => current_result = Some(next_data),
+                Ok(next_data) => current_result = Some((next_chunk, next_data)),
                 Err(e) => {
                     if let Some(df) = done_flag.as_deref() {
                         self.client.untrack(id, df);
@@ -580,13 +568,16 @@ impl DatabricksDriver {
         let mut sent = 0u64;
         let mut pending: Vec<Vec<Value>> = Vec::with_capacity(batch_size.min(1024));
         let mut highest_chunk_seen: Option<usize> = None;
-        let mut current_result = completed.result;
+        let mut current_result = completed.result.map(|r| (0usize, r));
         let mut chunks_fetched = 0usize;
 
-        while let Some(res_data) = current_result.take() {
-            if let Some(ci) = res_data.chunk_index {
-                highest_chunk_seen = Some(highest_chunk_seen.map_or(ci, |prev| prev.max(ci)));
-            }
+        while let Some((logical_chunk_idx, res_data)) = current_result.take() {
+            let effective_idx = res_data
+                .chunk_index
+                .unwrap_or(logical_chunk_idx)
+                .max(logical_chunk_idx);
+            highest_chunk_seen =
+                Some(highest_chunk_seen.map_or(effective_idx, |prev| prev.max(effective_idx)));
 
             let mut link_next_idx = res_data.next_chunk_index;
             let mut link_next_internal = res_data.next_chunk_internal_link.clone();
@@ -684,7 +675,7 @@ impl DatabricksDriver {
             };
 
             match self.client.get_result_chunk(id, next_chunk).await {
-                Ok(next_data) => current_result = Some(next_data),
+                Ok(next_data) => current_result = Some((next_chunk, next_data)),
                 Err(e) => {
                     if let Some(df) = done_flag.as_deref() {
                         self.client.untrack(id, df);
@@ -1329,20 +1320,28 @@ impl DriverAdapter for DatabricksDriver {
                     continue;
                 }
                 let row_slices: Vec<&[Value]> = slice.iter().map(|r| r.values.as_slice()).collect();
-                let batch_sql = build_databricks_batch_insert_sql(
+                let batch_ok = match build_databricks_batch_insert_sql(
                     catalog,
                     schema,
                     table,
                     &plan.columns,
                     &row_slices,
-                )?;
-
-                let batch_ok = if batch_sql.len() <= IMPORT_BATCH_MAX_SQL_BYTES {
-                    self.execute_write_internal(catalog, schema, &batch_sql)
-                        .await
-                        .is_ok()
-                } else {
-                    false
+                ) {
+                    Ok(batch_sql) if batch_sql.len() <= IMPORT_BATCH_MAX_SQL_BYTES => {
+                        match self
+                            .execute_write_internal(catalog, schema, &batch_sql)
+                            .await
+                        {
+                            Ok(_) => true,
+                            Err(
+                                e @ (MantaError::Auth(_)
+                                | MantaError::Connection(_)
+                                | MantaError::Cancelled),
+                            ) => return Err(e),
+                            Err(_) => false,
+                        }
+                    }
+                    Ok(_) | Err(_) => false,
                 };
 
                 if batch_ok {
@@ -1368,19 +1367,27 @@ impl DriverAdapter for DatabricksDriver {
                 let mut step_failed = Vec::new();
                 let mut last_rn = slice.first().map_or(0, |r| r.row_number);
                 for row in slice {
-                    let one_sql = build_databricks_batch_insert_sql(
+                    let row_res = match build_databricks_batch_insert_sql(
                         catalog,
                         schema,
                         table,
                         &plan.columns,
                         &[row.values.as_slice()],
-                    )?;
-                    match self.execute_write_internal(catalog, schema, &one_sql).await {
+                    ) {
+                        Ok(one_sql) => self.execute_write_internal(catalog, schema, &one_sql).await,
+                        Err(e) => Err(e),
+                    };
+                    match row_res {
                         Ok(_) => {
                             step_ok += 1;
                             inserted += 1;
                             last_rn = row.row_number;
                         }
+                        Err(
+                            e @ (MantaError::Auth(_)
+                            | MantaError::Connection(_)
+                            | MantaError::Cancelled),
+                        ) => return Err(e),
                         Err(e) => {
                             let failed = FailedRow {
                                 row_number: row.row_number,
@@ -2128,8 +2135,11 @@ impl DatabricksClient {
             for (k, v) in hdrs {
                 let trimmed_k = k.trim();
                 let lower = trimmed_k.to_ascii_lowercase();
-                // NEVER forward Authorization, Cookie, or Host to presigned cloud storage URLs.
-                if matches!(lower.as_str(), "authorization" | "cookie" | "host") {
+                // NEVER forward Authorization, Proxy-Authorization, Cookie, or Host to presigned cloud storage URLs.
+                if matches!(
+                    lower.as_str(),
+                    "authorization" | "proxy-authorization" | "cookie" | "host"
+                ) {
                     continue;
                 }
                 if let (Ok(name), Ok(val)) = (
@@ -2918,6 +2928,24 @@ fn validate_token_header_value(label: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+fn build_chunk_client(tls: &manta_core::connection::TlsConfig) -> Result<Client> {
+    let mut chunk_tls = tls.clone();
+    chunk_tls.client_cert_path = None;
+    chunk_tls.client_key_secret_ref = None;
+    let mut chunk_tls_cfg = crate::tls::build_rustls_config(&chunk_tls, None)?;
+    if chunk_tls_cfg.alpn_protocols.is_empty() {
+        chunk_tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    }
+    Client::builder()
+        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .use_preconfigured_tls(chunk_tls_cfg)
+        .build()
+        .map_err(|e| {
+            MantaError::Connection(format!("failed to build Databricks chunk HTTP client: {e}"))
+        })
+}
+
 fn validate_external_link_url(url: &str, base_url: &str) -> Result<()> {
     if url.is_empty()
         || url != url.trim()
@@ -2947,7 +2975,9 @@ fn validate_external_link_url(url: &str, base_url: &str) -> Result<()> {
     let base_is_loopback = base.host_str().is_some_and(is_loopback_host);
 
     match parsed.scheme() {
-        "http" if base_is_loopback && is_loopback_host(&host_lower) => Ok(()),
+        "http" if base.scheme() == "http" && base_is_loopback && is_loopback_host(&host_lower) => {
+            Ok(())
+        }
         "https" => {
             let same_origin = parsed.scheme() == base.scheme()
                 && parsed.host_str().is_some_and(|h| {
@@ -3047,12 +3077,7 @@ fn quote_databricks_object(
             quote_ident(EngineKind::Databricks, &s.replace('\0', "")),
             qt
         ),
-        (Some(c), None) => format!(
-            "{}.{}",
-            quote_ident(EngineKind::Databricks, &c.replace('\0', "")),
-            qt
-        ),
-        (None, None) => qt,
+        (Some(_), None) | (None, None) => qt,
     }
 }
 
@@ -3185,8 +3210,10 @@ fn quote_sql_string(s: &str) -> String {
     out.push('\'');
     for ch in s.chars() {
         match ch {
-            '\'' => out.push_str("''"),
+            '\'' => out.push_str("\\'"),
             '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
             '\0' => {}
             other => out.push(other),
         }
@@ -5085,6 +5112,386 @@ mod tests {
         )
         .await
         .unwrap();
+        driver.close().await.unwrap();
+        api_srv.abort();
+    }
+
+    #[test]
+    fn databricks_chunk_client_ignores_mtls_client_cert_and_escapes_spark_strings() {
+        // 1. Chunk client must build cleanly even when mTLS client_cert_path is configured.
+        let mut tls = manta_core::connection::TlsConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        tls.client_cert_path = Some(std::path::PathBuf::from("/nonexistent/databricks-client.pem"));
+        tls.client_key_secret_ref = Some("client-key-secret-ref".into());
+        assert!(
+            build_chunk_client(&tls).is_ok(),
+            "chunk client must clear client_cert_path/client_key_secret_ref so mTLS connections do not fail"
+        );
+
+        // 2. Databricks/Spark SQL string literal escaping uses \' alongside \\, \n, \r, \0.
+        assert_eq!(quote_sql_string("O'Brien"), "'O\\'Brien'");
+        assert_eq!(quote_sql_string("a\\b\nc\rd\0"), "'a\\\\b\\nc\\rd'");
+        let sql = format!(
+            "SELECT * FROM `main`.`default`.`users` WHERE name = {}",
+            quote_sql_string("O'Brien")
+        );
+        let cls = QueryClassifier::classify(EngineKind::Databricks, &sql);
+        assert_eq!(cls.kind, StatementKind::Read);
+        assert_eq!(cls.statement_count, 1);
+
+        // 3. quote_databricks_object omits catalog when schema is None (catalog is sent in payload).
+        assert_eq!(quote_databricks_object(Some("main"), None, "events"), "`events`");
+        assert_eq!(
+            quote_databricks_object(Some("main"), Some("default"), "events"),
+            "`main`.`default`.`events`"
+        );
+        assert_eq!(
+            quote_databricks_object(None, Some("default"), "events"),
+            "`default`.`events`"
+        );
+
+        // 4. Loopback http:// external link must be rejected when base URL is https://.
+        assert!(
+            validate_external_link_url("http://127.0.0.1:9000/chunk", "https://localhost:8443")
+                .is_err()
+        );
+        assert!(
+            validate_external_link_url("http://127.0.0.1:9000/chunk", "http://127.0.0.1:8080")
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn databricks_truncated_manifest_downloads_all_external_links_and_tracks_omitted_chunk_index()
+    {
+        let proxy_auth_seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let proxy_auth_srv = proxy_auth_seen.clone();
+
+        let (chunk_base, chunk_srv) = spawn_mock_server(move |req| {
+            proxy_auth_srv
+                .lock()
+                .unwrap()
+                .push(req.headers.get("proxy-authorization").cloned());
+            if req.target == "/ext-a" {
+                (200, "OK", vec![], r#"[["1","a"]]"#.as_bytes().to_vec())
+            } else if req.target == "/ext-b" {
+                (200, "OK", vec![], r#"[["2","b"]]"#.as_bytes().to_vec())
+            } else {
+                (404, "Not Found", vec![], b"{}".to_vec())
+            }
+        })
+        .await;
+
+        let chunk_base_s = chunk_base.clone();
+        let fetched_chunk_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let fetched_chunk_paths_s = fetched_chunk_paths.clone();
+
+        let (api_base, api_srv) = spawn_mock_server(move |req| {
+            if req.method == "POST" && req.target == "/api/2.0/sql/statements" {
+                let payload: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
+                let sql = payload["statement"].as_str().unwrap_or("");
+                if sql == "SELECT 1" {
+                    let body = serde_json::json!({
+                        "statement_id": "s-ping",
+                        "status": { "state": "SUCCEEDED" },
+                        "manifest": { "schema": { "columns": [{ "name": "1", "type_name": "INT" }] }, "total_chunk_count": 1 },
+                        "result": { "chunk_index": 0, "data_array": [["1"]] }
+                    })
+                    .to_string();
+                    return (200, "OK", vec![], body.into_bytes());
+                }
+                if sql.contains("truncated_two_links") {
+                    let body = serde_json::json!({
+                        "statement_id": "s-trunc-links",
+                        "status": { "state": "SUCCEEDED" },
+                        "manifest": {
+                            "truncated": true,
+                            "total_chunk_count": 2,
+                            "schema": {
+                                "columns": [
+                                    { "name": "id", "type_name": "INT" },
+                                    { "name": "tag", "type_name": "STRING" }
+                                ]
+                            }
+                        },
+                        "result": {
+                            "external_links": [
+                                {
+                                    "chunk_index": 0,
+                                    "external_link": format!("{chunk_base_s}/ext-a"),
+                                    "http_headers": { "Proxy-Authorization": "Basic leak-me-not" }
+                                },
+                                {
+                                    "chunk_index": 1,
+                                    "external_link": format!("{chunk_base_s}/ext-b")
+                                }
+                            ]
+                        }
+                    })
+                    .to_string();
+                    return (200, "OK", vec![], body.into_bytes());
+                }
+                if sql.contains("omitted_chunk_index") {
+                    // Proto3 default-zero omitted: no `chunk_index` and no `next_chunk_index`!
+                    let body = serde_json::json!({
+                        "statement_id": "s-omitted-ci",
+                        "status": { "state": "SUCCEEDED" },
+                        "manifest": {
+                            "total_chunk_count": 2,
+                            "schema": { "columns": [{ "name": "n", "type_name": "INT" }] }
+                        },
+                        "result": {
+                            "data_array": [["10"]]
+                        }
+                    })
+                    .to_string();
+                    return (200, "OK", vec![], body.into_bytes());
+                }
+            }
+            if req.method == "GET" && req.target.starts_with("/api/2.0/sql/statements/s-omitted-ci/result/chunks/") {
+                fetched_chunk_paths_s.lock().unwrap().push(req.target.clone());
+                if req.target.ends_with("/1") {
+                    // Chunk 1 also omits `chunk_index` and `next_chunk_index`!
+                    let body = serde_json::json!({
+                        "data_array": [["20"]]
+                    })
+                    .to_string();
+                    return (200, "OK", vec![], body.into_bytes());
+                }
+            }
+            (404, "Not Found", vec![], b"{}".to_vec())
+        })
+        .await;
+
+        let cfg = databricks_cfg(DatabricksAuthMode::Pat);
+        let secrets = ResolvedSecrets {
+            access_token: Some("pat-chunks".into()),
+            ..Default::default()
+        };
+        let driver = DatabricksDriver::connect_with_overrides(
+            &cfg,
+            &secrets,
+            test_ssh(),
+            None,
+            ConnectOverrides {
+                base_url: Some(&api_base),
+                token_url: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Part A: manifest.truncated == true with limit == None must still download BOTH links!
+        let res = driver
+            .execute_read("main", "SELECT * FROM truncated_two_links", None)
+            .await
+            .unwrap();
+        assert!(res.truncated, "manifest.truncated must propagate to result.truncated");
+        assert_eq!(
+            res.rows,
+            vec![
+                vec![Value::Int(1), Value::Text("a".into())],
+                vec![Value::Int(2), Value::Text("b".into())],
+            ]
+        );
+        assert!(
+            proxy_auth_seen.lock().unwrap().iter().all(Option::is_none),
+            "Proxy-Authorization must be stripped from external link headers"
+        );
+
+        // Part B: omitted chunk_index & next_chunk_index with total_chunk_count=2
+        let omitted_res = driver
+            .execute_read("main", "SELECT * FROM omitted_chunk_index", None)
+            .await
+            .unwrap();
+        assert_eq!(omitted_res.rows, vec![vec![Value::Int(10)], vec![Value::Int(20)]]);
+        {
+            let paths = fetched_chunk_paths.lock().unwrap();
+            assert_eq!(
+                *paths,
+                vec!["/api/2.0/sql/statements/s-omitted-ci/result/chunks/1"],
+                "must fetch chunk 1 exactly once and never re-fetch chunk 0"
+            );
+        }
+
+        // Also verify stream_read tracks omitted chunk_index without re-fetching chunk 0!
+        fetched_chunk_paths.lock().unwrap().clear();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let sent = driver
+            .stream_read(
+                "main",
+                ReadSource::Query("SELECT * FROM omitted_chunk_index".into()),
+                10,
+                tx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent, 2);
+        let mut streamed = Vec::new();
+        while let Some(batch) = rx.recv().await {
+            if let ReadBatch::Rows(r) = batch {
+                streamed.extend(r);
+            }
+        }
+        assert_eq!(streamed, vec![vec![Value::Int(10)], vec![Value::Int(20)]]);
+        assert_eq!(
+            *fetched_chunk_paths.lock().unwrap(),
+            vec!["/api/2.0/sql/statements/s-omitted-ci/result/chunks/1"]
+        );
+
+        driver.close().await.unwrap();
+        api_srv.abort();
+        chunk_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn databricks_import_rows_propagates_fatal_auth_and_honors_skip_on_column_mismatch() {
+        let auth_mode_401 = Arc::new(AtomicBool::new(true));
+        let auth_mode_401_s = auth_mode_401.clone();
+        let insert_attempts = Arc::new(AtomicUsize::new(0));
+        let insert_attempts_s = insert_attempts.clone();
+
+        let (api_base, api_srv) = spawn_mock_server(move |req| {
+            let payload: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
+            let sql = payload["statement"].as_str().unwrap_or("");
+            if sql == "SELECT 1" {
+                let body = serde_json::json!({
+                    "statement_id": "s-imp-ping",
+                    "status": { "state": "SUCCEEDED" },
+                    "manifest": { "schema": { "columns": [{ "name": "1", "type_name": "INT" }] }, "total_chunk_count": 1 },
+                    "result": { "chunk_index": 0, "data_array": [["1"]] }
+                })
+                .to_string();
+                return (200, "OK", vec![], body.into_bytes());
+            }
+            insert_attempts_s.fetch_add(1, Ordering::SeqCst);
+            if auth_mode_401_s.load(Ordering::SeqCst) {
+                return (
+                    401,
+                    "Unauthorized",
+                    vec![],
+                    r#"{"error_code":"UNAUTHENTICATED","message":"token revoked"}"#
+                        .as_bytes()
+                        .to_vec(),
+                );
+            }
+            let body = serde_json::json!({
+                "statement_id": "s-imp-ok",
+                "status": { "state": "SUCCEEDED" },
+                "manifest": { "schema": { "columns": [{ "name": "num_affected_rows", "type_name": "LONG" }] }, "total_chunk_count": 1 },
+                "result": { "chunk_index": 0, "data_array": [["1"]] }
+            })
+            .to_string();
+            (200, "OK", vec![], body.into_bytes())
+        })
+        .await;
+
+        let cfg = databricks_cfg(DatabricksAuthMode::Pat);
+        let secrets = ResolvedSecrets {
+            access_token: Some("pat-imp".into()),
+            ..Default::default()
+        };
+        let driver = DatabricksDriver::connect_with_overrides(
+            &cfg,
+            &secrets,
+            test_ssh(),
+            None,
+            ConnectOverrides {
+                base_url: Some(&api_base),
+                token_url: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Part A: fatal MantaError::Auth must propagate immediately with zero per-row retries!
+        let (tx_a, rx_a) = tokio::sync::mpsc::channel(4);
+        let (ptx_a, _prx_a) = tokio::sync::mpsc::channel(4);
+        tx_a.send(ImportBatchMsg::Batch(vec![
+            ImportedRow {
+                row_number: 1,
+                values: vec![Value::Int(1), Value::Text("a".into())],
+            },
+            ImportedRow {
+                row_number: 2,
+                values: vec![Value::Int(2), Value::Text("b".into())],
+            },
+        ]))
+        .await
+        .unwrap();
+        tx_a.send(ImportBatchMsg::Finish).await.unwrap();
+        let err = driver
+            .import_rows(
+                "main",
+                RowImportPlan {
+                    target_table: "default.events".into(),
+                    columns: vec!["id".into(), "label".into()],
+                    create_table_sql: None,
+                    single_transaction: false,
+                    on_error: RowErrorPolicy::Skip,
+                },
+                rx_a,
+                ptx_a,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MantaError::Auth(_)), "expected Auth error, got {err:?}");
+        assert_eq!(
+            insert_attempts.load(Ordering::SeqCst),
+            1,
+            "fatal Auth error on batch must NOT fall back to per-row retries"
+        );
+
+        // Part B: column-count mismatch on row 2 under RowErrorPolicy::Skip records FailedRow and inserts valid rows!
+        auth_mode_401.store(false, Ordering::SeqCst);
+        insert_attempts.store(0, Ordering::SeqCst);
+
+        let (tx_b, rx_b) = tokio::sync::mpsc::channel(4);
+        let (ptx_b, mut prx_b) = tokio::sync::mpsc::channel(4);
+        tx_b.send(ImportBatchMsg::Batch(vec![
+            ImportedRow {
+                row_number: 1,
+                values: vec![Value::Int(1), Value::Text("good1".into())],
+            },
+            ImportedRow {
+                row_number: 2,
+                values: vec![Value::Int(2)], // mismatched column count!
+            },
+            ImportedRow {
+                row_number: 3,
+                values: vec![Value::Int(3), Value::Text("good3".into())],
+            },
+        ]))
+        .await
+        .unwrap();
+        tx_b.send(ImportBatchMsg::Finish).await.unwrap();
+
+        let outcome = driver
+            .import_rows(
+                "main",
+                RowImportPlan {
+                    target_table: "default.events".into(),
+                    columns: vec!["id".into(), "label".into()],
+                    create_table_sql: None,
+                    single_transaction: false,
+                    on_error: RowErrorPolicy::Skip,
+                },
+                rx_b,
+                ptx_b,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.inserted, 2);
+        assert_eq!(outcome.failed_count, 1);
+        assert!(outcome.fatal_error.is_none());
+        let prog = prx_b.recv().await.unwrap();
+        assert_eq!(prog.inserted, 2);
+        assert_eq!(prog.failed.len(), 1);
+        assert_eq!(prog.failed[0].row_number, 2);
+        assert_eq!(insert_attempts.load(Ordering::SeqCst), 2);
+
         driver.close().await.unwrap();
         api_srv.abort();
     }
