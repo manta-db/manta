@@ -9,7 +9,7 @@ homepage.workspace = true
 repository.workspace = true
 
 [features]
-default = ["sqlite", "postgres", "redshift", "questdb", "mysql", "doris", "starrocks", "duckdb", "clickhouse", "trino", "presto", "druid", "pinot", "mssql", "redis", "mongodb"]
+default = ["sqlite", "postgres", "redshift", "questdb", "mysql", "doris", "starrocks", "duckdb", "clickhouse", "trino", "presto", "druid", "pinot", "snowflake", "mssql", "redis", "mongodb"]
 sqlite = ["dep:rusqlite", "rusqlite/bundled"]
 # Mutually exclusive with `sqlite`. Not built or verified in CI of this task.
 postgres = ["dep:bytes", "dep:futures-util", "dep:tokio-postgres", "dep:deadpool-postgres", "dep:tokio-postgres-rustls"]
@@ -24,6 +24,7 @@ trino = ["http-driver"]
 presto = ["http-driver"]
 druid = ["http-driver"]
 pinot = ["http-driver"]
+snowflake = ["http-driver", "dep:flate2"]
 http-driver = ["dep:reqwest"]
 mssql = ["dep:tiberius", "dep:tokio-util", "dep:futures-util", "dep:chrono"]
 redis = ["dep:tokio-rustls"]
@@ -37,6 +38,7 @@ deadpool-postgres = { version = "0.14", optional = true }
 chrono = { version = "0.4", optional = true }
 dirs = "6"
 duckdb = { version = "1.20001", optional = true, features = ["bundled"] }
+flate2 = { version = "1", optional = true }
 futures-util = { version = "0.3", optional = true }
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 manta-core = { path = "../manta-core" }

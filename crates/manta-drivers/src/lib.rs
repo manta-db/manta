@@ -30,6 +30,8 @@ pub mod postgres;
 pub mod profiles;
 #[cfg(feature = "redis")]
 pub mod redis;
+#[cfg(feature = "snowflake")]
+pub mod snowflake;
 pub mod sql_util;
 #[cfg(any(feature = "sqlite", feature = "sqlcipher"))]
 pub mod sqlite;
@@ -46,11 +48,11 @@ use manta_core::driver::DriverRegistry;
 use crate::ssh::SshTunnelManager;
 
 /// Registers every driver whose cargo feature is enabled. Drivers that can tunnel
-/// (PostgreSQL, Redshift, QuestDB, MySQL, MariaDB, Doris, StarRocks, ClickHouse, Trino, Presto, Druid, Pinot, MSSQL, Redis, MongoDB)
+/// (PostgreSQL, Redshift, QuestDB, MySQL, MariaDB, Doris, StarRocks, ClickHouse, Trino, Presto, Druid, Pinot, Snowflake, MSSQL, Redis, MongoDB)
 /// share `ssh`; each driver owns its tunnel for its lifetime.
 // Without a tunnelling driver `ssh` (and, with no driver at all, `reg`) goes unused.
 #[cfg_attr(
-    not(any(feature = "postgres", feature = "redshift", feature = "questdb", feature = "mysql", feature = "doris", feature = "starrocks", feature = "clickhouse", feature = "trino", feature = "presto", feature = "druid", feature = "pinot", feature = "mssql", feature = "redis", feature = "mongodb")),
+    not(any(feature = "postgres", feature = "redshift", feature = "questdb", feature = "mysql", feature = "doris", feature = "starrocks", feature = "clickhouse", feature = "trino", feature = "presto", feature = "druid", feature = "pinot", feature = "snowflake", feature = "mssql", feature = "redis", feature = "mongodb")),
     allow(unused_variables)
 )]
 pub fn register_builtin_drivers(reg: &mut DriverRegistry, ssh: Arc<SshTunnelManager>) {
@@ -193,6 +195,26 @@ pub fn register_builtin_drivers(reg: &mut DriverRegistry, ssh: Arc<SshTunnelMana
                 let ssh = ssh.clone();
                 Box::pin(async move {
                     let drv = pinot::PinotDriver::connect(&cfg, &secrets, ssh).await?;
+                    Ok(Arc::new(drv) as Arc<dyn manta_core::driver::DriverAdapter>)
+                })
+            }),
+        );
+    }
+    #[cfg(feature = "snowflake")]
+    {
+        let ssh = ssh.clone();
+        reg.register_with_context(
+            manta_core::connection::EngineKind::Snowflake,
+            Arc::new(move |(cfg, secrets, ctx)| {
+                let ssh = ssh.clone();
+                Box::pin(async move {
+                    let drv = snowflake::SnowflakeDriver::connect(
+                        &cfg,
+                        &secrets,
+                        ssh,
+                        ctx.token_persist,
+                    )
+                    .await?;
                     Ok(Arc::new(drv) as Arc<dyn manta_core::driver::DriverAdapter>)
                 })
             }),
