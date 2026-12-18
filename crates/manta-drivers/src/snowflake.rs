@@ -24,8 +24,8 @@ use manta_core::driver::{
     ImportBatchMsg, OAuthTokenSet, ObjectSchema, PageRequest, QueryResult, ReadBatch, ReadSource,
     RoutineDefinition, RoutineInfo, RoutineKind, RowErrorPolicy, RowImportOutcome, RowImportPlan,
     RowImportProgress, RowMutation, SchemaSummary, ScriptRunResult, ScriptStatementOutcome,
-    SqlChunk, SqlImportOutcome, SqlImportProgress, SqlStreamMsg, TokenPersistFn, Value,
-    script_sql_preview,
+    SortDirection, SortSpec, SqlChunk, SqlImportOutcome, SqlImportProgress, SqlStreamMsg,
+    TokenPersistFn, Value, script_sql_preview,
 };
 use manta_core::{MantaError, Result};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue, USER_AGENT};
@@ -35,10 +35,10 @@ use serde::Deserialize;
 use crate::cloud_auth::{rsa_spki_sha256_fingerprint, sign_rs256_jwt};
 use crate::http::{
     AsyncCancelGuard, AsyncJobPoller, DEFAULT_CONNECT_TIMEOUT, HttpResponse,
-    MAX_HTTP_RESPONSE_BYTES, MantaHttpClient, PollOutcome,
+    MAX_HTTP_RESPONSE_BYTES, MantaHttpClient, PollOutcome, sanitize_reqwest_error,
 };
 use crate::oauth::{OAuthProviderConfig, OAuthSession, REFRESH_LEEWAY_SECS};
-use crate::sql_util::{build_page_sql_in, build_select_sql_in, quote_ident, quote_qualified};
+use crate::sql_util::quote_ident;
 use crate::ssh::SshTunnelManager;
 
 const CLIENT_APP_ID: &str = "Manta";
@@ -71,6 +71,8 @@ impl fmt::Debug for SnowflakeDriver {
 
 #[async_trait]
 trait SnowflakeTransport: Send + Sync + fmt::Debug {
+    fn supports_cross_request_transactions(&self) -> bool;
+
     async fn execute_sql(
         &self,
         database: Option<&str>,
@@ -292,7 +294,7 @@ impl DriverAdapter for SnowflakeDriver {
         DriverCapabilities {
             data_model: DataModel::Tabular,
             supports_schemas: true,
-            supports_transactions: true,
+            supports_transactions: self.transport.supports_cross_request_transactions(),
             supports_explain: true,
             supports_cancel: true,
             supports_inline_edit: false,
@@ -523,9 +525,9 @@ impl DriverAdapter for SnowflakeDriver {
             return Ok(None);
         };
         let quoted_db = quote_ident(EngineKind::Snowflake, &db.replace('\0', ""));
-        let (table, prefix) = match routine.kind {
-            RoutineKind::Function => ("FUNCTIONS", "FUNCTION"),
-            RoutineKind::Procedure => ("PROCEDURES", "PROCEDURE"),
+        let (table, prefix, extra_cols) = match routine.kind {
+            RoutineKind::Function => ("FUNCTIONS", "FUNCTION", ", FUNCTION_LANGUAGE"),
+            RoutineKind::Procedure => ("PROCEDURES", "PROCEDURE", ""),
             _ => return Ok(None),
         };
         let schema_clause = match routine.schema.as_deref().and_then(|s| clean_opt(Some(s))) {
@@ -536,21 +538,11 @@ impl DriverAdapter for SnowflakeDriver {
             None => String::new(),
         };
         let sql = format!(
-            "SELECT {prefix}_DEFINITION, DATA_TYPE, FUNCTION_LANGUAGE \
+            "SELECT {prefix}_DEFINITION, DATA_TYPE{extra_cols} \
              FROM {quoted_db}.INFORMATION_SCHEMA.{table} \
              WHERE UPPER({prefix}_NAME) = UPPER({}){schema_clause}",
             quote_snowflake_literal(&routine.name)
         );
-        let sql = if routine.kind == RoutineKind::Procedure {
-            format!(
-                "SELECT PROCEDURE_DEFINITION, DATA_TYPE \
-                 FROM {quoted_db}.INFORMATION_SCHEMA.PROCEDURES \
-                 WHERE UPPER(PROCEDURE_NAME) = UPPER({}){schema_clause}",
-                quote_snowflake_literal(&routine.name)
-            )
-        } else {
-            sql
-        };
 
         let res = self.execute_read_internal(Some(db), &sql, Some(1)).await?;
         let Some(row) = res.rows.first() else {
@@ -621,16 +613,13 @@ impl DriverAdapter for SnowflakeDriver {
         self.ensure_open()?;
         let (obj_db, split_schema, table) = split_object(&req.object);
         let schema = split_schema.or(self.default_schema.as_deref());
-        let mut page_req = req.clone();
-        page_req.object = table.to_string();
-        page_req.include_row_id = false;
-        let (page_sql, count_sql) = build_page_sql_in(EngineKind::Snowflake, schema, &page_req);
+        let db = obj_db.or_else(|| self.effective_database(database));
+        let (page_sql, count_sql) = build_snowflake_page_sql(db, schema, table, &req);
 
         // Layer 2 read safety guard: classify both statements BEFORE any HTTP POST.
         Self::validate_read_query(&page_sql)?;
         Self::validate_read_query(&count_sql)?;
 
-        let db = obj_db.or_else(|| self.effective_database(database));
         let mut page = self
             .transport
             .execute_sql(db, schema, &page_sql, None)
@@ -684,17 +673,18 @@ impl DriverAdapter for SnowflakeDriver {
                 let schema = split_schema
                     .or(self.default_schema.as_deref())
                     .map(str::to_string);
+                let db = obj_db
+                    .map(str::to_string)
+                    .or_else(|| self.effective_database(database).map(str::to_string));
                 (
-                    build_select_sql_in(
-                        EngineKind::Snowflake,
+                    build_snowflake_select_sql(
+                        db.as_deref(),
                         schema.as_deref(),
                         table,
                         filter.as_deref(),
                         &sort,
                     ),
-                    obj_db
-                        .map(str::to_string)
-                        .or_else(|| self.effective_database(database).map(str::to_string)),
+                    db,
                     schema,
                 )
             }
@@ -737,6 +727,20 @@ impl DriverAdapter for SnowflakeDriver {
         progress_tx: tokio::sync::mpsc::Sender<RowImportProgress>,
     ) -> Result<RowImportOutcome> {
         self.ensure_open()?;
+        if !self.transport.supports_cross_request_transactions() {
+            if plan.single_transaction {
+                return Err(MantaError::Unsupported(
+                    "Snowflake SQL REST API v2 is stateless across HTTP requests and does not support single-transaction row import; disable single_transaction or use ExternalBrowser/Password session auth"
+                        .into(),
+                ));
+            }
+            if plan.on_error == RowErrorPolicy::Rollback {
+                return Err(MantaError::Unsupported(
+                    "Snowflake SQL REST API v2 is stateless across HTTP requests and does not support rollback row-import policy; use StopKeep or Skip"
+                        .into(),
+                ));
+            }
+        }
         if plan.columns.is_empty() {
             return Err(MantaError::QueryRejected(
                 "import requires at least one column".into(),
@@ -786,7 +790,7 @@ impl DriverAdapter for SnowflakeDriver {
                 }
                 let row_slices: Vec<&[Value]> = slice.iter().map(|r| r.values.as_slice()).collect();
                 let batch_sql =
-                    build_snowflake_batch_insert_sql(schema, table, &plan.columns, &row_slices)?;
+                    build_snowflake_batch_insert_sql(db, schema, table, &plan.columns, &row_slices)?;
 
                 let batch_ok = if batch_sql.len() <= IMPORT_BATCH_MAX_SQL_BYTES {
                     self.execute_write_internal(db, &batch_sql).await.is_ok()
@@ -821,6 +825,7 @@ impl DriverAdapter for SnowflakeDriver {
                 let mut last_rn = slice.first().map_or(0, |r| r.row_number);
                 for row in slice {
                     let one_sql = build_snowflake_batch_insert_sql(
+                        db,
                         schema,
                         table,
                         &plan.columns,
@@ -897,6 +902,12 @@ impl DriverAdapter for SnowflakeDriver {
         progress_tx: tokio::sync::mpsc::Sender<SqlImportProgress>,
     ) -> Result<SqlImportOutcome> {
         self.ensure_open()?;
+        if single_transaction && !self.transport.supports_cross_request_transactions() {
+            return Err(MantaError::Unsupported(
+                "Snowflake SQL REST API v2 is stateless across HTTP requests and does not support single-transaction SQL import; disable single_transaction or use ExternalBrowser/Password session auth"
+                    .into(),
+            ));
+        }
         let db = self.effective_database(database);
 
         if single_transaction {
@@ -994,6 +1005,12 @@ impl DriverAdapter for SnowflakeDriver {
         row_limit: Option<usize>,
     ) -> Result<ScriptRunResult> {
         self.ensure_open()?;
+        if wrap_tx && !self.transport.supports_cross_request_transactions() {
+            return Err(MantaError::Unsupported(
+                "Snowflake SQL REST API v2 is stateless across HTTP requests; run scripts without wrap_tx or use ExternalBrowser/Password session transport"
+                    .into(),
+            ));
+        }
         if statements.is_empty() {
             return Ok(ScriptRunResult::default());
         }
@@ -1147,9 +1164,7 @@ impl V2Auth {
                                 .into(),
                         )
                     })?;
-                if pem.contains("BEGIN ENCRYPTED PRIVATE KEY")
-                    && clean_opt(secrets.private_key_passphrase.as_deref()).is_some()
-                {
+                if pem.contains("BEGIN ENCRYPTED PRIVATE KEY") {
                     return Err(MantaError::Auth(
                         "Passphrase-encrypted PKCS#8 keys are not supported directly; convert to unencrypted PKCS#8 PEM (`openssl pkcs8 -topk8 -nocrypt`)"
                             .into(),
@@ -1325,10 +1340,7 @@ struct V2ResultSetMetaData {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct V2PartitionInfo {
-    #[serde(default)]
-    _row_count: Option<u64>,
-}
+struct V2PartitionInfo {}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1534,6 +1546,14 @@ impl SqlApiV2Transport {
             .remove(handle);
     }
 
+    fn claim_cancel(&self, handle: &str, done_flag: &AtomicBool) -> bool {
+        self.active_queries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(handle);
+        !done_flag.swap(true, Ordering::SeqCst)
+    }
+
     fn auth_clone_for_cancel(&self) -> V2CancelAuth {
         match self.auth.as_ref() {
             V2Auth::KeyPair {
@@ -1651,6 +1671,10 @@ async fn send_v2_cancel(
 
 #[async_trait]
 impl SnowflakeTransport for SqlApiV2Transport {
+    fn supports_cross_request_transactions(&self) -> bool {
+        false
+    }
+
     async fn execute_sql(
         &self,
         database: Option<&str>,
@@ -1886,20 +1910,21 @@ impl SnowflakeTransport for SqlApiV2Transport {
                 })
                 .await?;
             page0 = completed;
-            // Re-arm for remaining partitions if needed.
-            let g2 = if v2_partition_count(page0.result_set_meta_data.as_ref()) > 1 {
-                make_v2_cancel_guard(
+            // Re-arm for remaining partitions if needed; untrack completed single-partition queries immediately.
+            if v2_partition_count(page0.result_set_meta_data.as_ref()) > 1 {
+                let g2 = make_v2_cancel_guard(
                     self.http.clone(),
                     self.auth_clone_for_cancel(),
                     handle.to_string(),
                     df.clone(),
                     self.active_queries.clone(),
                     self.cancels_fired.clone(),
-                )
+                );
+                (Some(df), g2)
             } else {
-                AsyncCancelGuard::disarmed()
-            };
-            (Some(df), g2)
+                self.untrack(handle, &df);
+                (None, AsyncCancelGuard::disarmed())
+            }
         } else if v2_partition_count(page0.result_set_meta_data.as_ref()) > 1 {
             let h = handle.as_deref().ok_or_else(|| {
                 MantaError::Driver("Snowflake multi-partition missing statementHandle".into())
@@ -1914,8 +1939,9 @@ impl SnowflakeTransport for SqlApiV2Transport {
         let col_meta = v2_columns(meta);
         let col_infos: Vec<ColumnInfo> = col_meta.iter().map(|c| c.info.clone()).collect();
         if tx.send(ReadBatch::Columns(col_infos)).await.is_err() {
-            if let (Some(h), Some(df)) = (handle.as_deref(), done_flag.as_deref()) {
-                self.untrack(h, df);
+            if let (Some(h), Some(df)) = (handle.as_deref(), done_flag.as_deref())
+                && self.claim_cancel(h, df)
+            {
                 send_v2_cancel(&self.http, &self.auth_clone_for_cancel(), h, &self.cancels_fired)
                     .await;
             }
@@ -1928,8 +1954,9 @@ impl SnowflakeTransport for SqlApiV2Transport {
         if let Some(data) = page0.data
             && !emit_stream_rows(&tx, &col_meta, data, batch, &mut pending, &mut sent).await
         {
-            if let (Some(h), Some(df)) = (handle.as_deref(), done_flag.as_deref()) {
-                self.untrack(h, df);
+            if let (Some(h), Some(df)) = (handle.as_deref(), done_flag.as_deref())
+                && self.claim_cancel(h, df)
+            {
                 send_v2_cancel(&self.http, &self.auth_clone_for_cancel(), h, &self.cancels_fired)
                     .await;
             }
@@ -1955,16 +1982,17 @@ impl SnowflakeTransport for SqlApiV2Transport {
                 if let Some(data) = page.data
                     && !emit_stream_rows(&tx, &col_meta, data, batch, &mut pending, &mut sent).await
                 {
-                    if let Some(df) = done_flag.as_deref() {
-                        self.untrack(h, df);
+                    if let Some(df) = done_flag.as_deref()
+                        && self.claim_cancel(h, df)
+                    {
+                        send_v2_cancel(
+                            &self.http,
+                            &self.auth_clone_for_cancel(),
+                            h,
+                            &self.cancels_fired,
+                        )
+                        .await;
                     }
-                    send_v2_cancel(
-                        &self.http,
-                        &self.auth_clone_for_cancel(),
-                        h,
-                        &self.cancels_fired,
-                    )
-                    .await;
                     guard.finish();
                     return Ok(sent);
                 }
@@ -2084,6 +2112,8 @@ struct V1SessionState {
     master_token: Option<String>,
     session_expires_at: i64,
     sequence_id: u64,
+    current_database: Option<String>,
+    current_schema: Option<String>,
 }
 
 impl fmt::Debug for V1SessionState {
@@ -2100,6 +2130,8 @@ impl fmt::Debug for V1SessionState {
             )
             .field("session_expires_at", &self.session_expires_at)
             .field("sequence_id", &self.sequence_id)
+            .field("current_database", &self.current_database)
+            .field("current_schema", &self.current_schema)
             .finish()
     }
 }
@@ -2142,6 +2174,7 @@ struct SessionV1Transport {
     http: Arc<MantaHttpClient>,
     chunk_client: Client,
     session: Arc<tokio::sync::Mutex<V1SessionState>>,
+    context_lock: tokio::sync::Mutex<()>,
     token_persist: Option<TokenPersistFn>,
     pw_fallback: V1PasswordFallback,
     poller: AsyncJobPoller,
@@ -2170,6 +2203,15 @@ struct V1Envelope<T> {
     success: bool,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct V1SessionInfo {
+    #[serde(default)]
+    database_name: Option<String>,
+    #[serde(default)]
+    schema_name: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct V1LoginData {
@@ -2179,6 +2221,8 @@ struct V1LoginData {
     master_token: Option<String>,
     #[serde(default)]
     validity_in_seconds: Option<u64>,
+    #[serde(default)]
+    session_info: Option<V1SessionInfo>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2203,6 +2247,10 @@ struct V1QueryData {
     query_id: Option<String>,
     #[serde(default)]
     get_result_url: Option<String>,
+    #[serde(default)]
+    final_database_name: Option<String>,
+    #[serde(default)]
+    final_schema_name: Option<String>,
     #[serde(default)]
     rowtype: Option<Vec<V1RowType>>,
     #[serde(default)]
@@ -2274,7 +2322,9 @@ impl SessionV1Transport {
 
         let (initial_state, pw_fallback) = match mode {
             SnowflakeAuthMode::BrowserSso => {
-                let state = parse_browser_sso_secrets(secrets)?;
+                let mut state = parse_browser_sso_secrets(secrets)?;
+                state.current_database = clean_opt(database).map(str::to_string);
+                state.current_schema = clean_opt(schema).map(str::to_string);
                 (state, V1PasswordFallback::None)
             }
             SnowflakeAuthMode::Password => {
@@ -2314,7 +2364,7 @@ impl SessionV1Transport {
                     },
                 )
             }
-            _ => {
+            SnowflakeAuthMode::KeyPair | SnowflakeAuthMode::Pat | SnowflakeAuthMode::OAuthPkce => {
                 return Err(MantaError::Auth(
                     "SQL API v2 auth mode cannot be used with Session v1 transport".into(),
                 ));
@@ -2325,6 +2375,7 @@ impl SessionV1Transport {
             http,
             chunk_client,
             session: Arc::new(tokio::sync::Mutex::new(initial_state)),
+            context_lock: tokio::sync::Mutex::new(()),
             token_persist,
             pw_fallback,
             poller: AsyncJobPoller::new(),
@@ -2351,6 +2402,68 @@ impl SessionV1Transport {
         Ok((guard.session_token.clone(), guard.sequence_id))
     }
 
+    async fn try_renew_with_master(
+        &self,
+        guard: &V1SessionState,
+        failed_token: &str,
+        master: &str,
+    ) -> Result<V1SessionState> {
+        let url = self.http.url("/session/token-request");
+        let req = self
+            .http
+            .client()
+            .post(&url)
+            .header(ACCEPT, "application/json")
+            .header(CONTENT_TYPE, "application/json")
+            .header(USER_AGENT, CLIENT_USER_AGENT)
+            .header("Authorization", snowflake_auth_header(master)?)
+            .json(&serde_json::json!({
+                "requestType": "RENEW",
+                "oldSessionToken": failed_token,
+            }));
+        let resp = self.http.send_bounded(req, false).await?;
+        if !resp.is_success() {
+            return Err(v1_auth_error(&resp, "Snowflake session renewal failed"));
+        }
+        let env: V1Envelope<V1RenewData> = resp.json()?;
+        if !env.success {
+            return Err(v1_envelope_error(
+                env.code.as_ref(),
+                env.message.as_deref(),
+                "Snowflake session renewal rejected",
+                true,
+            ));
+        }
+        let data = env.data.ok_or_else(|| {
+            MantaError::Auth("Snowflake token-request response missing `data`".into())
+        })?;
+        let new_sess = data
+            .session_token
+            .or(data.token)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                MantaError::Auth("Snowflake token-request missing `sessionToken`".into())
+            })?;
+        let new_master = data
+            .master_token
+            .filter(|s| !s.is_empty())
+            .or_else(|| guard.master_token.clone());
+        let ttl = i64::try_from(
+            data.validity_in_seconds_ss
+                .or(data.validity_in_seconds)
+                .unwrap_or(DEFAULT_V1_SESSION_SECS),
+        )
+        .unwrap_or(i64::MAX);
+        Ok(V1SessionState {
+            session_token: new_sess,
+            master_token: new_master,
+            session_expires_at: now_unix_secs().saturating_add(ttl),
+            sequence_id: guard.sequence_id,
+            current_database: guard.current_database.clone(),
+            current_schema: guard.current_schema.clone(),
+        })
+    }
+
     async fn renew_session_single_flight(&self, failed_token: &str) -> Result<String> {
         let mut guard = self.session.lock().await;
         let now = now_unix_secs();
@@ -2362,60 +2475,17 @@ impl SessionV1Transport {
             return Ok(guard.session_token.clone());
         }
 
-        let updated = if let Some(master) = guard.master_token.as_deref().filter(|s| !s.is_empty())
-        {
-            let url = self.http.url("/session/token-request");
-            let req = self
-                .http
-                .client()
-                .post(&url)
-                .header(ACCEPT, "application/json")
-                .header(CONTENT_TYPE, "application/json")
-                .header(USER_AGENT, CLIENT_USER_AGENT)
-                .header("Authorization", snowflake_auth_header(master)?)
-                .json(&serde_json::json!({
-                    "requestType": "RENEW",
-                    "oldSessionToken": failed_token,
-                }));
-            let resp = self.http.send_bounded(req, false).await?;
-            if !resp.is_success() {
-                return Err(v1_auth_error(&resp, "Snowflake session renewal failed"));
+        let mut updated_opt: Option<V1SessionState> = None;
+        let mut renew_err: Option<MantaError> = None;
+        if let Some(master) = guard.master_token.as_deref().filter(|s| !s.is_empty()) {
+            match self.try_renew_with_master(&guard, failed_token, master).await {
+                Ok(st) => updated_opt = Some(st),
+                Err(e) => renew_err = Some(e),
             }
-            let env: V1Envelope<V1RenewData> = resp.json()?;
-            if !env.success {
-                return Err(v1_envelope_error(
-                    env.code.as_ref(),
-                    env.message.as_deref(),
-                    "Snowflake session renewal rejected",
-                    true,
-                ));
-            }
-            let data = env.data.ok_or_else(|| {
-                MantaError::Auth("Snowflake token-request response missing `data`".into())
-            })?;
-            let new_sess = data
-                .session_token
-                .or(data.token)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    MantaError::Auth("Snowflake token-request missing `sessionToken`".into())
-                })?;
-            let new_master = data
-                .master_token
-                .filter(|s| !s.is_empty())
-                .or_else(|| guard.master_token.clone());
-            let ttl = i64::try_from(
-                data.validity_in_seconds_ss
-                    .or(data.validity_in_seconds)
-                    .unwrap_or(DEFAULT_V1_SESSION_SECS),
-            )
-            .unwrap_or(i64::MAX);
-            V1SessionState {
-                session_token: new_sess,
-                master_token: new_master,
-                session_expires_at: now_unix_secs().saturating_add(ttl),
-                sequence_id: guard.sequence_id,
-            }
+        }
+
+        let updated = if let Some(st) = updated_opt {
+            st
         } else if let V1PasswordFallback::Password {
             account_name,
             username,
@@ -2432,10 +2502,12 @@ impl SessionV1Transport {
             )
             .await?
         } else {
-            return Err(MantaError::Auth(
-                "Snowflake session expired and no master token is available — open Manta to sign in again"
-                    .into(),
-            ));
+            return Err(renew_err.unwrap_or_else(|| {
+                MantaError::Auth(
+                    "Snowflake session expired and no master token is available — open Manta to sign in again"
+                        .into(),
+                )
+            }));
         };
 
         *guard = updated.clone();
@@ -2572,7 +2644,7 @@ impl SessionV1Transport {
         chunk_headers: Option<&HashMap<String, String>>,
         qrmk: Option<&str>,
     ) -> Result<Vec<Vec<serde_json::Value>>> {
-        validate_s3_chunk_url(chunk_url)?;
+        validate_s3_chunk_url(chunk_url, self.http.base_url())?;
         let mut req = self
             .chunk_client
             .get(chunk_url)
@@ -2608,7 +2680,10 @@ impl SessionV1Transport {
         }
 
         let mut resp = req.send().await.map_err(|e| {
-            MantaError::Connection(format!("Snowflake result chunk download failed: {e}"))
+            MantaError::Connection(format!(
+                "Snowflake result chunk download failed: {}",
+                sanitize_reqwest_error(e)
+            ))
         })?;
         if !resp.status().is_success() {
             return Err(MantaError::Driver(format!(
@@ -2627,7 +2702,10 @@ impl SessionV1Transport {
 
         let mut raw = Vec::new();
         while let Some(part) = resp.chunk().await.map_err(|e| {
-            MantaError::Driver(format!("Snowflake result chunk stream error: {e}"))
+            MantaError::Driver(format!(
+                "Snowflake result chunk stream error: {}",
+                sanitize_reqwest_error(e)
+            ))
         })? {
             if raw.len().saturating_add(part.len()) > MAX_HTTP_RESPONSE_BYTES {
                 return Err(MantaError::Driver(format!(
@@ -2678,6 +2756,116 @@ impl SessionV1Transport {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(request_id);
+    }
+
+    fn claim_cancel(&self, request_id: &str, done_flag: &AtomicBool) -> bool {
+        self.active_queries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(request_id);
+        !done_flag.swap(true, Ordering::SeqCst)
+    }
+
+    async fn update_session_context_from_data(&self, data: &V1QueryData) {
+        if data.final_database_name.is_none() && data.final_schema_name.is_none() {
+            return;
+        }
+        let mut guard = self.session.lock().await;
+        if let Some(db) = data.final_database_name.as_deref().and_then(|s| clean_opt(Some(s))) {
+            guard.current_database = Some(db.to_string());
+        }
+        if let Some(sc) = data.final_schema_name.as_deref().and_then(|s| clean_opt(Some(s))) {
+            guard.current_schema = Some(sc.to_string());
+        }
+    }
+
+    async fn ensure_v1_context(&self, database: Option<&str>, schema: Option<&str>) -> Result<()> {
+        let req_db = clean_opt(database);
+        let req_schema = clean_opt(schema);
+        if req_db.is_none() && req_schema.is_none() {
+            return Ok(());
+        }
+        {
+            let guard = self.session.lock().await;
+            let need_db = req_db.is_some_and(|d| {
+                guard
+                    .current_database
+                    .as_deref()
+                    .is_none_or(|cur| !cur.eq_ignore_ascii_case(d))
+            });
+            let need_schema = req_schema.is_some_and(|s| {
+                need_db
+                    || guard
+                        .current_schema
+                        .as_deref()
+                        .is_none_or(|cur| !cur.eq_ignore_ascii_case(s))
+            });
+            if !need_db && !need_schema {
+                return Ok(());
+            }
+        }
+
+        let _ctx_guard = self.context_lock.lock().await;
+        let need_db = {
+            let guard = self.session.lock().await;
+            req_db.filter(|d| {
+                guard
+                    .current_database
+                    .as_deref()
+                    .is_none_or(|cur| !cur.eq_ignore_ascii_case(d))
+            })
+        };
+        if let Some(db) = need_db {
+            let sql = format!("USE DATABASE {}", quote_ident(EngineKind::Snowflake, db));
+            let req_id = uuid::Uuid::new_v4().to_string();
+            let (data, df, mut g) = self.submit_and_poll_v1(&req_id, &sql).await?;
+            self.untrack(&req_id, &df);
+            g.finish();
+            let mut guard = self.session.lock().await;
+            guard.current_database = data
+                .final_database_name
+                .as_deref()
+                .and_then(|s| clean_opt(Some(s)))
+                .map(str::to_string)
+                .or_else(|| Some(db.to_string()));
+            guard.current_schema = data
+                .final_schema_name
+                .as_deref()
+                .and_then(|s| clean_opt(Some(s)))
+                .map(str::to_string);
+        }
+
+        let need_schema = {
+            let guard = self.session.lock().await;
+            req_schema.filter(|s| {
+                guard
+                    .current_schema
+                    .as_deref()
+                    .is_none_or(|cur| !cur.eq_ignore_ascii_case(s))
+            })
+        };
+        if let Some(sc) = need_schema {
+            let sql = format!("USE SCHEMA {}", quote_ident(EngineKind::Snowflake, sc));
+            let req_id = uuid::Uuid::new_v4().to_string();
+            let (data, df, mut g) = self.submit_and_poll_v1(&req_id, &sql).await?;
+            self.untrack(&req_id, &df);
+            g.finish();
+            let mut guard = self.session.lock().await;
+            if let Some(fdb) = data
+                .final_database_name
+                .as_deref()
+                .and_then(|s| clean_opt(Some(s)))
+            {
+                guard.current_database = Some(fdb.to_string());
+            }
+            guard.current_schema = data
+                .final_schema_name
+                .as_deref()
+                .and_then(|s| clean_opt(Some(s)))
+                .map(str::to_string)
+                .or_else(|| Some(sc.to_string()));
+        }
+        Ok(())
     }
 
     fn resolve_v1_poll_url(&self, data: &V1QueryData) -> Result<String> {
@@ -2824,16 +3012,22 @@ async fn send_v1_abort(
 
 #[async_trait]
 impl SnowflakeTransport for SessionV1Transport {
+    fn supports_cross_request_transactions(&self) -> bool {
+        true
+    }
+
     async fn execute_sql(
         &self,
-        _database: Option<&str>,
-        _schema: Option<&str>,
+        database: Option<&str>,
+        schema: Option<&str>,
         sql: &str,
         limit: Option<usize>,
     ) -> Result<QueryResult> {
+        self.ensure_v1_context(database, schema).await?;
         let start = Instant::now();
         let request_id = uuid::Uuid::new_v4().to_string();
         let (data, done_flag, mut guard) = self.submit_and_poll_v1(&request_id, sql).await?;
+        self.update_session_context_from_data(&data).await;
         let col_meta = v1_columns(data.rowtype.as_deref());
         let rows_affected = v2_rows_affected(data.stats.as_ref());
         let mut rows = Vec::new();
@@ -2885,27 +3079,30 @@ impl SnowflakeTransport for SessionV1Transport {
 
     async fn stream_sql(
         &self,
-        _database: Option<&str>,
-        _schema: Option<&str>,
+        database: Option<&str>,
+        schema: Option<&str>,
         sql: &str,
         batch: usize,
         tx: tokio::sync::mpsc::Sender<ReadBatch>,
     ) -> Result<u64> {
+        self.ensure_v1_context(database, schema).await?;
         let batch = batch.max(1);
         let request_id = uuid::Uuid::new_v4().to_string();
         let (data, done_flag, mut guard) = self.submit_and_poll_v1(&request_id, sql).await?;
+        self.update_session_context_from_data(&data).await;
         let col_meta = v1_columns(data.rowtype.as_deref());
         let col_infos: Vec<ColumnInfo> = col_meta.iter().map(|c| c.info.clone()).collect();
         if tx.send(ReadBatch::Columns(col_infos)).await.is_err() {
-            self.untrack(&request_id, &done_flag);
-            send_v1_abort(
-                &self.http,
-                &self.session,
-                &request_id,
-                sql,
-                &self.cancels_fired,
-            )
-            .await;
+            if self.claim_cancel(&request_id, &done_flag) {
+                send_v1_abort(
+                    &self.http,
+                    &self.session,
+                    &request_id,
+                    sql,
+                    &self.cancels_fired,
+                )
+                .await;
+            }
             guard.finish();
             return Ok(0);
         }
@@ -2915,15 +3112,16 @@ impl SnowflakeTransport for SessionV1Transport {
         if let Some(rowset) = data.rowset
             && !emit_stream_rows(&tx, &col_meta, rowset, batch, &mut pending, &mut sent).await
         {
-            self.untrack(&request_id, &done_flag);
-            send_v1_abort(
-                &self.http,
-                &self.session,
-                &request_id,
-                sql,
-                &self.cancels_fired,
-            )
-            .await;
+            if self.claim_cancel(&request_id, &done_flag) {
+                send_v1_abort(
+                    &self.http,
+                    &self.session,
+                    &request_id,
+                    sql,
+                    &self.cancels_fired,
+                )
+                .await;
+            }
             guard.finish();
             return Ok(sent);
         }
@@ -2948,15 +3146,16 @@ impl SnowflakeTransport for SessionV1Transport {
                 if !emit_stream_rows(&tx, &col_meta, chunk_rows, batch, &mut pending, &mut sent)
                     .await
                 {
-                    self.untrack(&request_id, &done_flag);
-                    send_v1_abort(
-                        &self.http,
-                        &self.session,
-                        &request_id,
-                        sql,
-                        &self.cancels_fired,
-                    )
-                    .await;
+                    if self.claim_cancel(&request_id, &done_flag) {
+                        send_v1_abort(
+                            &self.http,
+                            &self.session,
+                            &request_id,
+                            sql,
+                            &self.cancels_fired,
+                        )
+                        .await;
+                    }
                     guard.finish();
                     return Ok(sent);
                 }
@@ -3026,6 +3225,8 @@ fn parse_browser_sso_secrets(secrets: &ResolvedSecrets) -> Result<V1SessionState
                 master_token: master,
                 session_expires_at: parsed.session_expires_at.unwrap_or(expires_at),
                 sequence_id: 0,
+                current_database: None,
+                current_schema: None,
             });
         }
         return Ok(V1SessionState {
@@ -3033,6 +3234,8 @@ fn parse_browser_sso_secrets(secrets: &ResolvedSecrets) -> Result<V1SessionState
             master_token: raw_master,
             session_expires_at: expires_at,
             sequence_id: 0,
+            current_database: None,
+            current_schema: None,
         });
     }
 
@@ -3042,6 +3245,8 @@ fn parse_browser_sso_secrets(secrets: &ResolvedSecrets) -> Result<V1SessionState
             master_token: Some(master),
             session_expires_at: 0,
             sequence_id: 0,
+            current_database: None,
+            current_schema: None,
         });
     }
 
@@ -3119,12 +3324,36 @@ async fn login_v1_password(
     let master_token = data.master_token.filter(|s| !s.is_empty());
     let ttl = i64::try_from(data.validity_in_seconds.unwrap_or(DEFAULT_V1_SESSION_SECS))
         .unwrap_or(i64::MAX);
+    let current_database = data
+        .session_info
+        .as_ref()
+        .and_then(|si| clean_opt(si.database_name.as_deref()))
+        .or_else(|| {
+            query_params
+                .iter()
+                .find(|(k, _)| k == "databaseName")
+                .map(|(_, v)| v.as_str())
+        })
+        .map(str::to_string);
+    let current_schema = data
+        .session_info
+        .as_ref()
+        .and_then(|si| clean_opt(si.schema_name.as_deref()))
+        .or_else(|| {
+            query_params
+                .iter()
+                .find(|(k, _)| k == "schemaName")
+                .map(|(_, v)| v.as_str())
+        })
+        .map(str::to_string);
 
     Ok(V1SessionState {
         session_token,
         master_token,
         session_expires_at: now_unix_secs().saturating_add(ttl),
         sequence_id: 0,
+        current_database,
+        current_schema,
     })
 }
 
@@ -3383,7 +3612,8 @@ fn resolve_endpoint(
         });
     }
 
-    let (remote_host, remote_port) = if let Some(host_ovr) = clean_opt(cfg.host.as_deref()) {
+    let host_override = clean_opt(cfg.host.as_deref());
+    let (remote_host, remote_port) = if let Some(host_ovr) = host_override {
         validate_host_override(host_ovr)?;
         (host_ovr.to_string(), cfg.port.unwrap_or(443))
     } else {
@@ -3395,7 +3625,7 @@ fn resolve_endpoint(
         account_host,
         remote_host,
         remote_port,
-        tls_enabled: cfg.tls.enabled || cfg.host.is_none(),
+        tls_enabled: cfg.tls.enabled || host_override.is_none(),
     })
 }
 
@@ -3419,15 +3649,11 @@ fn validate_host_override(host: &str) -> Result<()> {
 }
 
 fn validate_handle(handle: &str) -> Result<()> {
-    let trimmed = handle.trim();
-    if trimmed.is_empty()
-        || trimmed.contains("..")
-        || trimmed.bytes().any(|b| {
-            b < 0x20
-                || b == 0x7f
-                || b.is_ascii_whitespace()
-                || matches!(b, b'/' | b'\\' | b'?' | b'#')
-        })
+    if handle.is_empty()
+        || handle != handle.trim()
+        || !handle
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     {
         return Err(MantaError::Driver(
             "Snowflake statement/query handle contains invalid characters".into(),
@@ -3475,7 +3701,7 @@ fn validate_same_origin_path(http: &MantaHttpClient, raw: &str) -> Result<String
     Ok(http.url(&path))
 }
 
-fn validate_s3_chunk_url(url: &str) -> Result<()> {
+fn validate_s3_chunk_url(url: &str, base_url: &str) -> Result<()> {
     if url.is_empty()
         || url != url.trim()
         || url
@@ -3494,13 +3720,63 @@ fn validate_s3_chunk_url(url: &str) -> Result<()> {
             "rejected Snowflake result chunk URL with userinfo or fragment".into(),
         ));
     }
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| MantaError::Driver("Snowflake result chunk URL missing host".into()))?;
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    let base = Url::parse(base_url)
+        .map_err(|e| MantaError::Connection(format!("invalid Snowflake base URL: {e}")))?;
+    let base_is_loopback = base.host_str().is_some_and(is_loopback_host);
+
     match parsed.scheme() {
-        "https" => Ok(()),
-        "http" if parsed.host_str().is_some_and(is_loopback_host) => Ok(()),
+        "http" if base_is_loopback && is_loopback_host(&host_lower) => Ok(()),
+        "https" => {
+            let same_origin = parsed.scheme() == base.scheme()
+                && parsed.host_str().is_some_and(|h| {
+                    base.host_str()
+                        .is_some_and(|bh| h.eq_ignore_ascii_case(bh))
+                })
+                && parsed.port_or_known_default() == base.port_or_known_default();
+            if same_origin {
+                return Ok(());
+            }
+            if is_ip_literal(&host_lower) || is_loopback_host(&host_lower) {
+                return Err(MantaError::Driver(
+                    "rejected Snowflake result chunk URL targeting IP or loopback host".into(),
+                ));
+            }
+            if !is_recognized_snowflake_stage_host(&host_lower) {
+                return Err(MantaError::Driver(
+                    "rejected Snowflake result chunk URL with unrecognized stage host".into(),
+                ));
+            }
+            Ok(())
+        }
         _ => Err(MantaError::Driver(
-            "Snowflake result chunk URL must use https:// (or loopback http:// for tests)".into(),
+            "Snowflake result chunk URL must use https:// on a recognized stage host (or loopback http:// when using a loopback base URL)"
+                .into(),
         )),
     }
+}
+
+fn is_ip_literal(host: &str) -> bool {
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    unbracketed.parse::<IpAddr>().is_ok()
+}
+
+fn has_dns_suffix(host: &str, suffix: &str) -> bool {
+    host.ends_with(suffix) && host.len() > suffix.len()
+}
+
+fn is_recognized_snowflake_stage_host(host: &str) -> bool {
+    host == "storage.googleapis.com"
+        || has_dns_suffix(host, ".storage.googleapis.com")
+        || has_dns_suffix(host, ".amazonaws.com")
+        || has_dns_suffix(host, ".amazonaws.com.cn")
+        || has_dns_suffix(host, ".blob.core.windows.net")
+        || has_dns_suffix(host, ".blob.core.chinacloudapi.cn")
+        || has_dns_suffix(host, ".blob.core.usgovcloudapi.net")
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -3661,8 +3937,180 @@ fn decode_snowflake_value(
                 .unwrap_or(Value::Text(s)),
             other => Value::Json(other),
         },
+        "date" => match cell {
+            serde_json::Value::Number(n) => n
+                .as_i64()
+                .and_then(format_epoch_days)
+                .map(Value::Text)
+                .unwrap_or_else(|| Value::Text(n.to_string())),
+            serde_json::Value::String(s) => s
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .and_then(format_epoch_days)
+                .map(Value::Text)
+                .unwrap_or(Value::Text(s)),
+            other => json_fallback_text(other),
+        },
+        "time" => match cell {
+            serde_json::Value::Number(n) => format_epoch_time_of_day(&n.to_string())
+                .map(Value::Text)
+                .unwrap_or_else(|| Value::Text(n.to_string())),
+            serde_json::Value::String(s) => format_epoch_time_of_day(s.trim())
+                .map(Value::Text)
+                .unwrap_or(Value::Text(s)),
+            other => json_fallback_text(other),
+        },
+        "timestamp" | "timestamp_ntz" | "timestamp_ltz" => match cell {
+            serde_json::Value::Number(n) => format_epoch_timestamp(&n.to_string())
+                .map(Value::Text)
+                .unwrap_or_else(|| Value::Text(n.to_string())),
+            serde_json::Value::String(s) => format_epoch_timestamp(s.trim())
+                .map(Value::Text)
+                .unwrap_or(Value::Text(s)),
+            other => json_fallback_text(other),
+        },
+        "timestamp_tz" => match cell {
+            serde_json::Value::String(s) => format_epoch_timestamp_tz(s.trim())
+                .map(Value::Text)
+                .unwrap_or(Value::Text(s)),
+            other => json_fallback_text(other),
+        },
         _ => json_fallback_text(cell),
     }
+}
+
+fn days_to_ymd(days_since_epoch: i64) -> Option<(i64, u32, u32)> {
+    let z = days_since_epoch.checked_add(719_468)?;
+    let era = if z >= 0 { z } else { z.checked_sub(146_096)? } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + i64::from(m <= 2);
+    Some((y, m as u32, d as u32))
+}
+
+fn format_ymd(y: i64, m: u32, d: u32) -> String {
+    if y < 0 {
+        format!("-{:04}-{m:02}-{d:02}", y.unsigned_abs())
+    } else {
+        format!("{y:04}-{m:02}-{d:02}")
+    }
+}
+
+fn format_epoch_days(days: i64) -> Option<String> {
+    let (y, m, d) = days_to_ymd(days)?;
+    Some(format_ymd(y, m, d))
+}
+
+fn parse_epoch_decimal(raw: &str) -> Option<(i64, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (int_str, frac_str) = match trimmed.split_once('.') {
+        Some((i, f)) => {
+            if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (i, f)
+        }
+        None => (trimmed, ""),
+    };
+    let is_neg = int_str.starts_with('-');
+    let mut whole = int_str.parse::<i64>().ok()?;
+    let mut frac = frac_str.trim_end_matches('0').to_string();
+    if is_neg && !frac.is_empty() {
+        // Borrow 1 second so fractional seconds move forward from floor(epoch).
+        whole = whole.checked_sub(1)?;
+        let digits: Vec<u8> = frac.bytes().map(|b| b - b'0').collect();
+        let mut complement = Vec::with_capacity(digits.len());
+        let mut borrow = 0u8;
+        let mut carry = 1u8;
+        for &d in digits.iter().rev() {
+            let sub = 10u8 - borrow;
+            let val = if carry > 0 {
+                carry = 0;
+                if d == 0 {
+                    borrow = 0;
+                    0
+                } else {
+                    borrow = 1;
+                    sub - d
+                }
+            } else {
+                9 - d
+            };
+            complement.push(b'0' + val);
+        }
+        complement.reverse();
+        frac = String::from_utf8(complement).ok()?.trim_end_matches('0').to_string();
+    }
+    Some((whole, frac))
+}
+
+fn format_epoch_time_of_day(raw: &str) -> Option<String> {
+    if raw.contains(':') {
+        return None;
+    }
+    let (secs, frac) = parse_epoch_decimal(raw)?;
+    if !(0..86_400).contains(&secs) {
+        return None;
+    }
+    let hh = secs / 3_600;
+    let mm = (secs % 3_600) / 60;
+    let ss = secs % 60;
+    if frac.is_empty() {
+        Some(format!("{hh:02}:{mm:02}:{ss:02}"))
+    } else {
+        Some(format!("{hh:02}:{mm:02}:{ss:02}.{frac}"))
+    }
+}
+
+fn format_utc_secs_with_frac(secs: i64, frac: &str) -> Option<String> {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (y, m, d) = days_to_ymd(days)?;
+    let hh = rem / 3_600;
+    let mm = (rem % 3_600) / 60;
+    let ss = rem % 60;
+    let date = format_ymd(y, m, d);
+    if frac.is_empty() {
+        Some(format!("{date} {hh:02}:{mm:02}:{ss:02}"))
+    } else {
+        Some(format!("{date} {hh:02}:{mm:02}:{ss:02}.{frac}"))
+    }
+}
+
+fn format_epoch_timestamp(raw: &str) -> Option<String> {
+    let (secs, frac) = parse_epoch_decimal(raw)?;
+    format_utc_secs_with_frac(secs, &frac)
+}
+
+fn format_epoch_timestamp_tz(raw: &str) -> Option<String> {
+    let mut parts = raw.split_whitespace();
+    let ts_part = parts.next()?;
+    let off_part = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let (utc_secs, frac) = parse_epoch_decimal(ts_part)?;
+    let raw_off = off_part.parse::<i64>().ok()?;
+    if !(0..=2_880).contains(&raw_off) {
+        return None;
+    }
+    let offset_mins = raw_off - 1_440;
+    let local_secs = utc_secs.checked_add(offset_mins.checked_mul(60)?)?;
+    let base = format_utc_secs_with_frac(local_secs, &frac)?;
+    let sign = if offset_mins >= 0 { '+' } else { '-' };
+    let abs_mins = offset_mins.abs();
+    let oh = abs_mins / 60;
+    let om = abs_mins % 60;
+    Some(format!("{base}{sign}{oh:02}:{om:02}"))
 }
 
 fn json_fallback_text(cell: serde_json::Value) -> Value {
@@ -3761,7 +4209,67 @@ fn value_to_snowflake_literal(v: &Value) -> Result<String> {
     }
 }
 
+fn quote_snowflake_target(db: Option<&str>, schema: Option<&str>, table: &str) -> String {
+    let mut parts = Vec::with_capacity(3);
+    if let Some(d) = clean_opt(db) {
+        parts.push(quote_ident(EngineKind::Snowflake, d));
+    }
+    if let Some(s) = clean_opt(schema) {
+        parts.push(quote_ident(EngineKind::Snowflake, s));
+    }
+    parts.push(quote_ident(EngineKind::Snowflake, table.trim()));
+    parts.join(".")
+}
+
+fn build_snowflake_select_sql(
+    db: Option<&str>,
+    schema: Option<&str>,
+    table: &str,
+    filter: Option<&str>,
+    sort: &[SortSpec],
+) -> String {
+    let target = quote_snowflake_target(db, schema, table);
+    let mut sql = format!("SELECT * FROM {target}");
+    if let Some(f) = filter.map(str::trim).filter(|s| !s.is_empty()) {
+        sql.push_str(" WHERE ");
+        sql.push_str(f);
+    }
+    if !sort.is_empty() {
+        let clauses: Vec<String> = sort
+            .iter()
+            .map(|s| {
+                let dir = match s.direction {
+                    SortDirection::Asc => "ASC",
+                    SortDirection::Desc => "DESC",
+                };
+                format!("{} {dir}", quote_ident(EngineKind::Snowflake, &s.column))
+            })
+            .collect();
+        sql.push_str(" ORDER BY ");
+        sql.push_str(&clauses.join(", "));
+    }
+    sql
+}
+
+fn build_snowflake_page_sql(
+    db: Option<&str>,
+    schema: Option<&str>,
+    table: &str,
+    req: &PageRequest,
+) -> (String, String) {
+    let select = build_snowflake_select_sql(db, schema, table, req.filter.as_deref(), &req.sort);
+    let page = format!("{select} LIMIT {} OFFSET {}", req.limit, req.offset);
+    let target = quote_snowflake_target(db, schema, table);
+    let mut count = format!("SELECT COUNT(*) FROM {target}");
+    if let Some(f) = req.filter.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        count.push_str(" WHERE ");
+        count.push_str(f);
+    }
+    (page, count)
+}
+
 fn build_snowflake_batch_insert_sql(
+    db: Option<&str>,
     schema: Option<&str>,
     table: &str,
     columns: &[String],
@@ -3777,7 +4285,7 @@ fn build_snowflake_batch_insert_sql(
             "batch insert requires at least one row".into(),
         ));
     }
-    let target = quote_qualified(EngineKind::Snowflake, schema, table);
+    let target = quote_snowflake_target(db, schema, table);
     let cols: Vec<String> = columns
         .iter()
         .map(|c| quote_ident(EngineKind::Snowflake, c))
@@ -4805,7 +5313,14 @@ UhnnaHwk0w3EijNKgBrV2U5gXUI41dcmjTUqOhV4IYkxfVDfhHbBeUC0ylJ3pFM7\n\
         }
         assert_eq!(pat_rec.lock().unwrap().len(), hits_before);
 
-        // `execute_script` with `wrap_tx: true` emits BEGIN -> statements -> COMMIT.
+        // Stateless SQL API v2 must advertise `supports_transactions: false` and reject cross-request tx.
+        assert!(!drv.capabilities().supports_transactions);
+        assert!(matches!(
+            drv.execute_script("ANALYTICS", &["INSERT INTO T VALUES (1)".into()], true, None)
+                .await
+                .unwrap_err(),
+            MantaError::Unsupported(_)
+        ));
         let script_res = drv
             .execute_script(
                 "ANALYTICS",
@@ -4813,12 +5328,61 @@ UhnnaHwk0w3EijNKgBrV2U5gXUI41dcmjTUqOhV4IYkxfVDfhHbBeUC0ylJ3pFM7\n\
                     "INSERT INTO T VALUES (1)".into(),
                     "INSERT INTO T VALUES (2)".into(),
                 ],
-                true,
+                false,
                 None,
             )
             .await
             .unwrap();
         assert_eq!(script_res.statements_executed, 2);
+
+        let (_tx_bad1, rx_bad1) = tokio::sync::mpsc::channel(1);
+        let (ptx_bad1, _prx_bad1) = tokio::sync::mpsc::channel(1);
+        assert!(matches!(
+            drv.import_rows(
+                "ANALYTICS",
+                RowImportPlan {
+                    create_table_sql: None,
+                    target_table: "PUBLIC.USERS".into(),
+                    columns: vec!["ID".into()],
+                    single_transaction: true,
+                    on_error: RowErrorPolicy::StopKeep,
+                },
+                rx_bad1,
+                ptx_bad1,
+            )
+            .await
+            .unwrap_err(),
+            MantaError::Unsupported(_)
+        ));
+
+        let (_tx_bad2, rx_bad2) = tokio::sync::mpsc::channel(1);
+        let (ptx_bad2, _prx_bad2) = tokio::sync::mpsc::channel(1);
+        assert!(matches!(
+            drv.import_rows(
+                "ANALYTICS",
+                RowImportPlan {
+                    create_table_sql: None,
+                    target_table: "PUBLIC.USERS".into(),
+                    columns: vec!["ID".into()],
+                    single_transaction: false,
+                    on_error: RowErrorPolicy::Rollback,
+                },
+                rx_bad2,
+                ptx_bad2,
+            )
+            .await
+            .unwrap_err(),
+            MantaError::Unsupported(_)
+        ));
+
+        let (_stx_bad, srx_bad) = tokio::sync::mpsc::channel(1);
+        let (sptx_bad, _sprx_bad) = tokio::sync::mpsc::channel(1);
+        assert!(matches!(
+            drv.import_sql("ANALYTICS", true, false, srx_bad, sptx_bad)
+                .await
+                .unwrap_err(),
+            MantaError::Unsupported(_)
+        ));
 
         // `import_rows` and `import_sql` work cleanly.
         let (tx, rx) = tokio::sync::mpsc::channel(4);
@@ -5015,10 +5579,48 @@ UhnnaHwk0w3EijNKgBrV2U5gXUI41dcmjTUqOhV4IYkxfVDfhHbBeUC0ylJ3pFM7\n\
             );
         }
 
-        // 5. Gzip bomb & chunk URL validation
-        assert!(validate_s3_chunk_url("https://sfc-prod.s3.amazonaws.com/chunk1?X-Amz-Signature=abc").is_ok());
-        assert!(validate_s3_chunk_url("http://evil.example.com/chunk1").is_err());
-        assert!(validate_s3_chunk_url("https://user:pass@sfc.s3.amazonaws.com/chunk").is_err());
+        // 5. Gzip bomb & chunk URL SSRF validation
+        let prod_base = "https://xy12345.snowflakecomputing.com";
+        assert!(
+            validate_s3_chunk_url(
+                "https://sfc-prod.s3.amazonaws.com/chunk1?X-Amz-Signature=abc",
+                prod_base,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_s3_chunk_url(
+                "https://myacct.blob.core.windows.net/stage/chunk1?sv=2023",
+                prod_base,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_s3_chunk_url("https://storage.googleapis.com/bucket/chunk1", prod_base).is_ok()
+        );
+        assert!(
+            validate_s3_chunk_url(
+                "https://xy12345.snowflakecomputing.com/files/chunk1",
+                prod_base,
+            )
+            .is_ok()
+        );
+        for bad_url in [
+            "http://evil.example.com/chunk1",
+            "https://evil.example.com/chunk1",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.1/chunk1",
+            "https://127.0.0.1/chunk1",
+            "http://127.0.0.1:8080/chunk1",
+            "https://amazonaws.com/chunk1",
+            "https://user:pass@sfc.s3.amazonaws.com/chunk",
+        ] {
+            assert!(
+                validate_s3_chunk_url(bad_url, prod_base).is_err(),
+                "expected SSRF URL rejection for {bad_url}"
+            );
+        }
+        assert!(validate_s3_chunk_url("http://127.0.0.1:8080/chunk1", "http://127.0.0.1:9000").is_ok());
 
         // 6. Bracketless Snowflake chunk parsing + gzip bomb protection
         let bracketless = parse_v1_chunk_rows(br#"["1","a"],["2","b"],"#).unwrap();
@@ -5078,5 +5680,575 @@ UhnnaHwk0w3EijNKgBrV2U5gXUI41dcmjTUqOhV4IYkxfVDfhHbBeUC0ylJ3pFM7\n\
             .await
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn snowflake_v1_switches_db_context_relogins_password_and_redacts_s3_errors() {
+        let seen_sqls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_sqls_srv = seen_sqls.clone();
+        let login_calls = Arc::new(AtomicUsize::new(0));
+        let login_calls_srv = login_calls.clone();
+        let renew_calls = Arc::new(AtomicUsize::new(0));
+        let renew_calls_srv = renew_calls.clone();
+
+        // Ephemeral dead TCP port for guaranteed connection-refused error on S3 chunk download.
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+
+        let (port, _rec, srv) = spawn_mock_http(move |req, _| {
+            if req.method == "POST" && req.target.starts_with("/session/v1/login-request") {
+                let n = login_calls_srv.fetch_add(1, Ordering::SeqCst);
+                let tok = if n == 0 { "sess-1" } else { "sess-relogin-2" };
+                return MockHttpReply::json(
+                    "200 OK",
+                    serde_json::json!({
+                        "success": true,
+                        "data": {
+                            "token": tok,
+                            "masterToken": "master-1",
+                            "validityInSeconds": 3600,
+                            "sessionInfo": {
+                                "databaseName": "ANALYTICS",
+                                "schemaName": "PUBLIC"
+                            }
+                        }
+                    }),
+                );
+            }
+            if req.method == "POST" && req.target == "/session/token-request" {
+                renew_calls_srv.fetch_add(1, Ordering::SeqCst);
+                return MockHttpReply::json(
+                    "401 Unauthorized",
+                    serde_json::json!({"success": false, "code": "390114", "message": "Master token expired"}),
+                );
+            }
+            if req.method == "POST" && req.target.starts_with("/queries/v1/query-request") {
+                let auth = req.header("authorization").unwrap_or("");
+                let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+                let sql = body["sqlText"].as_str().unwrap_or("").to_string();
+                if sql.contains("TRIGGER_RELOGIN") && auth == r#"Snowflake Token="sess-1""# {
+                    return MockHttpReply::json(
+                        "200 OK",
+                        serde_json::json!({
+                            "success": false,
+                            "code": "390112",
+                            "message": "Session expired"
+                        }),
+                    );
+                }
+                seen_sqls_srv.lock().unwrap().push(sql.clone());
+                if sql.contains("FAIL_CHUNK_ERR") {
+                    return MockHttpReply::json(
+                        "200 OK",
+                        serde_json::json!({
+                            "success": true,
+                            "data": {
+                                "queryId": "q-dead-chunk",
+                                "rowtype": [{"name": "ID", "type": "fixed", "scale": 0}],
+                                "chunks": [{
+                                    "url": format!(
+                                        "http://127.0.0.1:{dead_port}/chunk1?X-Amz-Signature=SECRET_SIG&X-Amz-Security-Token=SECRET_TOK"
+                                    )
+                                }]
+                            }
+                        }),
+                    );
+                }
+                return MockHttpReply::json(
+                    "200 OK",
+                    serde_json::json!({
+                        "success": true,
+                        "data": {
+                            "queryId": "q-ok",
+                            "rowtype": [{"name": "V", "type": "fixed", "scale": 0}],
+                            "rowset": [["42"]]
+                        }
+                    }),
+                );
+            }
+            panic!("unexpected request: {} {}", req.method, req.target);
+        })
+        .await;
+
+        let cfg = snowflake_cfg(port, "xy12345", SnowflakeAuthMode::Password);
+        let secrets = ResolvedSecrets {
+            password: Some("super-pw-secret".into()),
+            ..Default::default()
+        };
+        let drv = SnowflakeDriver::connect(&cfg, &secrets, test_ssh(), None)
+            .await
+            .unwrap();
+        assert!(drv.capabilities().supports_transactions);
+
+        // 1. Cross-database query on SessionV1Transport must switch DB context via USE DATABASE.
+        let r1 = drv
+            .execute_read("OTHER_DB", "SELECT 1 AS V", None)
+            .await
+            .unwrap();
+        assert_eq!(r1.rows[0][0], Value::Int(42));
+        {
+            let sqls = seen_sqls.lock().unwrap();
+            assert_eq!(
+                sqls.as_slice(),
+                &[
+                    "SELECT 1".to_string(),
+                    r#"USE DATABASE "OTHER_DB""#.to_string(),
+                    r#"USE SCHEMA "PUBLIC""#.to_string(),
+                    "SELECT 1 AS V".to_string()
+                ]
+            );
+        }
+
+        // 2. Subsequent query on OTHER_DB should not re-issue USE DATABASE.
+        let _ = drv
+            .execute_read("OTHER_DB", "SELECT 2 AS V", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            seen_sqls.lock().unwrap().last().unwrap(),
+            "SELECT 2 AS V"
+        );
+
+        // 3. v1 execute_script with wrap_tx: true executes BEGIN -> stmts -> COMMIT.
+        let sc = drv
+            .execute_script(
+                "OTHER_DB",
+                &["INSERT INTO T VALUES (1)".into()],
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sc.statements_executed, 1);
+        {
+            let sqls = seen_sqls.lock().unwrap();
+            let tail = &sqls[sqls.len() - 3..];
+            assert_eq!(tail, &["BEGIN", "INSERT INTO T VALUES (1)", "COMMIT"]);
+        }
+
+        // 4. Master-token renewal failure falls back to V1PasswordFallback::Password re-login.
+        let r2 = drv
+            .execute_read("OTHER_DB", "SELECT TRIGGER_RELOGIN AS V", None)
+            .await
+            .unwrap();
+        assert_eq!(r2.rows[0][0], Value::Int(42));
+        assert_eq!(renew_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(login_calls.load(Ordering::SeqCst), 2);
+
+        // 5. Presigned S3 chunk download errors strip query credentials.
+        let err = drv
+            .execute_read("OTHER_DB", "SELECT FAIL_CHUNK_ERR", None)
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(!msg.contains("SECRET_SIG"), "leaked sig in {msg}");
+        assert!(!msg.contains("SECRET_TOK"), "leaked tok in {msg}");
+
+        drv.close().await.unwrap();
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn snowflake_hardening_temporal_streams_redirects_and_close_cancel() {
+        // 1. cfg.host = Some("") keeps tls_enabled = true even if cfg.tls.enabled = false.
+        let mut empty_host_cfg = snowflake_cfg(443, "xy12345", SnowflakeAuthMode::Pat);
+        empty_host_cfg.host = Some("   ".into());
+        empty_host_cfg.port = None;
+        empty_host_cfg.tls.enabled = false;
+        let ep = resolve_endpoint(&empty_host_cfg, "xy12345", None).unwrap();
+        assert!(ep.tls_enabled);
+        assert_eq!(ep.remote_host, "xy12345.snowflakecomputing.com");
+
+        // 2. Tightened validate_handle checks.
+        assert!(validate_handle("01b2c3_d-4").is_ok());
+        for bad_h in ["", " h1", "h1 ", "h1\n", "h1\r", "a%20b", "a/b", "a..b", "a?b"] {
+            assert!(
+                validate_handle(bad_h).is_err(),
+                "expected validate_handle error for {bad_h:?}"
+            );
+        }
+
+        // 3. Unconditional BEGIN ENCRYPTED PRIVATE KEY check (even with passphrase = None).
+        let enc_cfg = snowflake_cfg(443, "xy12345", SnowflakeAuthMode::KeyPair);
+        let enc_secrets = ResolvedSecrets {
+            private_key_pem: Some(
+                "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMII...\n-----END ENCRYPTED PRIVATE KEY-----"
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        let enc_err = SnowflakeDriver::connect(&enc_cfg, &enc_secrets, test_ssh(), None)
+            .await
+            .unwrap_err();
+        assert!(
+            enc_err
+                .to_string()
+                .contains("openssl pkcs8 -topk8 -nocrypt"),
+            "got {enc_err:?}"
+        );
+
+        // 4. Snowflake wire epoch temporal decoding & ISO fallback.
+        assert_eq!(
+            decode_snowflake_value(serde_json::json!("19723"), "DATE", None),
+            Value::Text("2024-01-01".into())
+        );
+        assert_eq!(
+            decode_snowflake_value(serde_json::json!("-1"), "DATE", None),
+            Value::Text("1969-12-31".into())
+        );
+        assert_eq!(
+            decode_snowflake_value(serde_json::json!("2024-05-06"), "DATE", None),
+            Value::Text("2024-05-06".into())
+        );
+        assert_eq!(
+            decode_snowflake_value(serde_json::json!("45296.120"), "TIME", None),
+            Value::Text("12:34:56.12".into())
+        );
+        assert_eq!(
+            decode_snowflake_value(serde_json::json!("12:34:56"), "TIME", None),
+            Value::Text("12:34:56".into())
+        );
+        assert_eq!(
+            decode_snowflake_value(serde_json::json!("1704067200.123000"), "TIMESTAMP_NTZ", None),
+            Value::Text("2024-01-01 00:00:00.123".into())
+        );
+        assert_eq!(
+            decode_snowflake_value(serde_json::json!("-0.25"), "TIMESTAMP_LTZ", None),
+            Value::Text("1969-12-31 23:59:59.75".into())
+        );
+        assert_eq!(
+            decode_snowflake_value(
+                serde_json::json!("2026-12-17 10:00:00.000"),
+                "TIMESTAMP_NTZ",
+                None
+            ),
+            Value::Text("2026-12-17 10:00:00.000".into())
+        );
+        assert_eq!(
+            decode_snowflake_value(serde_json::json!("1704067200.123 1440"), "TIMESTAMP_TZ", None),
+            Value::Text("2024-01-01 00:00:00.123+00:00".into())
+        );
+        assert_eq!(
+            decode_snowflake_value(serde_json::json!("1704067200 1140"), "TIMESTAMP_TZ", None),
+            Value::Text("2023-12-31 19:00:00-05:00".into())
+        );
+        assert_eq!(
+            decode_snowflake_value(
+                serde_json::json!("2024-01-01 00:00:00.123 +0000"),
+                "TIMESTAMP_TZ",
+                None
+            ),
+            Value::Text("2024-01-01 00:00:00.123 +0000".into())
+        );
+
+        // 5. v2 single-partition stream untracks active_queries + receiver drop + close() cancels once.
+        let v2_cancels = Arc::new(AtomicUsize::new(0));
+        let v2_cancels_srv = v2_cancels.clone();
+        let v2_poll = Arc::new(AtomicUsize::new(0));
+        let v2_poll_srv = v2_poll.clone();
+        let (v2_port, _v2_rec, v2_srv) = spawn_mock_http(move |req, _| {
+            if req.method == "POST" && req.target == "/api/v2/statements" {
+                let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+                let sql = body["statement"].as_str().unwrap_or("");
+                if sql == "SELECT 1" {
+                    return MockHttpReply::json(
+                        "200 OK",
+                        serde_json::json!({
+                            "resultSetMetaData": {"rowType": [{"name": "1", "type": "fixed", "scale": 0}]},
+                            "data": [["1"]]
+                        }),
+                    );
+                }
+                if sql.contains("ASYNC_1PART") {
+                    return MockHttpReply::json(
+                        "202 Accepted",
+                        serde_json::json!({
+                            "code": "333334",
+                            "statementHandle": "h-1part",
+                            "statementStatusUrl": "/api/v2/statements/h-1part"
+                        }),
+                    );
+                }
+                if sql.contains("MULTI_DROP") {
+                    return MockHttpReply::json(
+                        "200 OK",
+                        serde_json::json!({
+                            "statementHandle": "h-multi-drop",
+                            "resultSetMetaData": {
+                                "partitionInfo": [{}, {}],
+                                "rowType": [{"name": "ID", "type": "fixed", "scale": 0}]
+                            },
+                            "data": [["1"]]
+                        }),
+                    );
+                }
+            }
+            if req.method == "GET" && req.target == "/api/v2/statements/h-1part" {
+                let n = v2_poll_srv.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    return MockHttpReply::json(
+                        "202 Accepted",
+                        serde_json::json!({"code": "333334", "statementHandle": "h-1part"}),
+                    );
+                }
+                return MockHttpReply::json(
+                    "200 OK",
+                    serde_json::json!({
+                        "statementHandle": "h-1part",
+                        "resultSetMetaData": {
+                            "partitionInfo": [{}],
+                            "rowType": [{"name": "ID", "type": "fixed", "scale": 0}]
+                        },
+                        "data": [["10"]]
+                    }),
+                );
+            }
+            if req.method == "POST" && req.target == "/api/v2/statements/h-multi-drop/cancel" {
+                v2_cancels_srv.fetch_add(1, Ordering::SeqCst);
+                return MockHttpReply::json("200 OK", serde_json::json!({"code": "090001"}));
+            }
+            panic!("unexpected v2 request: {} {}", req.method, req.target);
+        })
+        .await;
+
+        let v2_cfg = snowflake_cfg(v2_port, "xy12345", SnowflakeAuthMode::Pat);
+        let pat_sec = ResolvedSecrets {
+            access_token: Some("pat-tok".into()),
+            ..Default::default()
+        };
+        let v2_drv = SnowflakeDriver::connect(&v2_cfg, &pat_sec, test_ssh(), None)
+            .await
+            .unwrap();
+
+        let (stx, mut srx) = tokio::sync::mpsc::channel(4);
+        let cnt = v2_drv
+            .stream_read("ANALYTICS", ReadSource::Query("SELECT ASYNC_1PART".into()), 10, stx)
+            .await
+            .unwrap();
+        assert_eq!(cnt, 1);
+        while srx.recv().await.is_some() {}
+        // Single-partition stream must have untracked h-1part so close() does not cancel it.
+        v2_drv.close().await.unwrap();
+        assert_eq!(v2_cancels.load(Ordering::SeqCst), 0);
+
+        // Receiver drop on multi-partition stream cancels exactly once even if close() is called after.
+        let v2_drv2 = SnowflakeDriver::connect(&v2_cfg, &pat_sec, test_ssh(), None)
+            .await
+            .unwrap();
+        let (stx2, srx2) = tokio::sync::mpsc::channel(1);
+        drop(srx2);
+        let _ = v2_drv2
+            .stream_read("ANALYTICS", ReadSource::Query("SELECT MULTI_DROP".into()), 10, stx2)
+            .await
+            .unwrap();
+        v2_drv2.close().await.unwrap();
+        assert_eq!(v2_cancels.load(Ordering::SeqCst), 1);
+        v2_srv.abort();
+
+        // 6. v1: cross-origin getResultUrl rejection, chunkHeaders Authorization/Cookie stripping, and 302 redirect rejection.
+        let (s3_port, s3_rec, s3_srv) = spawn_mock_http(|req, _| {
+            if req.target == "/redir" {
+                return MockHttpReply {
+                    status: "302 Found",
+                    headers: vec![("Location".into(), "https://evil.example.com/steal".into())],
+                    body: Vec::new(),
+                    delay: Duration::ZERO,
+                };
+            }
+            assert!(req.header("authorization").is_none());
+            assert!(req.header("cookie").is_none());
+            assert_eq!(
+                req.header("x-amz-server-side-encryption-customer-algorithm"),
+                Some("AES256")
+            );
+            let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+            gz.write_all(br#"["7"]"#).unwrap();
+            MockHttpReply {
+                status: "200 OK",
+                headers: vec![("Content-Encoding".into(), "gzip".into())],
+                body: gz.finish().unwrap(),
+                delay: Duration::ZERO,
+            }
+        })
+        .await;
+
+        let (v1_port, _v1_rec, v1_srv) = spawn_mock_http(move |req, _| {
+            if req.method == "POST" && req.target.starts_with("/session/v1/login-request") {
+                return MockHttpReply::json(
+                    "200 OK",
+                    serde_json::json!({
+                        "success": true,
+                        "data": {
+                            "token": "v1-tok",
+                            "validityInSeconds": 3600,
+                            "sessionInfo": {"databaseName": "ANALYTICS"}
+                        }
+                    }),
+                );
+            }
+            if req.method == "POST" && req.target.starts_with("/queries/v1/query-request") {
+                let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+                let sql = body["sqlText"].as_str().unwrap_or("");
+                if sql == "SELECT 1" {
+                    return MockHttpReply::json(
+                        "200 OK",
+                        serde_json::json!({
+                            "success": true,
+                            "data": {
+                                "queryId": "q-ping",
+                                "rowtype": [{"name": "1", "type": "fixed", "scale": 0}],
+                                "rowset": [["1"]]
+                            }
+                        }),
+                    );
+                }
+                if sql.contains("CROSS_ORIGIN_POLL") {
+                    return MockHttpReply::json(
+                        "200 OK",
+                        serde_json::json!({
+                            "success": true,
+                            "code": "333334",
+                            "data": {
+                                "queryId": "q-xorig",
+                                "getResultUrl": "https://evil.example.com/steal"
+                            }
+                        }),
+                    );
+                }
+                if sql.contains("REDIR_CHUNK") {
+                    return MockHttpReply::json(
+                        "200 OK",
+                        serde_json::json!({
+                            "success": true,
+                            "data": {
+                                "queryId": "q-redir",
+                                "rowtype": [{"name": "ID", "type": "fixed", "scale": 0}],
+                                "chunks": [{"url": format!("http://127.0.0.1:{s3_port}/redir")}]
+                            }
+                        }),
+                    );
+                }
+                return MockHttpReply::json(
+                    "200 OK",
+                    serde_json::json!({
+                        "success": true,
+                        "data": {
+                            "queryId": "q-hdrs",
+                            "rowtype": [{"name": "ID", "type": "fixed", "scale": 0}],
+                            "chunks": [{"url": format!("http://127.0.0.1:{s3_port}/ok")}],
+                            "chunkHeaders": {
+                                "Authorization": "Bearer secret-should-strip",
+                                "Cookie": "sid=secret-cookie",
+                                "Host": "evil.example.com",
+                                "x-amz-server-side-encryption-customer-algorithm": "AES256"
+                            }
+                        }
+                    }),
+                );
+            }
+            panic!("unexpected v1 request: {} {}", req.method, req.target);
+        })
+        .await;
+
+        let v1_cfg = snowflake_cfg(v1_port, "xy12345", SnowflakeAuthMode::Password);
+        let v1_sec = ResolvedSecrets {
+            password: Some("pw".into()),
+            ..Default::default()
+        };
+        let v1_drv = SnowflakeDriver::connect(&v1_cfg, &v1_sec, test_ssh(), None)
+            .await
+            .unwrap();
+
+        let xorig_err = v1_drv
+            .execute_read("ANALYTICS", "SELECT CROSS_ORIGIN_POLL", None)
+            .await
+            .unwrap_err();
+        assert!(xorig_err.to_string().contains("cross-origin"), "{xorig_err:?}");
+
+        let redir_err = v1_drv
+            .execute_read("ANALYTICS", "SELECT REDIR_CHUNK", None)
+            .await
+            .unwrap_err();
+        assert!(redir_err.to_string().contains("302"), "{redir_err:?}");
+
+        let hdr_res = v1_drv
+            .execute_read("ANALYTICS", "SELECT HDR_TEST", None)
+            .await
+            .unwrap();
+        assert_eq!(hdr_res.rows[0][0], Value::Int(7));
+        assert_eq!(s3_rec.lock().unwrap().len(), 2);
+
+        v1_drv.close().await.unwrap();
+        v1_srv.abort();
+        s3_srv.abort();
+
+        // 7. Calling `close()` while a v1 query is actively polling sends `/queries/v1/abort-request`.
+        let v1_abort_hits = Arc::new(AtomicUsize::new(0));
+        let v1_abort_hits_srv = v1_abort_hits.clone();
+        let (v1_c_port, _v1_c_rec, v1_c_srv) = spawn_mock_http(move |req, _| {
+            if req.method == "POST" && req.target.starts_with("/session/v1/login-request") {
+                return MockHttpReply::json(
+                    "200 OK",
+                    serde_json::json!({"success": true, "data": {"token": "v1-c-tok", "validityInSeconds": 3600}}),
+                );
+            }
+            if req.method == "POST" && req.target.starts_with("/queries/v1/query-request") {
+                let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+                let sql = body["sqlText"].as_str().unwrap_or("");
+                if sql == "SELECT 1" {
+                    return MockHttpReply::json(
+                        "200 OK",
+                        serde_json::json!({
+                            "success": true,
+                            "data": {
+                                "queryId": "q-ping",
+                                "rowtype": [{"name": "1", "type": "fixed", "scale": 0}],
+                                "rowset": [["1"]]
+                            }
+                        }),
+                    );
+                }
+                return MockHttpReply::json(
+                    "200 OK",
+                    serde_json::json!({
+                        "success": true,
+                        "code": "333334",
+                        "data": {"queryId": "q-close-me", "getResultUrl": "/monitoring/queries/q-close-me"}
+                    }),
+                );
+            }
+            if req.method == "GET" && req.target == "/monitoring/queries/q-close-me" {
+                return MockHttpReply::json(
+                    "200 OK",
+                    serde_json::json!({"success": true, "code": "333334", "data": {"queryId": "q-close-me"}}),
+                )
+                .with_delay(Duration::from_millis(80));
+            }
+            if req.method == "POST" && req.target.starts_with("/queries/v1/abort-request") {
+                v1_abort_hits_srv.fetch_add(1, Ordering::SeqCst);
+                return MockHttpReply::json("200 OK", serde_json::json!({"success": true}));
+            }
+            panic!("unexpected v1 close test req: {} {}", req.method, req.target);
+        })
+        .await;
+
+        let v1_c_cfg = snowflake_cfg(v1_c_port, "xy12345", SnowflakeAuthMode::Password);
+        let v1_c_drv = Arc::new(
+            SnowflakeDriver::connect(&v1_c_cfg, &v1_sec, test_ssh(), None)
+                .await
+                .unwrap(),
+        );
+        let v1_c_task_drv = v1_c_drv.clone();
+        let query_task = tokio::spawn(async move {
+            v1_c_task_drv
+                .execute_read("ANALYTICS", "SELECT CLOSE_ME", None)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        v1_c_drv.close().await.unwrap();
+        assert_eq!(v1_abort_hits.load(Ordering::SeqCst), 1);
+        query_task.abort();
+        v1_c_srv.abort();
     }
 }
