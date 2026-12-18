@@ -3,6 +3,8 @@
 #[cfg(all(feature = "sqlite", feature = "sqlcipher"))]
 compile_error!("features `sqlite` and `sqlcipher` are mutually exclusive");
 
+#[cfg(feature = "athena")]
+pub mod athena;
 #[cfg(feature = "bigquery")]
 pub mod bigquery;
 #[cfg(any(feature = "postgres", feature = "redshift", feature = "questdb", feature = "mysql", feature = "doris", feature = "starrocks"))]
@@ -52,11 +54,11 @@ use manta_core::driver::DriverRegistry;
 use crate::ssh::SshTunnelManager;
 
 /// Registers every driver whose cargo feature is enabled. Drivers that can tunnel
-/// (PostgreSQL, Redshift, QuestDB, MySQL, MariaDB, Doris, StarRocks, ClickHouse, Trino, Presto, Druid, Pinot, Snowflake, BigQuery, Databricks, MSSQL, Redis, MongoDB)
+/// (PostgreSQL, Redshift, QuestDB, MySQL, MariaDB, Doris, StarRocks, ClickHouse, Trino, Presto, Druid, Pinot, Snowflake, BigQuery, Databricks, Athena, MSSQL, Redis, MongoDB)
 /// share `ssh`; each driver owns its tunnel for its lifetime.
 // Without a tunnelling driver `ssh` (and, with no driver at all, `reg`) goes unused.
 #[cfg_attr(
-    not(any(feature = "postgres", feature = "redshift", feature = "questdb", feature = "mysql", feature = "doris", feature = "starrocks", feature = "clickhouse", feature = "trino", feature = "presto", feature = "druid", feature = "pinot", feature = "snowflake", feature = "bigquery", feature = "databricks", feature = "mssql", feature = "redis", feature = "mongodb")),
+    not(any(feature = "postgres", feature = "redshift", feature = "questdb", feature = "mysql", feature = "doris", feature = "starrocks", feature = "clickhouse", feature = "trino", feature = "presto", feature = "druid", feature = "pinot", feature = "snowflake", feature = "bigquery", feature = "databricks", feature = "athena", feature = "mssql", feature = "redis", feature = "mongodb")),
     allow(unused_variables)
 )]
 pub fn register_builtin_drivers(reg: &mut DriverRegistry, ssh: Arc<SshTunnelManager>) {
@@ -259,6 +261,20 @@ pub fn register_builtin_drivers(reg: &mut DriverRegistry, ssh: Arc<SshTunnelMana
                         ctx.token_persist,
                     )
                     .await?;
+                    Ok(Arc::new(drv) as Arc<dyn manta_core::driver::DriverAdapter>)
+                })
+            }),
+        );
+    }
+    #[cfg(feature = "athena")]
+    {
+        let ssh = ssh.clone();
+        reg.register(
+            manta_core::connection::EngineKind::Athena,
+            Arc::new(move |(cfg, secrets)| {
+                let ssh = ssh.clone();
+                Box::pin(async move {
+                    let drv = athena::AthenaDriver::connect(&cfg, &secrets, ssh).await?;
                     Ok(Arc::new(drv) as Arc<dyn manta_core::driver::DriverAdapter>)
                 })
             }),
