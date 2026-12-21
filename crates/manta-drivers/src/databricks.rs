@@ -895,7 +895,7 @@ impl DatabricksDriver {
                 .await
             {
                 Ok(r) => r,
-                Err(e @ (MantaError::Auth(_) | MantaError::Connection(_))) => return Err(e),
+                Err(e @ (MantaError::Cancelled | MantaError::Auth(_) | MantaError::Connection(_))) => return Err(e),
                 Err(_) => continue,
             };
 
@@ -947,7 +947,7 @@ impl DatabricksDriver {
                     .await
                 {
                     Ok(cols) => cols,
-                    Err(e @ (MantaError::Auth(_) | MantaError::Connection(_))) => return Err(e),
+                    Err(e @ (MantaError::Cancelled | MantaError::Auth(_) | MantaError::Connection(_))) => return Err(e),
                     Err(_) => Vec::new(),
                 };
 
@@ -1064,7 +1064,7 @@ impl DriverAdapter for DatabricksDriver {
                     Ok(catalogs)
                 }
             }
-            Err(e @ (MantaError::Auth(_) | MantaError::Connection(_))) => Err(e),
+            Err(e @ (MantaError::Cancelled | MantaError::Auth(_) | MantaError::Connection(_))) => Err(e),
             Err(_) => Ok(vec!["hive_metastore".to_string()]),
         }
     }
@@ -1088,7 +1088,7 @@ impl DriverAdapter for DatabricksDriver {
             .await
         {
             Ok(s) => s,
-            Err(e @ (MantaError::Auth(_) | MantaError::Connection(_))) => return Err(e),
+            Err(e @ (MantaError::Cancelled | MantaError::Auth(_) | MantaError::Connection(_))) => return Err(e),
             Err(_) => {
                 self.get_schema_hive_fallback(&catalog, schema_opt, table_opt)
                     .await?
@@ -1149,7 +1149,7 @@ impl DriverAdapter for DatabricksDriver {
                     }
                 }
             })),
-            Err(e @ (MantaError::Auth(_) | MantaError::Connection(_))) => Err(e),
+            Err(e @ (MantaError::Cancelled | MantaError::Auth(_) | MantaError::Connection(_))) => Err(e),
             Err(_) => Ok(None),
         }
     }
@@ -1552,7 +1552,10 @@ impl DriverAdapter for DatabricksDriver {
             let res = self
                 .execute_statement(catalog, schema, clean, row_limit, "INLINE")
                 .await
-                .map_err(|e| MantaError::Driver(format!("Statement #{stmt_num} failed: {e}")))?;
+                .map_err(|e| match e {
+                    MantaError::Cancelled | MantaError::Auth(_) | MantaError::Connection(_) => e,
+                    other => MantaError::Driver(format!("Statement #{stmt_num} failed: {other}")),
+                })?;
 
             let elapsed_ms = stmt_start.elapsed().as_millis() as u64;
             total_rows_affected += res.rows_affected;
@@ -4694,6 +4697,58 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(script.statements_executed, 1);
+
+        // execute_script preserves Cancelled and Auth errors instead of flattening to Driver.
+        let (err_base, err_srv) = spawn_mock_server(move |req| {
+            let payload: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
+            let sql = payload["statement"].as_str().unwrap_or("");
+            if sql == "SELECT 1" {
+                let body = serde_json::json!({
+                    "statement_id": "s-ok",
+                    "status": { "state": "SUCCEEDED" },
+                    "manifest": { "schema": { "columns": [{ "name": "1", "type_name": "INT" }] }, "total_chunk_count": 1 },
+                    "result": { "chunk_index": 0, "data_array": [["1"]] }
+                })
+                .to_string();
+                (200, "OK", vec![], body.into_bytes())
+            } else if sql.contains("CANCEL_ME") {
+                let body = serde_json::json!({
+                    "statement_id": "s-cancel",
+                    "status": { "state": "CANCELED" }
+                })
+                .to_string();
+                (200, "OK", vec![], body.into_bytes())
+            } else {
+                (401, "Unauthorized", vec![], b"{\"message\":\"bad token\"}".to_vec())
+            }
+        })
+        .await;
+        let err_driver = DatabricksDriver::connect_with_overrides(
+            &cfg,
+            &secrets,
+            test_ssh(),
+            None,
+            ConnectOverrides {
+                base_url: Some(&err_base),
+                token_url: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            err_driver
+                .execute_script("main", &["SELECT 'CANCEL_ME'".into()], false, None)
+                .await,
+            Err(MantaError::Cancelled)
+        ));
+        assert!(matches!(
+            err_driver
+                .execute_script("main", &["SELECT 'AUTH_ME'".into()], false, None)
+                .await,
+            Err(MantaError::Auth(_))
+        ));
+        err_driver.close().await.unwrap();
+        err_srv.abort();
 
         let (tx_bad, rx_bad) = tokio::sync::mpsc::channel(2);
         let (ptx_bad, _prx_bad) = tokio::sync::mpsc::channel(2);

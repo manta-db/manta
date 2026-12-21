@@ -49,7 +49,13 @@ fn format_snowflake_column_line(engine: EngineKind, col: &ColumnDraft, inline_au
             quote_ident(engine, col.name.trim())
         );
     }
-    let mut line = format_default_create_column_line(engine, col);
+    let mut line = if col.is_auto_generated {
+        let mut without_default = col.clone();
+        without_default.default_value = None;
+        format_default_create_column_line(engine, &without_default)
+    } else {
+        format_default_create_column_line(engine, col)
+    };
     if col.is_auto_generated {
         line.push_str(" AUTOINCREMENT");
     }
@@ -173,7 +179,7 @@ impl DdlDialect for SnowflakeDdl {
             };
             let col_q = quote_ident(engine, col.name.trim());
             let new_ty = col.data_type.trim();
-            if !new_ty.eq_ignore_ascii_case(orig.data_type.trim()) && !new_ty.is_empty() {
+            if !new_ty.is_empty() && self.normalize_type(new_ty) != self.normalize_type(&orig.data_type) {
                 statements.push(format!(
                     "ALTER TABLE {table_sql} ALTER COLUMN {col_q} SET DATA TYPE {new_ty};"
                 ));
@@ -294,5 +300,48 @@ mod tests {
                 "{s}"
             );
         }
+    }
+
+    #[test]
+    fn snowflake_autoincrement_strips_default_and_alter_normalizes_types() {
+        let mut create = SchemaEditorState::new_create(EngineKind::Snowflake, Some("PUBLIC".into()));
+        create.set_table_name("items");
+        create.columns = vec![ColumnDraft {
+            id: 1,
+            original: None,
+            name: "seq".into(),
+            data_type: "NUMBER(38, 0)".into(),
+            nullable: false,
+            default_value: Some("0".into()),
+            is_primary_key: false,
+            is_auto_generated: true,
+            is_generated: false,
+            on_update_expr: None,
+            dropped: false,
+        }];
+        let stmts = SNOWFLAKE_DDL.build_create_table(&create, None);
+        assert_eq!(stmts.len(), 1);
+        assert!(stmts[0].contains("AUTOINCREMENT"), "{}", stmts[0]);
+        assert!(!stmts[0].contains("DEFAULT"), "{}", stmts[0]);
+
+        let orig = ObjectSchema {
+            name: "items".into(),
+            schema: Some("PUBLIC".into()),
+            kind: "table".into(),
+            columns: vec![ColumnInfo {
+                name: "qty".into(),
+                data_type: "NUMBER(38,0)".into(),
+                nullable: true,
+                ..Default::default()
+            }],
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+        };
+        let mut alter = SchemaEditorState::new_alter(EngineKind::Snowflake, orig);
+        alter.columns[0].data_type = "NUMBER(38, 0)".into();
+        assert!(
+            SNOWFLAKE_DDL.build_alter_table(&alter).is_empty(),
+            "equivalent NUMBER(38,0) vs NUMBER(38, 0) must not emit SET DATA TYPE"
+        );
     }
 }

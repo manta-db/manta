@@ -117,6 +117,10 @@ Type mapping to `Value`:
 - Trino / Presto: typed column mapping (`bigint`/`integer`/`smallint`/`tinyint` -> `Int`, `double`/`real` -> `Float`, `boolean` -> `Bool`, `varbinary` base64 -> `Bytes`, `json`/`array`/`map`/`row` -> `Json`, `decimal`/`date`/`timestamp`/`varchar`/`uuid` -> `Text`).
 - Druid: `sqlTypesHeader` + `array` row mapping (`BIGINT`/`INTEGER` -> `Int`, `DOUBLE`/`FLOAT` -> `Float`, `BOOLEAN` -> `Bool`, `COMPLEX<json>`/`ARRAY` -> `Json`, timestamps/strings -> `Text`).
 - Pinot: `resultTable.dataSchema.columnDataTypes` mapping (`INT`/`LONG` -> `Int`, `FLOAT`/`DOUBLE` -> `Float`, `BOOLEAN` -> `Bool`, `BYTES` hex -> `Bytes`, `JSON`/`*_ARRAY` -> `Json`, `BIG_DECIMAL`/`TIMESTAMP`/`STRING` -> `Text`).
+- Snowflake: `decode_snowflake_value` (`FIXED`/`NUMBER`/`DECIMAL`/`INT*` with scale 0 -> `Int` or `Text` on overflow/scale > 0, `REAL`/`FLOAT*`/`DOUBLE` -> `Float`, `BOOLEAN` -> `Bool`, `BINARY`/`VARBINARY` hex -> `Bytes`, `VARIANT`/`OBJECT`/`ARRAY`/`JSON` -> `Json`, `DATE`/`TIME`/`TIMESTAMP*` epoch values -> formatted `Text`).
+- BigQuery: `decode_bq_cell` (`INTEGER`/`INT64` -> `Int`, `FLOAT`/`FLOAT64` -> `Float`, `BOOLEAN`/`BOOL` -> `Bool`, `BYTES` base64 -> `Bytes`, `REPEATED`/`RECORD`/`STRUCT`/`JSON` -> `Json`, `NUMERIC`/`BIGNUMERIC`/temporal/strings -> `Text`).
+- Databricks: `decode_cell` (`BYTE`/`SHORT`/`INT`/`LONG`/`BIGINT` -> `Int`, `FLOAT`/`REAL`/`DOUBLE` -> `Float`, `BOOLEAN`/`BOOL` -> `Bool`, `BINARY` base64 -> `Bytes`, `ARRAY`/`MAP`/`STRUCT`/`VARIANT` -> `Json`, `DECIMAL`/`STRING`/temporal -> `Text`).
+- Athena: `decode_athena_cell` (`tinyint`/`smallint`/`int`/`bigint` -> `Int`, `float`/`real`/`double` -> `Float`, `boolean`/`bool` -> `Bool`, `varbinary`/`binary` -> `Bytes`, `json` -> `Json`, `decimal`/temporal/strings -> `Text`).
 - DuckDB: `from_duck`. HugeInt and UBigInt become `Int` or, on overflow, `Text`. Decimal becomes `Text`. Nested types become `Json`.
 
 `sql_util` details (driven by `EngineKind::spec().sql` / `SqlSyntaxSpec`):

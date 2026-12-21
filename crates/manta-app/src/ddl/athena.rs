@@ -1,5 +1,5 @@
 //! Amazon Athena DDL dialect (double-quoted identifiers, Iceberg `TBLPROPERTIES`, and
-//! `ADD COLUMNS` / `DROP COLUMN` / `RENAME COLUMN`).
+//! `ADD COLUMN` / `DROP COLUMN` / `RENAME COLUMN`).
 
 use manta_core::engine_spec::DdlSyncGroup;
 use manta_drivers::sql_util::quote_ident;

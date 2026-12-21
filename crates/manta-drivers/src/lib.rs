@@ -54,8 +54,8 @@ use manta_core::driver::DriverRegistry;
 use crate::ssh::SshTunnelManager;
 
 /// Registers every driver whose cargo feature is enabled. Drivers that can tunnel
-/// (PostgreSQL, Redshift, QuestDB, MySQL, MariaDB, Doris, StarRocks, ClickHouse, Trino, Presto, Druid, Pinot, Snowflake, BigQuery, Databricks, Athena, MSSQL, Redis, MongoDB)
-/// share `ssh`; each driver owns its tunnel for its lifetime.
+/// (PostgreSQL, Redshift, QuestDB, MySQL, MariaDB, Doris, StarRocks, ClickHouse, Trino, Presto, Druid, Pinot, MSSQL, Redis, MongoDB)
+/// share `ssh`; each driver owns its tunnel for its lifetime. Cloud engines (Snowflake, BigQuery, Databricks, Athena) do not tunnel.
 // Without a tunnelling driver `ssh` (and, with no driver at all, `reg`) goes unused.
 #[cfg_attr(
     not(any(feature = "postgres", feature = "redshift", feature = "questdb", feature = "mysql", feature = "doris", feature = "starrocks", feature = "clickhouse", feature = "trino", feature = "presto", feature = "druid", feature = "pinot", feature = "snowflake", feature = "bigquery", feature = "databricks", feature = "athena", feature = "mssql", feature = "redis", feature = "mongodb")),

@@ -1153,11 +1153,14 @@ pub(super) fn append_snowflake_cli_connection(
     args: &mut Vec<String>,
     env: &mut Vec<(String, String)>,
 ) -> Result<(), String> {
+    use manta_core::connection::SnowflakeAuthMode;
+
     let Some(EngineOptions::Snowflake {
         account,
         warehouse,
         role,
         schema,
+        auth_mode,
         ..
     }) = &cfg.engine_options
     else {
@@ -1208,8 +1211,26 @@ pub(super) fn append_snowflake_cli_connection(
         let sc = validate_cli_token("Schema", sc)?;
         args.push(format!("--schema={sc}"));
     }
-    if let Some(pw) = secrets.password.as_deref().filter(|p| !p.is_empty()) {
-        env.push(("SNOWFLAKE_PASSWORD".to_string(), pw.to_string()));
+    match auth_mode {
+        SnowflakeAuthMode::Pat => {
+            if let Some(tok) = secrets.access_token.as_deref().filter(|t| !t.is_empty()) {
+                env.push(("SNOWFLAKE_TOKEN".to_string(), tok.to_string()));
+            }
+        }
+        SnowflakeAuthMode::Password => {
+            if let Some(pw) = secrets.password.as_deref().filter(|p| !p.is_empty()) {
+                env.push(("SNOWFLAKE_PASSWORD".to_string(), pw.to_string()));
+            }
+        }
+        SnowflakeAuthMode::KeyPair
+        | SnowflakeAuthMode::BrowserSso
+        | SnowflakeAuthMode::OAuthPkce => {
+            if let Some(pw) = secrets.password.as_deref().filter(|p| !p.is_empty()) {
+                env.push(("SNOWFLAKE_PASSWORD".to_string(), pw.to_string()));
+            } else if let Some(tok) = secrets.access_token.as_deref().filter(|t| !t.is_empty()) {
+                env.push(("SNOWFLAKE_TOKEN".to_string(), tok.to_string()));
+            }
+        }
     }
     Ok(())
 }
@@ -1260,20 +1281,36 @@ pub(super) fn append_databricks_cli_connection(
     else {
         return Err("Databricks connection options are missing".into());
     };
-    let raw_host = workspace_host
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/');
+    let trimmed_host = workspace_host.trim();
+    let without_scheme = if trimmed_host
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        return Err("Databricks workspace host must use https:// (http:// is not allowed)".into());
+    } else if trimmed_host
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        &trimmed_host[8..]
+    } else {
+        trimmed_host
+    };
+    let raw_host = without_scheme.trim_end_matches('/');
     let host = validate_cli_token("Workspace host", raw_host)?;
     if host.is_empty() || host.chars().any(|c| matches!(c, '/' | '@' | '?' | '#')) {
         return Err("Databricks workspace host is invalid".into());
     }
+    let host_fmt = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
     args.push("psql".to_string());
-    args.push(format!("--host=https://{host}"));
+    args.push(format!("--host=https://{host_fmt}"));
 
     let warehouse_id = http_path
         .trim()
+        .trim_end_matches('/')
         .rsplit('/')
         .next()
         .filter(|s| !s.is_empty());
@@ -1908,6 +1945,129 @@ mod tests {
         );
         assert!(db_spec.env_removals.contains(&"DATABRICKS_TOKEN".into()));
         assert!(!format!("{db_spec:?}").contains("dapi-secret-tok"));
+
+        // Databricks trailing slash in http_path + case-insensitive HTTPS:// + IPv6 bracketing.
+        let mut db_slash = db.clone();
+        db_slash.engine_options = Some(EngineOptions::Databricks {
+            workspace_host: "HTTPS://adb-123.azuredatabricks.net/".into(),
+            http_path: "/sql/1.0/warehouses/wh999/".into(),
+            catalog: Some("main".into()),
+            schema: None,
+            auth_mode: DatabricksAuthMode::Pat,
+            oauth_client_id: None,
+            oauth_redirect_port: None,
+        });
+        let db_slash_spec = build_interactive_cli_command(
+            &dummy_tool("databricks", None),
+            &db_slash,
+            &ResolvedSecrets::default(),
+            "analytics",
+            None,
+            &mut tmp,
+        )
+        .unwrap();
+        assert!(
+            db_slash_spec
+                .args
+                .contains(&"--host=https://adb-123.azuredatabricks.net".into())
+        );
+        assert!(db_slash_spec.args.contains(&"--warehouse-id=wh999".into()));
+
+        let mut db_ipv6 = db.clone();
+        db_ipv6.engine_options = Some(EngineOptions::Databricks {
+            workspace_host: "::1".into(),
+            http_path: "/sql/1.0/warehouses/wh999".into(),
+            catalog: None,
+            schema: None,
+            auth_mode: DatabricksAuthMode::Pat,
+            oauth_client_id: None,
+            oauth_redirect_port: None,
+        });
+        let db_ipv6_spec = build_interactive_cli_command(
+            &dummy_tool("databricks", None),
+            &db_ipv6,
+            &ResolvedSecrets::default(),
+            "",
+            None,
+            &mut tmp,
+        )
+        .unwrap();
+        assert!(db_ipv6_spec.args.contains(&"--host=https://[::1]".into()));
+
+        // Reject insecure http:// (case-insensitive) and invalid URL delimiters.
+        for bad_host in [
+            "http://adb-123.azuredatabricks.net",
+            "HTTP://adb-123.azuredatabricks.net",
+            "adb-123.azuredatabricks.net/extra",
+            "user@adb-123.azuredatabricks.net",
+            "adb-123.azuredatabricks.net?foo=bar",
+            "adb-123.azuredatabricks.net#frag",
+            "adb 123.azuredatabricks.net",
+            "adb-123\n.azuredatabricks.net",
+        ] {
+            let mut db_bad = db.clone();
+            db_bad.engine_options = Some(EngineOptions::Databricks {
+                workspace_host: bad_host.into(),
+                http_path: "/sql/1.0/warehouses/wh999".into(),
+                catalog: None,
+                schema: None,
+                auth_mode: DatabricksAuthMode::Pat,
+                oauth_client_id: None,
+                oauth_redirect_port: None,
+            });
+            assert!(
+                build_interactive_cli_command(
+                    &dummy_tool("databricks", None),
+                    &db_bad,
+                    &ResolvedSecrets::default(),
+                    "",
+                    None,
+                    &mut tmp,
+                )
+                .is_err(),
+                "expected error for workspace_host={bad_host:?}"
+            );
+        }
+
+        // Snowflake PAT forwards SNOWFLAKE_TOKEN in env only (redacted in Debug).
+        let mut sf_pat = sf.clone();
+        sf_pat.engine_options = Some(EngineOptions::Snowflake {
+            account: "myorg-myacct".into(),
+            warehouse: Some("COMPUTE_WH".into()),
+            role: None,
+            schema: None,
+            auth_mode: SnowflakeAuthMode::Pat,
+            oauth_client_id: None,
+            oauth_redirect_port: None,
+            oauth_scope: None,
+        });
+        let sf_pat_spec = build_interactive_cli_command(
+            &dummy_tool("snow", None),
+            &sf_pat,
+            &ResolvedSecrets {
+                access_token: Some("sf-pat-secret-tok".into()),
+                password: Some("stale-pw-must-not-win".into()),
+                ..Default::default()
+            },
+            "ANALYTICS",
+            None,
+            &mut tmp,
+        )
+        .unwrap();
+        assert!(sf_pat_spec.args.iter().all(|a| !a.contains("sf-pat-secret-tok")));
+        assert!(
+            sf_pat_spec
+                .env_additions
+                .contains(&("SNOWFLAKE_TOKEN".into(), "sf-pat-secret-tok".into()))
+        );
+        assert!(
+            sf_pat_spec
+                .env_additions
+                .iter()
+                .all(|(k, _)| k != "SNOWFLAKE_PASSWORD")
+        );
+        assert!(sf_pat_spec.env_removals.contains(&"SNOWFLAKE_TOKEN".into()));
+        assert!(!format!("{sf_pat_spec:?}").contains("sf-pat-secret-tok"));
 
         // Athena has no interactive CLI.
         let at = ConnectionConfig::new("at", EngineKind::Athena, EnvTag::Prod);

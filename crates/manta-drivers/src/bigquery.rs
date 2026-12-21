@@ -3600,7 +3600,7 @@ fn split_bq_object(
     if trimmed.is_empty() {
         return Err(MantaError::Driver("BigQuery table name cannot be empty".into()));
     }
-    let parts = split_dot_parts_respecting_backticks(trimmed);
+    let parts = split_dot_parts_respecting_backticks(trimmed)?;
     match parts.as_slice() {
         [table] => {
             let ds = default_dataset.ok_or_else(|| {
@@ -3630,14 +3630,51 @@ fn split_bq_object(
     }
 }
 
-fn split_dot_parts_respecting_backticks(input: &str) -> Vec<String> {
+fn unwrap_outer_backticks(input: &str) -> Option<String> {
+    let mut chars = input.chars().peekable();
+    if chars.next() != Some('`') {
+        return None;
+    }
+    let mut inner = String::new();
+    while let Some(c) = chars.next() {
+        if c == '`' {
+            if chars.peek() == Some(&'`') {
+                chars.next();
+                inner.push('`');
+            } else {
+                return chars.peek().is_none().then_some(inner);
+            }
+        } else {
+            inner.push(c);
+        }
+    }
+    None
+}
+
+fn split_dot_parts_respecting_backticks(input: &str) -> Result<Vec<String>> {
+    if let Some(inner) = unwrap_outer_backticks(input) {
+        let mut parts = Vec::new();
+        for seg in inner.split('.') {
+            let s = seg.trim().to_string();
+            if s.is_empty() {
+                return Err(MantaError::Driver(format!(
+                    "Invalid BigQuery object reference `{input}`: empty identifier segment"
+                )));
+            }
+            parts.push(s);
+        }
+        return Ok(parts);
+    }
+
     let mut parts = Vec::new();
     let mut current = String::new();
     let mut in_bt = false;
+    let mut saw_content = false;
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '`' => {
+                saw_content = true;
                 if in_bt && chars.peek() == Some(&'`') {
                     chars.next();
                     current.push('`');
@@ -3647,19 +3684,36 @@ fn split_dot_parts_respecting_backticks(input: &str) -> Vec<String> {
             }
             '.' if !in_bt => {
                 let s = current.trim().to_string();
-                if !s.is_empty() {
-                    parts.push(s);
+                if s.is_empty() {
+                    return Err(MantaError::Driver(format!(
+                        "Invalid BigQuery object reference `{input}`: empty identifier segment"
+                    )));
                 }
+                parts.push(s);
                 current.clear();
+                saw_content = false;
             }
-            other => current.push(other),
+            other => {
+                if !other.is_whitespace() {
+                    saw_content = true;
+                }
+                current.push(other);
+            }
         }
     }
-    let s = current.trim().to_string();
-    if !s.is_empty() {
-        parts.push(s);
+    if in_bt {
+        return Err(MantaError::Driver(format!(
+            "Invalid BigQuery object reference `{input}`: unclosed backtick"
+        )));
     }
-    parts
+    let s = current.trim().to_string();
+    if s.is_empty() || !saw_content {
+        return Err(MantaError::Driver(format!(
+            "Invalid BigQuery object reference `{input}`: empty identifier segment"
+        )));
+    }
+    parts.push(s);
+    Ok(parts)
 }
 
 fn quote_bq_target(project: &str, dataset: &str, table: &str) -> String {
@@ -5867,5 +5921,31 @@ UhnnaHwk0w3EijNKgBrV2U5gXUI41dcmjTUqOhV4IYkxfVDfhHbBeUC0ylJ3pFM7\n\
         assert!(ep.tls_enabled);
 
         srv.abort();
+    }
+
+    #[test]
+    fn bigquery_split_dot_parts_handles_single_backticks_and_rejects_empty_segments() {
+        assert_eq!(
+            split_dot_parts_respecting_backticks("`my-proj.my_ds.my_tbl`").unwrap(),
+            vec!["my-proj", "my_ds", "my_tbl"]
+        );
+        assert_eq!(
+            split_dot_parts_respecting_backticks("`my-proj`.`my_ds`.`my_tbl`").unwrap(),
+            vec!["my-proj", "my_ds", "my_tbl"]
+        );
+        assert_eq!(
+            split_dot_parts_respecting_backticks("`my_ds.my_tbl`").unwrap(),
+            vec!["my_ds", "my_tbl"]
+        );
+        assert_eq!(
+            split_bq_object("def-proj", Some("def_ds"), "`other-proj.ds.tbl`").unwrap(),
+            ("other-proj".into(), "ds".into(), "tbl".into())
+        );
+        for bad in ["a..b", ".a", "a.", "`a..b`", "`unclosed", "``"] {
+            assert!(
+                split_dot_parts_respecting_backticks(bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
     }
 }

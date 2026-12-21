@@ -1,5 +1,5 @@
 //! Databricks SQL (Delta Lake / Unity Catalog) DDL dialect (backtick-quoted identifiers,
-//! `CREATE TABLE ... USING DELTA`, and `DROP`/`ADD`/`RENAME COLUMN`).
+//! `CREATE TABLE` omitting `USING DELTA`, and `DROP`/`ADD`/`RENAME COLUMN`).
 
 use manta_core::engine_spec::DdlSyncGroup;
 use manta_drivers::sql_util::quote_ident;

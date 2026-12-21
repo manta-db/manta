@@ -769,6 +769,53 @@ mod tests {
         assert!(scan.metrics.iter().any(|m| m.contains("4/10")));
         assert!(scan.metrics.iter().any(|m| m.contains("2.0 KiB")));
 
+        // Snowflake multi-step plan where Step 1 and Step 2 reuse id = 0 and id = 1.
+        let sf_multi_qr = result(
+            &["step", "id", "parentOperators", "operation", "objects"],
+            vec![
+                vec![
+                    Value::Int(1),
+                    Value::Int(0),
+                    Value::Null,
+                    Value::Text("GlobalStats".into()),
+                    Value::Null,
+                ],
+                vec![
+                    Value::Int(1),
+                    Value::Int(1),
+                    Value::Text("[0]".into()),
+                    Value::Text("TableScan".into()),
+                    Value::Text("DB.S.STEP1_TBL".into()),
+                ],
+                vec![
+                    Value::Int(2),
+                    Value::Int(0),
+                    Value::Null,
+                    Value::Text("GlobalStats".into()),
+                    Value::Null,
+                ],
+                vec![
+                    Value::Int(2),
+                    Value::Int(1),
+                    Value::Text("[0]".into()),
+                    Value::Text("TableScan".into()),
+                    Value::Text("DB.S.STEP2_TBL".into()),
+                ],
+            ],
+        );
+        let sf_multi = sf_dialect.parse_plan(&sf_multi_qr).unwrap();
+        assert_eq!(sf_multi.roots.len(), 2);
+        assert_eq!(sf_multi.roots[0].children.len(), 1);
+        assert_eq!(
+            sf_multi.roots[0].children[0].subject.as_deref(),
+            Some("DB.S.STEP1_TBL")
+        );
+        assert_eq!(sf_multi.roots[1].children.len(), 1);
+        assert_eq!(
+            sf_multi.roots[1].children[0].subject.as_deref(),
+            Some("DB.S.STEP2_TBL")
+        );
+
         // BigQuery dryRun estimate (< 1 GiB = Low, >= 1 GiB = Medium).
         let bq_dialect = explain_dialect(EngineKind::BigQuery)
             .as_supported()

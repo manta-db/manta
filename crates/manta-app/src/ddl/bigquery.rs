@@ -158,7 +158,7 @@ impl DdlDialect for BigQueryDdl {
             };
             let col_q = quote_ident(engine, col.name.trim());
             let new_ty = col.data_type.trim();
-            if !new_ty.eq_ignore_ascii_case(orig.data_type.trim()) && !new_ty.is_empty() {
+            if !new_ty.is_empty() && self.normalize_type(new_ty) != self.normalize_type(&orig.data_type) {
                 statements.push(format!(
                     "ALTER TABLE {table_sql} ALTER COLUMN {col_q} SET DATA TYPE {new_ty};"
                 ));
@@ -271,5 +271,28 @@ mod tests {
                 "{s}"
             );
         }
+    }
+
+    #[test]
+    fn bigquery_alter_normalizes_equivalent_type_spellings() {
+        let orig = ObjectSchema {
+            name: "items".into(),
+            schema: None,
+            kind: "table".into(),
+            columns: vec![ColumnInfo {
+                name: "count".into(),
+                data_type: "INT64".into(),
+                nullable: true,
+                ..Default::default()
+            }],
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+        };
+        let mut alter = SchemaEditorState::new_alter(EngineKind::BigQuery, orig);
+        alter.columns[0].data_type = "INT".into();
+        assert!(
+            BIGQUERY_DDL.build_alter_table(&alter).is_empty(),
+            "equivalent INT vs INT64 must not emit SET DATA TYPE"
+        );
     }
 }

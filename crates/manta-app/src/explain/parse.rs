@@ -564,14 +564,18 @@ pub(super) fn parse_snowflake(result: &QueryResult) -> Plan {
     };
 
     struct SfRow {
+        step: String,
         parents: Vec<String>,
         node: PlanNode,
     }
 
     let mut rows: Vec<SfRow> = Vec::new();
-    let mut id_to_idx = std::collections::HashMap::<String, usize>::new();
+    let mut id_to_idx = std::collections::HashMap::<(String, String), usize>::new();
+    let mut unique_id_to_idx = std::collections::HashMap::<String, Option<usize>>::new();
 
     for (pos, row) in result.rows.iter().enumerate() {
+        let step_opt = get(row, "step");
+        let step = step_opt.clone().unwrap_or_default();
         let id = get(row, "id").unwrap_or_else(|| pos.to_string());
         let parents = get(row, "parentOperators")
             .or_else(|| get(row, "parent_operators"))
@@ -581,8 +585,8 @@ pub(super) fn parse_snowflake(result: &QueryResult) -> Plan {
         let subject = get(row, "objects");
 
         let mut metrics = Vec::new();
-        if let Some(step) = get(row, "step") {
-            metrics.push(format!("step: {step}"));
+        if let Some(step_label) = step_opt {
+            metrics.push(format!("step: {step_label}"));
         }
         match (get(row, "partitionsAssigned"), get(row, "partitionsTotal")) {
             (Some(assigned), Some(total)) => {
@@ -602,8 +606,13 @@ pub(super) fn parse_snowflake(result: &QueryResult) -> Plan {
 
         let details = get(row, "expressions").into_iter().collect();
         let idx = rows.len();
-        id_to_idx.insert(id.clone(), idx);
+        id_to_idx.insert((step.clone(), id.clone()), idx);
+        unique_id_to_idx
+            .entry(id)
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some(idx));
         rows.push(SfRow {
+            step,
             parents,
             node: PlanNode {
                 op,
@@ -624,7 +633,11 @@ pub(super) fn parse_snowflake(result: &QueryResult) -> Plan {
     for (child_idx, row) in rows.iter().enumerate() {
         let mut attached = false;
         for parent_id in &row.parents {
-            if let Some(&parent_idx) = id_to_idx.get(parent_id)
+            let resolved = id_to_idx
+                .get(&(row.step.clone(), parent_id.clone()))
+                .copied()
+                .or_else(|| unique_id_to_idx.get(parent_id).and_then(|o| *o));
+            if let Some(parent_idx) = resolved
                 && parent_idx != child_idx
             {
                 children_map[parent_idx].push(child_idx);

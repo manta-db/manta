@@ -429,9 +429,29 @@ pub fn parse_canonical_type(src_engine: EngineKind, raw: &str) -> CanonicalType 
                 | "timestamptz"
         )
     {
+        let bare_timestamp_is_tz = match src_engine.spec().sql.and_then(|s| s.type_family_group) {
+            Some(TypeFamilyGroup::BigQuery | TypeFamilyGroup::Databricks) => base == "timestamp",
+            Some(
+                TypeFamilyGroup::Postgres
+                | TypeFamilyGroup::Redshift
+                | TypeFamilyGroup::MySql
+                | TypeFamilyGroup::OlapMySql
+                | TypeFamilyGroup::Sqlite
+                | TypeFamilyGroup::DuckDb
+                | TypeFamilyGroup::MsSql
+                | TypeFamilyGroup::ClickHouse
+                | TypeFamilyGroup::QuestDb
+                | TypeFamilyGroup::Trino
+                | TypeFamilyGroup::Druid
+                | TypeFamilyGroup::Pinot
+                | TypeFamilyGroup::Snowflake,
+            )
+            | None => false,
+        };
         let with_tz = !lower.contains("without time zone")
             && !matches!(base, "timestamp_ntz")
-            && (lower.contains("with time zone")
+            && (bare_timestamp_is_tz
+                || lower.contains("with time zone")
                 || matches!(
                     base,
                     "timestamptz" | "datetimeoffset" | "timestamp_tz" | "timestamp_ltz"
@@ -2444,6 +2464,24 @@ mod tests {
         );
         assert_eq!(
             map_column_type(EngineKind::Postgres, EngineKind::Snowflake, "TIMESTAMP").target_type,
+            "TIMESTAMP_NTZ"
+        );
+        // Bare TIMESTAMP is timezone-aware (UTC instant) in BigQuery and Databricks.
+        assert_eq!(
+            map_column_type(EngineKind::BigQuery, EngineKind::Snowflake, "TIMESTAMP").target_type,
+            "TIMESTAMP_TZ"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::BigQuery, EngineKind::Snowflake, "DATETIME").target_type,
+            "TIMESTAMP_NTZ"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Databricks, EngineKind::Snowflake, "TIMESTAMP").target_type,
+            "TIMESTAMP_TZ"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Databricks, EngineKind::Snowflake, "TIMESTAMP_NTZ")
+                .target_type,
             "TIMESTAMP_NTZ"
         );
 

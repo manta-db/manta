@@ -1132,6 +1132,28 @@ impl ConnectionForm {
                         cleared,
                     );
                 }
+                if spec.options_kind == EngineOptionsKind::BigQuery
+                    && self.cloud_auth_mode == "service_account_json"
+                {
+                    let raw_json = self
+                        .cloud_fields
+                        .get("service_account_json")
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let raw_path = self
+                        .cloud_fields
+                        .get("service_account_path")
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let kept_json = stored.has_field("service_account_json")
+                        && !cleared.has_field("service_account_json");
+                    if secret(raw_json).is_none() && !kept_json && trimmed(raw_path).is_none() {
+                        errors.push(FieldError::new(
+                            Field::CloudField("service_account_json"),
+                            "Provide Service Account JSON or a Service Account Key Path",
+                        ));
+                    }
+                }
             }
         }
 
@@ -3604,5 +3626,59 @@ mod tests {
         let kept_at = applicable_secrets(&at_keys_cfg, at_keys_sec);
         assert_eq!(kept_at.aws_access_key_id.as_deref(), Some("AKIA123"));
         assert_eq!(kept_at.aws_secret_access_key.as_deref(), Some("SECRET123"));
+
+        // BigQuery service_account_json mode requires either JSON or path (not necessarily JSON).
+        let mut bq_neither = ConnectionForm::new(EngineKind::BigQuery);
+        bq_neither.name = "BQ Missing Creds".into();
+        bq_neither
+            .cloud_fields
+            .insert("project_id".into(), "my-gcp-proj".into());
+        let errs = bq_neither.validate_for_spec(
+            bq_spec,
+            &StoredSecrets::default(),
+            &StoredSecrets::default(),
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.field == Field::CloudField("service_account_json")),
+            "expected service_account_json error when neither JSON nor path is set: {errs:?}"
+        );
+
+        let mut bq_path_only = bq_neither.clone();
+        bq_path_only
+            .cloud_fields
+            .insert("service_account_path".into(), "/etc/bq/sa.json".into());
+        assert!(
+            bq_path_only
+                .validate_for_spec(bq_spec, &StoredSecrets::default(), &StoredSecrets::default())
+                .is_empty()
+        );
+
+        let bq_stored = StoredSecrets {
+            service_account_json: true,
+            ..Default::default()
+        };
+        assert!(
+            bq_neither
+                .validate_for_spec(bq_spec, &bq_stored, &StoredSecrets::default())
+                .is_empty()
+        );
+
+        // Athena allows blank s3_output_location when the WorkGroup enforces one.
+        let mut at_wg = ConnectionForm::new(EngineKind::Athena);
+        at_wg.name = "Athena WorkGroup Managed".into();
+        at_wg.cloud_fields.insert("region".into(), "us-east-1".into());
+        at_wg.cloud_fields.insert("aws_profile".into(), "prod".into());
+        assert!(
+            at_wg
+                .validate_for_spec(at_spec, &StoredSecrets::default(), &StoredSecrets::default())
+                .is_empty()
+        );
+        at_wg.switch_cloud_auth_mode("env", None, None);
+        assert!(
+            at_wg
+                .validate_for_spec(at_spec, &StoredSecrets::default(), &StoredSecrets::default())
+                .is_empty()
+        );
     }
 }
