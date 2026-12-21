@@ -32,6 +32,10 @@ fn profiles_list_only_engines_with_drivers() {
             EngineKind::Presto,
             EngineKind::Druid,
             EngineKind::Pinot,
+            EngineKind::Snowflake,
+            EngineKind::BigQuery,
+            EngineKind::Databricks,
+            EngineKind::Athena,
             EngineKind::MongoDb,
             EngineKind::Redis,
         ]
@@ -61,9 +65,10 @@ fn filter_matches_label_and_alias() {
             EngineKind::Postgres,
             EngineKind::MySql,
             EngineKind::MsSql,
+            EngineKind::Databricks,
         ]
     );
-    assert_eq!(filter_profiles("  ").len(), 17);
+    assert_eq!(filter_profiles("  ").len(), 21);
     assert_eq!(engines(filter_profiles("duck")), [EngineKind::DuckDb]);
     assert_eq!(engines(filter_profiles("ch")), [EngineKind::ClickHouse]);
     assert_eq!(engines(filter_profiles("redshift")), [EngineKind::Redshift]);
@@ -74,6 +79,10 @@ fn filter_matches_label_and_alias() {
     assert_eq!(engines(filter_profiles("presto")), [EngineKind::Presto]);
     assert_eq!(engines(filter_profiles("druid")), [EngineKind::Druid]);
     assert_eq!(engines(filter_profiles("pinot")), [EngineKind::Pinot]);
+    assert_eq!(engines(filter_profiles("snowflake")), [EngineKind::Snowflake]);
+    assert_eq!(engines(filter_profiles("bigquery")), [EngineKind::BigQuery]);
+    assert_eq!(engines(filter_profiles("databricks")), [EngineKind::Databricks]);
+    assert_eq!(engines(filter_profiles("athena")), [EngineKind::Athena]);
     assert_eq!(engines(filter_profiles("redis")), [EngineKind::Redis]);
     assert_eq!(engines(filter_profiles("mongo")), [EngineKind::MongoDb]);
     assert!(filter_profiles("oracle").is_empty());
@@ -86,6 +95,10 @@ fn form_kind_per_engine() {
     assert_eq!(form_kind(EngineKind::Postgres), FormKind::Server);
     assert_eq!(form_kind(EngineKind::MsSql), FormKind::Server);
     assert_eq!(form_kind(EngineKind::Redis), FormKind::Server);
+    assert_eq!(form_kind(EngineKind::Snowflake), FormKind::Cloud);
+    assert_eq!(form_kind(EngineKind::BigQuery), FormKind::Cloud);
+    assert_eq!(form_kind(EngineKind::Databricks), FormKind::Cloud);
+    assert_eq!(form_kind(EngineKind::Athena), FormKind::Cloud);
 }
 
 #[test]

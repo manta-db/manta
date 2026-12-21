@@ -8,9 +8,10 @@ use uuid::Uuid;
 
 use crate::driver::DataModel;
 use crate::engine_spec::{
-    CLICKHOUSE_SPEC, DORIS_SPEC, DRUID_SPEC, DUCKDB_SPEC, EngineSpec, MARIADB_SPEC, MONGODB_SPEC,
-    MSSQL_SPEC, MYSQL_SPEC, PINOT_SPEC, POSTGRES_SPEC, PRESTO_SPEC, QUESTDB_SPEC, REDIS_SPEC,
-    REDSHIFT_SPEC, SQLITE_SPEC, STARROCKS_SPEC, TRINO_SPEC,
+    ATHENA_SPEC, BIGQUERY_SPEC, CLICKHOUSE_SPEC, DATABRICKS_SPEC, DORIS_SPEC, DRUID_SPEC,
+    DUCKDB_SPEC, EngineSpec, MARIADB_SPEC, MONGODB_SPEC, MSSQL_SPEC, MYSQL_SPEC, PINOT_SPEC,
+    POSTGRES_SPEC, PRESTO_SPEC, QUESTDB_SPEC, REDIS_SPEC, REDSHIFT_SPEC, SNOWFLAKE_SPEC,
+    SQLITE_SPEC, STARROCKS_SPEC, TRINO_SPEC,
 };
 
 /// Supported database engines across tabular, document, and key-value models.
@@ -31,6 +32,10 @@ pub enum EngineKind {
     Presto,
     Druid,
     Pinot,
+    Snowflake,
+    BigQuery,
+    Databricks,
+    Athena,
     MongoDb,
     Redis,
 }
@@ -53,6 +58,10 @@ impl EngineKind {
         Self::Presto,
         Self::Druid,
         Self::Pinot,
+        Self::Snowflake,
+        Self::BigQuery,
+        Self::Databricks,
+        Self::Athena,
         Self::MongoDb,
         Self::Redis,
     ];
@@ -75,6 +84,10 @@ impl EngineKind {
             Self::Presto => &PRESTO_SPEC,
             Self::Druid => &DRUID_SPEC,
             Self::Pinot => &PINOT_SPEC,
+            Self::Snowflake => &SNOWFLAKE_SPEC,
+            Self::BigQuery => &BIGQUERY_SPEC,
+            Self::Databricks => &DATABRICKS_SPEC,
+            Self::Athena => &ATHENA_SPEC,
             Self::MongoDb => &MONGODB_SPEC,
             Self::Redis => &REDIS_SPEC,
         }

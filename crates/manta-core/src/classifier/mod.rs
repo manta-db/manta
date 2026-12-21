@@ -10,8 +10,9 @@ use sqlparser::ast::{
     ContextModifier, Expr, ObjectName, Select, Set, Statement, TableFactor, Visit, Visitor,
 };
 use sqlparser::dialect::{
-    ClickHouseDialect, Dialect, DuckDbDialect, GenericDialect, MsSqlDialect, MySqlDialect,
-    PostgreSqlDialect, RedshiftSqlDialect, SQLiteDialect,
+    BigQueryDialect, ClickHouseDialect, DatabricksDialect, Dialect, DuckDbDialect, GenericDialect,
+    MsSqlDialect, MySqlDialect, PostgreSqlDialect, RedshiftSqlDialect, SQLiteDialect,
+    SnowflakeDialect,
 };
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer};
@@ -122,6 +123,12 @@ fn classify_sql(sql: &SqlSyntaxSpec, input: &str) -> Classification {
             {
                 return classification;
             }
+            if sql.parser_dialect == SqlParserDialectKind::Snowflake
+                && let Some(classification) =
+                    classify_snowflake_explain_using(dialect.as_ref(), sql, input)
+            {
+                return classification;
+            }
             return Classification {
                 kind: StatementKind::Unknown,
                 statement_count: 0,
@@ -202,30 +209,78 @@ fn classify_explain_plan_for(
     input: &str,
     check_into_outfile: bool,
 ) -> Option<Classification> {
+    classify_prefixed_explain(
+        dialect,
+        sql,
+        input,
+        check_into_outfile,
+        "read-only EXPLAIN PLAN FOR query",
+        |is_unquoted_kw| {
+            is_unquoted_kw(0, "EXPLAIN")
+                && is_unquoted_kw(1, "PLAN")
+                && is_unquoted_kw(2, "FOR")
+        },
+    )
+}
+
+/// Snowflake `EXPLAIN USING { TABULAR | JSON | TEXT } <stmt>` is not natively parsed by
+/// `sqlparser` 0.64. Strip the leading unquoted `EXPLAIN USING <fmt>` keywords and classify the
+/// underlying statement conservatively.
+fn classify_snowflake_explain_using(
+    dialect: &dyn Dialect,
+    sql: &SqlSyntaxSpec,
+    input: &str,
+) -> Option<Classification> {
+    classify_prefixed_explain(
+        dialect,
+        sql,
+        input,
+        false,
+        "read-only Snowflake EXPLAIN USING query",
+        |is_unquoted_kw| {
+            is_unquoted_kw(0, "EXPLAIN")
+                && is_unquoted_kw(1, "USING")
+                && (is_unquoted_kw(2, "TABULAR")
+                    || is_unquoted_kw(2, "JSON")
+                    || is_unquoted_kw(2, "TEXT"))
+        },
+    )
+}
+
+/// Shared helper for dialect-specific 3-keyword `EXPLAIN ...` prefixes not parsed by `sqlparser`.
+fn classify_prefixed_explain(
+    dialect: &dyn Dialect,
+    sql: &SqlSyntaxSpec,
+    input: &str,
+    check_into_outfile: bool,
+    read_reason: &'static str,
+    matches_prefix: impl FnOnce(&dyn Fn(usize, &str) -> bool) -> bool,
+) -> Option<Classification> {
     let tokens = Tokenizer::new(dialect, input)
         .tokenize_with_location()
         .ok()?;
     let mut non_ws_indices = tokens
         .iter()
         .enumerate()
-        .filter(|(_, t)| !matches!(t.token, Token::Whitespace(_)));
+        .filter(|(_, t)| !matches!(t.token, Token::Whitespace(_)))
+        .map(|(idx, _)| idx);
 
-    let is_unquoted_kw = |idx: usize, expected: &str| -> bool {
+    let prefix_indices = [
+        non_ws_indices.next()?,
+        non_ws_indices.next()?,
+        non_ws_indices.next()?,
+    ];
+    let is_unquoted_kw = |pos: usize, expected: &str| -> bool {
         matches!(
-            &tokens[idx].token,
+            &tokens[prefix_indices[pos]].token,
             Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(expected)
         )
     };
-
-    let (i0, _) = non_ws_indices.next()?;
-    let (i1, _) = non_ws_indices.next()?;
-    let (i2, _) = non_ws_indices.next()?;
-    if !is_unquoted_kw(i0, "EXPLAIN") || !is_unquoted_kw(i1, "PLAN") || !is_unquoted_kw(i2, "FOR")
-    {
+    if !matches_prefix(&is_unquoted_kw) {
         return None;
     }
 
-    let rest_tokens = tokens[i2 + 1..].to_vec();
+    let rest_tokens = tokens[prefix_indices[2] + 1..].to_vec();
     let stmts = Parser::new(dialect)
         .with_tokens_with_locations(rest_tokens)
         .parse_statements()
@@ -254,7 +309,7 @@ fn classify_explain_plan_for(
         kind: visitor.kind,
         statement_count: stmts.len(),
         reason: if visitor.kind.is_read_only() {
-            "read-only EXPLAIN PLAN FOR query".into()
+            read_reason.into()
         } else {
             visitor.reason
         },
@@ -350,6 +405,9 @@ fn dialect_for_kind(kind: SqlParserDialectKind) -> Box<dyn Dialect> {
         SqlParserDialectKind::ClickHouse => Box::new(ClickHouseDialect {}),
         SqlParserDialectKind::DuckDb => Box::new(DuckDbDialect {}),
         SqlParserDialectKind::Trino | SqlParserDialectKind::Generic => Box::new(GenericDialect {}),
+        SqlParserDialectKind::Snowflake => Box::new(SnowflakeDialect {}),
+        SqlParserDialectKind::BigQuery => Box::new(BigQueryDialect {}),
+        SqlParserDialectKind::Databricks => Box::new(DatabricksDialect {}),
     }
 }
 
@@ -538,6 +596,33 @@ fn function_effect(sql: &SqlSyntaxSpec, name: &str) -> Option<StatementKind> {
         "drop_extended_stats",
         "unload",
     ];
+    const SNOWFLAKE_WRITE: &[&str] = &[
+        "system$*",
+        "call",
+        "copy",
+        "put",
+        "get",
+        "remove",
+        "create_task",
+        "execute",
+    ];
+    const BIGQUERY_WRITE: &[&str] = &[
+        "external_query",
+        "export",
+        "load",
+        "execute",
+        "call",
+        "assert",
+    ];
+    const DATABRICKS_WRITE: &[&str] = &[
+        "copy",
+        "optimize",
+        "vacuum",
+        "restore",
+        "fsck",
+        "call",
+        "execute",
+    ];
 
     let (write, extra_write, session): (&[&str], &[&str], &[&str]) = match sql.parser_dialect {
         SqlParserDialectKind::Postgres => (PG_WRITE, &[], PG_SESSION),
@@ -548,6 +633,9 @@ fn function_effect(sql: &SqlSyntaxSpec, name: &str) -> Option<StatementKind> {
         SqlParserDialectKind::ClickHouse => (CLICKHOUSE_WRITE, &[], &[]),
         SqlParserDialectKind::MsSql => (MSSQL_WRITE, &[], &[]),
         SqlParserDialectKind::Trino => (TRINO_WRITE, &[], &[]),
+        SqlParserDialectKind::Snowflake => (SNOWFLAKE_WRITE, &[], &[]),
+        SqlParserDialectKind::BigQuery => (BIGQUERY_WRITE, &[], &[]),
+        SqlParserDialectKind::Databricks => (DATABRICKS_WRITE, &[], &[]),
         SqlParserDialectKind::Generic => (&[], &[], &[]),
     };
     if session.iter().any(|p| pattern_matches(p, name)) {
@@ -1334,5 +1422,104 @@ mod tests {
             .kind,
             StatementKind::Write
         );
+    }
+
+    #[test]
+    fn wave3_classifiers_block_cloud_warehouse_writes_and_dangerous_functions() {
+        for (engine, reads, blocked) in [
+            (
+                EngineKind::Snowflake,
+                vec![
+                    "SELECT 1",
+                    "SELECT * FROM \"MY_DB\".\"PUBLIC\".\"ORDERS\" LIMIT 10",
+                    "SHOW DATABASES",
+                    "SHOW SCHEMAS IN DATABASE \"MY_DB\"",
+                    "SHOW VIEWS",
+                    "DESCRIBE TABLE \"MY_DB\".\"PUBLIC\".\"ORDERS\"",
+                    "EXPLAIN USING TABULAR SELECT * FROM \"ORDERS\"",
+                ],
+                vec![
+                    "SELECT SYSTEM$CANCEL_QUERY('01b2c3')",
+                    "SELECT system$wait(5)",
+                    "COPY INTO my_table FROM @my_stage",
+                    "COPY INTO @my_stage FROM my_table",
+                    "PUT file:///tmp/data.csv @~",
+                    "GET @~/data.csv file:///tmp/",
+                    "REMOVE @~/data.csv",
+                    "CALL my_proc(1)",
+                    "CREATE TASK t1 AS SELECT 1",
+                    "EXECUTE IMMEDIATE 'DELETE FROM t'",
+                    "EXPLAIN USING TABULAR DELETE FROM \"ORDERS\"",
+                    "EXPLAIN USING TABULAR SELECT SYSTEM$CANCEL_QUERY('1')",
+                    "EXPLAIN USING TABULAR SELECT 1; SELECT 2",
+                ],
+            ),
+            (
+                EngineKind::BigQuery,
+                vec![
+                    "SELECT 1",
+                    "SELECT * FROM `my_dataset.events` LIMIT 10",
+                    "# comment\nSELECT COUNT(*) FROM `my_dataset.events`",
+                ],
+                vec![
+                    "EXPORT DATA OPTIONS(uri='gs://b/*.parquet', format='PARQUET') AS SELECT 1",
+                    "LOAD DATA OVERWRITE my_dataset.t FROM FILES(format='CSV', uris=['gs://b/a.csv'])",
+                    "SELECT * FROM EXTERNAL_QUERY('projects/p/locations/us/connections/c', 'SELECT 1')",
+                    "EXECUTE IMMEDIATE 'DELETE FROM t'",
+                    "CALL my_dataset.my_proc()",
+                    "ASSERT TRUE",
+                ],
+            ),
+            (
+                EngineKind::Databricks,
+                vec![
+                    "SELECT 1",
+                    "SELECT * FROM `main`.`default`.`events` LIMIT 10",
+                    "SHOW CATALOGS",
+                    "SHOW SCHEMAS IN `main`",
+                    "DESCRIBE `main`.`default`.`events`",
+                    "EXPLAIN SELECT * FROM `main`.`default`.`events`",
+                ],
+                vec![
+                    "COPY INTO my_table FROM '/mnt/raw' FILEFORMAT = PARQUET",
+                    "OPTIMIZE my_table",
+                    "VACUUM my_table RETAIN 168 HOURS",
+                    "RESTORE TABLE my_table TO VERSION AS OF 1",
+                    "FSCK REPAIR TABLE my_table",
+                    "CALL my_proc()",
+                    "EXECUTE IMMEDIATE 'DELETE FROM t'",
+                ],
+            ),
+            (
+                EngineKind::Athena,
+                vec![
+                    "SELECT 1",
+                    "SELECT * FROM \"my_db\".\"events\" LIMIT 10",
+                    "SHOW TABLES IN \"my_db\"",
+                    "DESCRIBE \"my_db\".\"events\"",
+                    "EXPLAIN SELECT * FROM \"events\" LIMIT 10",
+                ],
+                vec![
+                    "UNLOAD (SELECT * FROM \"events\") TO 's3://bucket/out/' WITH (format = 'PARQUET')",
+                    "MSCK REPAIR TABLE \"events\"",
+                    "CALL system.runtime.kill_query('q1')",
+                ],
+            ),
+        ] {
+            for sql in reads {
+                assert_eq!(
+                    QueryClassifier::classify(engine, sql).kind,
+                    StatementKind::Read,
+                    "{engine:?} read should be allowed: {sql}"
+                );
+            }
+            for sql in blocked {
+                let res = QueryClassifier::classify(engine, sql);
+                assert!(
+                    !res.is_read_only(),
+                    "{engine:?} dangerous statement must NOT classify as Read: {sql} => {res:?}"
+                );
+            }
+        }
     }
 }

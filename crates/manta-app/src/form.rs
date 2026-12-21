@@ -1132,6 +1132,28 @@ impl ConnectionForm {
                         cleared,
                     );
                 }
+                if spec.options_kind == EngineOptionsKind::BigQuery
+                    && self.cloud_auth_mode == "service_account_json"
+                {
+                    let raw_json = self
+                        .cloud_fields
+                        .get("service_account_json")
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let raw_path = self
+                        .cloud_fields
+                        .get("service_account_path")
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let kept_json = stored.has_field("service_account_json")
+                        && !cleared.has_field("service_account_json");
+                    if secret(raw_json).is_none() && !kept_json && trimmed(raw_path).is_none() {
+                        errors.push(FieldError::new(
+                            Field::CloudField("service_account_json"),
+                            "Provide Service Account JSON or a Service Account Key Path",
+                        ));
+                    }
+                }
             }
         }
 
@@ -3386,5 +3408,277 @@ mod tests {
             })
         );
         assert_eq!(tr_none_edits.password, SecretEdit::Clear);
+    }
+
+    #[test]
+    fn wave3_cloud_specs_round_trip_validate_edit_and_retain_applicable_secrets() {
+        use manta_core::connection::AwsAuthMode;
+        use manta_drivers::store::applicable_secrets;
+
+        // 1. Snowflake: key_pair, pat, browser_sso, oauth_pkce, password
+        let sf_spec = EngineKind::Snowflake.spec();
+        let mut sf = ConnectionForm::new(EngineKind::Snowflake);
+        sf.name = "SF Prod".into();
+        assert_eq!(sf.cloud_auth_mode, "key_pair");
+        // Missing required fields in key_pair mode
+        let errs = sf.validate();
+        assert!(errs.iter().any(|e| e.field == Field::CloudField("account")));
+        assert!(errs.iter().any(|e| e.field == Field::CloudField("username")));
+        assert!(errs.iter().any(|e| e.field == Field::CloudField("private_key_pem")));
+
+        sf.cloud_fields.insert("account".into(), "org-acct".into());
+        sf.cloud_fields.insert("username".into(), "ALICE".into());
+        sf.cloud_fields
+            .insert("private_key_pem".into(), "-----BEGIN PRIVATE KEY-----\n...".into());
+        sf.cloud_fields
+            .insert("private_key_passphrase".into(), "kp-pass".into());
+        sf.cloud_fields.insert("warehouse".into(), "WH".into());
+        sf.cloud_fields.insert("database".into(), "ANALYTICS".into());
+        sf.cloud_fields.insert("schema".into(), "PUBLIC".into());
+        sf.cloud_fields.insert("role".into(), "ANALYST".into());
+
+        let (sf_cfg, sf_sec) = sf.to_config_and_secrets_for_spec(sf_spec).unwrap();
+        assert_eq!(sf_cfg.username.as_deref(), Some("ALICE"));
+        assert_eq!(sf_cfg.default_database.as_deref(), Some("ANALYTICS"));
+        assert!(matches!(
+            sf_cfg.engine_options,
+            Some(EngineOptions::Snowflake {
+                auth_mode: SnowflakeAuthMode::KeyPair,
+                ..
+            })
+        ));
+        let kept_sf = applicable_secrets(&sf_cfg, sf_sec);
+        assert!(kept_sf.private_key_pem.is_some());
+        assert_eq!(kept_sf.private_key_passphrase.as_deref(), Some("kp-pass"));
+
+        let sf_reloaded = ConnectionForm::from_config_with_spec(&sf_cfg, sf_spec);
+        assert_eq!(sf_reloaded.cloud_auth_mode, "key_pair");
+        assert_eq!(
+            sf_reloaded.cloud_fields.get("account").map(String::as_str),
+            Some("org-acct")
+        );
+        assert_eq!(
+            sf_reloaded.cloud_fields.get("database").map(String::as_str),
+            Some("ANALYTICS")
+        );
+
+        let sf_stored = StoredSecrets {
+            private_key_pem: true,
+            ..Default::default()
+        };
+        let (sf_edited_cfg, sf_edits) = sf_reloaded
+            .to_config_and_edits_for_spec(
+                sf_spec,
+                &sf_cfg,
+                &sf_stored,
+                &StoredSecrets::default(),
+            )
+            .unwrap();
+        assert_eq!(sf_edited_cfg.id, sf_cfg.id);
+        assert_eq!(sf_edits.private_key_pem, SecretEdit::Keep);
+
+        // 2. BigQuery: service_account_json, google_adc, oauth_pkce
+        let bq_spec = EngineKind::BigQuery.spec();
+        let mut bq = ConnectionForm::new(EngineKind::BigQuery);
+        bq.name = "BQ Analytics".into();
+        assert_eq!(bq.cloud_auth_mode, "service_account_json");
+        bq.cloud_fields.insert("project_id".into(), "my-gcp-proj".into());
+        bq.cloud_fields
+            .insert("service_account_json".into(), r#"{"type":"service_account"}"#.into());
+        bq.cloud_fields.insert("location".into(), "US".into());
+        bq.cloud_fields
+            .insert("max_bytes_billed".into(), "1048576".into());
+        let (bq_cfg, bq_sec) = bq.to_config_and_secrets_for_spec(bq_spec).unwrap();
+        assert_eq!(
+            bq_cfg.engine_options,
+            Some(EngineOptions::BigQuery {
+                project_id: "my-gcp-proj".into(),
+                location: Some("US".into()),
+                auth_mode: BigQueryAuthMode::ServiceAccountJson,
+                service_account_path: None,
+                oauth_client_id: None,
+                max_bytes_billed: Some(1_048_576),
+            })
+        );
+        let kept_bq = applicable_secrets(&bq_cfg, bq_sec);
+        assert!(kept_bq.service_account_json.is_some());
+
+        let mut bq_oauth = ConnectionForm::from_config_with_spec(&bq_cfg, bq_spec);
+        bq_oauth.switch_cloud_auth_mode("oauth_pkce", None, None);
+        let bq_errs = bq_oauth.validate();
+        assert!(bq_errs.iter().any(|e| e.field == Field::CloudField("oauth_client_id")));
+        assert!(bq_errs.iter().any(|e| e.field == Field::CloudField("client_secret")));
+        bq_oauth
+            .cloud_fields
+            .insert("oauth_client_id".into(), "cid".into());
+        bq_oauth
+            .cloud_fields
+            .insert("client_secret".into(), "csec".into());
+        bq_oauth.oauth_tokens = Some(OAuthTokenSet {
+            access_token: "at".into(),
+            refresh_token: Some("rt".into()),
+            expires_at: 1_900_000_000,
+        });
+        let (bq_oauth_cfg, bq_oauth_sec) =
+            bq_oauth.to_config_and_secrets_for_spec(bq_spec).unwrap();
+        let kept_bq_oauth = applicable_secrets(&bq_oauth_cfg, bq_oauth_sec);
+        assert_eq!(kept_bq_oauth.client_secret.as_deref(), Some("csec"));
+        assert_eq!(kept_bq_oauth.oauth_access_token.as_deref(), Some("at"));
+        assert_eq!(kept_bq_oauth.oauth_refresh_token.as_deref(), Some("rt"));
+
+        // 3. Databricks: pat, oauth_m2m, oauth_u2m_pkce
+        let db_spec = EngineKind::Databricks.spec();
+        let mut db = ConnectionForm::new(EngineKind::Databricks);
+        db.name = "Databricks SQL".into();
+        assert_eq!(db.cloud_auth_mode, "pat");
+        assert_eq!(
+            db.cloud_fields.get("schema").map(String::as_str),
+            Some("default")
+        );
+        db.cloud_fields
+            .insert("workspace_host".into(), "adb-123.azuredatabricks.net".into());
+        db.cloud_fields
+            .insert("http_path".into(), "/sql/1.0/warehouses/abc".into());
+        db.cloud_fields.insert("catalog".into(), "main".into());
+        db.cloud_fields.insert("access_token".into(), "dapi-tok".into());
+        let (db_cfg, db_sec) = db.to_config_and_secrets_for_spec(db_spec).unwrap();
+        assert_eq!(
+            db_cfg.engine_options,
+            Some(EngineOptions::Databricks {
+                workspace_host: "adb-123.azuredatabricks.net".into(),
+                http_path: "/sql/1.0/warehouses/abc".into(),
+                catalog: Some("main".into()),
+                schema: Some("default".into()),
+                auth_mode: DatabricksAuthMode::Pat,
+                oauth_client_id: None,
+                oauth_redirect_port: None,
+            })
+        );
+        assert_eq!(
+            applicable_secrets(&db_cfg, db_sec).access_token.as_deref(),
+            Some("dapi-tok")
+        );
+
+        let mut db_m2m = ConnectionForm::from_config_with_spec(&db_cfg, db_spec);
+        db_m2m.switch_cloud_auth_mode("oauth_m2m", None, None);
+        db_m2m
+            .cloud_fields
+            .insert("oauth_client_id".into(), "sp-id".into());
+        db_m2m
+            .cloud_fields
+            .insert("client_secret".into(), "sp-secret".into());
+        let db_stored = StoredSecrets {
+            access_token: true,
+            ..Default::default()
+        };
+        let (db_m2m_cfg, db_m2m_edits) = db_m2m
+            .to_config_and_edits_for_spec(db_spec, &db_cfg, &db_stored, &StoredSecrets::default())
+            .unwrap();
+        assert!(matches!(
+            db_m2m_cfg.engine_options,
+            Some(EngineOptions::Databricks {
+                auth_mode: DatabricksAuthMode::OAuthM2m,
+                ..
+            })
+        ));
+        assert_eq!(db_m2m_edits.client_secret, SecretEdit::Set("sp-secret".into()));
+
+        // 4. Athena: profile, env, static_keys, cli_sso
+        let at_spec = EngineKind::Athena.spec();
+        let mut at = ConnectionForm::new(EngineKind::Athena);
+        at.name = "Athena Prod".into();
+        assert_eq!(at.cloud_auth_mode, "profile");
+        assert_eq!(
+            at.cloud_fields.get("workgroup").map(String::as_str),
+            Some("primary")
+        );
+        assert_eq!(
+            at.cloud_fields.get("catalog").map(String::as_str),
+            Some("AwsDataCatalog")
+        );
+        at.cloud_fields.insert("region".into(), "us-east-1".into());
+        at.cloud_fields
+            .insert("s3_output_location".into(), "s3://my-bucket/results/".into());
+        at.cloud_fields.insert("aws_profile".into(), "prod".into());
+        let (at_cfg, at_sec) = at.to_config_and_secrets_for_spec(at_spec).unwrap();
+        assert_eq!(
+            at_cfg.engine_options,
+            Some(EngineOptions::Athena {
+                region: "us-east-1".into(),
+                workgroup: "primary".into(),
+                s3_output_location: "s3://my-bucket/results/".into(),
+                catalog: Some("AwsDataCatalog".into()),
+                auth_mode: AwsAuthMode::Profile,
+                aws_profile: Some("prod".into()),
+            })
+        );
+        assert!(applicable_secrets(&at_cfg, at_sec).aws_access_key_id.is_none());
+
+        let mut at_keys = ConnectionForm::from_config_with_spec(&at_cfg, at_spec);
+        at_keys.switch_cloud_auth_mode("static_keys", None, None);
+        at_keys
+            .cloud_fields
+            .insert("aws_access_key_id".into(), "AKIA123".into());
+        at_keys
+            .cloud_fields
+            .insert("aws_secret_access_key".into(), "SECRET123".into());
+        let (at_keys_cfg, at_keys_sec) = at_keys.to_config_and_secrets_for_spec(at_spec).unwrap();
+        let kept_at = applicable_secrets(&at_keys_cfg, at_keys_sec);
+        assert_eq!(kept_at.aws_access_key_id.as_deref(), Some("AKIA123"));
+        assert_eq!(kept_at.aws_secret_access_key.as_deref(), Some("SECRET123"));
+
+        // BigQuery service_account_json mode requires either JSON or path (not necessarily JSON).
+        let mut bq_neither = ConnectionForm::new(EngineKind::BigQuery);
+        bq_neither.name = "BQ Missing Creds".into();
+        bq_neither
+            .cloud_fields
+            .insert("project_id".into(), "my-gcp-proj".into());
+        let errs = bq_neither.validate_for_spec(
+            bq_spec,
+            &StoredSecrets::default(),
+            &StoredSecrets::default(),
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.field == Field::CloudField("service_account_json")),
+            "expected service_account_json error when neither JSON nor path is set: {errs:?}"
+        );
+
+        let mut bq_path_only = bq_neither.clone();
+        bq_path_only
+            .cloud_fields
+            .insert("service_account_path".into(), "/etc/bq/sa.json".into());
+        assert!(
+            bq_path_only
+                .validate_for_spec(bq_spec, &StoredSecrets::default(), &StoredSecrets::default())
+                .is_empty()
+        );
+
+        let bq_stored = StoredSecrets {
+            service_account_json: true,
+            ..Default::default()
+        };
+        assert!(
+            bq_neither
+                .validate_for_spec(bq_spec, &bq_stored, &StoredSecrets::default())
+                .is_empty()
+        );
+
+        // Athena allows blank s3_output_location when the WorkGroup enforces one.
+        let mut at_wg = ConnectionForm::new(EngineKind::Athena);
+        at_wg.name = "Athena WorkGroup Managed".into();
+        at_wg.cloud_fields.insert("region".into(), "us-east-1".into());
+        at_wg.cloud_fields.insert("aws_profile".into(), "prod".into());
+        assert!(
+            at_wg
+                .validate_for_spec(at_spec, &StoredSecrets::default(), &StoredSecrets::default())
+                .is_empty()
+        );
+        at_wg.switch_cloud_auth_mode("env", None, None);
+        assert!(
+            at_wg
+                .validate_for_spec(at_spec, &StoredSecrets::default(), &StoredSecrets::default())
+                .is_empty()
+        );
     }
 }

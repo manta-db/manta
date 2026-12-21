@@ -90,6 +90,26 @@ pub fn render_skill(engine: EngineKind, database: &str, access_mode: AccessMode)
              - Inspect tables with `SHOW TABLES`, `DESCRIBE \"<table>\"`, and `EXPLAIN PLAN FOR SELECT ...`.\n\
              - Pinot tables are ingestion-managed (no SQL DDL); filter on indexed/time columns on large segments."
         }
+        EngineKind::Snowflake => {
+            "- Cloud SQL data warehouse (`\"DATABASE\".\"SCHEMA\".\"TABLE\"`, default schema `PUBLIC`): unquoted identifiers fold to UPPERCASE; quote mixed-case identifiers with double quotes (`\"table\"`).\n\
+             - Inspect metadata with `SHOW DATABASES`, `SHOW SCHEMAS IN DATABASE \"<db>\"`, `SHOW TABLES`, `DESCRIBE TABLE \"<table>\"`, and `EXPLAIN USING TABULAR SELECT ... LIMIT 10`; always include `LIMIT N` to control warehouse compute.\n\
+             - `SYSTEM$*` functions, `COPY INTO`, `PUT`, `GET`, `REMOVE`, `CALL`, `CREATE TASK`, and `EXECUTE IMMEDIATE` require `manta mutate`."
+        }
+        EngineKind::BigQuery => {
+            "- Google BigQuery Standard SQL (`useLegacySql = false`, `` `project.dataset.table` ``): quote identifiers with backticks and always filter on partition/clustering columns plus `LIMIT N` to control bytes scanned.\n\
+             - Inspect schemas via `SELECT * FROM `region-us.INFORMATION_SCHEMA.TABLES` LIMIT 50` or `manta schema`; avoid `SELECT *` on wide tables.\n\
+             - `EXPORT DATA`, `LOAD DATA`, `EXTERNAL_QUERY`, `EXECUTE IMMEDIATE`, `CALL`, and `ASSERT` require `manta mutate`."
+        }
+        EngineKind::Databricks => {
+            "- Databricks SQL / Unity Catalog (`catalog`.`schema`.`table`, default schema `default`): quote identifiers with backticks (`` `table` ``) and always include `LIMIT N`.\n\
+             - Inspect catalogs, schemas, and tables with `SHOW CATALOGS`, `SHOW SCHEMAS IN `main``, `DESCRIBE `<table>``, and `EXPLAIN SELECT ... LIMIT 10`.\n\
+             - `COPY INTO`, `OPTIMIZE`, `VACUUM`, `RESTORE TABLE`, `FSCK REPAIR TABLE`, `CALL`, and `EXECUTE IMMEDIATE` require `manta mutate`."
+        }
+        EngineKind::Athena => {
+            "- Serverless Amazon Athena (Trino/Presto SQL over S3): quote identifiers with double quotes (`\"database\".\"table\"`), always filter on partition columns, and include `LIMIT N` to minimize S3 bytes scanned.\n\
+             - Inspect tables with `SHOW TABLES IN \"<db>\"`, `DESCRIBE \"<db>\".\"<table>\"`, and `EXPLAIN SELECT ... LIMIT 10`.\n\
+             - `UNLOAD`, `MSCK REPAIR TABLE`, and `CALL` require `manta mutate`."
+        }
         EngineKind::MsSql => {
             "- T-SQL dialect: use `SELECT TOP (N) ...` (not `LIMIT`), bracket quoting `[schema].[table]` (`dbo` default schema), and `OFFSET ... ROWS FETCH NEXT ... ROWS ONLY` for paging."
         }
@@ -230,6 +250,74 @@ mod tests {
                 QueryClassifier::classify(EngineKind::Pinot, recommended_read).kind,
                 StatementKind::Read,
                 "Pinot skill query must be Read: {recommended_read}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave3_render_skill_covers_snowflake_bigquery_databricks_and_athena() {
+        use crate::classifier::{QueryClassifier, StatementKind};
+
+        let sf = render_skill(EngineKind::Snowflake, "ANALYTICS", AccessMode::ReadOnly);
+        assert!(sf.contains("Snowflake"), "{sf}");
+        assert!(sf.contains("SHOW DATABASES"), "{sf}");
+        assert!(sf.contains("EXPLAIN USING TABULAR"), "{sf}");
+        for q in [
+            "SHOW DATABASES",
+            "SHOW SCHEMAS IN DATABASE \"ANALYTICS\"",
+            "SHOW TABLES",
+            "DESCRIBE TABLE \"ORDERS\"",
+            "EXPLAIN USING TABULAR SELECT * FROM \"ORDERS\" LIMIT 10",
+        ] {
+            assert_eq!(
+                QueryClassifier::classify(EngineKind::Snowflake, q).kind,
+                StatementKind::Read,
+                "Snowflake skill query must be Read: {q}"
+            );
+        }
+
+        let bq = render_skill(EngineKind::BigQuery, "my_dataset", AccessMode::ApprovalRequired);
+        assert!(bq.contains("BigQuery"), "{bq}");
+        assert!(bq.contains("INFORMATION_SCHEMA.TABLES"), "{bq}");
+        for q in [
+            "SELECT * FROM `region-us.INFORMATION_SCHEMA.TABLES` LIMIT 50",
+            "SELECT * FROM `my-proj.my_dataset.events` LIMIT 10",
+        ] {
+            assert_eq!(
+                QueryClassifier::classify(EngineKind::BigQuery, q).kind,
+                StatementKind::Read,
+                "BigQuery skill query must be Read: {q}"
+            );
+        }
+
+        let db = render_skill(EngineKind::Databricks, "main", AccessMode::ApprovalRequired);
+        assert!(db.contains("Databricks"), "{db}");
+        assert!(db.contains("SHOW CATALOGS"), "{db}");
+        for q in [
+            "SHOW CATALOGS",
+            "SHOW SCHEMAS IN `main`",
+            "DESCRIBE `events`",
+            "EXPLAIN SELECT * FROM `events` LIMIT 10",
+        ] {
+            assert_eq!(
+                QueryClassifier::classify(EngineKind::Databricks, q).kind,
+                StatementKind::Read,
+                "Databricks skill query must be Read: {q}"
+            );
+        }
+
+        let at = render_skill(EngineKind::Athena, "analytics_db", AccessMode::ReadOnly);
+        assert!(at.contains("Athena"), "{at}");
+        assert!(at.contains("SHOW TABLES IN"), "{at}");
+        for q in [
+            "SHOW TABLES IN \"analytics_db\"",
+            "DESCRIBE \"analytics_db\".\"events\"",
+            "EXPLAIN SELECT * FROM \"events\" LIMIT 10",
+        ] {
+            assert_eq!(
+                QueryClassifier::classify(EngineKind::Athena, q).kind,
+                StatementKind::Read,
+                "Athena skill query must be Read: {q}"
             );
         }
     }

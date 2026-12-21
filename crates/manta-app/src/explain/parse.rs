@@ -506,3 +506,441 @@ pub(super) fn parse_tabular(result: &QueryResult) -> Plan {
         ..Default::default()
     }
 }
+
+fn json_u64(val: Option<&Json>) -> Option<u64> {
+    match val? {
+        Json::Number(n) => n.as_u64().or_else(|| n.as_f64().map(|f| f.max(0.0) as u64)),
+        Json::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn json_id_str(val: &Json) -> Option<String> {
+    match val {
+        Json::String(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        }
+        Json::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn parse_parent_ids(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("NULL") {
+        return Vec::new();
+    }
+    if trimmed.starts_with('[')
+        && let Ok(Json::Array(items)) = serde_json::from_str::<Json>(trimmed)
+    {
+        return items.iter().filter_map(json_id_str).collect();
+    }
+    trimmed
+        .trim_matches(|c| matches!(c, '[' | ']'))
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("NULL"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Parses Snowflake `EXPLAIN USING TABULAR` output (`step`, `id`, `parentOperators`, `operation`,
+/// `objects`, `expressions`, `partitionsTotal`, `partitionsAssigned`, `bytesAssigned`) into a
+/// tree of [`PlanNode`]s. Falls back to [`parse_tabular`] when Snowflake's columns are absent.
+pub(super) fn parse_snowflake(result: &QueryResult) -> Plan {
+    let i_op = column(result, "operation");
+    let i_id = column(result, "id");
+    if i_op.is_none() || i_id.is_none() {
+        return parse_tabular(result);
+    }
+
+    let get = |row: &[Value], name: &str| {
+        column(result, name)
+            .and_then(|i| row.get(i))
+            .map(cell_text)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("NULL"))
+    };
+
+    struct SfRow {
+        step: String,
+        parents: Vec<String>,
+        node: PlanNode,
+    }
+
+    let mut rows: Vec<SfRow> = Vec::new();
+    let mut id_to_idx = std::collections::HashMap::<(String, String), usize>::new();
+    let mut unique_id_to_idx = std::collections::HashMap::<String, Option<usize>>::new();
+
+    for (pos, row) in result.rows.iter().enumerate() {
+        let step_opt = get(row, "step");
+        let step = step_opt.clone().unwrap_or_default();
+        let id = get(row, "id").unwrap_or_else(|| pos.to_string());
+        let parents = get(row, "parentOperators")
+            .or_else(|| get(row, "parent_operators"))
+            .map(|s| parse_parent_ids(&s))
+            .unwrap_or_default();
+        let op = get(row, "operation").unwrap_or_else(|| "step".into());
+        let subject = get(row, "objects");
+
+        let mut metrics = Vec::new();
+        if let Some(step_label) = step_opt {
+            metrics.push(format!("step: {step_label}"));
+        }
+        match (get(row, "partitionsAssigned"), get(row, "partitionsTotal")) {
+            (Some(assigned), Some(total)) => {
+                metrics.push(format!("partitions: {assigned}/{total}"));
+            }
+            (Some(assigned), None) => metrics.push(format!("partitionsAssigned: {assigned}")),
+            (None, Some(total)) => metrics.push(format!("partitionsTotal: {total}")),
+            (None, None) => {}
+        }
+        if let Some(bytes_raw) = get(row, "bytesAssigned") {
+            let formatted = bytes_raw
+                .parse::<u64>()
+                .map(crate::server_dashboard::format_bytes)
+                .unwrap_or(bytes_raw);
+            metrics.push(format!("bytesAssigned: {formatted}"));
+        }
+
+        let details = get(row, "expressions").into_iter().collect();
+        let idx = rows.len();
+        id_to_idx.insert((step.clone(), id.clone()), idx);
+        unique_id_to_idx
+            .entry(id)
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some(idx));
+        rows.push(SfRow {
+            step,
+            parents,
+            node: PlanNode {
+                op,
+                subject,
+                metrics,
+                details,
+                ..Default::default()
+            },
+        });
+    }
+
+    if rows.is_empty() {
+        return Plan::default();
+    }
+
+    let mut children_map: Vec<Vec<usize>> = vec![Vec::new(); rows.len()];
+    let mut is_child = vec![false; rows.len()];
+    for (child_idx, row) in rows.iter().enumerate() {
+        let mut attached = false;
+        for parent_id in &row.parents {
+            let resolved = id_to_idx
+                .get(&(row.step.clone(), parent_id.clone()))
+                .copied()
+                .or_else(|| unique_id_to_idx.get(parent_id).and_then(|o| *o));
+            if let Some(parent_idx) = resolved
+                && parent_idx != child_idx
+            {
+                children_map[parent_idx].push(child_idx);
+                attached = true;
+            }
+        }
+        if attached {
+            is_child[child_idx] = true;
+        }
+    }
+
+    fn build_node(
+        idx: usize,
+        rows: &[SfRow],
+        children_map: &[Vec<usize>],
+        visiting: &mut std::collections::HashSet<usize>,
+        depth: usize,
+    ) -> PlanNode {
+        let mut node = rows[idx].node.clone();
+        if depth >= 64 || !visiting.insert(idx) {
+            return node;
+        }
+        for &child_idx in &children_map[idx] {
+            node.children
+                .push(build_node(child_idx, rows, children_map, visiting, depth + 1));
+        }
+        visiting.remove(&idx);
+        node
+    }
+
+    let mut roots = Vec::new();
+    let mut visiting = std::collections::HashSet::new();
+    for (idx, child_flag) in is_child.iter().enumerate() {
+        if !child_flag {
+            roots.push(build_node(idx, &rows, &children_map, &mut visiting, 0));
+        }
+    }
+    if roots.is_empty() {
+        // Defensive fallback if input contains a cycle with no root node.
+        roots.push(build_node(0, &rows, &children_map, &mut visiting, 0));
+    }
+
+    Plan {
+        roots,
+        ..Default::default()
+    }
+}
+
+/// Parses the structured `"bigquery_explain_json"` payload emitted by `BigQueryDriver::explain_query`
+/// (either `mode == "dry_run"` estimate summary or `mode == "query_plan"` multi-stage tree).
+///
+/// Returns `(plan, dry_run_total_bytes)` so the caller can assign dry-run severity without
+/// string-parsing formatted units.
+pub(super) fn parse_bigquery(result: &QueryResult) -> Result<(Plan, Option<u64>), String> {
+    let col_i = column(result, "bigquery_explain_json").unwrap_or(0);
+    let cell = result
+        .rows
+        .first()
+        .and_then(|r| r.get(col_i))
+        .ok_or_else(|| "The database returned no BigQuery plan payload".to_string())?;
+    let json: Json = match cell {
+        Value::Json(j) => j.clone(),
+        other => serde_json::from_str(&cell_text(other))
+            .map_err(|e| format!("Unreadable BigQuery plan JSON: {e}"))?,
+    };
+
+    let mode = json
+        .get("mode")
+        .and_then(Json::as_str)
+        .unwrap_or("dry_run");
+    let total_bytes = json_u64(json.get("total_bytes_processed")).unwrap_or(0);
+    let statement_type = json
+        .get("statement_type")
+        .and_then(Json::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("SELECT")
+        .to_string();
+    let referenced_tables: Vec<String> = json
+        .get("referenced_tables")
+        .and_then(Json::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Json::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let formatted_bytes = crate::server_dashboard::format_bytes(total_bytes);
+
+    if mode != "query_plan" {
+        let root = PlanNode {
+            op: "Dry Run Estimate".into(),
+            subject: Some(statement_type),
+            metrics: vec![
+                format!("Estimated scan: {formatted_bytes}"),
+                format!("Referenced tables: {}", referenced_tables.len()),
+            ],
+            details: referenced_tables,
+            ..Default::default()
+        };
+        let plan = Plan {
+            roots: vec![root],
+            summary: Some(format!("Estimated scan {formatted_bytes} (dry run — 0 bytes billed)")),
+            analyzed: false,
+            ..Default::default()
+        };
+        return Ok((plan, Some(total_bytes)));
+    }
+
+    let stages = json
+        .get("stages")
+        .and_then(Json::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if stages.is_empty() {
+        let root = PlanNode {
+            op: "Query Plan".into(),
+            subject: Some(statement_type),
+            metrics: vec![
+                format!("Processed: {formatted_bytes}"),
+                format!("Referenced tables: {}", referenced_tables.len()),
+            ],
+            details: referenced_tables,
+            ..Default::default()
+        };
+        return Ok((
+            Plan {
+                roots: vec![root],
+                summary: Some(format!("Processed {formatted_bytes}")),
+                analyzed: true,
+                ..Default::default()
+            },
+            None,
+        ));
+    }
+
+    struct BqStage {
+        input_ids: Vec<String>,
+        slot_ms: u64,
+        node: PlanNode,
+    }
+
+    let mut parsed: Vec<BqStage> = Vec::with_capacity(stages.len());
+    let mut id_to_idx = std::collections::HashMap::<String, usize>::new();
+    let mut total_slot_ms: u64 = 0;
+
+    for (pos, stage) in stages.iter().enumerate() {
+        let id = stage
+            .get("id")
+            .and_then(json_id_str)
+            .unwrap_or_else(|| pos.to_string());
+        let name = stage
+            .get("name")
+            .and_then(Json::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Stage {id}"));
+        let input_ids: Vec<String> = stage
+            .get("inputStages")
+            .and_then(Json::as_array)
+            .map(|arr| arr.iter().filter_map(json_id_str).collect())
+            .unwrap_or_default();
+        let records_read = json_u64(stage.get("recordsRead"));
+        let records_written = json_u64(stage.get("recordsWritten"));
+        let slot_ms = json_u64(stage.get("slotMs")).unwrap_or(0);
+        total_slot_ms = total_slot_ms.saturating_add(slot_ms);
+        let shuffle_bytes = json_u64(stage.get("shuffleOutputBytes"));
+
+        let mut metrics = Vec::new();
+        if let Some(rr) = records_read {
+            metrics.push(format!("Records read: {rr}"));
+        }
+        if let Some(rw) = records_written {
+            metrics.push(format!("Records written: {rw}"));
+        }
+        if slot_ms > 0 {
+            metrics.push(format!("Slot ms: {slot_ms}"));
+        }
+        if let Some(sb) = shuffle_bytes {
+            metrics.push(format!(
+                "Shuffle output: {}",
+                crate::server_dashboard::format_bytes(sb)
+            ));
+        }
+
+        let details: Vec<String> = stage
+            .get("steps")
+            .and_then(Json::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|step| {
+                        let kind = step.get("kind").and_then(Json::as_str)?;
+                        let substeps: Vec<&str> = step
+                            .get("substeps")
+                            .and_then(Json::as_array)
+                            .map(|subs| subs.iter().filter_map(Json::as_str).collect())
+                            .unwrap_or_default();
+                        if substeps.is_empty() {
+                            Some(kind.to_string())
+                        } else {
+                            Some(format!("{kind}: {}", substeps.join("; ")))
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let idx = parsed.len();
+        id_to_idx.insert(id.clone(), idx);
+        parsed.push(BqStage {
+            input_ids,
+            slot_ms,
+            node: PlanNode {
+                op: name,
+                subject: Some(format!("id {id}")),
+                actual_rows: records_written.or(records_read).map(|r| r as f64),
+                metrics,
+                details,
+                ..Default::default()
+            },
+        });
+    }
+
+    let mut is_child = vec![false; parsed.len()];
+    let mut children_map: Vec<Vec<usize>> = vec![Vec::new(); parsed.len()];
+    for (parent_idx, stage) in parsed.iter().enumerate() {
+        for input_id in &stage.input_ids {
+            if let Some(&child_idx) = id_to_idx.get(input_id)
+                && child_idx != parent_idx
+            {
+                children_map[parent_idx].push(child_idx);
+                is_child[child_idx] = true;
+            }
+        }
+    }
+
+    fn build_stage_node(
+        idx: usize,
+        parsed: &[BqStage],
+        children_map: &[Vec<usize>],
+        total_slot_ms: u64,
+        visiting: &mut std::collections::HashSet<usize>,
+        depth: usize,
+    ) -> PlanNode {
+        let mut node = parsed[idx].node.clone();
+        if total_slot_ms > 0 {
+            node.weight = Some(parsed[idx].slot_ms as f64 / total_slot_ms as f64);
+        }
+        if depth >= 64 || !visiting.insert(idx) {
+            return node;
+        }
+        for &child_idx in &children_map[idx] {
+            node.children.push(build_stage_node(
+                child_idx,
+                parsed,
+                children_map,
+                total_slot_ms,
+                visiting,
+                depth + 1,
+            ));
+        }
+        visiting.remove(&idx);
+        node
+    }
+
+    let mut roots = Vec::new();
+    let mut visiting = std::collections::HashSet::new();
+    for (idx, child_flag) in is_child.iter().enumerate() {
+        if !child_flag {
+            roots.push(build_stage_node(
+                idx,
+                &parsed,
+                &children_map,
+                total_slot_ms,
+                &mut visiting,
+                0,
+            ));
+        }
+    }
+    if roots.is_empty() {
+        roots.push(build_stage_node(
+            parsed.len() - 1,
+            &parsed,
+            &children_map,
+            total_slot_ms,
+            &mut visiting,
+            0,
+        ));
+    }
+
+    let mut summary = format!("Processed {formatted_bytes} · {} stages", parsed.len());
+    if total_slot_ms > 0 {
+        summary.push_str(&format!(" · {total_slot_ms} slot ms"));
+    }
+
+    Ok((
+        Plan {
+            roots,
+            summary: Some(summary),
+            analyzed: true,
+            ..Default::default()
+        },
+        None,
+    ))
+}

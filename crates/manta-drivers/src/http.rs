@@ -365,7 +365,7 @@ fn parse_retry_after(headers: &HeaderMap, attempt: usize) -> Duration {
         .min(MAX_RETRY_AFTER)
 }
 
-fn sanitize_reqwest_error(mut err: reqwest::Error) -> String {
+pub(crate) fn sanitize_reqwest_error(mut err: reqwest::Error) -> String {
     if let Some(url) = err.url_mut() {
         url.set_query(None);
         url.set_fragment(None);

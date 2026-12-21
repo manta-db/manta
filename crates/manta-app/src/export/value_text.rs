@@ -21,6 +21,9 @@ pub(crate) fn sql_literal(engine: EngineKind, v: &Value, exact: bool) -> String 
                 | SqlParserDialectKind::DuckDb
                 | SqlParserDialectKind::ClickHouse
                 | SqlParserDialectKind::Trino
+                | SqlParserDialectKind::Snowflake
+                | SqlParserDialectKind::BigQuery
+                | SqlParserDialectKind::Databricks
                 | SqlParserDialectKind::Generic
         )
     });
@@ -55,7 +58,9 @@ pub(crate) fn sql_literal(engine: EngineKind, v: &Value, exact: bool) -> String 
             let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
             match sql_spec.and_then(|s| s.type_family_group) {
                 Some(TypeFamilyGroup::Postgres) => format!("'\\x{hex}'::bytea"),
-                Some(TypeFamilyGroup::Redshift) => format!("FROM_HEX('{hex}')"),
+                Some(TypeFamilyGroup::Redshift | TypeFamilyGroup::BigQuery) => {
+                    format!("FROM_HEX('{hex}')")
+                }
                 Some(TypeFamilyGroup::QuestDb) => format!("'\\x{hex}'"),
                 Some(
                     TypeFamilyGroup::MySql
@@ -66,7 +71,9 @@ pub(crate) fn sql_literal(engine: EngineKind, v: &Value, exact: bool) -> String 
                     | TypeFamilyGroup::ClickHouse
                     | TypeFamilyGroup::Trino
                     | TypeFamilyGroup::Druid
-                    | TypeFamilyGroup::Pinot,
+                    | TypeFamilyGroup::Pinot
+                    | TypeFamilyGroup::Snowflake
+                    | TypeFamilyGroup::Databricks,
                 )
                 | None => format!("X'{hex}'"),
             }
@@ -160,5 +167,9 @@ mod tests {
         assert_eq!(sql_literal(EngineKind::Presto, &bytes, false), "X'dead'");
         assert_eq!(sql_literal(EngineKind::Druid, &bytes, false), "X'dead'");
         assert_eq!(sql_literal(EngineKind::Pinot, &bytes, false), "X'dead'");
+        assert_eq!(sql_literal(EngineKind::Snowflake, &bytes, false), "X'dead'");
+        assert_eq!(sql_literal(EngineKind::BigQuery, &bytes, false), "FROM_HEX('dead')");
+        assert_eq!(sql_literal(EngineKind::Databricks, &bytes, false), "X'dead'");
+        assert_eq!(sql_literal(EngineKind::Athena, &bytes, false), "X'dead'");
     }
 }

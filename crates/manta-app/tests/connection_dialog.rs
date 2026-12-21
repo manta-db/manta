@@ -60,6 +60,14 @@ fn step_clamps_in_list_order() {
     p.step(1);
     assert_eq!(p.current(), Some(EngineKind::Pinot));
     p.step(1);
+    assert_eq!(p.current(), Some(EngineKind::Snowflake));
+    p.step(1);
+    assert_eq!(p.current(), Some(EngineKind::BigQuery));
+    p.step(1);
+    assert_eq!(p.current(), Some(EngineKind::Databricks));
+    p.step(1);
+    assert_eq!(p.current(), Some(EngineKind::Athena));
+    p.step(1);
     assert_eq!(p.current(), Some(EngineKind::MongoDb));
     p.step(1);
     assert_eq!(p.current(), Some(EngineKind::Redis));
@@ -79,7 +87,7 @@ fn headings_only_when_categories_mix() {
     // DuckDB (Analytics) joins the relational engines.
     assert!(Picker::default().show_headings());
     let mut p = Picker::default();
-    p.set_query("sql");
+    p.set_query("mysql");
     assert!(!p.show_headings());
 }
 
@@ -105,6 +113,10 @@ fn tabs_per_kind() {
     assert_eq!(
         manta_app::connection_dialog::tabs_for_engine(EngineKind::DuckDb),
         [FormTab::General, FormTab::Safety]
+    );
+    assert_eq!(
+        manta_app::connection_dialog::tabs_for_engine(EngineKind::Snowflake),
+        [FormTab::General, FormTab::Tls, FormTab::Safety]
     );
 }
 

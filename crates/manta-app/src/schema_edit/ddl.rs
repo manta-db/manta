@@ -91,6 +91,9 @@ pub fn build_rename_table_sql(engine: EngineKind, object: &str, new_name: &str) 
             | SqlParserDialectKind::ClickHouse
             | SqlParserDialectKind::DuckDb
             | SqlParserDialectKind::Trino
+            | SqlParserDialectKind::Snowflake
+            | SqlParserDialectKind::BigQuery
+            | SqlParserDialectKind::Databricks
             | SqlParserDialectKind::Generic,
         )
         | None => format!("ALTER TABLE {qualified} RENAME TO {new_ident};"),

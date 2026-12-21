@@ -201,6 +201,9 @@ fn supports_driver_execute_script(engine: EngineKind) -> bool {
             SqlParserDialectKind::MsSql
             | SqlParserDialectKind::ClickHouse
             | SqlParserDialectKind::Trino
+            | SqlParserDialectKind::Snowflake
+            | SqlParserDialectKind::BigQuery
+            | SqlParserDialectKind::Databricks
             | SqlParserDialectKind::Generic,
         )
         | None => false,

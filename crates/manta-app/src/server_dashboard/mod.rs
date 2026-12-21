@@ -1,7 +1,9 @@
 //! GPUI-free domain logic for the Server Dashboard & Maintenance tab:
 //! dialect SQL builders, session/metric parsers, filters, safety checks, and formatters.
 
+mod bigquery;
 mod clickhouse;
+mod databricks;
 pub mod dialect;
 mod druid;
 mod duckdb;
@@ -9,6 +11,7 @@ mod mysql;
 mod olap_mysql;
 mod postgres;
 mod redshift;
+mod snowflake;
 mod sqlite;
 mod trino;
 

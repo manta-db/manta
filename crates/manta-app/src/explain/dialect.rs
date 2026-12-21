@@ -25,6 +25,8 @@ pub struct SqliteExplain;
 pub struct TabularExplain;
 pub struct TrinoExplain;
 pub struct ExplainPlanFor;
+pub struct SnowflakeExplain;
+pub struct BigQueryExplain;
 
 static POSTGRES_EXPLAIN: PostgresExplain = PostgresExplain;
 static MYSQL_EXPLAIN: MySqlExplain = MySqlExplain;
@@ -33,6 +35,10 @@ static SQLITE_EXPLAIN: SqliteExplain = SqliteExplain;
 static TABULAR_EXPLAIN: TabularExplain = TabularExplain;
 static TRINO_EXPLAIN: TrinoExplain = TrinoExplain;
 static EXPLAIN_PLAN_FOR: ExplainPlanFor = ExplainPlanFor;
+static SNOWFLAKE_EXPLAIN: SnowflakeExplain = SnowflakeExplain;
+static BIGQUERY_EXPLAIN: BigQueryExplain = BigQueryExplain;
+
+const BIGQUERY_MEDIUM_SCAN_BYTES: u64 = 1_073_741_824; // 1 GiB
 
 fn postgres_unweighed(_node: &PlanNode) -> Severity {
     Severity::Neutral
@@ -336,6 +342,50 @@ impl ExplainDialect for ExplainPlanFor {
     }
 }
 
+impl ExplainDialect for SnowflakeExplain {
+    fn supports_analyze(&self) -> bool {
+        false
+    }
+
+    fn wrap_explain_sql(&self, sql: &str, _analyze: bool) -> String {
+        format!("EXPLAIN USING TABULAR {sql}")
+    }
+
+    fn parse_plan(&self, result: &QueryResult) -> Result<Plan, String> {
+        Ok(finalize_plan(
+            result,
+            parse::parse_snowflake(result),
+            tabular_unweighed,
+        ))
+    }
+}
+
+impl ExplainDialect for BigQueryExplain {
+    fn supports_analyze(&self) -> bool {
+        true
+    }
+
+    fn wrap_explain_sql(&self, sql: &str, _analyze: bool) -> String {
+        // BigQueryDriver::explain_query intercepts run_explain directly (dryRun / queryPlan).
+        sql.to_string()
+    }
+
+    fn parse_plan(&self, result: &QueryResult) -> Result<Plan, String> {
+        let (raw_plan, dry_run_bytes) = parse::parse_bigquery(result)?;
+        let mut plan = finalize_plan(result, raw_plan, postgres_unweighed);
+        if let Some(bytes) = dry_run_bytes
+            && let Some(root) = plan.roots.first_mut()
+        {
+            root.severity = if bytes >= BIGQUERY_MEDIUM_SCAN_BYTES {
+                Severity::Medium
+            } else {
+                Severity::Low
+            };
+        }
+        Ok(plan)
+    }
+}
+
 /// Resolves the [`ExplainDialect`] implementation or explicit gap state for `engine`.
 pub fn explain_dialect(engine: EngineKind) -> DialectSupport<dyn ExplainDialect> {
     match engine {
@@ -349,9 +399,13 @@ pub fn explain_dialect(engine: EngineKind) -> DialectSupport<dyn ExplainDialect>
         | EngineKind::Redshift
         | EngineKind::Doris
         | EngineKind::StarRocks
-        | EngineKind::QuestDb => DialectSupport::Supported(&TABULAR_EXPLAIN),
+        | EngineKind::QuestDb
+        | EngineKind::Databricks
+        | EngineKind::Athena => DialectSupport::Supported(&TABULAR_EXPLAIN),
         EngineKind::Trino | EngineKind::Presto => DialectSupport::Supported(&TRINO_EXPLAIN),
         EngineKind::Druid | EngineKind::Pinot => DialectSupport::Supported(&EXPLAIN_PLAN_FOR),
+        EngineKind::Snowflake => DialectSupport::Supported(&SNOWFLAKE_EXPLAIN),
+        EngineKind::BigQuery => DialectSupport::Supported(&BIGQUERY_EXPLAIN),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB .explain() plan parser"),
         EngineKind::Redis => DialectSupport::NotApplicable("Redis has no query execution plan"),
     }
@@ -631,6 +685,236 @@ mod tests {
 
             let wrapped = dialect.wrap_explain_sql("SELECT count(*) FROM events", false);
             assert_eq!(wrapped, "EXPLAIN PLAN FOR SELECT count(*) FROM events");
+            assert_eq!(
+                manta_core::classifier::QueryClassifier::classify(engine, &wrapped).kind,
+                manta_core::classifier::StatementKind::Read,
+                "{engine:?}: {wrapped}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave3_cloud_explain_dialects_parse_snowflake_bigquery_databricks_athena() {
+        // Snowflake tabular plan with parentOperators tree wiring + TableScan severity.
+        let sf_dialect = explain_dialect(EngineKind::Snowflake)
+            .as_supported()
+            .expect("Snowflake explain supported");
+        assert!(!sf_dialect.supports_analyze());
+        let sf_wrapped = sf_dialect.wrap_explain_sql("SELECT * FROM orders", false);
+        assert_eq!(sf_wrapped, "EXPLAIN USING TABULAR SELECT * FROM orders");
+        assert_eq!(
+            manta_core::classifier::QueryClassifier::classify(EngineKind::Snowflake, &sf_wrapped)
+                .kind,
+            manta_core::classifier::StatementKind::Read
+        );
+        let sf_qr = result(
+            &[
+                "step",
+                "id",
+                "parentOperators",
+                "operation",
+                "objects",
+                "expressions",
+                "partitionsTotal",
+                "partitionsAssigned",
+                "bytesAssigned",
+            ],
+            vec![
+                vec![
+                    Value::Int(1),
+                    Value::Int(0),
+                    Value::Null,
+                    Value::Text("GlobalStats".into()),
+                    Value::Null,
+                    Value::Null,
+                    Value::Int(10),
+                    Value::Int(4),
+                    Value::Int(2048),
+                ],
+                vec![
+                    Value::Int(1),
+                    Value::Int(1),
+                    Value::Text("[0]".into()),
+                    Value::Text("Result".into()),
+                    Value::Null,
+                    Value::Text("ORDERS.ID".into()),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                ],
+                vec![
+                    Value::Int(1),
+                    Value::Int(2),
+                    Value::Text("[1]".into()),
+                    Value::Text("TableScan".into()),
+                    Value::Text("ANALYTICS.PUBLIC.ORDERS".into()),
+                    Value::Text("ID, AMOUNT".into()),
+                    Value::Int(10),
+                    Value::Int(4),
+                    Value::Int(2048),
+                ],
+            ],
+        );
+        let sf_plan = sf_dialect.parse_plan(&sf_qr).unwrap();
+        assert!(!sf_plan.analyzed);
+        assert_eq!(sf_plan.roots.len(), 1);
+        assert_eq!(sf_plan.roots[0].op, "GlobalStats");
+        assert_eq!(sf_plan.roots[0].children.len(), 1);
+        assert_eq!(sf_plan.roots[0].children[0].op, "Result");
+        assert_eq!(sf_plan.roots[0].children[0].children.len(), 1);
+        let scan = &sf_plan.roots[0].children[0].children[0];
+        assert_eq!(scan.op, "TableScan");
+        assert_eq!(scan.subject.as_deref(), Some("ANALYTICS.PUBLIC.ORDERS"));
+        assert_eq!(scan.severity, Severity::Medium);
+        assert!(scan.metrics.iter().any(|m| m.contains("4/10")));
+        assert!(scan.metrics.iter().any(|m| m.contains("2.0 KiB")));
+
+        // Snowflake multi-step plan where Step 1 and Step 2 reuse id = 0 and id = 1.
+        let sf_multi_qr = result(
+            &["step", "id", "parentOperators", "operation", "objects"],
+            vec![
+                vec![
+                    Value::Int(1),
+                    Value::Int(0),
+                    Value::Null,
+                    Value::Text("GlobalStats".into()),
+                    Value::Null,
+                ],
+                vec![
+                    Value::Int(1),
+                    Value::Int(1),
+                    Value::Text("[0]".into()),
+                    Value::Text("TableScan".into()),
+                    Value::Text("DB.S.STEP1_TBL".into()),
+                ],
+                vec![
+                    Value::Int(2),
+                    Value::Int(0),
+                    Value::Null,
+                    Value::Text("GlobalStats".into()),
+                    Value::Null,
+                ],
+                vec![
+                    Value::Int(2),
+                    Value::Int(1),
+                    Value::Text("[0]".into()),
+                    Value::Text("TableScan".into()),
+                    Value::Text("DB.S.STEP2_TBL".into()),
+                ],
+            ],
+        );
+        let sf_multi = sf_dialect.parse_plan(&sf_multi_qr).unwrap();
+        assert_eq!(sf_multi.roots.len(), 2);
+        assert_eq!(sf_multi.roots[0].children.len(), 1);
+        assert_eq!(
+            sf_multi.roots[0].children[0].subject.as_deref(),
+            Some("DB.S.STEP1_TBL")
+        );
+        assert_eq!(sf_multi.roots[1].children.len(), 1);
+        assert_eq!(
+            sf_multi.roots[1].children[0].subject.as_deref(),
+            Some("DB.S.STEP2_TBL")
+        );
+
+        // BigQuery dryRun estimate (< 1 GiB = Low, >= 1 GiB = Medium).
+        let bq_dialect = explain_dialect(EngineKind::BigQuery)
+            .as_supported()
+            .expect("BigQuery explain supported");
+        assert!(bq_dialect.supports_analyze());
+        let dry_small = result(
+            &["bigquery_explain_json"],
+            vec![vec![Value::Json(serde_json::json!({
+                "mode": "dry_run",
+                "total_bytes_processed": 4096,
+                "statement_type": "SELECT",
+                "referenced_tables": ["proj.ds.orders", "proj.ds.users"],
+                "stages": [],
+            }))]],
+        );
+        let plan_small = bq_dialect.parse_plan(&dry_small).unwrap();
+        assert!(!plan_small.analyzed);
+        assert_eq!(plan_small.roots.len(), 1);
+        assert_eq!(plan_small.roots[0].op, "Dry Run Estimate");
+        assert_eq!(plan_small.roots[0].subject.as_deref(), Some("SELECT"));
+        assert_eq!(plan_small.roots[0].severity, Severity::Low);
+        assert_eq!(
+            plan_small.roots[0].metrics,
+            vec!["Estimated scan: 4.0 KiB", "Referenced tables: 2"]
+        );
+        assert_eq!(
+            plan_small.roots[0].details,
+            vec!["proj.ds.orders", "proj.ds.users"]
+        );
+
+        let dry_large = result(
+            &["bigquery_explain_json"],
+            vec![vec![Value::Json(serde_json::json!({
+                "mode": "dry_run",
+                "total_bytes_processed": 2_147_483_648u64,
+                "statement_type": "SELECT",
+                "referenced_tables": ["proj.ds.events"],
+                "stages": [],
+            }))]],
+        );
+        let plan_large = bq_dialect.parse_plan(&dry_large).unwrap();
+        assert_eq!(plan_large.roots[0].severity, Severity::Medium);
+        assert!(plan_large.roots[0].metrics[0].contains("2.0 GiB"));
+
+        // BigQuery queryPlan multi-stage tree wired via inputStages with slotMs weights.
+        let bq_plan_qr = result(
+            &["bigquery_explain_json"],
+            vec![vec![Value::Json(serde_json::json!({
+                "mode": "query_plan",
+                "total_bytes_processed": 10_485_760u64,
+                "statement_type": "SELECT",
+                "referenced_tables": ["proj.ds.orders"],
+                "stages": [
+                    {
+                        "id": "0",
+                        "name": "S00: Input",
+                        "inputStages": [],
+                        "recordsRead": "1000",
+                        "recordsWritten": "200",
+                        "slotMs": "300",
+                        "shuffleOutputBytes": "1024",
+                        "steps": [{"kind": "READ", "substeps": ["$1:id FROM orders"]}]
+                    },
+                    {
+                        "id": "1",
+                        "name": "S01: Output",
+                        "inputStages": ["0"],
+                        "recordsRead": "200",
+                        "recordsWritten": "10",
+                        "slotMs": "700",
+                        "shuffleOutputBytes": "512",
+                        "steps": [{"kind": "WRITE", "substeps": ["$1 TO __stage01_output"]}]
+                    }
+                ],
+            }))]],
+        );
+        let bq_plan = bq_dialect.parse_plan(&bq_plan_qr).unwrap();
+        assert!(bq_plan.analyzed);
+        assert_eq!(bq_plan.roots.len(), 1);
+        assert_eq!(bq_plan.roots[0].op, "S01: Output");
+        assert!((bq_plan.roots[0].weight.unwrap() - 0.7).abs() < 1e-6);
+        assert_eq!(bq_plan.roots[0].severity, Severity::High);
+        assert_eq!(bq_plan.roots[0].children.len(), 1);
+        assert_eq!(bq_plan.roots[0].children[0].op, "S00: Input");
+        assert!((bq_plan.roots[0].children[0].weight.unwrap() - 0.3).abs() < 1e-6);
+        assert_eq!(bq_plan.roots[0].children[0].severity, Severity::High);
+        assert!(
+            bq_plan.roots[0].children[0]
+                .details
+                .iter()
+                .any(|d| d.contains("READ:"))
+        );
+
+        // Databricks & Athena reuse TabularExplain and classify as Read.
+        for engine in [EngineKind::Databricks, EngineKind::Athena] {
+            let dialect = explain_dialect(engine).as_supported().unwrap();
+            assert!(!dialect.supports_analyze(), "{engine:?}");
+            let wrapped = dialect.wrap_explain_sql("SELECT 1", false);
+            assert_eq!(wrapped, "EXPLAIN SELECT 1");
             assert_eq!(
                 manta_core::classifier::QueryClassifier::classify(engine, &wrapped).kind,
                 manta_core::classifier::StatementKind::Read,

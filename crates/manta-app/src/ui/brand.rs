@@ -79,7 +79,11 @@ pub fn engine_icon(e: EngineKind) -> BrandIcon {
         | EngineKind::Trino
         | EngineKind::Presto
         | EngineKind::Druid
-        | EngineKind::Pinot => return brand_fallback(e),
+        | EngineKind::Pinot
+        | EngineKind::Snowflake
+        | EngineKind::BigQuery
+        | EngineKind::Databricks
+        | EngineKind::Athena => return brand_fallback(e),
     };
     BrandIcon::Mono { path, fg, bg }
 }
@@ -104,6 +108,10 @@ pub fn brand_fallback(e: EngineKind) -> BrandIcon {
         EngineKind::Presto => ("PR", WHITE, 0x1e40af),
         EngineKind::Druid => ("DU", WHITE, 0x0e7490),
         EngineKind::Pinot => ("PN", WHITE, 0x9a3412),
+        EngineKind::Snowflake => ("SF", WHITE, 0x0369a1),
+        EngineKind::BigQuery => ("BQ", WHITE, 0x1967d2),
+        EngineKind::Databricks => ("DB", WHITE, 0xb91c1c),
+        EngineKind::Athena => ("AT", WHITE, 0x5b21b6),
         EngineKind::MongoDb => ("MG", WHITE, 0x00684a),
         EngineKind::Redis => ("RD", WHITE, 0xa41e11),
     };
