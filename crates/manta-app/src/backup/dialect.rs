@@ -9,10 +9,12 @@ use manta_core::engine_spec::DialectSupport;
 use super::duckdb::is_duckdb_magic;
 use super::temp_secrets::TempSecretDir;
 use super::tools::{
-    CommandSpec, MysqlFlavor, ToolInfo, ToolKind, append_clickhouse_connection,
-    append_mysql_connection, append_pg_connection_with_user, append_trino_presto_connection,
-    build_mysql_dump_command_with_flavor, build_mysql_restore_command_with_flavor,
-    build_pg_dump_command, build_pg_restore_command, clickhouse_native_port, default_env_removals,
+    CommandSpec, MysqlFlavor, ToolInfo, ToolKind, append_bigquery_cli_connection,
+    append_clickhouse_connection, append_databricks_cli_connection, append_mysql_connection,
+    append_pg_connection_with_user, append_snowflake_cli_connection,
+    append_trino_presto_connection, build_mysql_dump_command_with_flavor,
+    build_mysql_restore_command_with_flavor, build_pg_dump_command, build_pg_restore_command,
+    clickhouse_native_port, default_env_removals,
 };
 use crate::form::default_port;
 use super::{BackupFormat, BackupOptions, RestoreFileProbe, RestoreFormat, RestoreOptions};
@@ -146,6 +148,9 @@ pub struct TrinoCli {
     tool: ToolKind,
     password_env_var: &'static str,
 }
+pub struct SnowCli;
+pub struct BigQueryCli;
+pub struct DatabricksCli;
 
 pub static POSTGRES_CLI: PostgresCli = PostgresCli {
     default_user: "postgres",
@@ -176,6 +181,9 @@ pub static PRESTO_CLI: TrinoCli = TrinoCli {
     tool: ToolKind::PrestoCli,
     password_env_var: "PRESTO_PASSWORD",
 };
+pub static SNOW_CLI: SnowCli = SnowCli;
+pub static BIGQUERY_CLI: BigQueryCli = BigQueryCli;
+pub static DATABRICKS_CLI: DatabricksCli = DatabricksCli;
 
 impl InteractiveCliDialect for PostgresCli {
     fn cli_tool(&self) -> ToolKind {
@@ -399,6 +407,95 @@ impl InteractiveCliDialect for TrinoCli {
             &mut args,
             &mut env,
         )?;
+        Ok(CommandSpec {
+            program: ctx.tool.path.clone(),
+            args,
+            env_additions: env,
+            env_removals: default_env_removals(),
+        })
+    }
+}
+
+impl InteractiveCliDialect for SnowCli {
+    fn cli_tool(&self) -> ToolKind {
+        ToolKind::SnowCli
+    }
+
+    fn display_name(&self) -> &'static str {
+        ToolKind::SnowCli.display_name_for(false)
+    }
+
+    fn install_hint(&self) -> &'static str {
+        ToolKind::SnowCli.install_hint_for(false)
+    }
+
+    fn remote_port(&self, _cfg: &ConnectionConfig) -> Option<u16> {
+        None
+    }
+
+    fn build_cli_command(&self, ctx: &mut CliCommandContext<'_>) -> Result<CommandSpec, String> {
+        let mut args = Vec::new();
+        let mut env = Vec::new();
+        append_snowflake_cli_connection(ctx.cfg, ctx.secrets, ctx.database, &mut args, &mut env)?;
+        Ok(CommandSpec {
+            program: ctx.tool.path.clone(),
+            args,
+            env_additions: env,
+            env_removals: default_env_removals(),
+        })
+    }
+}
+
+impl InteractiveCliDialect for BigQueryCli {
+    fn cli_tool(&self) -> ToolKind {
+        ToolKind::BigQueryCli
+    }
+
+    fn display_name(&self) -> &'static str {
+        ToolKind::BigQueryCli.display_name_for(false)
+    }
+
+    fn install_hint(&self) -> &'static str {
+        ToolKind::BigQueryCli.install_hint_for(false)
+    }
+
+    fn remote_port(&self, _cfg: &ConnectionConfig) -> Option<u16> {
+        None
+    }
+
+    fn build_cli_command(&self, ctx: &mut CliCommandContext<'_>) -> Result<CommandSpec, String> {
+        let mut args = Vec::new();
+        append_bigquery_cli_connection(ctx.cfg, &mut args)?;
+        Ok(CommandSpec {
+            program: ctx.tool.path.clone(),
+            args,
+            env_additions: Vec::new(),
+            env_removals: default_env_removals(),
+        })
+    }
+}
+
+impl InteractiveCliDialect for DatabricksCli {
+    fn cli_tool(&self) -> ToolKind {
+        ToolKind::DatabricksCli
+    }
+
+    fn display_name(&self) -> &'static str {
+        ToolKind::DatabricksCli.display_name_for(false)
+    }
+
+    fn install_hint(&self) -> &'static str {
+        ToolKind::DatabricksCli.install_hint_for(false)
+    }
+
+    fn remote_port(&self, _cfg: &ConnectionConfig) -> Option<u16> {
+        None
+    }
+
+    fn build_cli_command(&self, ctx: &mut CliCommandContext<'_>) -> Result<CommandSpec, String> {
+        let mut args = Vec::new();
+        let mut env = Vec::new();
+        append_databricks_cli_connection(ctx.cfg, ctx.secrets, ctx.database, &mut args, &mut env)?;
         Ok(CommandSpec {
             program: ctx.tool.path.clone(),
             args,
@@ -814,10 +911,18 @@ pub fn backup_dialect(engine: EngineKind) -> DialectSupport<dyn BackupDialect> {
         EngineKind::Pinot => DialectSupport::NotApplicable(
             "Apache Pinot stores immutable segments in deep storage and controller configs rather than client-side SQL dumps",
         ),
-        EngineKind::Snowflake
-        | EngineKind::BigQuery
-        | EngineKind::Databricks
-        | EngineKind::Athena => DialectSupport::Todo("Wave 3 Task 6"),
+        EngineKind::Snowflake => DialectSupport::NotApplicable(
+            "Snowflake uses cloud-managed Time Travel, Fail-safe, and COPY INTO stages rather than client-side local dumps",
+        ),
+        EngineKind::BigQuery => DialectSupport::NotApplicable(
+            "Google BigQuery uses cloud-managed snapshots, Time Travel, and EXPORT DATA to GCS rather than client-side local dumps",
+        ),
+        EngineKind::Databricks => DialectSupport::NotApplicable(
+            "Databricks Delta Lake and Unity Catalog manage cloud storage and Time Travel rather than client-side local dumps",
+        ),
+        EngineKind::Athena => DialectSupport::NotApplicable(
+            "Amazon Athena is a serverless query engine over S3 and owns no local storage for client-side dumps",
+        ),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB mongodump/mongorestore"),
         EngineKind::Redis => DialectSupport::Todo("Redis RDB/AOF backup & restore"),
     }
@@ -844,10 +949,12 @@ pub fn interactive_cli_dialect(engine: EngineKind) -> DialectSupport<dyn Interac
         EngineKind::Pinot => DialectSupport::NotApplicable(
             "Apache Pinot is queried via broker HTTP SQL API and does not ship a standard interactive SQL CLI",
         ),
-        EngineKind::Snowflake
-        | EngineKind::BigQuery
-        | EngineKind::Databricks
-        | EngineKind::Athena => DialectSupport::Todo("Wave 3 Task 6"),
+        EngineKind::Snowflake => DialectSupport::Supported(&SNOW_CLI),
+        EngineKind::BigQuery => DialectSupport::Supported(&BIGQUERY_CLI),
+        EngineKind::Databricks => DialectSupport::Supported(&DATABRICKS_CLI),
+        EngineKind::Athena => DialectSupport::NotApplicable(
+            "Amazon Athena is queried via AWS API and does not ship an interactive SQL shell CLI",
+        ),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB mongosh interactive CLI"),
         EngineKind::Redis => DialectSupport::Todo("Redis redis-cli interactive CLI"),
     }
@@ -942,6 +1049,10 @@ mod tests {
             EngineKind::Presto,
             EngineKind::Druid,
             EngineKind::Pinot,
+            EngineKind::Snowflake,
+            EngineKind::BigQuery,
+            EngineKind::Databricks,
+            EngineKind::Athena,
         ] {
             assert!(
                 matches!(backup_dialect(engine), DialectSupport::NotApplicable(_)),
@@ -982,7 +1093,25 @@ mod tests {
         assert_eq!(presto.cli_tool(), ToolKind::PrestoCli);
         assert_eq!(presto.display_name(), "presto");
 
-        for engine in [EngineKind::Druid, EngineKind::Pinot] {
+        let snow = interactive_cli_dialect(EngineKind::Snowflake)
+            .as_supported()
+            .expect("Snowflake CLI supported");
+        assert_eq!(snow.cli_tool(), ToolKind::SnowCli);
+        assert_eq!(snow.display_name(), "snow");
+
+        let bq = interactive_cli_dialect(EngineKind::BigQuery)
+            .as_supported()
+            .expect("BigQuery CLI supported");
+        assert_eq!(bq.cli_tool(), ToolKind::BigQueryCli);
+        assert_eq!(bq.display_name(), "bq");
+
+        let db = interactive_cli_dialect(EngineKind::Databricks)
+            .as_supported()
+            .expect("Databricks CLI supported");
+        assert_eq!(db.cli_tool(), ToolKind::DatabricksCli);
+        assert_eq!(db.display_name(), "databricks");
+
+        for engine in [EngineKind::Druid, EngineKind::Pinot, EngineKind::Athena] {
             assert!(
                 matches!(
                     interactive_cli_dialect(engine),
@@ -1085,7 +1214,25 @@ mod tests {
         assert_eq!(presto.cli_tool(), ToolKind::PrestoCli);
         assert_eq!(presto.display_name(), "presto");
 
-        for engine in [EngineKind::Druid, EngineKind::Pinot] {
+        let snow = interactive_cli_dialect(EngineKind::Snowflake)
+            .as_supported()
+            .expect("Snowflake CLI supported");
+        assert_eq!(snow.cli_tool(), ToolKind::SnowCli);
+        assert_eq!(snow.display_name(), "snow");
+
+        let bq = interactive_cli_dialect(EngineKind::BigQuery)
+            .as_supported()
+            .expect("BigQuery CLI supported");
+        assert_eq!(bq.cli_tool(), ToolKind::BigQueryCli);
+        assert_eq!(bq.display_name(), "bq");
+
+        let db = interactive_cli_dialect(EngineKind::Databricks)
+            .as_supported()
+            .expect("Databricks CLI supported");
+        assert_eq!(db.cli_tool(), ToolKind::DatabricksCli);
+        assert_eq!(db.display_name(), "databricks");
+
+        for engine in [EngineKind::Druid, EngineKind::Pinot, EngineKind::Athena] {
             assert!(
                 matches!(
                     interactive_cli_dialect(engine),

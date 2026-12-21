@@ -114,6 +114,9 @@ pub struct QuestDbTypeMapper;
 pub struct TrinoTypeMapper;
 pub struct DruidTypeMapper;
 pub struct PinotTypeMapper;
+pub struct SnowflakeTypeMapper;
+pub struct BigQueryTypeMapper;
+pub struct DatabricksTypeMapper;
 
 static POSTGRES_TYPE_MAPPER: PostgresTypeMapper = PostgresTypeMapper;
 static REDSHIFT_TYPE_MAPPER: RedshiftTypeMapper = RedshiftTypeMapper;
@@ -127,6 +130,9 @@ static QUESTDB_TYPE_MAPPER: QuestDbTypeMapper = QuestDbTypeMapper;
 static TRINO_TYPE_MAPPER: TrinoTypeMapper = TrinoTypeMapper;
 static DRUID_TYPE_MAPPER: DruidTypeMapper = DruidTypeMapper;
 static PINOT_TYPE_MAPPER: PinotTypeMapper = PinotTypeMapper;
+static SNOWFLAKE_TYPE_MAPPER: SnowflakeTypeMapper = SnowflakeTypeMapper;
+static BIGQUERY_TYPE_MAPPER: BigQueryTypeMapper = BigQueryTypeMapper;
+static DATABRICKS_TYPE_MAPPER: DatabricksTypeMapper = DatabricksTypeMapper;
 
 /// Resolves the [`TypeMapper`] dialect implementation or explicit gap state for `engine`.
 pub fn type_mapper(engine: EngineKind) -> DialectSupport<dyn TypeMapper> {
@@ -142,13 +148,14 @@ pub fn type_mapper(engine: EngineKind) -> DialectSupport<dyn TypeMapper> {
         EngineKind::MsSql => DialectSupport::Supported(&MSSQL_TYPE_MAPPER),
         EngineKind::ClickHouse => DialectSupport::Supported(&CLICKHOUSE_TYPE_MAPPER),
         EngineKind::QuestDb => DialectSupport::Supported(&QUESTDB_TYPE_MAPPER),
-        EngineKind::Trino | EngineKind::Presto => DialectSupport::Supported(&TRINO_TYPE_MAPPER),
+        EngineKind::Trino | EngineKind::Presto | EngineKind::Athena => {
+            DialectSupport::Supported(&TRINO_TYPE_MAPPER)
+        }
         EngineKind::Druid => DialectSupport::Supported(&DRUID_TYPE_MAPPER),
         EngineKind::Pinot => DialectSupport::Supported(&PINOT_TYPE_MAPPER),
-        EngineKind::Snowflake
-        | EngineKind::BigQuery
-        | EngineKind::Databricks
-        | EngineKind::Athena => DialectSupport::Todo("Wave 3 Task 6"),
+        EngineKind::Snowflake => DialectSupport::Supported(&SNOWFLAKE_TYPE_MAPPER),
+        EngineKind::BigQuery => DialectSupport::Supported(&BIGQUERY_TYPE_MAPPER),
+        EngineKind::Databricks => DialectSupport::Supported(&DATABRICKS_TYPE_MAPPER),
         EngineKind::MongoDb => {
             DialectSupport::NotApplicable("MongoDB is schemaless and has no SQL DDL types")
         }
@@ -328,16 +335,27 @@ pub fn parse_canonical_type(src_engine: EngineKind, raw: &str) -> CanonicalType 
         return CanonicalType::BigInt;
     }
 
-    // Exact decimals / numerics.
+    // Exact decimals / numerics (including Snowflake `NUMBER(p,s)` and BigQuery `BIGNUMERIC`).
     if matches!(
         base,
-        "numeric" | "decimal" | "decimalv3" | "newdecimal" | "big_decimal" | "money" | "smallmoney"
+        "numeric"
+            | "bignumeric"
+            | "decimal"
+            | "decimalv3"
+            | "newdecimal"
+            | "big_decimal"
+            | "number"
+            | "money"
+            | "smallmoney"
     ) {
         let (precision, scale) = if matches!(base, "money" | "smallmoney" | "big_decimal") {
             (None, None)
         } else {
             parse_decimal_args(trimmed)
         };
+        if base == "number" && scale == Some(0) && precision.is_none_or(|p| p <= 18) {
+            return CanonicalType::BigInt;
+        }
         return CanonicalType::Decimal { precision, scale };
     }
     if matches!(base, "decimal32" | "decimal64" | "decimal128" | "decimal256") {
@@ -362,10 +380,13 @@ pub fn parse_canonical_type(src_engine: EngineKind, raw: &str) -> CanonicalType 
         return CanonicalType::Double;
     }
 
-    // JSON / JSONB / Redshift SUPER / Trino MAP & ROW.
-    if matches!(base, "json" | "jsonb" | "super" | "map" | "row") {
+    // JSON / JSONB / Redshift SUPER / Trino MAP & ROW / Snowflake VARIANT & OBJECT / STRUCT.
+    if matches!(
+        base,
+        "json" | "jsonb" | "super" | "map" | "row" | "variant" | "object" | "struct"
+    ) {
         return CanonicalType::Json {
-            binary: matches!(base, "jsonb" | "super"),
+            binary: matches!(base, "jsonb" | "super" | "variant" | "object"),
         };
     }
 
@@ -409,8 +430,12 @@ pub fn parse_canonical_type(src_engine: EngineKind, raw: &str) -> CanonicalType 
         )
     {
         let with_tz = !lower.contains("without time zone")
+            && !matches!(base, "timestamp_ntz")
             && (lower.contains("with time zone")
-                || matches!(base, "timestamptz" | "datetimeoffset")
+                || matches!(
+                    base,
+                    "timestamptz" | "datetimeoffset" | "timestamp_tz" | "timestamp_ltz"
+                )
                 || (matches!(base, "datetime" | "datetime64") && lower.contains('\'')));
         return CanonicalType::Timestamp { with_tz };
     }
@@ -435,7 +460,15 @@ pub fn parse_canonical_type(src_engine: EngineKind, raw: &str) -> CanonicalType 
     }
     if matches!(
         base,
-        "text" | "tinytext" | "mediumtext" | "longtext" | "citext" | "clob" | "ntext" | "string"
+        "text"
+            | "tinytext"
+            | "mediumtext"
+            | "longtext"
+            | "citext"
+            | "clob"
+            | "ntext"
+            | "string"
+            | "geography"
     ) {
         return CanonicalType::Text;
     }
@@ -943,6 +976,121 @@ impl TypeMapper for PinotTypeMapper {
             CanonicalType::Array { .. } => array_mapped(original_raw, "JSON"),
             CanonicalType::Enum => enum_mapped(original_raw, "STRING"),
             CanonicalType::Unknown(_) => unknown_mapped(original_raw, "STRING", "Pinot"),
+        }
+    }
+}
+
+impl TypeMapper for SnowflakeTypeMapper {
+    fn render_type(&self, canonical: &CanonicalType, original_raw: &str) -> MappedType {
+        match canonical {
+            CanonicalType::Bool => ok_type("BOOLEAN"),
+            CanonicalType::SmallInt | CanonicalType::Int | CanonicalType::BigInt => {
+                ok_type("NUMBER(38, 0)")
+            }
+            CanonicalType::Float | CanonicalType::Double => ok_type("DOUBLE"),
+            CanonicalType::Decimal { precision, scale } => ok_type(render_decimal(
+                "NUMBER",
+                *precision,
+                *scale,
+                "NUMBER(38, 10)",
+                38,
+            )),
+            CanonicalType::Text | CanonicalType::Uuid => ok_type("VARCHAR"),
+            CanonicalType::VarChar(Some(n)) if *n <= 16_777_216 => ok_type(format!("VARCHAR({n})")),
+            CanonicalType::VarChar(_) => ok_type("VARCHAR"),
+            CanonicalType::Char(Some(n)) if *n <= 16_777_216 => ok_type(format!("CHAR({n})")),
+            CanonicalType::Char(_) => ok_type("VARCHAR"),
+            CanonicalType::Binary => ok_type("BINARY"),
+            CanonicalType::Date => ok_type("DATE"),
+            CanonicalType::Time => ok_type("TIME"),
+            CanonicalType::Timestamp { with_tz: true } => ok_type("TIMESTAMP_TZ"),
+            CanonicalType::Timestamp { with_tz: false } => ok_type("TIMESTAMP_NTZ"),
+            CanonicalType::Json { .. } => ok_type("VARIANT"),
+            CanonicalType::Array { .. } => MappedType {
+                target_type: "ARRAY".into(),
+                warning: Some(format!(
+                    "Array type `{original_raw}` mapped to `ARRAY` (verify array literal formatting on transfer)"
+                )),
+            },
+            CanonicalType::Enum => enum_mapped(original_raw, "VARCHAR"),
+            CanonicalType::Unknown(_) => unknown_mapped(original_raw, "VARCHAR", "Snowflake"),
+        }
+    }
+}
+
+impl TypeMapper for BigQueryTypeMapper {
+    fn render_type(&self, canonical: &CanonicalType, original_raw: &str) -> MappedType {
+        match canonical {
+            CanonicalType::Bool => ok_type("BOOL"),
+            CanonicalType::SmallInt | CanonicalType::Int | CanonicalType::BigInt => {
+                ok_type("INT64")
+            }
+            CanonicalType::Float | CanonicalType::Double => ok_type("FLOAT64"),
+            CanonicalType::Decimal { .. } => ok_type("NUMERIC"),
+            CanonicalType::Text
+            | CanonicalType::VarChar(_)
+            | CanonicalType::Char(_)
+            | CanonicalType::Uuid => ok_type("STRING"),
+            CanonicalType::Binary => ok_type("BYTES"),
+            CanonicalType::Date => ok_type("DATE"),
+            CanonicalType::Time => ok_type("TIME"),
+            CanonicalType::Timestamp { with_tz: true } => ok_type("TIMESTAMP"),
+            CanonicalType::Timestamp { with_tz: false } => ok_type("DATETIME"),
+            CanonicalType::Json { .. } => ok_type("JSON"),
+            CanonicalType::Array { element } => {
+                let elem_type = self.render_type(element, original_raw).target_type;
+                let target = format!("ARRAY<{elem_type}>");
+                MappedType {
+                    warning: Some(format!(
+                        "Array type `{original_raw}` mapped to `{target}` (verify array literal formatting on transfer)"
+                    )),
+                    target_type: target,
+                }
+            }
+            CanonicalType::Enum => enum_mapped(original_raw, "STRING"),
+            CanonicalType::Unknown(_) => unknown_mapped(original_raw, "STRING", "BigQuery"),
+        }
+    }
+}
+
+impl TypeMapper for DatabricksTypeMapper {
+    fn render_type(&self, canonical: &CanonicalType, original_raw: &str) -> MappedType {
+        match canonical {
+            CanonicalType::Bool => ok_type("BOOLEAN"),
+            CanonicalType::SmallInt => ok_type("SMALLINT"),
+            CanonicalType::Int => ok_type("INT"),
+            CanonicalType::BigInt => ok_type("BIGINT"),
+            CanonicalType::Float => ok_type("FLOAT"),
+            CanonicalType::Double => ok_type("DOUBLE"),
+            CanonicalType::Decimal { precision, scale } => ok_type(render_decimal(
+                "DECIMAL",
+                *precision,
+                *scale,
+                "DECIMAL(38, 10)",
+                38,
+            )),
+            CanonicalType::Text
+            | CanonicalType::VarChar(_)
+            | CanonicalType::Char(_)
+            | CanonicalType::Time
+            | CanonicalType::Uuid => ok_type("STRING"),
+            CanonicalType::Binary => ok_type("BINARY"),
+            CanonicalType::Date => ok_type("DATE"),
+            CanonicalType::Timestamp { with_tz: true } => ok_type("TIMESTAMP"),
+            CanonicalType::Timestamp { with_tz: false } => ok_type("TIMESTAMP_NTZ"),
+            CanonicalType::Json { .. } => ok_type("VARIANT"),
+            CanonicalType::Array { element } => {
+                let elem_type = self.render_type(element, original_raw).target_type;
+                let target = format!("ARRAY<{elem_type}>");
+                MappedType {
+                    warning: Some(format!(
+                        "Array type `{original_raw}` mapped to `{target}` (verify array literal formatting on transfer)"
+                    )),
+                    target_type: target,
+                }
+            }
+            CanonicalType::Enum => enum_mapped(original_raw, "STRING"),
+            CanonicalType::Unknown(_) => unknown_mapped(original_raw, "STRING", "Databricks"),
         }
     }
 }
@@ -1840,14 +1988,12 @@ mod tests {
                 | EngineKind::Trino
                 | EngineKind::Presto
                 | EngineKind::Druid
-                | EngineKind::Pinot => {
-                    assert!(matches!(support, DialectSupport::Supported(_)), "{engine:?}");
-                }
-                EngineKind::Snowflake
+                | EngineKind::Pinot
+                | EngineKind::Snowflake
                 | EngineKind::BigQuery
                 | EngineKind::Databricks
                 | EngineKind::Athena => {
-                    assert!(matches!(support, DialectSupport::Todo(_)), "{engine:?}");
+                    assert!(matches!(support, DialectSupport::Supported(_)), "{engine:?}");
                 }
                 EngineKind::MongoDb | EngineKind::Redis => {
                     assert!(
@@ -1877,6 +2023,10 @@ mod tests {
             EngineKind::Presto,
             EngineKind::Druid,
             EngineKind::Pinot,
+            EngineKind::Snowflake,
+            EngineKind::BigQuery,
+            EngineKind::Databricks,
+            EngineKind::Athena,
         ];
 
         for dst in sql_targets {
@@ -2228,5 +2378,115 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn wave3_cloud_type_mappers_and_canonical_parsing() {
+        assert_eq!(
+            parse_canonical_type(EngineKind::Snowflake, "NUMBER(38, 2)"),
+            CanonicalType::Decimal {
+                precision: Some(38),
+                scale: Some(2)
+            }
+        );
+        assert_eq!(
+            parse_canonical_type(EngineKind::Snowflake, "NUMBER(10, 0)"),
+            CanonicalType::BigInt
+        );
+        assert_eq!(
+            parse_canonical_type(EngineKind::Snowflake, "VARIANT"),
+            CanonicalType::Json { binary: true }
+        );
+        assert_eq!(
+            parse_canonical_type(EngineKind::Snowflake, "TIMESTAMP_NTZ"),
+            CanonicalType::Timestamp { with_tz: false }
+        );
+        assert_eq!(
+            parse_canonical_type(EngineKind::Snowflake, "TIMESTAMP_TZ"),
+            CanonicalType::Timestamp { with_tz: true }
+        );
+        assert_eq!(
+            parse_canonical_type(EngineKind::BigQuery, "INT64"),
+            CanonicalType::BigInt
+        );
+        assert_eq!(
+            parse_canonical_type(EngineKind::BigQuery, "FLOAT64"),
+            CanonicalType::Double
+        );
+        assert_eq!(
+            parse_canonical_type(EngineKind::BigQuery, "BIGNUMERIC"),
+            CanonicalType::Decimal {
+                precision: None,
+                scale: None
+            }
+        );
+        assert_eq!(
+            parse_canonical_type(EngineKind::BigQuery, "GEOGRAPHY"),
+            CanonicalType::Text
+        );
+        assert_eq!(
+            parse_canonical_type(EngineKind::BigQuery, "STRUCT<a INT64, b STRING>"),
+            CanonicalType::Json { binary: false }
+        );
+
+        // Snowflake target rendering
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::Snowflake, "BIGINT").target_type,
+            "NUMBER(38, 0)"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::Snowflake, "JSONB").target_type,
+            "VARIANT"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::Snowflake, "TIMESTAMPTZ").target_type,
+            "TIMESTAMP_TZ"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::Snowflake, "TIMESTAMP").target_type,
+            "TIMESTAMP_NTZ"
+        );
+
+        // BigQuery target rendering
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::BigQuery, "BIGINT").target_type,
+            "INT64"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::BigQuery, "BOOLEAN").target_type,
+            "BOOL"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::BigQuery, "BYTEA").target_type,
+            "BYTES"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::BigQuery, "TEXT[]").target_type,
+            "ARRAY<STRING>"
+        );
+
+        // Databricks target rendering
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::Databricks, "BIGINT").target_type,
+            "BIGINT"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::Databricks, "BYTEA").target_type,
+            "BINARY"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::Databricks, "JSONB").target_type,
+            "VARIANT"
+        );
+        assert_eq!(
+            map_column_type(EngineKind::Postgres, EngineKind::Databricks, "TEXT[]").target_type,
+            "ARRAY<STRING>"
+        );
+
+        // Athena reuses TrinoTypeMapper directly.
+        assert!(std::ptr::addr_eq(
+            type_mapper(EngineKind::Athena).as_supported().unwrap(),
+            type_mapper(EngineKind::Trino).as_supported().unwrap()
+        ));
     }
 }

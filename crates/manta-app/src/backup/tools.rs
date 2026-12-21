@@ -30,6 +30,9 @@ pub enum ToolKind {
     ClickHouseClient,
     TrinoCli,
     PrestoCli,
+    SnowCli,
+    BigQueryCli,
+    DatabricksCli,
 }
 
 fn is_mariadb_flavor(engine: EngineKind) -> bool {
@@ -58,6 +61,9 @@ impl ToolKind {
             (Self::ClickHouseClient, _) => "clickhouse-client",
             (Self::TrinoCli, _) => "trino",
             (Self::PrestoCli, _) => "presto",
+            (Self::SnowCli, _) => "snow",
+            (Self::BigQueryCli, _) => "bq",
+            (Self::DatabricksCli, _) => "databricks",
         }
     }
 
@@ -91,6 +97,15 @@ impl ToolKind {
             (Self::PrestoCli, _) => {
                 "Install the Presto CLI (e.g. `brew install presto` or download from prestodb.io) or set a custom binary path."
             }
+            (Self::SnowCli, _) => {
+                "Install the Snowflake CLI (`brew install snowflake-cli` or `pip install snowflake-cli`) or set a custom binary path."
+            }
+            (Self::BigQueryCli, _) => {
+                "Install the Google Cloud SDK (`brew install --cask google-cloud-sdk`) to get the `bq` CLI or set a custom binary path."
+            }
+            (Self::DatabricksCli, _) => {
+                "Install the Databricks CLI (`brew install databricks/tap/databricks`) or set a custom binary path."
+            }
         }
     }
 
@@ -112,6 +127,9 @@ impl ToolKind {
             (Self::ClickHouseClient, _) => &["clickhouse-client"],
             (Self::TrinoCli, _) => &["trino"],
             (Self::PrestoCli, _) => &["presto"],
+            (Self::SnowCli, _) => &["snow"],
+            (Self::BigQueryCli, _) => &["bq"],
+            (Self::DatabricksCli, _) => &["databricks"],
         }
     }
 }
@@ -160,6 +178,10 @@ const AMBIENT_ENV_SCRUB: &[&str] = &[
     "CLICKHOUSE_PASSWORD",
     "TRINO_PASSWORD",
     "PRESTO_PASSWORD",
+    "SNOWFLAKE_PASSWORD",
+    "SNOWFLAKE_TOKEN",
+    "DATABRICKS_TOKEN",
+    "DATABRICKS_HOST",
 ];
 
 /// Pure, testable process specification built before spawning a database CLI.
@@ -1116,6 +1138,178 @@ pub(super) fn append_trino_presto_connection(
     Ok(())
 }
 
+fn validate_cli_token<'a>(field: &str, value: &'a str) -> Result<&'a str, String> {
+    let trimmed = validate_cli_value(field, value)?;
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(format!("{field} contains disallowed whitespace characters"));
+    }
+    Ok(trimmed)
+}
+
+pub(super) fn append_snowflake_cli_connection(
+    cfg: &ConnectionConfig,
+    secrets: &ResolvedSecrets,
+    database: &str,
+    args: &mut Vec<String>,
+    env: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    let Some(EngineOptions::Snowflake {
+        account,
+        warehouse,
+        role,
+        schema,
+        ..
+    }) = &cfg.engine_options
+    else {
+        return Err("Snowflake connection options are missing".into());
+    };
+    let account = validate_cli_token("Account", account)?;
+    if account.is_empty() {
+        return Err("Snowflake account is required".into());
+    }
+    args.push("sql".to_string());
+    args.push("--temporary-connection".to_string());
+    args.push(format!("--account={account}"));
+
+    if let Some(user) = cfg
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
+        let user = validate_cli_token("Username", user)?;
+        args.push(format!("--user={user}"));
+    }
+    if let Some(wh) = warehouse
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let wh = validate_cli_token("Warehouse", wh)?;
+        args.push(format!("--warehouse={wh}"));
+    }
+    if let Some(r) = role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let r = validate_cli_token("Role", r)?;
+        args.push(format!("--role={r}"));
+    }
+    let db = if !database.trim().is_empty() {
+        Some(database.trim())
+    } else {
+        cfg.default_database
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+    };
+    if let Some(db) = db {
+        let db = validate_cli_token("Database", db)?;
+        args.push(format!("--database={db}"));
+    }
+    if let Some(sc) = schema.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let sc = validate_cli_token("Schema", sc)?;
+        args.push(format!("--schema={sc}"));
+    }
+    if let Some(pw) = secrets.password.as_deref().filter(|p| !p.is_empty()) {
+        env.push(("SNOWFLAKE_PASSWORD".to_string(), pw.to_string()));
+    }
+    Ok(())
+}
+
+pub(super) fn append_bigquery_cli_connection(
+    cfg: &ConnectionConfig,
+    args: &mut Vec<String>,
+) -> Result<(), String> {
+    let Some(EngineOptions::BigQuery {
+        project_id,
+        location,
+        ..
+    }) = &cfg.engine_options
+    else {
+        return Err("BigQuery connection options are missing".into());
+    };
+    let proj = validate_cli_token("Project ID", project_id)?;
+    if proj.is_empty() {
+        return Err("BigQuery project ID is required".into());
+    }
+    args.push("shell".to_string());
+    args.push(format!("--project_id={proj}"));
+    if let Some(loc) = location
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let loc = validate_cli_token("Location", loc)?;
+        args.push(format!("--location={loc}"));
+    }
+    Ok(())
+}
+
+pub(super) fn append_databricks_cli_connection(
+    cfg: &ConnectionConfig,
+    secrets: &ResolvedSecrets,
+    database: &str,
+    args: &mut Vec<String>,
+    env: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    let Some(EngineOptions::Databricks {
+        workspace_host,
+        http_path,
+        catalog,
+        schema,
+        ..
+    }) = &cfg.engine_options
+    else {
+        return Err("Databricks connection options are missing".into());
+    };
+    let raw_host = workspace_host
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    let host = validate_cli_token("Workspace host", raw_host)?;
+    if host.is_empty() || host.chars().any(|c| matches!(c, '/' | '@' | '?' | '#')) {
+        return Err("Databricks workspace host is invalid".into());
+    }
+    args.push("psql".to_string());
+    args.push(format!("--host=https://{host}"));
+
+    let warehouse_id = http_path
+        .trim()
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty());
+    if let Some(wh) = warehouse_id {
+        let wh = validate_cli_token("Warehouse ID", wh)?;
+        args.push(format!("--warehouse-id={wh}"));
+    }
+
+    let cat = if !database.trim().is_empty() {
+        Some(database.trim())
+    } else {
+        catalog
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    if let Some(cat) = cat {
+        let cat = validate_cli_token("Catalog", cat)?;
+        args.push(format!("--catalog={cat}"));
+    }
+    if let Some(sc) = schema.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let sc = validate_cli_token("Schema", sc)?;
+        args.push(format!("--schema={sc}"));
+    }
+
+    let token = secrets
+        .access_token
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .or_else(|| secrets.oauth_access_token.as_deref().filter(|t| !t.is_empty()));
+    if let Some(tok) = token {
+        env.push(("DATABRICKS_TOKEN".to_string(), tok.to_string()));
+    }
+    Ok(())
+}
+
 pub(super) fn append_mysql_connection(
     cfg: &ConnectionConfig,
     secrets: &ResolvedSecrets,
@@ -1573,5 +1767,160 @@ mod tests {
         )
         .unwrap();
         assert_eq!(dk_spec.args, ["-readonly", "/tmp/ware.duckdb"]);
+    }
+
+    #[test]
+    fn wave3_cloud_cli_commands_redact_secrets_and_reject_unsafe_values() {
+        use manta_core::connection::{BigQueryAuthMode, DatabricksAuthMode, SnowflakeAuthMode};
+        let base = tempfile::tempdir().unwrap();
+        let mut tmp = TempSecretDir::new(base.path()).unwrap();
+
+        // Snowflake (`snow`)
+        let mut sf = ConnectionConfig::new("sf", EngineKind::Snowflake, EnvTag::Prod);
+        sf.username = Some("ALICE".into());
+        sf.engine_options = Some(EngineOptions::Snowflake {
+            account: "myorg-myacct".into(),
+            warehouse: Some("COMPUTE_WH".into()),
+            role: Some("ANALYST".into()),
+            schema: Some("PUBLIC".into()),
+            auth_mode: SnowflakeAuthMode::Password,
+            oauth_client_id: None,
+            oauth_redirect_port: None,
+            oauth_scope: None,
+        });
+        let sf_spec = build_interactive_cli_command(
+            &dummy_tool("snow", None),
+            &sf,
+            &ResolvedSecrets {
+                password: Some("sf-secret-pw".into()),
+                ..Default::default()
+            },
+            "ANALYTICS",
+            None,
+            &mut tmp,
+        )
+        .unwrap();
+        assert_eq!(
+            sf_spec.args,
+            [
+                "sql",
+                "--temporary-connection",
+                "--account=myorg-myacct",
+                "--user=ALICE",
+                "--warehouse=COMPUTE_WH",
+                "--role=ANALYST",
+                "--database=ANALYTICS",
+                "--schema=PUBLIC",
+            ]
+        );
+        assert!(sf_spec.args.iter().all(|a| !a.contains("sf-secret-pw")));
+        assert!(
+            sf_spec
+                .env_additions
+                .contains(&("SNOWFLAKE_PASSWORD".into(), "sf-secret-pw".into()))
+        );
+        assert!(sf_spec.env_removals.contains(&"SNOWFLAKE_PASSWORD".into()));
+        assert!(!format!("{sf_spec:?}").contains("sf-secret-pw"));
+
+        // Reject whitespace/control chars in Snowflake account.
+        let mut sf_bad = sf.clone();
+        sf_bad.engine_options = Some(EngineOptions::Snowflake {
+            account: "bad account".into(),
+            warehouse: None,
+            role: None,
+            schema: None,
+            auth_mode: SnowflakeAuthMode::Password,
+            oauth_client_id: None,
+            oauth_redirect_port: None,
+            oauth_scope: None,
+        });
+        assert!(
+            build_interactive_cli_command(
+                &dummy_tool("snow", None),
+                &sf_bad,
+                &ResolvedSecrets::default(),
+                "ANALYTICS",
+                None,
+                &mut tmp,
+            )
+            .is_err()
+        );
+
+        // BigQuery (`bq`)
+        let mut bq = ConnectionConfig::new("bq", EngineKind::BigQuery, EnvTag::Prod);
+        bq.engine_options = Some(EngineOptions::BigQuery {
+            project_id: "my-gcp-proj".into(),
+            location: Some("US".into()),
+            auth_mode: BigQueryAuthMode::GoogleAdc,
+            service_account_path: None,
+            oauth_client_id: None,
+            max_bytes_billed: None,
+        });
+        let bq_spec = build_interactive_cli_command(
+            &dummy_tool("bq", None),
+            &bq,
+            &ResolvedSecrets::default(),
+            "analytics",
+            None,
+            &mut tmp,
+        )
+        .unwrap();
+        assert_eq!(bq_spec.args, ["shell", "--project_id=my-gcp-proj", "--location=US"]);
+
+        // Databricks (`databricks`)
+        let mut db = ConnectionConfig::new("db", EngineKind::Databricks, EnvTag::Prod);
+        db.engine_options = Some(EngineOptions::Databricks {
+            workspace_host: "https://adb-123.azuredatabricks.net/".into(),
+            http_path: "/sql/1.0/warehouses/wh999".into(),
+            catalog: Some("main".into()),
+            schema: Some("default".into()),
+            auth_mode: DatabricksAuthMode::Pat,
+            oauth_client_id: None,
+            oauth_redirect_port: None,
+        });
+        let db_spec = build_interactive_cli_command(
+            &dummy_tool("databricks", None),
+            &db,
+            &ResolvedSecrets {
+                access_token: Some("dapi-secret-tok".into()),
+                ..Default::default()
+            },
+            "analytics",
+            None,
+            &mut tmp,
+        )
+        .unwrap();
+        assert_eq!(
+            db_spec.args,
+            [
+                "psql",
+                "--host=https://adb-123.azuredatabricks.net",
+                "--warehouse-id=wh999",
+                "--catalog=analytics",
+                "--schema=default",
+            ]
+        );
+        assert!(db_spec.args.iter().all(|a| !a.contains("dapi-secret-tok")));
+        assert!(
+            db_spec
+                .env_additions
+                .contains(&("DATABRICKS_TOKEN".into(), "dapi-secret-tok".into()))
+        );
+        assert!(db_spec.env_removals.contains(&"DATABRICKS_TOKEN".into()));
+        assert!(!format!("{db_spec:?}").contains("dapi-secret-tok"));
+
+        // Athena has no interactive CLI.
+        let at = ConnectionConfig::new("at", EngineKind::Athena, EnvTag::Prod);
+        assert!(
+            build_interactive_cli_command(
+                &dummy_tool("athena", None),
+                &at,
+                &ResolvedSecrets::default(),
+                "default",
+                None,
+                &mut tmp,
+            )
+            .is_err()
+        );
     }
 }

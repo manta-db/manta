@@ -4,13 +4,16 @@ use manta_core::connection::EngineKind;
 use manta_core::driver::QueryResult;
 use manta_core::engine_spec::DialectSupport;
 
+use super::bigquery::BIGQUERY_DASHBOARD;
 use super::clickhouse::CLICKHOUSE_DASHBOARD;
+use super::databricks::DATABRICKS_DASHBOARD;
 use super::druid::DRUID_DASHBOARD;
 use super::duckdb::DUCKDB_DASHBOARD;
 use super::mysql::{MARIADB_DASHBOARD, MYSQL_DASHBOARD};
 use super::olap_mysql::{DORIS_DASHBOARD, STARROCKS_DASHBOARD};
 use super::postgres::POSTGRES_DASHBOARD;
 use super::redshift::REDSHIFT_DASHBOARD;
+use super::snowflake::SNOWFLAKE_DASHBOARD;
 use super::sqlite::SQLITE_DASHBOARD;
 use super::trino::TRINO_DASHBOARD;
 use super::{
@@ -132,10 +135,12 @@ pub fn dashboard_dialect(engine: EngineKind) -> DialectSupport<dyn DashboardDial
         EngineKind::Pinot => DialectSupport::NotApplicable(
             "Apache Pinot brokers do not expose server session or cluster workload system tables over SQL",
         ),
-        EngineKind::Snowflake
-        | EngineKind::BigQuery
-        | EngineKind::Databricks
-        | EngineKind::Athena => DialectSupport::Todo("Wave 3 Task 6"),
+        EngineKind::Snowflake => DialectSupport::Supported(&SNOWFLAKE_DASHBOARD),
+        EngineKind::BigQuery => DialectSupport::Supported(&BIGQUERY_DASHBOARD),
+        EngineKind::Databricks => DialectSupport::Supported(&DATABRICKS_DASHBOARD),
+        EngineKind::Athena => DialectSupport::NotApplicable(
+            "Amazon Athena does not expose SQL system tables for query sessions or cluster metrics",
+        ),
         EngineKind::MongoDb => DialectSupport::Todo("MongoDB server dashboard and maintenance"),
         EngineKind::Redis => DialectSupport::Todo("Redis server dashboard and maintenance"),
     }
@@ -279,6 +284,35 @@ mod tests {
             "Pinot dashboard should be NotApplicable"
         );
 
+        let snowflake = dashboard_dialect(EngineKind::Snowflake)
+            .as_supported()
+            .expect("Snowflake dashboard supported");
+        assert!(snowflake.supports_sessions());
+        assert!(!snowflake.supports_users_roles());
+        assert!(snowflake.available_ops().is_empty());
+
+        let bigquery = dashboard_dialect(EngineKind::BigQuery)
+            .as_supported()
+            .expect("BigQuery dashboard supported");
+        assert!(bigquery.supports_sessions());
+        assert!(!bigquery.supports_users_roles());
+        assert!(bigquery.available_ops().is_empty());
+
+        let databricks = dashboard_dialect(EngineKind::Databricks)
+            .as_supported()
+            .expect("Databricks dashboard supported");
+        assert!(databricks.supports_sessions());
+        assert!(!databricks.supports_users_roles());
+        assert!(databricks.available_ops().is_empty());
+
+        assert!(
+            matches!(
+                dashboard_dialect(EngineKind::Athena),
+                DialectSupport::NotApplicable(_)
+            ),
+            "Athena dashboard should be NotApplicable"
+        );
+
         for engine in [
             EngineKind::MsSql,
             EngineKind::MongoDb,
@@ -326,6 +360,7 @@ mod tests {
             EngineKind::MsSql,
             EngineKind::QuestDb,
             EngineKind::Pinot,
+            EngineKind::Athena,
             EngineKind::MongoDb,
             EngineKind::Redis,
         ] {

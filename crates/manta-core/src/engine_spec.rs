@@ -273,6 +273,9 @@ pub enum TypeFamilyGroup {
     Trino,
     Druid,
     Pinot,
+    Snowflake,
+    BigQuery,
+    Databricks,
 }
 
 /// Release readiness state enforced by the dialect completeness contract.
@@ -1296,25 +1299,6 @@ pub(crate) const PINOT_SPEC: EngineSpec = EngineSpec {
     },
 };
 
-const CLOUD_WAREHOUSE_IN_PROGRESS_FEATURES: EngineFeatures = EngineFeatures {
-    supports_ddl_editor: false,
-    supports_schema_sync: false,
-    supports_row_sync: false,
-    supports_explain: false,
-    supports_explain_analyze: false,
-    supports_sessions: false,
-    supports_users_roles: false,
-    supports_maintenance: false,
-    supports_backup_restore: false,
-    supports_interactive_cli: false,
-    supports_sql_import: false,
-    supports_transfer: false,
-    supports_tls: true,
-    supports_ssh_tunnel: false,
-    supports_aws_iam: false,
-    supports_file_encryption: false,
-};
-
 const SNOWFLAKE_FORM: CloudFormSpec = CloudFormSpec {
     fields: &[
         CloudFieldSpec {
@@ -1542,7 +1526,7 @@ const SNOWFLAKE_FORM: CloudFormSpec = CloudFormSpec {
 
 pub(crate) const SNOWFLAKE_SPEC: EngineSpec = EngineSpec {
     kind: EngineKind::Snowflake,
-    release_status: ReleaseStatus::InProgress,
+    release_status: ReleaseStatus::ReleaseComplete,
     label: "Snowflake",
     short_badge: "SF",
     category: EngineCategory::Analytics,
@@ -1568,7 +1552,7 @@ pub(crate) const SNOWFLAKE_SPEC: EngineSpec = EngineSpec {
         parser_dialect: SqlParserDialectKind::Snowflake,
         ddl_transactional: false,
         ddl_sync_group: None,
-        type_family_group: None,
+        type_family_group: Some(TypeFamilyGroup::Snowflake),
         case_insensitive_unquoted_idents: true,
         json_stored_as_text: false,
         supports_ilike: true,
@@ -1580,7 +1564,24 @@ pub(crate) const SNOWFLAKE_SPEC: EngineSpec = EngineSpec {
     }),
     server_extra_fields: &[],
     options_kind: EngineOptionsKind::Snowflake,
-    features: CLOUD_WAREHOUSE_IN_PROGRESS_FEATURES,
+    features: EngineFeatures {
+        supports_ddl_editor: true,
+        supports_schema_sync: false,
+        supports_row_sync: false,
+        supports_explain: true,
+        supports_explain_analyze: false,
+        supports_sessions: true,
+        supports_users_roles: false,
+        supports_maintenance: false,
+        supports_backup_restore: false,
+        supports_interactive_cli: true,
+        supports_sql_import: true,
+        supports_transfer: true,
+        supports_tls: true,
+        supports_ssh_tunnel: false,
+        supports_aws_iam: false,
+        supports_file_encryption: false,
+    },
 };
 
 const BIGQUERY_FORM: CloudFormSpec = CloudFormSpec {
@@ -1703,7 +1704,7 @@ const BIGQUERY_FORM: CloudFormSpec = CloudFormSpec {
 
 pub(crate) const BIGQUERY_SPEC: EngineSpec = EngineSpec {
     kind: EngineKind::BigQuery,
-    release_status: ReleaseStatus::InProgress,
+    release_status: ReleaseStatus::ReleaseComplete,
     label: "BigQuery",
     short_badge: "BQ",
     category: EngineCategory::Analytics,
@@ -1729,7 +1730,7 @@ pub(crate) const BIGQUERY_SPEC: EngineSpec = EngineSpec {
         parser_dialect: SqlParserDialectKind::BigQuery,
         ddl_transactional: false,
         ddl_sync_group: None,
-        type_family_group: None,
+        type_family_group: Some(TypeFamilyGroup::BigQuery),
         case_insensitive_unquoted_idents: true,
         json_stored_as_text: false,
         supports_ilike: false,
@@ -1741,7 +1742,24 @@ pub(crate) const BIGQUERY_SPEC: EngineSpec = EngineSpec {
     }),
     server_extra_fields: &[],
     options_kind: EngineOptionsKind::BigQuery,
-    features: CLOUD_WAREHOUSE_IN_PROGRESS_FEATURES,
+    features: EngineFeatures {
+        supports_ddl_editor: true,
+        supports_schema_sync: false,
+        supports_row_sync: false,
+        supports_explain: true,
+        supports_explain_analyze: true,
+        supports_sessions: true,
+        supports_users_roles: false,
+        supports_maintenance: false,
+        supports_backup_restore: false,
+        supports_interactive_cli: true,
+        supports_sql_import: true,
+        supports_transfer: true,
+        supports_tls: true,
+        supports_ssh_tunnel: false,
+        supports_aws_iam: false,
+        supports_file_encryption: false,
+    },
 };
 
 const DATABRICKS_FORM: CloudFormSpec = CloudFormSpec {
@@ -1875,7 +1893,7 @@ const DATABRICKS_FORM: CloudFormSpec = CloudFormSpec {
 
 pub(crate) const DATABRICKS_SPEC: EngineSpec = EngineSpec {
     kind: EngineKind::Databricks,
-    release_status: ReleaseStatus::InProgress,
+    release_status: ReleaseStatus::ReleaseComplete,
     label: "Databricks",
     short_badge: "DB",
     category: EngineCategory::Analytics,
@@ -1901,7 +1919,7 @@ pub(crate) const DATABRICKS_SPEC: EngineSpec = EngineSpec {
         parser_dialect: SqlParserDialectKind::Databricks,
         ddl_transactional: false,
         ddl_sync_group: None,
-        type_family_group: None,
+        type_family_group: Some(TypeFamilyGroup::Databricks),
         case_insensitive_unquoted_idents: true,
         json_stored_as_text: false,
         supports_ilike: true,
@@ -1913,7 +1931,24 @@ pub(crate) const DATABRICKS_SPEC: EngineSpec = EngineSpec {
     }),
     server_extra_fields: &[],
     options_kind: EngineOptionsKind::Databricks,
-    features: CLOUD_WAREHOUSE_IN_PROGRESS_FEATURES,
+    features: EngineFeatures {
+        supports_ddl_editor: true,
+        supports_schema_sync: false,
+        supports_row_sync: false,
+        supports_explain: true,
+        supports_explain_analyze: false,
+        supports_sessions: true,
+        supports_users_roles: false,
+        supports_maintenance: false,
+        supports_backup_restore: false,
+        supports_interactive_cli: true,
+        supports_sql_import: true,
+        supports_transfer: true,
+        supports_tls: true,
+        supports_ssh_tunnel: false,
+        supports_aws_iam: false,
+        supports_file_encryption: false,
+    },
 };
 
 const ATHENA_FORM: CloudFormSpec = CloudFormSpec {
@@ -2068,7 +2103,7 @@ const ATHENA_FORM: CloudFormSpec = CloudFormSpec {
 
 pub(crate) const ATHENA_SPEC: EngineSpec = EngineSpec {
     kind: EngineKind::Athena,
-    release_status: ReleaseStatus::InProgress,
+    release_status: ReleaseStatus::ReleaseComplete,
     label: "Athena",
     short_badge: "AT",
     category: EngineCategory::Analytics,
@@ -2094,7 +2129,7 @@ pub(crate) const ATHENA_SPEC: EngineSpec = EngineSpec {
         parser_dialect: SqlParserDialectKind::Trino,
         ddl_transactional: false,
         ddl_sync_group: None,
-        type_family_group: None,
+        type_family_group: Some(TypeFamilyGroup::Trino),
         case_insensitive_unquoted_idents: true,
         json_stored_as_text: false,
         supports_ilike: false,
@@ -2106,7 +2141,24 @@ pub(crate) const ATHENA_SPEC: EngineSpec = EngineSpec {
     }),
     server_extra_fields: &[],
     options_kind: EngineOptionsKind::Athena,
-    features: CLOUD_WAREHOUSE_IN_PROGRESS_FEATURES,
+    features: EngineFeatures {
+        supports_ddl_editor: true,
+        supports_schema_sync: false,
+        supports_row_sync: false,
+        supports_explain: true,
+        supports_explain_analyze: false,
+        supports_sessions: false,
+        supports_users_roles: false,
+        supports_maintenance: false,
+        supports_backup_restore: false,
+        supports_interactive_cli: false,
+        supports_sql_import: true,
+        supports_transfer: true,
+        supports_tls: true,
+        supports_ssh_tunnel: false,
+        supports_aws_iam: false,
+        supports_file_encryption: false,
+    },
 };
 
 pub(crate) const MONGODB_SPEC: EngineSpec = EngineSpec {
@@ -2382,6 +2434,10 @@ mod tests {
             EngineKind::Presto,
             EngineKind::Druid,
             EngineKind::Pinot,
+            EngineKind::Snowflake,
+            EngineKind::BigQuery,
+            EngineKind::Databricks,
+            EngineKind::Athena,
         ] {
             assert_eq!(e.spec().release_status, ReleaseStatus::ReleaseComplete);
         }
@@ -2514,6 +2570,10 @@ mod tests {
             EngineKind::Trino,
             EngineKind::Presto,
             EngineKind::Druid,
+            EngineKind::Snowflake,
+            EngineKind::BigQuery,
+            EngineKind::Databricks,
+            EngineKind::Athena,
         ] {
             assert!(e.spec().features.supports_sql_import, "{e:?}");
         }
@@ -2913,6 +2973,11 @@ mod tests {
             ),
         ] {
             let spec = engine.spec();
+            assert_eq!(
+                spec.release_status,
+                ReleaseStatus::ReleaseComplete,
+                "{engine:?}"
+            );
             assert_eq!(spec.category, EngineCategory::Analytics, "{engine:?}");
             assert_eq!(spec.short_badge, badge, "{engine:?}");
             assert_eq!(spec.default_port, Some(443), "{engine:?}");

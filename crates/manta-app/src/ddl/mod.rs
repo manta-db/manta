@@ -1,13 +1,17 @@
 //! Domain dialect trait and exhaustive 3-state registration for SQL Table DDL,
 //! schema editing (`schema_edit`), and schema comparison/sync (`compare`).
 
+pub mod athena;
+pub mod bigquery;
 pub mod clickhouse;
+pub mod databricks;
 pub mod duckdb;
 pub mod mysql;
 pub mod olap_mysql;
 pub mod postgres;
 pub mod questdb;
 pub mod redshift;
+pub mod snowflake;
 pub mod sqlite;
 pub mod trino;
 
@@ -230,10 +234,10 @@ pub fn ddl_dialect(engine: EngineKind) -> DialectSupport<dyn DdlDialect> {
         EngineKind::Pinot => DialectSupport::NotApplicable(
             "Apache Pinot manages table schemas via controller JSON configs rather than SQL DDL",
         ),
-        EngineKind::Snowflake
-        | EngineKind::BigQuery
-        | EngineKind::Databricks
-        | EngineKind::Athena => DialectSupport::Todo("Wave 3 Task 6"),
+        EngineKind::Snowflake => DialectSupport::Supported(&snowflake::SNOWFLAKE_DDL),
+        EngineKind::BigQuery => DialectSupport::Supported(&bigquery::BIGQUERY_DDL),
+        EngineKind::Databricks => DialectSupport::Supported(&databricks::DATABRICKS_DDL),
+        EngineKind::Athena => DialectSupport::Supported(&athena::ATHENA_DDL),
         EngineKind::MongoDb | EngineKind::Redis => {
             DialectSupport::NotApplicable("Non-relational engine has no SQL table DDL")
         }

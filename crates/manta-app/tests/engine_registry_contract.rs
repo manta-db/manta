@@ -191,6 +191,10 @@ fn release_complete_engines_have_zero_todo_dialects() {
         EngineKind::Presto,
         EngineKind::Druid,
         EngineKind::Pinot,
+        EngineKind::Snowflake,
+        EngineKind::BigQuery,
+        EngineKind::Databricks,
+        EngineKind::Athena,
     ] {
         assert_eq!(
             expected_complete.spec().release_status,
