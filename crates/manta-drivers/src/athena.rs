@@ -323,7 +323,7 @@ impl AthenaDriver {
                     {
                         Ok(r) => r,
                         Err(e) => {
-                            client.untrack(&qid, &done_flag);
+                            client.cancel_if_active(&qid, &done_flag).await;
                             return Err(e);
                         }
                     };
@@ -331,7 +331,7 @@ impl AthenaDriver {
                     let exec = match resp.query_execution {
                         Some(e) => e,
                         None => {
-                            client.untrack(&qid, &done_flag);
+                            client.cancel_if_active(&qid, &done_flag).await;
                             return Err(MantaError::Driver(
                                 "Athena GetQueryExecution response missing QueryExecution".into(),
                             ));
@@ -365,7 +365,7 @@ impl AthenaDriver {
                             None => "Athena query failed".into(),
                         }))
                     } else {
-                        client.untrack(&qid, &done_flag);
+                        client.cancel_if_active(&qid, &done_flag).await;
                         Err(MantaError::Driver(format!(
                             "Athena query entered unexpected state: {}",
                             sanitize_snippet(state)
@@ -663,6 +663,13 @@ impl AthenaDriver {
                 .map(str::to_string);
             match page_next {
                 Some(tok) => {
+                    if page_index + 1 >= MAX_RESULT_PAGES {
+                        self.cancel_if_active(&qid, &done_flag).await;
+                        guard.finish();
+                        return Err(MantaError::Driver(format!(
+                            "Athena query result exceeded maximum page limit ({MAX_RESULT_PAGES})"
+                        )));
+                    }
                     if tx.is_closed() {
                         self.cancel_if_active(&qid, &done_flag).await;
                         guard.finish();
@@ -687,16 +694,7 @@ impl AthenaDriver {
     }
 
     async fn cancel_if_active(&self, qid: &str, done_flag: &AtomicBool) {
-        if self.client.claim_cancel(qid, done_flag) {
-            send_athena_stop(
-                &self.client.http,
-                &self.client.auth,
-                &self.client.region,
-                qid,
-                &self.client.cancels_fired,
-            )
-            .await;
-        }
+        self.client.cancel_if_active(qid, done_flag).await;
     }
 
     async fn list_table_metadata_all(&self, db: &str) -> Result<Vec<ObjectSchema>> {
@@ -1455,6 +1453,12 @@ impl AthenaClient {
             .remove(qid);
         !done_flag.swap(true, Ordering::SeqCst)
     }
+
+    async fn cancel_if_active(&self, qid: &str, done_flag: &AtomicBool) {
+        if self.claim_cancel(qid, done_flag) {
+            send_athena_stop(&self.http, &self.auth, &self.region, qid, &self.cancels_fired).await;
+        }
+    }
 }
 
 async fn send_athena_stop(
@@ -1546,6 +1550,14 @@ fn is_aws_auth_error_code(code: &str) -> bool {
 }
 
 fn should_retry_credentials(status: StatusCode, code: Option<&str>) -> bool {
+    if code.is_some_and(|c| {
+        matches!(
+            c.to_ascii_lowercase().as_str(),
+            "accessdeniedexception" | "accessdenied"
+        )
+    }) {
+        return false;
+    }
     if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
         return true;
     }
@@ -1611,7 +1623,6 @@ fn is_no_results_error(err: &MantaError) -> bool {
             let lower = msg.to_ascii_lowercase();
             lower.contains("did not return results")
                 || lower.contains("does not return results")
-                || lower.contains("query has not yet finished")
                 || (lower.contains("invalidrequestexception") && lower.contains("no result"))
         }
         _ => false,
@@ -4239,6 +4250,339 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(bad_prof_err, MantaError::Auth(_)));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn athena_poll_error_stops_query_and_edge_cases() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stopped_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stopped_srv = stopped_ids.clone();
+        let max_results_seen = Arc::new(Mutex::new(HashMap::<String, u64>::new()));
+        let max_results_srv = max_results_seen.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let stopped = stopped_srv.clone();
+                let max_res = max_results_srv.clone();
+                tokio::spawn(async move {
+                    let Some(rpc) = read_full_http_request(&mut sock).await else {
+                        return;
+                    };
+                    let target = rpc.headers.get("x-amz-target").cloned().unwrap_or_default();
+                    let body = rpc.json.clone();
+
+                    match target.as_str() {
+                        "AmazonAthena.ListDatabases" => {
+                            if body["MaxResults"].as_u64() == Some(1) {
+                                write_http_json(
+                                    &mut sock,
+                                    200,
+                                    "OK",
+                                    &serde_json::json!({ "DatabaseList": [{ "Name": "analytics" }] }),
+                                )
+                                .await;
+                            } else {
+                                write_http_json(
+                                    &mut sock,
+                                    403,
+                                    "Forbidden",
+                                    &serde_json::json!({
+                                        "__type": "AccessDeniedException",
+                                        "Message": "IAM policy denies ListDatabases"
+                                    }),
+                                )
+                                .await;
+                            }
+                        }
+                        "AmazonAthena.StartQueryExecution" => {
+                            let sql = body["QueryString"].as_str().unwrap_or("");
+                            let qid = if sql.contains("poll_500_table") {
+                                "qid-poll-500"
+                            } else if sql.contains("unfinished_table") {
+                                "qid-unfinished"
+                            } else if sql.contains("limit_zero_more") {
+                                "qid-lim0-more"
+                            } else if sql.contains("limit_zero_empty") {
+                                "qid-lim0-empty"
+                            } else {
+                                "qid-header-only-p1"
+                            };
+                            write_http_json(
+                                &mut sock,
+                                200,
+                                "OK",
+                                &serde_json::json!({ "QueryExecutionId": qid }),
+                            )
+                            .await;
+                        }
+                        "AmazonAthena.GetQueryExecution" => {
+                            let qid = body["QueryExecutionId"].as_str().unwrap_or("");
+                            if qid == "qid-poll-500" {
+                                write_http_json(
+                                    &mut sock,
+                                    500,
+                                    "Internal Server Error",
+                                    &serde_json::json!({
+                                        "__type": "InternalServerException",
+                                        "Message": "transient backend failure"
+                                    }),
+                                )
+                                .await;
+                            } else {
+                                write_http_json(
+                                    &mut sock,
+                                    200,
+                                    "OK",
+                                    &serde_json::json!({
+                                        "QueryExecution": {
+                                            "QueryExecutionId": qid,
+                                            "StatementType": "DML",
+                                            "Status": { "State": "SUCCEEDED" }
+                                        }
+                                    }),
+                                )
+                                .await;
+                            }
+                        }
+                        "AmazonAthena.GetQueryResults" => {
+                            let qid = body["QueryExecutionId"].as_str().unwrap_or("");
+                            if let Some(mr) = body["MaxResults"].as_u64() {
+                                max_res.lock().unwrap().insert(qid.to_string(), mr);
+                            }
+                            let next = body["NextToken"].as_str();
+                            match (qid, next) {
+                                ("qid-unfinished", None) => {
+                                    write_http_json(
+                                        &mut sock,
+                                        400,
+                                        "Bad Request",
+                                        &serde_json::json!({
+                                            "__type": "com.amazonaws.athena#InvalidRequestException",
+                                            "Message": "Query has not yet finished. Current state: RUNNING"
+                                        }),
+                                    )
+                                    .await;
+                                }
+                                ("qid-lim0-more", None) => {
+                                    write_http_json(
+                                        &mut sock,
+                                        200,
+                                        "OK",
+                                        &serde_json::json!({
+                                            "NextToken": "has-more-rows",
+                                            "ResultSet": {
+                                                "ResultSetMetadata": {
+                                                    "ColumnInfo": [
+                                                        { "Name": "id", "Label": "id", "Type": "bigint" }
+                                                    ]
+                                                },
+                                                "Rows": [
+                                                    { "Data": [{ "VarCharValue": "id" }] }
+                                                ]
+                                            }
+                                        }),
+                                    )
+                                    .await;
+                                }
+                                ("qid-lim0-empty", None) => {
+                                    write_http_json(
+                                        &mut sock,
+                                        200,
+                                        "OK",
+                                        &serde_json::json!({
+                                            "ResultSet": {
+                                                "ResultSetMetadata": {
+                                                    "ColumnInfo": [
+                                                        { "Name": "id", "Label": "id", "Type": "bigint" }
+                                                    ]
+                                                },
+                                                "Rows": [
+                                                    { "Data": [{ "VarCharValue": "id" }] }
+                                                ]
+                                            }
+                                        }),
+                                    )
+                                    .await;
+                                }
+                                ("qid-header-only-p1", None) => {
+                                    // Page 1 returns ONLY the synthetic header row + NextToken
+                                    write_http_json(
+                                        &mut sock,
+                                        200,
+                                        "OK",
+                                        &serde_json::json!({
+                                            "NextToken": "page-2-data",
+                                            "ResultSet": {
+                                                "ResultSetMetadata": {
+                                                    "ColumnInfo": [
+                                                        { "Name": "id", "Label": "id", "Type": "bigint" },
+                                                        { "Name": "label", "Label": "label", "Type": "varchar" }
+                                                    ]
+                                                },
+                                                "Rows": [
+                                                    { "Data": [{ "VarCharValue": "id" }, { "VarCharValue": "label" }] }
+                                                ]
+                                            }
+                                        }),
+                                    )
+                                    .await;
+                                }
+                                ("qid-header-only-p1", Some("page-2-data")) => {
+                                    // Page 2 returns [row1, row2]; row1 MUST NOT be stripped!
+                                    write_http_json(
+                                        &mut sock,
+                                        200,
+                                        "OK",
+                                        &serde_json::json!({
+                                            "ResultSet": {
+                                                "ResultSetMetadata": {
+                                                    "ColumnInfo": [
+                                                        { "Name": "id", "Label": "id", "Type": "bigint" },
+                                                        { "Name": "label", "Label": "label", "Type": "varchar" }
+                                                    ]
+                                                },
+                                                "Rows": [
+                                                    { "Data": [{ "VarCharValue": "1" }, { "VarCharValue": "first" }] },
+                                                    { "Data": [{ "VarCharValue": "2" }, { "VarCharValue": "second" }] }
+                                                ]
+                                            }
+                                        }),
+                                    )
+                                    .await;
+                                }
+                                _ => {
+                                    write_http_json(
+                                        &mut sock,
+                                        200,
+                                        "OK",
+                                        &serde_json::json!({ "ResultSet": { "Rows": [] } }),
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                        "AmazonAthena.StopQueryExecution" => {
+                            if let Some(id) = body["QueryExecutionId"].as_str() {
+                                stopped.lock().unwrap().push(id.to_string());
+                            }
+                            write_http_json(&mut sock, 200, "OK", &serde_json::json!({})).await;
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        });
+
+        let cfg = base_athena_cfg("us-east-1");
+        let base_url = format!("http://127.0.0.1:{port}");
+        let refresh_count = Arc::new(AtomicUsize::new(0));
+        let rc = refresh_count.clone();
+        let drv = AthenaDriver::connect_with_overrides(
+            &cfg,
+            &static_secrets(false),
+            test_ssh(),
+            ConnectOverrides {
+                base_url: Some(&base_url),
+                cred_refresher: Some(Arc::new(move || {
+                    rc.fetch_add(1, Ordering::SeqCst);
+                    Ok(AwsCredentials {
+                        access_key_id: "AKIAUNEXPECTED".into(),
+                        secret_access_key: "secret".into(),
+                        session_token: None,
+                    })
+                })),
+            },
+        )
+        .await
+        .unwrap();
+
+        // 1. 500 during GetQueryExecution polling triggers StopQueryExecution and surfaces Err.
+        let poll_err = drv
+            .execute_read("analytics", "SELECT * FROM poll_500_table", None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(poll_err, MantaError::Driver(_)),
+            "expected Driver error, got {poll_err:?}"
+        );
+        let stops = stopped_ids.lock().unwrap().clone();
+        assert_eq!(
+            stops.iter().filter(|id| id.as_str() == "qid-poll-500").count(),
+            1,
+            "expected StopQueryExecution once on poll 500 error, got {stops:?}"
+        );
+
+        // 2. "Query has not yet finished" surfaces as Err(Driver), NOT empty Ok(QueryResult).
+        assert!(!is_no_results_error(&MantaError::Driver(
+            "InvalidRequestException: Query has not yet finished".into()
+        )));
+        let unfinished_err = drv
+            .execute_read("analytics", "SELECT * FROM unfinished_table", None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(unfinished_err, MantaError::Driver(ref m) if m.contains("not yet finished")),
+            "expected Driver error for unfinished query, got {unfinished_err:?}"
+        );
+
+        // 3. 403 AccessDeniedException fails fast WITHOUT invoking credential refresh.
+        assert!(!should_retry_credentials(
+            StatusCode::FORBIDDEN,
+            Some("AccessDeniedException")
+        ));
+        assert!(!should_retry_credentials(
+            StatusCode::FORBIDDEN,
+            Some("AccessDenied")
+        ));
+        let denied_err = drv.list_databases().await.unwrap_err();
+        assert!(
+            matches!(denied_err, MantaError::Auth(_)),
+            "expected Auth error, got {denied_err:?}"
+        );
+        assert_eq!(
+            refresh_count.load(Ordering::SeqCst),
+            0,
+            "AccessDeniedException must not trigger credential refresh"
+        );
+
+        // 4. limit == Some(0): requests MaxResults == 1, strips header, reports accurate truncated.
+        let lim0_more = drv
+            .execute_read("analytics", "SELECT id FROM limit_zero_more", Some(0))
+            .await
+            .unwrap();
+        assert!(lim0_more.rows.is_empty());
+        assert!(lim0_more.truncated);
+        assert_eq!(
+            max_results_seen.lock().unwrap().get("qid-lim0-more").copied(),
+            Some(1)
+        );
+
+        let lim0_empty = drv
+            .execute_read("analytics", "SELECT id FROM limit_zero_empty", Some(0))
+            .await
+            .unwrap();
+        assert!(lim0_empty.rows.is_empty());
+        assert!(!lim0_empty.truncated);
+
+        // 5. Page 1 returning [header] only + NextToken -> Page 2 [row1, row2] keeps BOTH rows.
+        let header_only_p1 = drv
+            .execute_read("analytics", "SELECT id, label FROM header_only_p1", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            header_only_p1.rows,
+            vec![
+                vec![Value::Int(1), Value::Text("first".into())],
+                vec![Value::Int(2), Value::Text("second".into())],
+            ]
+        );
+        assert!(!header_only_p1.truncated);
 
         srv.abort();
     }
