@@ -772,7 +772,7 @@ impl fmt::Debug for PinotDriver {
 
 impl PinotDriver {
     /// Connects to an Apache Pinot broker (and optional validated controller), opening any
-    /// configured tunnel and verifying reachability and credentials with `SHOW TABLES`.
+    /// configured tunnel and verifying reachability and credentials with `SELECT 1`.
     pub async fn connect(
         cfg: &ConnectionConfig,
         secrets: &ResolvedSecrets,
@@ -886,10 +886,10 @@ impl PinotDriver {
         })
     }
 
-    /// Executes a lightweight `SHOW TABLES` liveness check against the broker.
+    /// Executes a lightweight `SELECT 1` liveness check against the broker.
     pub async fn ping(&self) -> Result<()> {
         self.ensure_open()?;
-        self.execute_broker_sql("SHOW TABLES", Some(1)).await?;
+        self.execute_broker_sql("SELECT 1", Some(1)).await?;
         Ok(())
     }
 
@@ -1034,7 +1034,23 @@ impl PinotDriver {
     }
 
     async fn introspect_via_broker(&self, db: &str, object: Option<&str>) -> Result<SchemaSummary> {
-        let res = self.run_read_internal("SHOW TABLES", None).await?;
+        let res = match self.run_read_internal("SHOW TABLES", None).await {
+            Ok(res) => res,
+            Err(MantaError::Driver(msg))
+                if object.is_none()
+                    && msg.contains("code 150")
+                    && msg.contains("Unsupported SQL type") =>
+            {
+                // Apache Pinot brokers reject `SHOW TABLES` (`SQLParsingError: Unsupported SQL type - DDL`)
+                // and do not expose `/tables` without a controller URL. Return an empty schema list
+                // so broker-only connections can still run SQL queries cleanly.
+                return Ok(SchemaSummary {
+                    database: db.to_string(),
+                    objects: Vec::new(),
+                });
+            }
+            Err(err) => return Err(err),
+        };
         let unique_tables: BTreeSet<String> = res
             .rows
             .into_iter()
@@ -1557,6 +1573,20 @@ mod tests {
                         "numRowsResultSet": 0
                     }),
                 ),
+                "SELECT 1" => MockHttpReply::json(
+                    "200 OK",
+                    serde_json::json!({
+                        "resultTable": {
+                            "dataSchema": {
+                                "columnNames": ["1"],
+                                "columnDataTypes": ["INT"]
+                            },
+                            "rows": [[1]]
+                        },
+                        "exceptions": [],
+                        "numRowsResultSet": 1
+                    }),
+                ),
                 "SHOW TABLES" => MockHttpReply::json(
                     "200 OK",
                     serde_json::json!({
@@ -1636,7 +1666,7 @@ mod tests {
                 .unwrap()
                 .last()
                 .and_then(|r| r.body_json()["sql"].as_str().map(str::to_string)),
-            Some("SHOW TABLES".to_string())
+            Some("SELECT 1".to_string())
         );
 
         assert_eq!(drv.engine(), EngineKind::Pinot);
@@ -1934,7 +1964,7 @@ mod tests {
             .unwrap();
         let after_ping = recorded.lock().unwrap().len();
         assert_eq!(after_ping, 1);
-        assert_eq!(recorded.lock().unwrap()[0].body_json()["sql"], "SHOW TABLES");
+        assert_eq!(recorded.lock().unwrap()[0].body_json()["sql"], "SELECT 1");
 
         let blocked_queries = [
             "INSERT INTO events VALUES (1)",
@@ -2095,7 +2125,18 @@ mod tests {
     async fn pinot_fetch_page_and_stream_read_work_with_limit_offset_and_chunking() {
         let (broker_port, recorded, broker_srv) = spawn_mock_server(|req| async move {
             let sql = req.body_json()["sql"].as_str().unwrap_or("").to_string();
-            if sql == "SHOW TABLES" {
+            if sql == "SELECT 1" {
+                MockHttpReply::json(
+                    "200 OK",
+                    serde_json::json!({
+                        "resultTable": {
+                            "dataSchema": { "columnNames": ["1"], "columnDataTypes": ["INT"] },
+                            "rows": [[1]]
+                        },
+                        "exceptions": []
+                    }),
+                )
+            } else if sql == "SHOW TABLES" {
                 MockHttpReply::json(
                     "200 OK",
                     serde_json::json!({
@@ -2184,7 +2225,7 @@ mod tests {
             .iter()
             .map(|r| r.body_json()["sql"].as_str().unwrap_or("").to_string())
             .collect();
-        assert_eq!(sqls.first().map(String::as_str), Some("SHOW TABLES"));
+        assert_eq!(sqls.first().map(String::as_str), Some("SELECT 1"));
         assert!(
             sqls.iter().any(|s| {
                 s == r#"SELECT * FROM "events" WHERE (status = 'ok') ORDER BY "id" DESC LIMIT 2"#
@@ -2537,7 +2578,18 @@ mod tests {
     async fn pinot_handles_explicit_null_arrays_and_defaults_in_broker_and_controller_json() {
         let (broker_port, _, broker_srv) = spawn_mock_server(|req| async move {
             let sql = req.body_json()["sql"].as_str().unwrap_or("").to_string();
-            if sql == "SHOW TABLES" {
+            if sql == "SELECT 1" {
+                MockHttpReply::json(
+                    "200 OK",
+                    serde_json::json!({
+                        "resultTable": {
+                            "dataSchema": { "columnNames": ["1"], "columnDataTypes": ["INT"] },
+                            "rows": [[1]]
+                        },
+                        "exceptions": []
+                    }),
+                )
+            } else if sql == "SHOW TABLES" {
                 MockHttpReply::json(
                     "200 OK",
                     serde_json::json!({
@@ -2613,5 +2665,53 @@ mod tests {
 
         broker_srv.abort();
         ctrl_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn pinot_broker_only_handles_unsupported_show_tables_ddl_error() {
+        let (broker_port, _, broker_srv) = spawn_mock_server(|req| async move {
+            let sql = req.body_json()["sql"].as_str().unwrap_or("").to_string();
+            if sql == "SELECT 1" {
+                MockHttpReply::json(
+                    "200 OK",
+                    serde_json::json!({
+                        "resultTable": {
+                            "dataSchema": { "columnNames": ["1"], "columnDataTypes": ["INT"] },
+                            "rows": [[1]]
+                        },
+                        "exceptions": []
+                    }),
+                )
+            } else {
+                MockHttpReply::json(
+                    "200 OK",
+                    serde_json::json!({
+                        "exceptions": [{
+                            "errorCode": 150,
+                            "message": "SQLParsingError: Unsupported SQL type - DDL"
+                        }],
+                        "numRowsResultSet": 0
+                    }),
+                )
+            }
+        })
+        .await;
+
+        let cfg = base_cfg(broker_port, None);
+        let drv = PinotDriver::connect(&cfg, &ResolvedSecrets::default(), test_ssh())
+            .await
+            .unwrap();
+
+        let schema = drv.get_schema("default", None).await.unwrap();
+        assert_eq!(schema.database, "default");
+        assert!(schema.objects.is_empty());
+
+        let err = drv
+            .get_schema("default", Some("baseballStats"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MantaError::Driver(_)), "{err:?}");
+
+        broker_srv.abort();
     }
 }

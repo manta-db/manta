@@ -171,6 +171,7 @@ Type mapping to `Value`:
   - `ssh_tls`: in-process SSH server and TLS on loopback; keys are generated at runtime.
   - `connection_groups`: store group persistence.
   - `pg_mysql`: unit tests always run. Live tests are `#[ignore]` and need `MANTA_TEST_PG_URL` / `MANTA_TEST_MYSQL_URL`. `MANTA_TEST_MYSQL_ENGINE=mariadb` switches the MySQL tests to MariaDB.
+  - `clickhouse_live`: live smoke test is `#[ignore]` and reads `MANTA_TEST_CLICKHOUSE_PORT` (optional `MANTA_TEST_CLICKHOUSE_USER`, default `"default"`, and `MANTA_TEST_CLICKHOUSE_PASSWORD`).
   - `wave1_olap`: unit tests always run. Live tests are `#[ignore]` and read `MANTA_TEST_REDSHIFT_URL`, `MANTA_TEST_DORIS_PORT` (optional `MANTA_TEST_DORIS_PASSWORD`), `MANTA_TEST_STARROCKS_PORT` (optional `MANTA_TEST_STARROCKS_PASSWORD`), and `MANTA_TEST_QUESTDB_PORT` (optional `MANTA_TEST_QUESTDB_USER` / `MANTA_TEST_QUESTDB_PASSWORD`).
   - `wave2_http_olap`: unit tests always run. Live tests are `#[ignore]` and read `MANTA_TEST_TRINO_PORT` (optional `MANTA_TEST_TRINO_USER` / `MANTA_TEST_TRINO_PASSWORD`), `MANTA_TEST_PRESTO_PORT` (optional `MANTA_TEST_PRESTO_USER` / `MANTA_TEST_PRESTO_PASSWORD`), `MANTA_TEST_DRUID_PORT` (optional `MANTA_TEST_DRUID_USER` / `MANTA_TEST_DRUID_PASSWORD`), and `MANTA_TEST_PINOT_PORT` (optional `MANTA_TEST_PINOT_CONTROLLER_URL` / `MANTA_TEST_PINOT_TOKEN`).
   - `wave3_cloud_live`: unit tests always run. Live smoke tests are `#[ignore]` and read `MANTA_TEST_SNOWFLAKE_ACCOUNT` / `MANTA_TEST_SNOWFLAKE_TOKEN`, `MANTA_TEST_BIGQUERY_PROJECT_ID` (optional `MANTA_TEST_BIGQUERY_SA_JSON` / `MANTA_TEST_BIGQUERY_SA_PATH` / `MANTA_TEST_BIGQUERY_LOCATION`), `MANTA_TEST_DATABRICKS_HOST` / `MANTA_TEST_DATABRICKS_HTTP_PATH` / `MANTA_TEST_DATABRICKS_TOKEN`, and `MANTA_TEST_ATHENA_REGION` / `MANTA_TEST_ATHENA_S3_OUTPUT` (optional `MANTA_TEST_ATHENA_WORKGROUP` / `MANTA_TEST_ATHENA_CATALOG` / `MANTA_TEST_ATHENA_PROFILE`).
@@ -194,6 +195,14 @@ Type mapping to `Value`:
     cargo test -p manta-drivers --test pg_mysql -- --ignored
     ```
   - MariaDB: port 13307 with `MANTA_TEST_MYSQL_ENGINE=mariadb`.
+  - ClickHouse Docker container:
+    ```
+    docker run -d --name manta-test-clickhouse -p 127.0.0.1:18123:8123 \
+      -e CLICKHOUSE_USER=default -e CLICKHOUSE_PASSWORD=manta \
+      -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 clickhouse/clickhouse-server:latest
+    MANTA_TEST_CLICKHOUSE_PORT=18123 MANTA_TEST_CLICKHOUSE_PASSWORD=manta \
+    cargo test -p manta-drivers --test clickhouse_live -- --ignored
+    ```
   - Wave 1 OLAP Docker containers (Doris, StarRocks, QuestDB):
     ```
     docker run -d --name manta-test-doris -p 127.0.0.1:19030:9030 -p 127.0.0.1:18030:8030 -p 127.0.0.1:18040:8040 \
@@ -219,10 +228,11 @@ Type mapping to `Value`:
     ```
     docker run -d --name manta-test-trino -p 127.0.0.1:18080:8080 trinodb/trino
     docker run -d --name manta-test-presto -p 127.0.0.1:18081:8080 prestodb/presto
-    docker run -d --name manta-test-pinot -p 127.0.0.1:18099:8099 -p 127.0.0.1:19001:9000 \
+    docker run -d --name manta-test-pinot -p 127.0.0.1:18099:8000 -p 127.0.0.1:19001:9000 \
       apachepinot/pinot:latest QuickStart -type batch
     ```
-    Apache Druid runs as a multi-service stack (coordinator, broker, router on port `8888`, historical, middlemanager, zookeeper, metadata DB) rather than a bare `docker run apache/druid`; start it with the official Druid Docker Compose quickstart (`curl -O https://raw.githubusercontent.com/apache/druid/master/distribution/docker/docker-compose.yml && docker compose up -d`, or map the router port to `127.0.0.1:18888:8888`).
+    Note: Pinot `QuickStart` binds the broker HTTP listener to port `8000` (standalone Pinot brokers default to `8099`). Pinot brokers also reject `SHOW TABLES` (`[code 150] SQLParsingError: Unsupported SQL type - DDL`), so `ping()` uses `SELECT 1` and broker-only `get_schema(db, None)` returns an empty object list when no controller URL is configured.
+    Apache Druid runs as a multi-service stack (coordinator, broker, router on port `8888`, historical, middlemanager, zookeeper, metadata DB) rather than a bare `docker run apache/druid`; start it with the official Druid Docker Compose quickstart (`druid-31.0.0` verified with router mapped to `127.0.0.1:18888:8888` and `DRUID_XMX=512m` / `DRUID_MAXDIRECTMEMORYSIZE=512m` to fit an 8 GiB Docker VM).
     Wait for the coordinators/brokers/routers to become ready, then run:
     ```
     MANTA_TEST_TRINO_PORT=18080 \
@@ -233,7 +243,7 @@ Type mapping to `Value`:
     cargo test -p manta-drivers --test wave2_http_olap -- --ignored
     ```
   - The same PG/MySQL env vars run the `manta-app` live tests (`data_rewind`, `server_dashboard`): `cargo test -p manta-app -- --ignored live_`.
-- No live test targets ClickHouse, MSSQL, Redis or Mongo; their coverage is the inline unit tests.
+- No live test targets MSSQL, Redis or Mongo; their coverage is the inline unit tests.
 
 ## Common changes
 - **Add a trait method:** add it to `DriverAdapter` with a default body that returns `Unsupported` or empty, so the other drivers still compile. Override it per engine. Add a `Mock` test in `driver.rs` for the default.

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use manta_core::classifier::{QueryClassifier, StatementKind};
 use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::driver::{
     CellEdit, ColumnInfo, DataModel, DriverAdapter, DriverCapabilities, ObjectSchema, PageRequest,
@@ -568,6 +569,13 @@ impl DriverAdapter for ClickHouseDriver {
         query: &str,
         limit: Option<usize>,
     ) -> Result<QueryResult> {
+        let classification = QueryClassifier::classify(EngineKind::ClickHouse, query);
+        if classification.kind != StatementKind::Read || classification.statement_count != 1 {
+            return Err(MantaError::QueryRejected(format!(
+                "ClickHouse read-only execution rejected a non-read or multi-statement query: {}",
+                classification.reason
+            )));
+        }
         self.query_json_compact(database, query.trim().trim_end_matches(';'), limit, Some(1))
             .await
     }
@@ -765,6 +773,24 @@ mod tests {
 
         let err = drv.execute_read("analytics", "BAD SQL", None).await;
         assert!(err.is_err());
+
+        let rej_write = drv
+            .execute_read("analytics", "INSERT INTO events VALUES (1, 'x')", None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(rej_write, MantaError::QueryRejected(_)),
+            "expected QueryRejected for INSERT, got {rej_write:?}"
+        );
+
+        let rej_outfile = drv
+            .execute_read("analytics", "SELECT 1 INTO OUTFILE '/tmp/blocked'", None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(rej_outfile, MantaError::QueryRejected(_)),
+            "expected QueryRejected for INTO OUTFILE, got {rej_outfile:?}"
+        );
 
         handle.abort();
     }
