@@ -593,6 +593,10 @@ mod tests {
             assert_eq!(res.rows, vec![vec![Value::Int(99), Value::Text("mutated".into())]]);
         }
 
+        // Close the live handle before planting fake WAL/lock files: on Windows DuckDB holds an
+        // exclusive OS lock on `<db>.wal` while connected (ERROR_SHARING_VIOLATION / code 32).
+        let _ = manager.disconnect(&cfg.id).await;
+
         // Plant stale WAL/lock siblings to verify restore cleans them up.
         let stale_wal = duckdb_wal_path(&db_path);
         std::fs::write(&stale_wal, b"stale-wal-bytes").unwrap();
