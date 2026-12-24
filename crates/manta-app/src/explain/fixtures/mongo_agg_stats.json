@@ -1,0 +1,93 @@
+{
+  "explainVersion": "1",
+  "stages": [
+    {
+      "$cursor": {
+        "queryPlanner": {
+          "namespace": "app.orders",
+          "indexFilterSet": false,
+          "parsedQuery": {
+            "status": {
+              "$eq": "paid"
+            }
+          },
+          "winningPlan": {
+            "stage": "FETCH",
+            "inputStage": {
+              "stage": "IXSCAN",
+              "keyPattern": {
+                "status": 1
+              },
+              "indexName": "status_1",
+              "isMultiKey": false,
+              "direction": "forward",
+              "indexBounds": {
+                "status": [
+                  "[\"paid\", \"paid\"]"
+                ]
+              }
+            }
+          },
+          "rejectedPlans": []
+        },
+        "executionStats": {
+          "executionSuccess": true,
+          "nReturned": 420,
+          "executionTimeMillis": 14,
+          "totalKeysExamined": 420,
+          "totalDocsExamined": 420,
+          "executionStages": {
+            "stage": "FETCH",
+            "nReturned": 420,
+            "executionTimeMillisEstimate": 12,
+            "works": 421,
+            "advanced": 420,
+            "docsExamined": 420,
+            "inputStage": {
+              "stage": "IXSCAN",
+              "nReturned": 420,
+              "executionTimeMillisEstimate": 4,
+              "works": 421,
+              "advanced": 420,
+              "keyPattern": {
+                "status": 1
+              },
+              "indexName": "status_1",
+              "direction": "forward",
+              "indexBounds": {
+                "status": [
+                  "[\"paid\", \"paid\"]"
+                ]
+              },
+              "keysExamined": 420
+            }
+          }
+        }
+      },
+      "nReturned": 420,
+      "executionTimeMillisEstimate": 12
+    },
+    {
+      "$group": {
+        "_id": "$region",
+        "total": {
+          "$sum": "$amount"
+        }
+      },
+      "nReturned": 4,
+      "executionTimeMillisEstimate": 14
+    },
+    {
+      "$sort": {
+        "sortKey": {
+          "total": -1
+        }
+      },
+      "totalDataSizeSortedBytesEstimate": 512,
+      "usedDisk": false,
+      "nReturned": 4,
+      "executionTimeMillisEstimate": 14
+    }
+  ],
+  "ok": 1
+}

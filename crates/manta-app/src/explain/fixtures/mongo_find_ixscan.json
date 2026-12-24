@@ -1,0 +1,83 @@
+{
+  "explainVersion": "1",
+  "queryPlanner": {
+    "namespace": "app.users",
+    "indexFilterSet": false,
+    "parsedQuery": {
+      "email": {
+        "$eq": "a@b.c"
+      }
+    },
+    "winningPlan": {
+      "stage": "FETCH",
+      "inputStage": {
+        "stage": "IXSCAN",
+        "keyPattern": {
+          "email": 1
+        },
+        "indexName": "email_1",
+        "isMultiKey": false,
+        "multiKeyPaths": {
+          "email": []
+        },
+        "isUnique": true,
+        "isSparse": false,
+        "isPartial": false,
+        "indexVersion": 2,
+        "direction": "forward",
+        "indexBounds": {
+          "email": [
+            "[\"a@b.c\", \"a@b.c\"]"
+          ]
+        }
+      }
+    },
+    "rejectedPlans": []
+  },
+  "executionStats": {
+    "executionSuccess": true,
+    "nReturned": 1,
+    "executionTimeMillis": 1,
+    "totalKeysExamined": 1,
+    "totalDocsExamined": 1,
+    "executionStages": {
+      "stage": "FETCH",
+      "nReturned": 1,
+      "executionTimeMillisEstimate": 1,
+      "works": 2,
+      "advanced": 1,
+      "needTime": 0,
+      "needYield": 0,
+      "saveState": 0,
+      "restoreState": 0,
+      "isEOF": 1,
+      "docsExamined": 1,
+      "alreadyHasObj": 0,
+      "inputStage": {
+        "stage": "IXSCAN",
+        "nReturned": 1,
+        "executionTimeMillisEstimate": 0,
+        "works": 2,
+        "advanced": 1,
+        "needTime": 0,
+        "needYield": 0,
+        "saveState": 0,
+        "restoreState": 0,
+        "isEOF": 1,
+        "keyPattern": {
+          "email": 1
+        },
+        "indexName": "email_1",
+        "isMultiKey": false,
+        "direction": "forward",
+        "indexBounds": {
+          "email": [
+            "[\"a@b.c\", \"a@b.c\"]"
+          ]
+        },
+        "keysExamined": 1
+      }
+    }
+  },
+  "ok": 1
+}

@@ -2231,7 +2231,11 @@ pub(crate) const MONGODB_SPEC: EngineSpec = EngineSpec {
     sql: None,
     server_extra_fields: MONGODB_EXTRA_FIELDS,
     options_kind: EngineOptionsKind::MongoDb,
-    features: NON_SQL_SERVER_FEATURES,
+    features: EngineFeatures {
+        supports_explain: true,
+        supports_explain_analyze: true,
+        ..NON_SQL_SERVER_FEATURES
+    },
 };
 
 pub(crate) const REDIS_SPEC: EngineSpec = EngineSpec {
@@ -2640,7 +2644,8 @@ mod tests {
         );
         assert!(EngineKind::MongoDb.spec().sql.is_none());
         assert!(EngineKind::Redis.spec().sql.is_none());
-        assert!(!EngineKind::MongoDb.spec().features.supports_explain);
+        assert!(EngineKind::MongoDb.spec().features.supports_explain);
+        assert!(EngineKind::MongoDb.spec().features.supports_explain_analyze);
         assert!(!EngineKind::Redis.spec().features.supports_transfer);
 
         // ClickHouse native_port extra field and SQLite file encryption flag

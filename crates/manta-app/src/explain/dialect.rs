@@ -27,6 +27,7 @@ pub struct TrinoExplain;
 pub struct ExplainPlanFor;
 pub struct SnowflakeExplain;
 pub struct BigQueryExplain;
+pub struct MongoExplain;
 
 static POSTGRES_EXPLAIN: PostgresExplain = PostgresExplain;
 static MYSQL_EXPLAIN: MySqlExplain = MySqlExplain;
@@ -37,8 +38,10 @@ static TRINO_EXPLAIN: TrinoExplain = TrinoExplain;
 static EXPLAIN_PLAN_FOR: ExplainPlanFor = ExplainPlanFor;
 static SNOWFLAKE_EXPLAIN: SnowflakeExplain = SnowflakeExplain;
 static BIGQUERY_EXPLAIN: BigQueryExplain = BigQueryExplain;
+static MONGO_EXPLAIN: MongoExplain = MongoExplain;
 
 const BIGQUERY_MEDIUM_SCAN_BYTES: u64 = 1_073_741_824; // 1 GiB
+const MONGO_HIGH_COLLSCAN_DOCS: u64 = 1_000;
 
 fn postgres_unweighed(_node: &PlanNode) -> Severity {
     Severity::Neutral
@@ -386,6 +389,58 @@ impl ExplainDialect for BigQueryExplain {
     }
 }
 
+fn mongo_unweighed(node: &PlanNode) -> Severity {
+    match node.op.as_str() {
+        "COLLSCAN" => {
+            let docs_examined = node
+                .metrics
+                .iter()
+                .find_map(|m| m.strip_prefix("docsExamined: "))
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            if docs_examined > MONGO_HIGH_COLLSCAN_DOCS {
+                Severity::High
+            } else {
+                Severity::Medium
+            }
+        }
+        "SORT" | "$sort" => Severity::Medium,
+        "IXSCAN" | "IDHACK" | "COUNT_SCAN" | "PROJECTION_COVERED" | "DISTINCT_SCAN" => {
+            Severity::Low
+        }
+        _ => Severity::Neutral,
+    }
+}
+
+impl ExplainDialect for MongoExplain {
+    fn supports_analyze(&self) -> bool {
+        true
+    }
+
+    fn wrap_explain_sql(&self, sql: &str, analyze: bool) -> String {
+        let base = super::strip_explain(sql).map_or(sql, |(s, _)| s);
+        let verbosity = if analyze {
+            "executionStats"
+        } else {
+            "queryPlanner"
+        };
+        format!(r#"{base}.explain("{verbosity}")"#)
+    }
+
+    fn parse_plan(&self, result: &QueryResult) -> Result<Plan, String> {
+        let raw_json = parse::mongo_explain_json_text(result)?;
+        let parsed = parse::parse_mongodb(&raw_json)?;
+        let mut plan = finalize_plan(result, parsed, mongo_unweighed);
+        if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(&raw_json)
+            && let Ok(pretty) = serde_json::to_string_pretty(&json_val)
+        {
+            plan.raw = pretty;
+        }
+        plan.table = None;
+        Ok(plan)
+    }
+}
+
 /// Resolves the [`ExplainDialect`] implementation or explicit gap state for `engine`.
 pub fn explain_dialect(engine: EngineKind) -> DialectSupport<dyn ExplainDialect> {
     match engine {
@@ -406,7 +461,7 @@ pub fn explain_dialect(engine: EngineKind) -> DialectSupport<dyn ExplainDialect>
         EngineKind::Druid | EngineKind::Pinot => DialectSupport::Supported(&EXPLAIN_PLAN_FOR),
         EngineKind::Snowflake => DialectSupport::Supported(&SNOWFLAKE_EXPLAIN),
         EngineKind::BigQuery => DialectSupport::Supported(&BIGQUERY_EXPLAIN),
-        EngineKind::MongoDb => DialectSupport::Todo("MongoDB .explain() plan parser"),
+        EngineKind::MongoDb => DialectSupport::Supported(&MONGO_EXPLAIN),
         EngineKind::Redis => DialectSupport::NotApplicable("Redis has no query execution plan"),
     }
 }
@@ -535,10 +590,18 @@ mod tests {
             );
         }
 
-        assert!(matches!(
-            explain_dialect(EngineKind::MongoDb),
-            DialectSupport::Todo(_)
-        ));
+        let mongo = explain_dialect(EngineKind::MongoDb)
+            .as_supported()
+            .expect("MongoDb explain supported");
+        assert!(mongo.supports_analyze());
+        assert_eq!(
+            mongo.wrap_explain_sql("db.users.find({})", false),
+            r#"db.users.find({}).explain("queryPlanner")"#
+        );
+        assert_eq!(
+            mongo.wrap_explain_sql("db.users.find({})", true),
+            r#"db.users.find({}).explain("executionStats")"#
+        );
         assert!(matches!(
             explain_dialect(EngineKind::Redis),
             DialectSupport::NotApplicable(_)
@@ -923,9 +986,225 @@ mod tests {
         }
     }
 
+    fn mongo_fixture_qr(json_str: &str) -> QueryResult {
+        result(
+            &["_id", "document"],
+            vec![vec![
+                Value::Null,
+                Value::Json(serde_json::from_str(json_str).expect("valid fixture JSON")),
+            ]],
+        )
+    }
+
+    #[test]
+    fn mongo_explain_wraps_and_parses_collscan_ixscan_and_aggregate() {
+        let wrapped_planner = crate::explain::explain_sql(
+            EngineKind::MongoDb,
+            r#"db.users.find({"email": "a@b.c"})"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            wrapped_planner,
+            r#"db.users.find({"email": "a@b.c"}).explain("queryPlanner")"#
+        );
+
+        let wrapped = crate::explain::explain_sql(
+            EngineKind::MongoDb,
+            r#"db.users.find({"email": "a@b.c"})"#,
+            true,
+        )
+        .unwrap();
+        assert!(wrapped.ends_with(r#".explain("executionStats")"#));
+
+        // Review Focus #3: write pipelines, statement smuggling, and unrecognized chains must be rejected.
+        assert!(
+            crate::explain::explain_sql(
+                EngineKind::MongoDb,
+                r#"db.orders.aggregate([{"$out": "x"}])"#,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            crate::explain::explain_sql(
+                EngineKind::MongoDb,
+                r#"db.orders.aggregate([{"$merge": {"into": "y"}}])"#,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            crate::explain::explain_sql(
+                EngineKind::MongoDb,
+                r#"db.users.find({}).limit(1); db.users.drop()"#,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            crate::explain::explain_sql(EngineKind::MongoDb, r#"db.users.find({}).evil()"#, false)
+                .is_err()
+        );
+        assert!(
+            crate::explain::explain_sql(
+                EngineKind::MongoDb,
+                r#"db.adminCommand({"killOp": 1, "op": 42})"#,
+                false
+            )
+            .is_err()
+        );
+
+        let collscan = crate::explain::parse_plan(
+            EngineKind::MongoDb,
+            &mongo_fixture_qr(include_str!("fixtures/mongo_find_collscan.json")),
+        )
+        .unwrap();
+        assert!(collscan.analyzed);
+        assert_eq!(collscan.execution_ms, Some(18.0));
+        assert!(collscan
+            .rows()
+            .iter()
+            .any(|r| r.node.op == "COLLSCAN" && r.node.severity == Severity::High));
+        assert!(collscan
+            .rows()
+            .iter()
+            .any(|r| r.node.op == "SORT" && r.node.severity == Severity::Medium));
+
+        let ixscan = crate::explain::parse_plan(
+            EngineKind::MongoDb,
+            &mongo_fixture_qr(include_str!("fixtures/mongo_find_ixscan.json")),
+        )
+        .unwrap();
+        assert!(ixscan.analyzed);
+        assert!(ixscan
+            .rows()
+            .iter()
+            .any(|r| r.node.op == "IXSCAN"
+                && r.node.severity == Severity::Low
+                && r.node.subject.as_deref() == Some("email_1")
+                && r.node.metrics.iter().any(|m| m.starts_with("keysExamined:"))
+                && r.node.metrics.iter().any(|m| m.starts_with("indexBounds:"))));
+
+        let agg = crate::explain::parse_plan(
+            EngineKind::MongoDb,
+            &mongo_fixture_qr(include_str!("fixtures/mongo_agg_stats.json")),
+        )
+        .unwrap();
+        assert!(agg.analyzed);
+        assert_eq!(agg.execution_ms, Some(14.0));
+        let ops: Vec<&str> = agg.rows().iter().map(|r| r.node.op.as_str()).collect();
+        assert!(ops.contains(&"$cursor"), "ops={ops:?}");
+        assert!(ops.contains(&"IXSCAN"), "ops={ops:?}");
+        assert!(ops.contains(&"$group"), "ops={ops:?}");
+        assert!(ops.contains(&"$sort"), "ops={ops:?}");
+        assert!(agg
+            .rows()
+            .iter()
+            .any(|r| r.node.op == "$sort" && r.node.severity == Severity::Medium));
+
+        // queryPlanner-only (no executionStats): analyzed == false, COLLSCAN without docsExamined => Medium,
+        // IDHACK / COUNT_SCAN / PROJECTION_COVERED => Low.
+        let planner_only_json = r#"{
+            "queryPlanner": {
+                "namespace": "app.logs",
+                "winningPlan": {
+                    "stage": "PROJECTION_COVERED",
+                    "inputStage": {
+                        "stage": "OR",
+                        "inputStages": [
+                            { "stage": "COLLSCAN" },
+                            { "stage": "IDHACK" },
+                            { "stage": "COUNT_SCAN" }
+                        ]
+                    }
+                }
+            }
+        }"#;
+        let planner_only =
+            crate::explain::parse_plan(EngineKind::MongoDb, &mongo_fixture_qr(planner_only_json))
+                .unwrap();
+        assert!(!planner_only.analyzed);
+        assert_eq!(planner_only.table, None);
+        assert!(planner_only.raw.contains("\"namespace\": \"app.logs\""));
+        assert!(planner_only
+            .rows()
+            .iter()
+            .any(|r| r.node.op == "PROJECTION_COVERED" && r.node.severity == Severity::Low));
+        assert!(planner_only
+            .rows()
+            .iter()
+            .any(|r| r.node.op == "COLLSCAN" && r.node.severity == Severity::Medium));
+        assert!(planner_only
+            .rows()
+            .iter()
+            .any(|r| r.node.op == "IDHACK" && r.node.severity == Severity::Low));
+        assert!(planner_only
+            .rows()
+            .iter()
+            .any(|r| r.node.op == "COUNT_SCAN" && r.node.severity == Severity::Low));
+
+        // Sharded plan (`shards` array inside SHARD_MERGE and top-level `shards` map).
+        let sharded_find_json = r#"{
+            "executionStats": {
+                "executionTimeMillis": 9,
+                "executionStages": {
+                    "stage": "SHARD_MERGE",
+                    "shards": [
+                        {
+                            "shardName": "shard01",
+                            "executionStages": { "stage": "IXSCAN", "indexName": "k_1", "keysExamined": 5 }
+                        },
+                        {
+                            "shardName": "shard02",
+                            "executionStages": { "stage": "COLLSCAN", "docsExamined": 50 }
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let sharded =
+            crate::explain::parse_plan(EngineKind::MongoDb, &mongo_fixture_qr(sharded_find_json))
+                .unwrap();
+        assert!(sharded.analyzed);
+        assert_eq!(sharded.roots[0].op, "SHARD_MERGE");
+        assert_eq!(sharded.roots[0].children.len(), 2);
+        assert_eq!(sharded.roots[0].children[0].op, "IXSCAN");
+        assert_eq!(sharded.roots[0].children[0].severity, Severity::Low);
+        assert_eq!(sharded.roots[0].children[1].op, "COLLSCAN");
+        assert_eq!(sharded.roots[0].children[1].severity, Severity::Medium);
+
+        let sharded_agg_json = r#"{
+            "shards": {
+                "shardA": {
+                    "stages": [
+                        { "$cursor": { "queryPlanner": { "namespace": "app.events", "winningPlan": { "stage": "COLLSCAN" } } } },
+                        { "$group": { "_id": "$kind" } }
+                    ]
+                }
+            }
+        }"#;
+        let sharded_agg =
+            crate::explain::parse_plan(EngineKind::MongoDb, &mongo_fixture_qr(sharded_agg_json))
+                .unwrap();
+        assert_eq!(sharded_agg.roots.len(), 1);
+        assert_eq!(sharded_agg.roots[0].op, "SHARD");
+        assert_eq!(sharded_agg.roots[0].subject.as_deref(), Some("shardA"));
+        assert!(sharded_agg.rows().iter().any(|r| r.node.op == "COLLSCAN"));
+
+        // Wrapping an already-.explain(...) statement does not double-wrap.
+        let rewrapped = crate::explain::explain_sql(
+            EngineKind::MongoDb,
+            r#"db.users.find({}).explain("queryPlanner")"#,
+            true,
+        )
+        .unwrap();
+        assert_eq!(rewrapped, r#"db.users.find({}).explain("executionStats")"#);
+    }
+
     #[test]
     fn unsupported_explain_engines_fail_explicitly() {
-        for engine in [EngineKind::MongoDb, EngineKind::Redis] {
+        for engine in [EngineKind::Redis] {
             assert!(crate::explain::explain_sql(engine, "SELECT 1", false).is_err());
             assert!(
                 crate::explain::parse_plan(engine, &result(&["x"], vec![])).is_err()
