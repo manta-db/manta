@@ -2878,10 +2878,23 @@ mod tests {
 
         let tab_row = ImportedRow {
             row_number: 2,
-            values: vec![Value::Text("Bob".into()), Value::Int(42)],
+            values: vec![
+                Value::Text("Bob".into()),
+                Value::Int(42),
+                Value::Json(serde_json::json!({"$date": "2025-01-15T10:30:00Z"})),
+            ],
         };
-        let d2 = imported_row_to_bson_doc(&["name".into(), "age".into()], &tab_row).unwrap();
+        let d2 = imported_row_to_bson_doc(
+            &["name".into(), "age".into(), "created_at".into()],
+            &tab_row,
+        )
+        .unwrap();
         assert_eq!(d2.get_str("name").unwrap(), "Bob");
         assert_eq!(d2.get_i64("age").unwrap(), 42);
+        assert!(
+            matches!(d2.get("created_at"), Some(Bson::DateTime(_))),
+            "expected Bson::DateTime, got {:?}",
+            d2.get("created_at")
+        );
     }
 }

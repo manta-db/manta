@@ -1,6 +1,7 @@
 //! Coercion from parsed [`RawCell`] values to driver [`Value`] according to target column type.
 
-use manta_core::driver::{ColumnInfo, Value};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, Utc};
+use manta_core::driver::{ColumnInfo, DataModel, Value};
 
 use super::RawCell;
 
@@ -12,10 +13,11 @@ enum TargetKind {
     ExactNumeric,
     Json,
     Bytes,
+    DocumentDate,
     Text,
 }
 
-fn target_kind(data_type: &str) -> TargetKind {
+fn target_kind(data_type: &str, data_model: DataModel) -> TargetKind {
     let full = data_type.trim().to_ascii_lowercase();
     if full.ends_with("[]") || full.starts_with('_') {
         return TargetKind::Text;
@@ -30,7 +32,9 @@ fn target_kind(data_type: &str) -> TargetKind {
         .trim();
     // Strip trailing UNSIGNED/SIGNED modifiers (MySQL) for integer matching.
     let word = base.split_whitespace().next().unwrap_or(base);
-    if matches!(word, "bool" | "boolean") {
+    if data_model == DataModel::Document && matches!(word, "date" | "datetime" | "timestamp") {
+        TargetKind::DocumentDate
+    } else if matches!(word, "bool" | "boolean") {
         TargetKind::Bool
     } else if base.contains("decimal") || base.contains("numeric") || word == "money" {
         TargetKind::ExactNumeric
@@ -92,14 +96,55 @@ fn parse_hex_bytes(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Coerces `cell` into a [`Value`] compatible with `target_col`.
+fn parse_document_date_utc(s: &str) -> Option<String> {
+    let t = s.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(t) {
+        return Some(
+            dt.with_timezone(&Utc)
+                .to_rfc3339_opts(SecondsFormat::AutoSi, true),
+        );
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+    ] {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(t, fmt) {
+            return Some(ndt.and_utc().to_rfc3339_opts(SecondsFormat::AutoSi, true));
+        }
+    }
+    if t.len() == 10
+        && let Ok(d) = NaiveDate::parse_from_str(t, "%Y-%m-%d")
+        && let Some(ndt) = d.and_hms_opt(0, 0, 0)
+    {
+        return Some(ndt.and_utc().to_rfc3339_opts(SecondsFormat::AutoSi, true));
+    }
+    None
+}
+
+/// Coerces `cell` into a [`Value`] compatible with `target_col` under the relational data model.
 pub fn coerce_cell(
     cell: &RawCell,
     target_col: &ColumnInfo,
     null_empty: bool,
     trim: bool,
 ) -> Result<Value, String> {
-    let kind = target_kind(&target_col.data_type);
+    coerce_cell_for_model(cell, target_col, DataModel::Tabular, null_empty, trim)
+}
+
+/// Coerces `cell` into a [`Value`] compatible with `target_col` for the target engine's [`DataModel`].
+///
+/// For [`DataModel::Document`], `"Date"` columns are parsed into UTC RFC 3339 Extended JSON
+/// (`{"$date": "<iso>"}`) so BSON drivers store `Bson::DateTime` rather than plain strings.
+pub fn coerce_cell_for_model(
+    cell: &RawCell,
+    target_col: &ColumnInfo,
+    data_model: DataModel,
+    null_empty: bool,
+    trim: bool,
+) -> Result<Value, String> {
+    let kind = target_kind(&target_col.data_type, data_model);
     let col = &target_col.name;
 
     match cell {
@@ -108,6 +153,9 @@ pub fn coerce_cell(
             TargetKind::Bool => Ok(Value::Bool(*b)),
             TargetKind::Int => Ok(Value::Int(i64::from(*b))),
             TargetKind::Json => Ok(Value::Json(serde_json::Value::Bool(*b))),
+            TargetKind::DocumentDate => Err(format!(
+                "boolean {b} is not a valid date for column \"{col}\""
+            )),
             _ => Ok(Value::Text(b.to_string())),
         },
         RawCell::Int(i) => match kind {
@@ -116,6 +164,9 @@ pub fn coerce_cell(
             TargetKind::Float => Ok(Value::Float(*i as f64)),
             TargetKind::ExactNumeric | TargetKind::Text => Ok(Value::Text(i.to_string())),
             TargetKind::Json => Ok(Value::Json(serde_json::Value::from(*i))),
+            TargetKind::DocumentDate => Err(format!(
+                "integer {i} is not a valid date for column \"{col}\""
+            )),
             TargetKind::Bytes => Err(format!(
                 "integer {i} cannot be stored in binary column \"{col}\""
             )),
@@ -143,6 +194,11 @@ pub fn coerce_cell(
         },
         RawCell::Json(v) => match kind {
             TargetKind::Json => Ok(Value::Json(v.clone())),
+            TargetKind::DocumentDate
+                if v.as_object().is_some_and(|m| m.contains_key("$date")) =>
+            {
+                Ok(Value::Json(v.clone()))
+            }
             TargetKind::Text => Ok(Value::Text(v.to_string())),
             _ => Err(format!(
                 "JSON value is not valid for column \"{col}\" ({})",
@@ -156,6 +212,11 @@ pub fn coerce_cell(
             }
             match kind {
                 TargetKind::Text => Ok(Value::Text(s.to_string())),
+                TargetKind::DocumentDate => parse_document_date_utc(s)
+                    .map(|iso| Value::Json(serde_json::json!({ "$date": iso })))
+                    .ok_or_else(|| {
+                        format!("\"{s}\" is not a valid ISO date/datetime for column \"{col}\"")
+                    }),
                 TargetKind::Int => s
                     .trim()
                     .parse::<i64>()
@@ -284,6 +345,82 @@ mod tests {
         assert_eq!(
             coerce_cell(&RawCell::Text("{1,2}".into()), &arr, true, false).unwrap(),
             Value::Text("{1,2}".into())
+        );
+    }
+
+    #[test]
+    fn document_date_coercion_produces_extjson_date_and_rejects_invalid_while_sql_stays_text() {
+        let date_col = col("created_at", "Date");
+
+        // Document model: valid date, datetime, and RFC 3339 strings -> {"$date": "<UTC RFC3339>"}
+        assert_eq!(
+            coerce_cell_for_model(
+                &RawCell::Text("2025-01-15".into()),
+                &date_col,
+                DataModel::Document,
+                true,
+                false,
+            )
+            .unwrap(),
+            Value::Json(serde_json::json!({"$date": "2025-01-15T00:00:00Z"}))
+        );
+        assert_eq!(
+            coerce_cell_for_model(
+                &RawCell::Text("2025-01-15 10:30:00".into()),
+                &date_col,
+                DataModel::Document,
+                true,
+                false,
+            )
+            .unwrap(),
+            Value::Json(serde_json::json!({"$date": "2025-01-15T10:30:00Z"}))
+        );
+        assert_eq!(
+            coerce_cell_for_model(
+                &RawCell::Text("2025-01-15T10:30:00+02:00".into()),
+                &date_col,
+                DataModel::Document,
+                true,
+                false,
+            )
+            .unwrap(),
+            Value::Json(serde_json::json!({"$date": "2025-01-15T08:30:00Z"}))
+        );
+        // Empty string with null_empty = true -> Null
+        assert_eq!(
+            coerce_cell_for_model(
+                &RawCell::Text("".into()),
+                &date_col,
+                DataModel::Document,
+                true,
+                false,
+            )
+            .unwrap(),
+            Value::Null
+        );
+        // Invalid date string -> Err mentioning column name
+        let err = coerce_cell_for_model(
+            &RawCell::Text("not-a-date".into()),
+            &date_col,
+            DataModel::Document,
+            true,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("created_at") && err.contains("not-a-date"), "{err}");
+
+        // Relational (SQL) DATE coercion stays unchanged as Value::Text
+        let sql_date = col("created_at", "DATE");
+        assert_eq!(
+            coerce_cell_for_model(
+                &RawCell::Text("2025-01-15".into()),
+                &sql_date,
+                DataModel::Tabular,
+                true,
+                false,
+            )
+            .unwrap(),
+            Value::Text("2025-01-15".into())
         );
     }
 }

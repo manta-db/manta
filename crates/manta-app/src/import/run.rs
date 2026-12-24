@@ -17,7 +17,7 @@ use manta_core::driver::{
 };
 use tokio::sync::mpsc;
 
-use super::coerce::coerce_cell;
+use super::coerce::coerce_cell_for_model;
 use super::failed_writer::{FailedRowsFile, SqlErrorLogFile};
 use super::sql_split::{SqlStatementStream, check_statement_scope};
 use super::tabular::{CountingBomReader, TabularStream};
@@ -164,6 +164,7 @@ pub async fn run_data_import(
     }
 
     let start = Instant::now();
+    let data_model = driver.engine().spec().data_model;
     let created_table = req.create_table_sql.is_some();
     let plan = RowImportPlan {
         create_table_sql: req.create_table_sql.clone(),
@@ -273,9 +274,10 @@ pub async fn run_data_import(
                     .cells
                     .get(*src_idx)
                     .unwrap_or(&super::RawCell::Null);
-                match coerce_cell(
+                match coerce_cell_for_model(
                     raw_cell,
                     target_col,
+                    data_model,
                     prod_req.csv_opts.null_empty,
                     prod_req.csv_opts.trim,
                 ) {
