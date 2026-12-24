@@ -457,9 +457,38 @@ impl DocumentView {
         self.fetch_page(cx);
     }
 
+    pub fn set_connection(&mut self, connection: &ConnectionConfig, cx: &mut Context<Self>) {
+        self.connection_name = connection.name.clone();
+        self.access = connection.access_mode;
+        self.env_tag = connection.env_tag;
+        if self.access == AccessMode::ReadOnly {
+            self.staged.clear();
+            self.tree_edit = None;
+            self.tree_add_field = None;
+            self.indexes_state.drawer_open = false;
+            self.indexes_state.dropping = None;
+            self.agg_state.confirm_write_open = false;
+            if self.insert_modal_open {
+                self.insert_modal_open = false;
+                self.insert_modal_error = None;
+                cx.emit(HoistedModalChanged);
+            }
+        }
+        self.inspector_dirty = true;
+        cx.notify();
+    }
+
+    pub fn has_staged_changes(&self) -> bool {
+        !self.staged.is_empty()
+    }
+
     pub fn reload_after_truncate(&mut self, cx: &mut Context<Self>) {
         self.staged.clear();
         self.page_offset = 0;
+        self.fetch_page(cx);
+    }
+
+    pub fn reload_after_import(&mut self, cx: &mut Context<Self>) {
         self.fetch_page(cx);
     }
 
@@ -505,6 +534,15 @@ impl DocumentView {
 
     pub fn export_dialog(&self) -> Option<Entity<ExportDialog>> {
         self.export.dialog()
+    }
+
+    pub fn has_insert_modal(&self) -> bool {
+        self.insert_modal_open
+    }
+
+    pub fn focus_insert_modal(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.insert_modal_input
+            .update(cx, |s, cx| s.focus(window, cx));
     }
 
     pub fn has_modal_open(&self) -> bool {
@@ -652,6 +690,14 @@ impl DocumentView {
     }
 
     pub fn apply_query_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.staged.is_empty() {
+            self.set_status(
+                "Commit or discard staged changes before changing filter, projection, sort, or page.",
+                true,
+                cx,
+            );
+            return;
+        }
         let filter_raw = self.filter_input.read(cx).value().trim().to_string();
         let proj_raw = self.projection_input.read(cx).value().trim().to_string();
         let sort_raw = self.sort_input.read(cx).value().trim().to_string();
@@ -709,6 +755,14 @@ impl DocumentView {
     }
 
     fn clear_query_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.staged.is_empty() {
+            self.set_status(
+                "Commit or discard staged changes before resetting filter, projection, or sort.",
+                true,
+                cx,
+            );
+            return;
+        }
         self.filter_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.projection_input
@@ -751,6 +805,7 @@ impl DocumentView {
         let generation = self.fetch_generation;
         self.loading = true;
         self.error = None;
+        self.staged.clear();
         self.tree_edit = None;
         self.tree_add_field = None;
         self.json_doc_synced_row = None;
@@ -813,6 +868,14 @@ impl DocumentView {
     }
 
     fn toggle_column_sort(&mut self, col_name: String, cx: &mut Context<Self>) {
+        if !self.staged.is_empty() {
+            self.set_status(
+                "Commit or discard staged changes before changing sort order.",
+                true,
+                cx,
+            );
+            return;
+        }
         if let Some(pos) = self.active_sort.iter().position(|s| s.column == col_name) {
             match self.active_sort[pos].direction {
                 SortDirection::Asc => self.active_sort[pos].direction = SortDirection::Desc,
@@ -834,12 +897,28 @@ impl DocumentView {
         if self.page_offset == 0 || self.loading {
             return;
         }
+        if !self.staged.is_empty() {
+            self.set_status(
+                "Commit or discard staged changes before changing page.",
+                true,
+                cx,
+            );
+            return;
+        }
         self.page_offset = self.page_offset.saturating_sub(self.page_limit as u64);
         self.fetch_page(cx);
     }
 
     fn next_page(&mut self, cx: &mut Context<Self>) {
         if self.loading {
+            return;
+        }
+        if !self.staged.is_empty() {
+            self.set_status(
+                "Commit or discard staged changes before changing page.",
+                true,
+                cx,
+            );
             return;
         }
         let page_len = self.page.as_ref().map_or(0, |p| p.raw_docs.len());
@@ -1164,6 +1243,14 @@ impl DocumentView {
         if self.is_read_only() {
             return;
         }
+        if self.relaxed_json {
+            self.json_doc_error = Some(
+                "Relaxed JSON is read-only. Switch to Canonical Extended JSON to edit safely without losing BSON types."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
         if self.projection_active() {
             self.json_doc_error = Some(
                 "Full-document replacement is blocked while a Projection is active. Clear the projection or edit fields in Table/Tree mode."
@@ -1223,6 +1310,7 @@ impl DocumentView {
             .update(cx, |s, cx| s.set_value("{\n  \n}", window, cx));
         self.insert_modal_input
             .update(cx, |s, cx| s.focus(window, cx));
+        cx.emit(HoistedModalChanged);
         cx.notify();
     }
 
@@ -1247,13 +1335,15 @@ impl DocumentView {
             .update(cx, |s, cx| s.set_value(pretty, window, cx));
         self.insert_modal_input
             .update(cx, |s, cx| s.focus(window, cx));
+        cx.emit(HoistedModalChanged);
         cx.notify();
     }
 
-    fn close_insert_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn close_insert_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.insert_modal_open = false;
         self.insert_modal_error = None;
         self.focus.focus(window, cx);
+        cx.emit(HoistedModalChanged);
         cx.notify();
     }
 
@@ -1477,11 +1567,14 @@ impl DocumentView {
                     }
                 }
             }
-            CellInspectorEvent::RevertCell { .. } => {
-                self.staged.undo();
-                self.inspector_dirty = true;
-                self.sync_inspector_if_needed(window, cx);
-                cx.notify();
+            CellInspectorEvent::RevertCell { col } => {
+                if let Some(row_idx) = self.selected_row
+                    && self.staged.revert_field(row_idx, col)
+                {
+                    self.inspector_dirty = true;
+                    self.sync_inspector_if_needed(window, cx);
+                    cx.notify();
+                }
             }
             CellInspectorEvent::DuplicateRow => {
                 if let Some(row_idx) = self.selected_row {
@@ -1576,7 +1669,13 @@ impl DocumentView {
     pub fn add_index_key_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Field path (e.g. createdAt)"));
+        let sub = cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         self.indexes_state.key_inputs.push(input);
+        self.indexes_state.key_subs.push(sub);
         self.indexes_state
             .draft
             .keys
@@ -1589,6 +1688,9 @@ impl DocumentView {
             return;
         }
         self.indexes_state.key_inputs.remove(idx);
+        if idx < self.indexes_state.key_subs.len() {
+            let _ = self.indexes_state.key_subs.remove(idx);
+        }
         self.indexes_state.draft.keys.remove(idx);
         cx.notify();
     }
@@ -1610,7 +1712,7 @@ impl DocumentView {
         cx.notify();
     }
 
-    pub fn submit_create_index(&mut self, cx: &mut Context<Self>) {
+    pub fn submit_create_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_read_only() || self.indexes_state.creating {
             return;
         }
@@ -1647,12 +1749,12 @@ impl DocumentView {
                 .map_err(|e| e.to_string())
         });
 
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let res = match job.await {
                 Ok(r) => r,
                 Err(e) => Err(format!("Create index failed: {e}")),
             };
-            this.update(cx, |view, cx| {
+            this.update_in(cx, |view, window, cx| {
                 view.indexes_state.creating = false;
                 let duration_ms = started.elapsed().as_millis() as u64;
                 let outcome = match &res {
@@ -1677,6 +1779,7 @@ impl DocumentView {
                 match res {
                     Ok(_) => {
                         view.indexes_state.drawer_open = false;
+                        view.indexes_state.reset_create_drawer(window, cx);
                         view.load_indexes(cx);
                         cx.emit(DocumentViewEvent::CollectionSchemaChanged);
                     }
@@ -2088,6 +2191,57 @@ impl DocumentView {
         })
         .detach();
         cx.notify();
+    }
+
+    pub fn request_run_full_agg_pipeline(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_write = self.agg_state.pipeline.has_write_stage();
+        if is_write && self.is_read_only() {
+            self.agg_state.preview_error = Some(
+                "Connection is read-only: pipelines with $out or $merge cannot run.".into(),
+            );
+            cx.notify();
+            return;
+        }
+        if is_write && self.env_tag == EnvTag::Prod {
+            self.agg_state.confirm_write_open = true;
+            self.agg_state.preview_error = None;
+            self.agg_state
+                .write_confirm_input
+                .update(cx, |s, cx| {
+                    s.set_value("", window, cx);
+                    s.focus(window, cx);
+                });
+            cx.notify();
+            return;
+        }
+        self.run_full_agg_pipeline(cx);
+    }
+
+    pub fn cancel_agg_write_confirm(&mut self, cx: &mut Context<Self>) {
+        self.agg_state.confirm_write_open = false;
+        cx.notify();
+    }
+
+    pub fn confirm_agg_write_pipeline(&mut self, cx: &mut Context<Self>) {
+        if self.is_read_only() || self.agg_state.preview_loading {
+            return;
+        }
+        let typed = self
+            .agg_state
+            .write_confirm_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if typed != self.object {
+            return;
+        }
+        self.agg_state.confirm_write_open = false;
+        self.run_full_agg_pipeline(cx);
     }
 
     pub fn run_full_agg_pipeline(&mut self, cx: &mut Context<Self>) {
@@ -2839,7 +2993,8 @@ impl DocumentView {
 
         let read_only = self.is_read_only();
         let proj_active = self.projection_active();
-        let can_replace = !read_only && !proj_active && self.selected_row.is_some();
+        let can_replace =
+            !read_only && !proj_active && !self.relaxed_json && self.selected_row.is_some();
 
         let format_switch = segmented_switch(
             &p,
@@ -2955,12 +3110,17 @@ impl DocumentView {
                                     Some(IconName::Check),
                                 )
                                 .disabled(!can_replace)
-                                .when(proj_active, |b| {
+                                .when(self.relaxed_json, |b| {
+                                    b.tooltip(
+                                        "Switch to Canonical Extended JSON to edit safely without losing BSON types",
+                                    )
+                                })
+                                .when(!self.relaxed_json && proj_active, |b| {
                                     b.tooltip(
                                         "Full-document replace is locked while Projection is active",
                                     )
                                 })
-                                .when(!proj_active && read_only, |b| {
+                                .when(!self.relaxed_json && !proj_active && read_only, |b| {
                                     b.tooltip("Connection is read-only")
                                 })
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -2969,6 +3129,21 @@ impl DocumentView {
                             ),
                     ),
             )
+            .when(self.relaxed_json && !proj_active, |d| {
+                d.child(
+                    div()
+                        .p_2()
+                        .corner_sm()
+                        .bg(with_alpha(p.accent, 0.1))
+                        .border_1()
+                        .border_color(with_alpha(p.accent, 0.35))
+                        .type_role(TypeRole::Secondary)
+                        .text_color(rgb(p.text))
+                        .child(
+                            "Relaxed JSON is read-only — switch to Canonical Extended JSON to edit safely without losing BSON types.",
+                        ),
+                )
+            })
             .when(proj_active, |d| {
                 d.child(
                     div()
@@ -3130,11 +3305,22 @@ impl DocumentView {
             })
     }
 
-    fn render_insert_modal(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    /// Renders the Insert / Duplicate modal for hoisting at `Shell::render` root.
+    pub fn render_insert_modal(
+        &self,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        if !self.insert_modal_open {
+            return None;
+        }
         let p = palette(cx);
         let mono = mono_font(cx);
         let (size, policy, allow_esc) = modal_spec(ModalKind::Confirm, false, false);
-        let weak = cx.entity().downgrade();
+        let weak_close = entity.downgrade();
+        let weak_cancel = entity.downgrade();
+        let weak_confirm = entity.downgrade();
 
         let body = div()
             .p(ui_rem(18.))
@@ -3177,38 +3363,45 @@ impl DocumentView {
             .child(
                 ghost_button("doc-insert-cancel", "Cancel", None)
                     .size(ButtonSize::Dialog)
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.close_insert_modal(window, cx);
-                    })),
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        weak_cancel
+                            .update(cx, |this, cx| this.close_insert_modal(window, cx))
+                            .ok();
+                    }),
             )
             .child(
                 primary_button("doc-insert-stage", "Stage Insert", Some(IconName::Plus))
                     .size(ButtonSize::Dialog)
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.confirm_insert_modal(window, cx);
-                    })),
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        weak_confirm
+                            .update(cx, |this, cx| this.confirm_insert_modal(window, cx))
+                            .ok();
+                    }),
             );
 
-        modal_shell(
-            "doc-insert-modal",
-            size,
-            window.viewport_size(),
-            policy,
-            allow_esc,
-            move |window, cx| {
-                weak.update(cx, |this, cx| this.close_insert_modal(window, cx))
-                    .ok();
-            },
-            self.insert_modal_title.clone(),
-            None,
-            body,
-            None,
-            footer_right,
-            cx,
+        Some(
+            modal_shell(
+                "doc-insert-modal",
+                size,
+                window.viewport_size(),
+                policy,
+                allow_esc,
+                move |window, cx| {
+                    weak_close
+                        .update(cx, |this, cx| this.close_insert_modal(window, cx))
+                        .ok();
+                },
+                self.insert_modal_title.clone(),
+                None,
+                body,
+                None,
+                footer_right,
+                cx,
+            )
+            .track_focus(&self.insert_modal_focus)
+            .focus_trap("doc-insert-modal-trap", &self.insert_modal_focus)
+            .into_any_element(),
         )
-        .track_focus(&self.insert_modal_focus)
-        .focus_trap("doc-insert-modal-trap", &self.insert_modal_focus)
-        .into_any_element()
     }
 }
 
@@ -3286,9 +3479,6 @@ impl Render for DocumentView {
             .child(self.render_sub_tab_strip(&p, cx))
             .child(div().flex_1().min_h_0().flex().flex_col().child(main_body))
             .children(self.export.render_toast(cx))
-            .when(self.insert_modal_open, |d| {
-                d.child(self.render_insert_modal(window, cx))
-            })
     }
 }
 
@@ -3319,43 +3509,127 @@ fn parse_sort_json(raw: &str) -> Result<Vec<SortSpec>, String> {
     Ok(specs)
 }
 
-/// Overlays a dot-path `$set` onto an in-memory JSON document for live UI preview.
+/// Overlays a dot-path `$set` onto an in-memory JSON document for live UI preview,
+/// preserving `JsonValue::Array` elements when a path segment is a numeric index.
 fn apply_dot_path_set(root: &mut JsonValue, path: &str, value: JsonValue) {
     let parts: Vec<&str> = path.split('.').collect();
     let mut cur = root;
     for (i, part) in parts.iter().enumerate() {
         let is_last = i + 1 == parts.len();
-        if is_last {
-            if let Some(obj) = cur.as_object_mut() {
-                obj.insert((*part).to_string(), value);
+        match cur {
+            JsonValue::Array(arr) => {
+                let Ok(idx) = part.parse::<usize>() else {
+                    return;
+                };
+                if idx >= arr.len() {
+                    return;
+                }
+                if is_last {
+                    arr[idx] = value;
+                    return;
+                }
+                cur = &mut arr[idx];
             }
-            return;
+            JsonValue::Object(obj) => {
+                if is_last {
+                    obj.insert((*part).to_string(), value);
+                    return;
+                }
+                cur = obj
+                    .entry((*part).to_string())
+                    .or_insert_with(|| JsonValue::Object(serde_json::Map::new()));
+            }
+            _ => {
+                if is_last {
+                    let mut map = serde_json::Map::new();
+                    map.insert((*part).to_string(), value);
+                    *cur = JsonValue::Object(map);
+                    return;
+                }
+                *cur = JsonValue::Object(serde_json::Map::new());
+                let obj = cur.as_object_mut().expect("ensured object");
+                cur = obj
+                    .entry((*part).to_string())
+                    .or_insert_with(|| JsonValue::Object(serde_json::Map::new()));
+            }
         }
-        if !cur.is_object() {
-            *cur = JsonValue::Object(serde_json::Map::new());
-        }
-        let obj = cur.as_object_mut().expect("ensured object");
-        cur = obj
-            .entry((*part).to_string())
-            .or_insert_with(|| JsonValue::Object(serde_json::Map::new()));
     }
 }
 
-/// Overlays a dot-path `$unset` onto an in-memory JSON document for live UI preview.
+/// Overlays a dot-path `$unset` onto an in-memory JSON document for live UI preview,
+/// setting indexed array elements to `null` (matching MongoDB `$unset` semantics).
 fn apply_dot_path_unset(root: &mut JsonValue, path: &str) {
     let parts: Vec<&str> = path.split('.').collect();
     let mut cur = root;
     for (i, part) in parts.iter().enumerate() {
         let is_last = i + 1 == parts.len();
-        if is_last {
-            if let Some(obj) = cur.as_object_mut() {
-                obj.remove(*part);
+        match cur {
+            JsonValue::Array(arr) => {
+                let Ok(idx) = part.parse::<usize>() else {
+                    return;
+                };
+                if idx >= arr.len() {
+                    return;
+                }
+                if is_last {
+                    arr[idx] = JsonValue::Null;
+                    return;
+                }
+                cur = &mut arr[idx];
             }
-            return;
+            JsonValue::Object(obj) => {
+                if is_last {
+                    obj.remove(*part);
+                    return;
+                }
+                let Some(next) = obj.get_mut(*part) else {
+                    return;
+                };
+                cur = next;
+            }
+            _ => return,
         }
-        let Some(next) = cur.as_object_mut().and_then(|m| m.get_mut(*part)) else {
-            return;
-        };
-        cur = next;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{apply_dot_path_set, apply_dot_path_unset};
+    use serde_json::json;
+
+    #[test]
+    fn apply_dot_path_set_and_unset_preserve_arrays_and_nested_objects() {
+        let mut doc = json!({
+            "tags": ["a", "b", "c"],
+            "items": [
+                { "sku": "X1", "price": 10 },
+                { "sku": "Y2", "price": 20 }
+            ]
+        });
+
+        // Setting an indexed array scalar updates in place without turning the array into an object
+        apply_dot_path_set(&mut doc, "tags.1", json!("beta"));
+        assert!(doc["tags"].is_array());
+        assert_eq!(doc["tags"], json!(["a", "beta", "c"]));
+
+        // Setting a field inside an object inside an array preserves array structure
+        apply_dot_path_set(&mut doc, "items.0.price", json!(15));
+        assert!(doc["items"].is_array());
+        assert_eq!(doc["items"][0]["price"], json!(15));
+        assert_eq!(doc["items"][1]["price"], json!(20));
+
+        // Unsetting a field inside an object inside an array removes only that object key
+        apply_dot_path_unset(&mut doc, "items.1.price");
+        assert!(doc["items"][1].get("price").is_none());
+        assert_eq!(doc["items"][1]["sku"], json!("Y2"));
+
+        // Unsetting an array element slot sets it to null (MongoDB $unset semantics)
+        apply_dot_path_unset(&mut doc, "tags.2");
+        assert_eq!(doc["tags"], json!(["a", "beta", null]));
+
+        // Out-of-bounds or non-numeric segment on an array is a safe no-op
+        apply_dot_path_set(&mut doc, "tags.99", json!("nope"));
+        apply_dot_path_set(&mut doc, "tags.foo", json!("nope"));
+        assert_eq!(doc["tags"], json!(["a", "beta", null]));
     }
 }

@@ -654,7 +654,7 @@ pub struct NewCollectionDialog {
     pub capped: bool,
     pub size_input: Entity<InputState>,
     pub max_docs_input: Entity<InputState>,
-    pub _name_sub: Subscription,
+    pub _input_subs: Vec<Subscription>,
     pub running: bool,
     pub error: Option<String>,
     pub restore_focus: Option<FocusHandle>,

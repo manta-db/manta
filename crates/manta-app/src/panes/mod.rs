@@ -4248,6 +4248,10 @@ impl Shell {
                 .get(&slot)
                 .is_some_and(|(v, _)| v.read(cx).has_staged_rows())
             || self
+                .documents
+                .get(&slot)
+                .is_some_and(|(v, _)| v.read(cx).has_staged_changes())
+            || self
                 .queries
                 .get(&slot)
                 .is_some_and(|(v, _)| v.read(cx).has_unsaved_text(cx));
@@ -5962,6 +5966,19 @@ impl Shell {
                         return true;
                     }
                     if let Some(dialog) = tv.export_dialog() {
+                        dialog.read(cx).first_focus().focus(window, cx);
+                        return true;
+                    }
+                }
+            }
+            for ((key, tab_id), (view, _)) in &self.documents {
+                if key == active_key && matches_tab(*tab_id) {
+                    let dv = view.read(cx);
+                    if dv.has_insert_modal() {
+                        view.update(cx, |dv, cx| dv.focus_insert_modal(window, cx));
+                        return true;
+                    }
+                    if let Some(dialog) = dv.export_dialog() {
                         dialog.read(cx).first_focus().focus(window, cx);
                         return true;
                     }
@@ -8358,28 +8375,31 @@ impl Shell {
         });
         let max_docs_input = cx.new(|cx| InputState::new(window, cx).placeholder("Optional"));
 
-        let _name_sub = cx.subscribe_in(
-            &name_input,
-            window,
-            |shell, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => {
-                    if let Some(d) = shell.new_collection_dialog.as_mut() {
-                        d.error = None;
+        let mut input_subs = Vec::new();
+        for inp in [&name_input, &size_input, &max_docs_input] {
+            input_subs.push(cx.subscribe_in(
+                inp,
+                window,
+                |shell, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        if let Some(d) = shell.new_collection_dialog.as_mut() {
+                            d.error = None;
+                        }
+                        cx.notify();
                     }
-                    cx.notify();
-                }
-                InputEvent::PressEnter { .. } => {
-                    let can = shell
-                        .new_collection_dialog
-                        .as_ref()
-                        .is_some_and(|d| !d.running && d.build_mql(cx).is_ok());
-                    if can {
-                        shell.confirm_new_collection(window, cx);
+                    InputEvent::PressEnter { .. } => {
+                        let can = shell
+                            .new_collection_dialog
+                            .as_ref()
+                            .is_some_and(|d| !d.running && d.build_mql(cx).is_ok());
+                        if can {
+                            shell.confirm_new_collection(window, cx);
+                        }
                     }
-                }
-                _ => {}
-            },
-        );
+                    _ => {}
+                },
+            ));
+        }
 
         self.plus_menu.open = false;
         self.dismiss_explorer_popovers();
@@ -8392,7 +8412,7 @@ impl Shell {
             capped: false,
             size_input,
             max_docs_input,
-            _name_sub,
+            _input_subs: input_subs,
             running: false,
             error: None,
             restore_focus,
@@ -8778,6 +8798,11 @@ impl Shell {
         }
         self.sync_history_names(cx);
         for ((key, _), (view, _)) in &self.tables {
+            if key.connection_id == id {
+                view.update(cx, |view, cx| view.set_connection(new, cx));
+            }
+        }
+        for ((key, _), (view, _)) in &self.documents {
             if key.connection_id == id {
                 view.update(cx, |view, cx| view.set_connection(new, cx));
             }
@@ -11104,7 +11129,7 @@ impl Shell {
             .tabs
             .iter()
             .filter_map(|t| match &t.kind {
-                TabKind::Table { object, .. }
+                TabKind::Table { object, .. } | TabKind::Document { object, .. }
                     if target_object.is_none_or(|o| o.eq_ignore_ascii_case(object)) =>
                 {
                     Some(t.id)
@@ -11115,6 +11140,9 @@ impl Shell {
         for tid in tab_ids {
             if let Some((view, _)) = self.tables.get(&(key.clone(), tid)) {
                 view.update(cx, |tv, cx| tv.reload_after_import(cx));
+            }
+            if let Some((view, _)) = self.documents.get(&(key.clone(), tid)) {
+                view.update(cx, |dv, cx| dv.reload_after_import(cx));
             }
         }
     }
@@ -11143,15 +11171,19 @@ impl Shell {
             }
         }
         for ((key, tab_id), (view, _)) in &self.documents {
-            if key == active_key
-                && let Some(dialog) = view.read(cx).export_dialog()
-            {
+            if key == active_key {
                 let target = if Some(*tab_id) == active_tab {
                     &mut active_out
                 } else {
                     &mut out
                 };
-                target.push(dialog.into_any_element());
+                let dv = view.read(cx);
+                if let Some(dialog) = dv.export_dialog() {
+                    target.push(dialog.into_any_element());
+                }
+                if let Some(insert_modal) = dv.render_insert_modal(view, window, cx) {
+                    target.push(insert_modal);
+                }
             }
         }
         for ((key, tab_id), (view, _)) in &self.queries {

@@ -350,6 +350,29 @@ impl StagedDocumentChanges {
         now_deleted
     }
 
+    /// Reverts staged `$set` / `$unset` mutations for a single `field_path` on `row_idx`.
+    /// Returns `true` if a staged entry existed and was reverted.
+    pub fn revert_field(&mut self, row_idx: usize, field_path: &str) -> bool {
+        let Some(existing) = self.field_patches.get(&row_idx) else {
+            return false;
+        };
+        if !existing.sets.contains_key(field_path) && !existing.unsets.contains(field_path) {
+            return false;
+        }
+        let prev = Some(existing.clone());
+        let entry = self
+            .field_patches
+            .get_mut(&row_idx)
+            .expect("checked exists");
+        entry.sets.remove(field_path);
+        entry.unsets.remove(field_path);
+        if entry.is_empty() {
+            self.field_patches.remove(&row_idx);
+        }
+        self.undo_stack.push(UndoEntry::RowPatch { row_idx, prev });
+        true
+    }
+
     /// Reverts the most recently staged action. Returns `true` if an action was undone.
     pub fn undo(&mut self) -> bool {
         let Some(entry) = self.undo_stack.pop() else {
@@ -656,5 +679,46 @@ mod tests {
         assert_eq!(staged.to_mutations(false).unwrap().len(), 2);
         assert!(staged.undo());
         assert_eq!(staged.to_mutations(false).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn revert_field_reverts_only_target_field_and_supports_undo() {
+        let id0 = Value::Json(json!("id0"));
+        let id1 = Value::Json(json!("id1"));
+        let mut staged = StagedDocumentChanges::new();
+        staged
+            .stage_field_set(0, id0.clone(), "name".into(), json!("Alice"))
+            .unwrap();
+        staged
+            .stage_field_set(0, id0.clone(), "role".into(), json!("admin"))
+            .unwrap();
+        staged
+            .stage_field_set(1, id1.clone(), "name".into(), json!("Bob"))
+            .unwrap();
+
+        // Reverting a non-existent field returns false and touches nothing
+        assert!(!staged.revert_field(0, "nonexistent"));
+
+        // Reverting `name` on row 0 keeps `role` on row 0 and `name` on row 1 intact
+        assert!(staged.revert_field(0, "name"));
+        let p0 = staged.field_patch_for(0).unwrap();
+        assert!(!p0.sets.contains_key("name"));
+        assert_eq!(p0.sets.get("role"), Some(&json!("admin")));
+        assert_eq!(
+            staged.field_patch_for(1).unwrap().sets.get("name"),
+            Some(&json!("Bob"))
+        );
+
+        // Reverting the last remaining field on row 0 removes row 0's patch entry completely
+        assert!(staged.revert_field(0, "role"));
+        assert!(staged.field_patch_for(0).is_none());
+        assert!(staged.field_patch_for(1).is_some());
+
+        // Undo restores the reverted `role` patch
+        assert!(staged.undo());
+        assert_eq!(
+            staged.field_patch_for(0).unwrap().sets.get("role"),
+            Some(&json!("admin"))
+        );
     }
 }

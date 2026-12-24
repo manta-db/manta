@@ -5,19 +5,23 @@ use std::collections::{HashMap, HashSet};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::document::agg::{AGG_STAGE_TEMPLATES, PipelineState};
 use manta_app::document::table::flatten_document_page;
 use manta_app::ui::button::ButtonSize;
-use manta_app::ui::chrome::{CornerExt as _, TypeStyleExt as _, empty_state, ui_rem};
+use manta_app::ui::chrome::{
+    CornerExt as _, TypeStyleExt as _, empty_state, prod_safety_strip, ui_rem,
+};
 use manta_app::ui::components::{
-    checkbox_sized, danger_button, ghost_button, icon_button, pill, primary_button,
+    InputSize, MantaInputExt as _, checkbox_sized, danger_button, ghost_button, icon_button, pill,
+    primary_button,
 };
 use manta_app::ui::theme_runtime::{mono_font, mono_font_size, palette, with_alpha};
 use manta_app::ui::tokens::TypeRole;
+use manta_core::connection::EnvTag;
 use manta_core::driver::QueryResult;
 
 use crate::views::document_tree::render_readonly_bson_tree;
@@ -38,6 +42,9 @@ pub struct AggSubTabState {
     pub import_input: Entity<TextareaState>,
     pub import_error: Option<String>,
     pub template_picker_open: bool,
+    pub confirm_write_open: bool,
+    pub write_confirm_input: Entity<InputState>,
+    pub _write_confirm_sub: Subscription,
 }
 
 impl AggSubTabState {
@@ -46,6 +53,15 @@ impl AggSubTabState {
             TextareaState::new(window, cx)
                 .placeholder(r#"[ { "$match": { "status": "active" } }, { "$limit": 20 } ]"#)
         });
+        let write_confirm_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Type collection name to confirm")
+        });
+        let write_confirm_sub =
+            cx.subscribe(&write_confirm_input, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
         Self {
             pipeline: PipelineState::new(),
             stage_inputs: HashMap::new(),
@@ -60,6 +76,9 @@ impl AggSubTabState {
             import_input,
             import_error: None,
             template_picker_open: false,
+            confirm_write_open: false,
+            write_confirm_input,
+            _write_confirm_sub: write_confirm_sub,
         }
     }
 }
@@ -74,6 +93,8 @@ pub fn render_agg_tab(
     let mono_px = mono_font_size(cx);
     let state = view.agg_state();
     let read_only = view.is_read_only();
+    let env_tag = view.env_tag();
+    let object = view.object().to_string();
     let has_write = state.pipeline.has_write_stage();
     let has_stages = !state.pipeline.stages.is_empty();
 
@@ -91,8 +112,8 @@ pub fn render_agg_tab(
         .when(read_only, |b| {
             b.tooltip("Read-only connection: $out / $merge pipelines cannot execute")
         })
-        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-            this.run_full_agg_pipeline(cx);
+        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            this.request_run_full_agg_pipeline(window, cx);
         }))
     } else {
         primary_button(
@@ -105,8 +126,8 @@ pub fn render_agg_tab(
             Some(IconName::Play),
         )
         .disabled(!has_stages || state.preview_loading)
-        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-            this.run_full_agg_pipeline(cx);
+        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            this.request_run_full_agg_pipeline(window, cx);
         }))
     };
 
@@ -534,12 +555,110 @@ pub fn render_agg_tab(
         )
         .child(div().flex_1().min_h_0().flex().flex_col().child(preview_body));
 
+    // Inline Production confirmation banner for `$out` / `$merge` write pipelines
+    let prod_write_banner = (state.confirm_write_open && has_write && env_tag == EnvTag::Prod).then(|| {
+        let mql_preview = state.pipeline.full_pipeline_mql(&object).ok();
+        let typed = state.write_confirm_input.read(cx).value().trim().to_string();
+        let can_confirm = !read_only && !state.preview_loading && typed == object;
+
+        div()
+            .flex_none()
+            .m_3()
+            .mb_0()
+            .corner_md()
+            .border_1()
+            .border_color(rgb(p.danger))
+            .bg(with_alpha(p.danger, 0.08))
+            .overflow_hidden()
+            .children(prod_safety_strip(env_tag))
+            .child(
+                div()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .type_role(TypeRole::Body)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.text))
+                            .child(format!(
+                                "Run write aggregation pipeline ($out / $merge) on \"{object}\"?"
+                            )),
+                    )
+                    .when_some(mql_preview, |d, mql| {
+                        d.child(
+                            div()
+                                .p_2()
+                                .corner_sm()
+                                .bg(rgb(p.bg))
+                                .border_1()
+                                .border_color(rgb(p.border))
+                                .font_family(mono.clone())
+                                .text_size(px(mono_px))
+                                .text_color(rgb(p.text))
+                                .child(mql),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .type_role(TypeRole::Secondary)
+                                    .text_color(rgb(p.muted))
+                                    .child(format!(
+                                        "Production database: type \"{object}\" to confirm writing results."
+                                    )),
+                            )
+                            .child(
+                                div().font_family(mono.clone()).child(
+                                    Input::new(&state.write_confirm_input)
+                                        .manta_input(InputSize::Regular),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_1p5()
+                            .child(
+                                ghost_button("doc-agg-write-cancel", "Cancel", None)
+                                    .disabled(state.preview_loading)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.cancel_agg_write_confirm(cx);
+                                    })),
+                            )
+                            .child(
+                                danger_button(
+                                    "doc-agg-write-confirm",
+                                    if state.preview_loading {
+                                        "Running…"
+                                    } else {
+                                        "Run Write Pipeline"
+                                    },
+                                    Some(IconName::Play),
+                                )
+                                .disabled(!can_confirm)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.confirm_agg_write_pipeline(cx);
+                                })),
+                            ),
+                    ),
+            )
+    });
+
     div()
         .size_full()
         .flex()
         .flex_col()
         .overflow_hidden()
         .child(toolbar)
+        .children(prod_write_banner)
         .children(template_bar)
         .children(import_panel)
         .child(

@@ -112,6 +112,9 @@ pub struct FlatTreeNode {
     pub kind: BsonDisplayKind,
     pub is_container: bool,
     pub is_id: bool,
+    /// True when this node is a direct array element (`[i]`), where MongoDB `$unset` replaces
+    /// the slot with `null` rather than removing the element.
+    pub is_array_element: bool,
 }
 
 /// Flattens a single document object into visible tree nodes respecting `collapsed`.
@@ -132,6 +135,7 @@ pub fn flatten_document_nodes(
                     0,
                     id_val,
                     true,
+                    false,
                     collapsed,
                     &mut out,
                 );
@@ -140,11 +144,11 @@ pub fn flatten_document_nodes(
                 if k == "_id" {
                     continue;
                 }
-                push_node(doc_idx, k, k, 0, v, false, collapsed, &mut out);
+                push_node(doc_idx, k, k, 0, v, false, false, collapsed, &mut out);
             }
         }
         other => {
-            push_node(doc_idx, "$", "$", 0, other, false, collapsed, &mut out);
+            push_node(doc_idx, "$", "$", 0, other, false, false, collapsed, &mut out);
         }
     }
     out
@@ -158,6 +162,7 @@ fn push_node(
     depth: usize,
     val: &JsonValue,
     is_id: bool,
+    is_array_element: bool,
     collapsed: &HashSet<String>,
     out: &mut Vec<FlatTreeNode>,
 ) {
@@ -173,6 +178,7 @@ fn push_node(
         kind,
         is_container,
         is_id,
+        is_array_element,
     });
     if !is_container || collapsed.contains(&collapse_key) || depth >= 12 {
         return;
@@ -189,6 +195,7 @@ fn push_node(
                         depth + 1,
                         child,
                         is_id,
+                        false,
                         collapsed,
                         out,
                     );
@@ -207,6 +214,7 @@ fn push_node(
                         depth + 1,
                         child,
                         is_id,
+                        true,
                         collapsed,
                         out,
                     );
@@ -640,7 +648,7 @@ fn render_document_card(
                         .child(format!("{}:", node.label)),
                 )
                 .child(value_el)
-                .when(can_edit_field && !is_editing, |d| {
+                .when(can_edit_field && !is_editing && !node.is_array_element, |d| {
                     d.child(
                         icon_button(
                             ("doc-tree-unset", row_idx * 10_000 + node_idx),

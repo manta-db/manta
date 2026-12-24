@@ -2,7 +2,7 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::document::indexes::{
@@ -36,11 +36,13 @@ pub struct IndexesSubTabState {
     pub ttl_input: Entity<InputState>,
     pub partial_input: Entity<InputState>,
     pub key_inputs: Vec<Entity<InputState>>,
+    pub key_subs: Vec<Subscription>,
     pub creating: bool,
     pub dropping: Option<String>,
     pub drop_confirm_input: Entity<InputState>,
     pub drop_running: bool,
     pub action_error: Option<String>,
+    pub _input_subs: Vec<Subscription>,
 }
 
 impl IndexesSubTabState {
@@ -56,6 +58,20 @@ impl IndexesSubTabState {
             cx.new(|cx| InputState::new(window, cx).placeholder("Field path (e.g. email)"));
         let drop_confirm_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Type index name to confirm"));
+
+        let mut input_subs = Vec::new();
+        for inp in [&name_input, &ttl_input, &partial_input, &drop_confirm_input] {
+            input_subs.push(cx.subscribe(inp, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }));
+        }
+        let first_key_sub = cx.subscribe(&first_key, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
 
         Self {
             loading: false,
@@ -75,12 +91,46 @@ impl IndexesSubTabState {
             ttl_input,
             partial_input,
             key_inputs: vec![first_key],
+            key_subs: vec![first_key_sub],
             creating: false,
             dropping: None,
             drop_confirm_input,
             drop_running: false,
             action_error: None,
+            _input_subs: input_subs,
         }
+    }
+
+    /// Resets the Create Index draft and all input widgets back to a clean initial form.
+    pub fn reset_create_drawer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<DocumentView>,
+    ) {
+        self.name_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.ttl_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.partial_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        let first_key =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Field path (e.g. email)"));
+        let first_key_sub = cx.subscribe(&first_key, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        self.key_inputs = vec![first_key];
+        self.key_subs = vec![first_key_sub];
+        self.draft = CreateIndexDraft {
+            name: None,
+            keys: vec![(String::new(), IndexKeyDir::Asc)],
+            unique: false,
+            sparse: false,
+            ttl_seconds: None,
+            partial_filter_json: None,
+        };
+        self.action_error = None;
     }
 
     /// Reads the live GPUI input values into a [`CreateIndexDraft`] for validation and preview.
@@ -574,8 +624,8 @@ pub fn render_indexes_tab(
                             Some(IconName::Check),
                         )
                         .disabled(!can_create)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.submit_create_index(cx);
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.submit_create_index(window, cx);
                         })),
                     ),
             )
