@@ -2213,7 +2213,7 @@ const MONGODB_EXTRA_FIELDS: &[ExtraFieldSpec] = &[
 
 pub(crate) const MONGODB_SPEC: EngineSpec = EngineSpec {
     kind: EngineKind::MongoDb,
-    release_status: ReleaseStatus::InProgress,
+    release_status: ReleaseStatus::ReleaseComplete,
     label: "MongoDB",
     short_badge: "MG",
     category: EngineCategory::DocumentKeyValue,
@@ -2497,10 +2497,11 @@ mod tests {
             EngineKind::BigQuery,
             EngineKind::Databricks,
             EngineKind::Athena,
+            EngineKind::MongoDb,
         ] {
             assert_eq!(e.spec().release_status, ReleaseStatus::ReleaseComplete);
         }
-        for e in [EngineKind::MsSql, EngineKind::MongoDb, EngineKind::Redis] {
+        for e in [EngineKind::MsSql, EngineKind::Redis] {
             assert_eq!(e.spec().release_status, ReleaseStatus::InProgress);
         }
 

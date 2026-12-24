@@ -1,6 +1,6 @@
 # Drivers
 
-The driver layer turns a saved `ConnectionConfig` plus `ResolvedSecrets` into a live `Arc<dyn DriverAdapter>` for one of 21 engines (SQLite/SQLCipher, PostgreSQL, MySQL, MariaDB, MSSQL, ClickHouse, DuckDB, Amazon Redshift, Apache Doris, StarRocks, QuestDB, Trino, Presto, Apache Druid, Apache Pinot, Snowflake, Google BigQuery, Databricks SQL, Amazon Athena, MongoDB, Redis). All 14 Analytics engines are at `ReleaseStatus::ReleaseComplete` with zero `DialectSupport::Todo` entries across all 6 domain dialect resolvers. The trait and its result types are defined in `manta-core`. The implementations, the per-connection driver cache (`ConnectionManager`), cancel-by-drop helpers, and SQL builders are in `manta-drivers`. The UI and the agent bridge both get drivers through `DriverProvider::driver(connection_id)`.
+The driver layer turns a saved `ConnectionConfig` plus `ResolvedSecrets` into a live `Arc<dyn DriverAdapter>` for one of 21 engines (SQLite/SQLCipher, PostgreSQL, MySQL, MariaDB, MSSQL, ClickHouse, DuckDB, Amazon Redshift, Apache Doris, StarRocks, QuestDB, Trino, Presto, Apache Druid, Apache Pinot, Snowflake, Google BigQuery, Databricks SQL, Amazon Athena, MongoDB, Redis). All 14 Analytics engines and MongoDB are at `ReleaseStatus::ReleaseComplete` with zero `DialectSupport::Todo` entries across all 6 domain dialect resolvers. The trait and its result types are defined in `manta-core`. The implementations, the per-connection driver cache (`ConnectionManager`), cancel-by-drop helpers, and SQL builders are in `manta-drivers`. The UI and the agent bridge both get drivers through `DriverProvider::driver(connection_id)`.
 
 ## Key files
 - `crates/manta-core/src/driver.rs`: `DriverAdapter` trait, `DriverRegistry`, `DriverProvider`, the `Value` cell type, and the schema, result, mutation and import message types.
@@ -25,7 +25,7 @@ The driver layer turns a saved `ConnectionConfig` plus `ResolvedSecrets` into a 
 - `crates/manta-drivers/src/databricks.rs`: Databricks SQL Statement Execution API driver (`/api/2.0/sql/statements`, `INLINE` + `EXTERNAL_LINKS`, PAT / OAuth M2M / U2M PKCE).
 - `crates/manta-drivers/src/athena.rs`: Amazon Athena SigV4 JSON-RPC driver (`StartQueryExecution` / `GetQueryExecution` / `GetQueryResults` / `StopQueryExecution`, `ListTableMetadata` introspection).
 - `crates/manta-drivers/src/duckdb.rs`: embedded duckdb on `spawn_blocking`. Also exports `query_tabular_with_duckdb` and `write_parquet_bytes`.
-- `crates/manta-drivers/src/mongodb.rs`: official `mongodb` crate. Also has the shell-style MQL parser (`parse_mql_command`, `MqlCommand`).
+- `crates/manta-drivers/src/mongodb.rs`: official `mongodb` crate (`rustls-tls`, `dns-resolver`). Supports `EngineOptions::MongoDb` (SRV `mongodb+srv://`, multi-host seedlists, `authSource`, `replicaSet`, `readPreference`), lossless Canonical Extended JSON `fetch_page` with projection, field-level `$set`/`$unset` patches and `replace_one` via `apply_mutations`, cursor-based `stream_read`/`import_rows`, and the shell-style MQL parser (`parse_mql_command`, `MqlCommand`).
 - `crates/manta-drivers/src/redis.rs`: hand-written RESP2 client over TCP or TLS.
 - `crates/manta-core/src/classifier/{mod,redis,mongo}.rs`: query read-only classifiers (`QueryClassifier`, `is_read_only_redis_tokens`), dispatched via `EngineSpec::classifier` (`ClassifierKind`), exhaustive `SqlParserDialectKind`, and `SqlSyntaxSpec::extra_dangerous_functions`. Several drivers use them.
 - `crates/manta-drivers/src/{ssh,tls,profiles,cloud_auth,store}.rs`: connection plumbing. See `docs/features/connections.md`.
@@ -105,7 +105,7 @@ The driver layer turns a saved `ConnectionConfig` plus `ResolvedSecrets` into a 
 | Databricks | `DatabricksDriver::connect`, port `443`, `CloudFormSpec`, Statement Execution API (`INLINE` + `EXTERNAL_LINKS`) | `QueryClassifier` (`SqlParserDialectKind::Databricks`, blocks `copy`/`optimize`/`vacuum`/`restore`/`fsck`/`call`/`execute`) + cancel-on-drop | yes / no / yes / no |
 | Athena | `AthenaDriver::connect`, port `443`, `CloudFormSpec`, AWS SigV4 JSON-RPC 1.1 (`ListTableMetadata`, skips `COUNT(*)`) | `QueryClassifier` (`SqlParserDialectKind::Trino` + `unload`/`msck`) + `StopQueryExecution` cancel-on-drop | no / no / yes / no |
 | DuckDB | `DuckDbDriver::connect`; `enable_external_access(false)`, `enable_autoload_extension(false)` | `BEGIN TRANSACTION READ ONLY` ... `ROLLBACK`; a DuckDB schema is reported as a "database" | no / yes / yes / yes |
-| MongoDB | `MongoDbDriver::connect`; `direct_connection(true)` when tunnelled; driver default db `admin` | `execute_read` rejects `!MqlCommand::is_read_only()`. Aggregate with `$out`/`$merge` is a write. `runCommand` is allowed only for an allowlist (ping, hello, dbStats, ...) | no / yes / no / yes |
+| MongoDB | `MongoDbDriver::connect`; `EngineOptions::MongoDb` (`use_srv`, `additional_hosts`, `auth_source`, `replica_set`, `read_preference`); `direct_connection(true)` when tunnelled; driver default db `admin` | `execute_read` rejects `!MqlCommand::is_read_only()` (aligned with `classifier::mongo`). Aggregate with `$out`/`$merge` is a write even with `.explain(...)`. `runCommand`/`adminCommand` are restricted to read-only allowlists (`ping`, `hello`, `serverStatus`, `currentOp`, `dbStats`, `validate` without `repair: true`, ...) | no / yes / no / yes (`$set`/`$unset` + `replace_one`, `stream_read`, `import_rows`, `explain`) |
 | Redis | `RedisDriver::connect`; `AUTH [user] pass`, `SELECT n`, `PING`; databases `db0..dbN` | `execute_read` rejects commands outside `is_read_only_redis_command` | no / no / no / yes |
 
 Type mapping to `Value`:
@@ -175,6 +175,7 @@ Type mapping to `Value`:
   - `wave1_olap`: unit tests always run. Live tests are `#[ignore]` and read `MANTA_TEST_REDSHIFT_URL`, `MANTA_TEST_DORIS_PORT` (optional `MANTA_TEST_DORIS_PASSWORD`), `MANTA_TEST_STARROCKS_PORT` (optional `MANTA_TEST_STARROCKS_PASSWORD`), and `MANTA_TEST_QUESTDB_PORT` (optional `MANTA_TEST_QUESTDB_USER` / `MANTA_TEST_QUESTDB_PASSWORD`).
   - `wave2_http_olap`: unit tests always run. Live tests are `#[ignore]` and read `MANTA_TEST_TRINO_PORT` (optional `MANTA_TEST_TRINO_USER` / `MANTA_TEST_TRINO_PASSWORD`), `MANTA_TEST_PRESTO_PORT` (optional `MANTA_TEST_PRESTO_USER` / `MANTA_TEST_PRESTO_PASSWORD`), `MANTA_TEST_DRUID_PORT` (optional `MANTA_TEST_DRUID_USER` / `MANTA_TEST_DRUID_PASSWORD`), and `MANTA_TEST_PINOT_PORT` (optional `MANTA_TEST_PINOT_CONTROLLER_URL` / `MANTA_TEST_PINOT_TOKEN`).
   - `wave3_cloud_live`: unit tests always run. Live smoke tests are `#[ignore]` and read `MANTA_TEST_SNOWFLAKE_ACCOUNT` / `MANTA_TEST_SNOWFLAKE_TOKEN`, `MANTA_TEST_BIGQUERY_PROJECT_ID` (optional `MANTA_TEST_BIGQUERY_SA_JSON` / `MANTA_TEST_BIGQUERY_SA_PATH` / `MANTA_TEST_BIGQUERY_LOCATION`), `MANTA_TEST_DATABRICKS_HOST` / `MANTA_TEST_DATABRICKS_HTTP_PATH` / `MANTA_TEST_DATABRICKS_TOKEN`, and `MANTA_TEST_ATHENA_REGION` / `MANTA_TEST_ATHENA_S3_OUTPUT` (optional `MANTA_TEST_ATHENA_WORKGROUP` / `MANTA_TEST_ATHENA_CATALOG` / `MANTA_TEST_ATHENA_PROFILE`).
+  - `mongodb_live`: URL/config helper unit tests always run. The live Docker integration test (`live_mongodb_full_suite`) is `#[ignore]` and reads `MANTA_TEST_MONGO_URL`, exercising connect, collection create/rename/drop, index create/list/drop, `fetch_page` (`canonical_extjson` + `projection` + `sort`), `$set`/`$unset` patch mutations under projection, `replace_one`, `stream_read`, `import_rows`, `.explain("executionStats")`, `adminCommand` (`serverStatus`, `currentOp`), `dbStats`, `validate`, and read-only safety rejections.
 - Commands:
   - `cargo test -p manta-app --test engine_registry_contract` (enforces `EngineKind::ALL` exhaustiveness, `EngineSpec.features` parity with all 6 domain dialect resolvers, and `ReleaseStatus::ReleaseComplete` zero-`Todo` gate)
   - `cargo test -p manta-drivers`
@@ -242,8 +243,14 @@ Type mapping to `Value`:
     MANTA_TEST_PINOT_CONTROLLER_URL=http://127.0.0.1:19001 \
     cargo test -p manta-drivers --test wave2_http_olap -- --ignored
     ```
+  - MongoDB Docker container:
+    ```
+    docker run -d --name manta-test-mongo -p 127.0.0.1:27017:27017 mongo:7
+    MANTA_TEST_MONGO_URL=mongodb://127.0.0.1:27017 \
+    cargo test -p manta-drivers --test mongodb_live -- --ignored
+    ```
   - The same PG/MySQL env vars run the `manta-app` live tests (`data_rewind`, `server_dashboard`): `cargo test -p manta-app -- --ignored live_`.
-- No live test targets MSSQL, Redis or Mongo; their coverage is the inline unit tests.
+- No live test targets MSSQL or Redis; their coverage is the inline unit tests.
 
 ## Common changes
 - **Add a trait method:** add it to `DriverAdapter` with a default body that returns `Unsupported` or empty, so the other drivers still compile. Override it per engine. Add a `Mock` test in `driver.rs` for the default.
