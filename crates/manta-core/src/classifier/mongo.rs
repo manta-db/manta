@@ -1,5 +1,7 @@
 //! MongoDB shell-style MQL parser and security classifier shared with `manta-drivers::mongodb`.
 
+use std::collections::HashSet;
+
 use serde_json::Value as JsonValue;
 
 use super::mql_relax::{normalize_relaxed_mql_json, skip_ws_and_comments};
@@ -322,11 +324,11 @@ fn classify_collection_op(
                     reason: "cursor chains are not supported on MongoDB `distinct`".into(),
                 };
             }
-            if args.is_empty() || args.len() > 3 || args[0].trim().is_empty() {
+            if args.is_empty() || args.len() > 3 || !is_non_empty_relaxed_json_string(&args[0]) {
                 return Classification {
                     kind: StatementKind::Unknown,
                     statement_count: 0,
-                    reason: "MongoDB `distinct` requires a field name and optional filter/options"
+                    reason: "MongoDB `distinct` requires a non-empty quoted field name and optional filter/options"
                         .into(),
                 };
             }
@@ -538,7 +540,19 @@ fn classify_run_command(raw: &str, is_admin: bool) -> Classification {
         };
     };
     // MongoDB dispatches on the FIRST key in document order, not alphabetical order.
-    let Some((cmd_name, after_key_pos)) = first_json_object_key(&norm) else {
+    // Also reject duplicate top-level keys so document-order scanning and `serde_json::Map`
+    // (which keeps the last value for duplicate keys) can never desynchronize.
+    let keys = match top_level_object_keys(&norm) {
+        Ok(keys) => keys,
+        Err(reason) => {
+            return Classification {
+                kind: StatementKind::Unknown,
+                statement_count: 0,
+                reason: format!("{reason} in MongoDB `{label}`"),
+            };
+        }
+    };
+    let Some((cmd_name, after_key_pos)) = keys.first() else {
         return Classification {
             kind: StatementKind::Unknown,
             statement_count: 0,
@@ -553,7 +567,20 @@ fn classify_run_command(raw: &str, is_admin: bool) -> Classification {
     };
 
     if !is_admin && cmd_name == "explain" {
-        return classify_explain_run_command(&norm, after_key_pos, &map);
+        return classify_explain_run_command(&norm, *after_key_pos, &map);
+    }
+
+    if !is_admin
+        && cmd_name == "validate"
+        && map
+            .get("repair")
+            .is_some_and(|v| !matches!(v, JsonValue::Bool(false)))
+    {
+        return Classification {
+            kind: StatementKind::Write,
+            statement_count: 1,
+            reason: "MongoDB `validate` with `repair` mutates collection data".into(),
+        };
     }
 
     if allowlist.contains(&cmd_name.as_str()) {
@@ -586,7 +613,8 @@ fn classify_explain_run_command(
         };
     };
 
-    // Locate the `{` of the `"explain"` value in `normalized_json` to read its first key in order.
+    // Locate the `{` of the `"explain"` value in `normalized_json` to read its keys in order
+    // and reject any duplicate inner keys.
     let rest = normalized_json[after_key_pos..].trim_start();
     let Some(after_colon) = rest.strip_prefix(':') else {
         return Classification {
@@ -595,7 +623,17 @@ fn classify_explain_run_command(
             reason: "MongoDB `explain` command could not be inspected".into(),
         };
     };
-    let Some((inner_cmd, _)) = first_json_object_key(after_colon) else {
+    let inner_keys = match top_level_object_keys(after_colon) {
+        Ok(keys) => keys,
+        Err(reason) => {
+            return Classification {
+                kind: StatementKind::Unknown,
+                statement_count: 0,
+                reason: format!("{reason} in MongoDB `explain` inner command"),
+            };
+        }
+    };
+    let Some((inner_cmd, _)) = inner_keys.first() else {
         return Classification {
             kind: StatementKind::Write,
             statement_count: 1,
@@ -644,26 +682,83 @@ fn classify_explain_run_command(
     }
 }
 
-/// Extracts the first key (in document order) from an already-validated JSON object string,
-/// returning `(key, byte_offset_after_key_string)`.
-fn first_json_object_key(json: &str) -> Option<(String, usize)> {
+/// Extracts all top-level keys (in document order) from an already-validated JSON object string,
+/// returning `(key, byte_offset_after_key_string)` pairs and rejecting duplicate top-level keys.
+fn top_level_object_keys(json: &str) -> Result<Vec<(String, usize)>, &'static str> {
     let bytes = json.as_bytes();
+    let len = bytes.len();
     let mut pos = 0usize;
-    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+    while pos < len && bytes[pos].is_ascii_whitespace() {
         pos += 1;
     }
-    if pos >= bytes.len() || bytes[pos] != b'{' {
-        return None;
+    if pos >= len || bytes[pos] != b'{' {
+        return Err("expected JSON object");
     }
     pos += 1;
-    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+
+    let mut keys = Vec::new();
+    let mut seen = HashSet::new();
+
+    loop {
+        while pos < len && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= len {
+            return Err("unterminated JSON object");
+        }
+        if bytes[pos] == b'}' {
+            return Ok(keys);
+        }
+        if bytes[pos] != b'"' {
+            return Err("expected JSON object key");
+        }
+        let key_start = pos;
+        pos = scan_json_string_end(bytes, pos)?;
+        let key: String = serde_json::from_str(&json[key_start..pos])
+            .map_err(|_| "invalid JSON object key")?;
+        if !seen.insert(key.clone()) {
+            return Err("duplicate top-level key");
+        }
+        keys.push((key, pos));
+
+        while pos < len && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= len || bytes[pos] != b':' {
+            return Err("expected `:` after JSON object key");
+        }
         pos += 1;
+
+        // Skip the value for this key at depth 0 until `,` or `}`.
+        let mut depth = 0usize;
+        while pos < len {
+            match bytes[pos] {
+                b'"' => {
+                    pos = scan_json_string_end(bytes, pos)?;
+                }
+                b'{' | b'[' => {
+                    depth += 1;
+                    pos += 1;
+                }
+                b'}' | b']' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                    pos += 1;
+                }
+                b',' if depth == 0 => {
+                    pos += 1;
+                    break;
+                }
+                _ => pos += 1,
+            }
+        }
     }
-    if pos >= bytes.len() || bytes[pos] != b'"' {
-        return None;
-    }
-    let key_start = pos;
-    pos += 1;
+}
+
+fn scan_json_string_end(bytes: &[u8], start: usize) -> Result<usize, &'static str> {
+    let mut pos = start + 1;
     let mut escaped = false;
     while pos < bytes.len() {
         let b = bytes[pos];
@@ -673,11 +768,20 @@ fn first_json_object_key(json: &str) -> Option<(String, usize)> {
         } else if b == b'\\' {
             escaped = true;
         } else if b == b'"' {
-            let key: String = serde_json::from_str(&json[key_start..pos]).ok()?;
-            return Some((key, pos));
+            return Ok(pos);
         }
     }
-    None
+    Err("unterminated JSON string")
+}
+
+fn is_non_empty_relaxed_json_string(raw: &str) -> bool {
+    let Ok(norm) = normalize_relaxed_mql_json(raw) else {
+        return false;
+    };
+    matches!(
+        serde_json::from_str::<JsonValue>(&norm),
+        Ok(JsonValue::String(s)) if !s.is_empty()
+    )
 }
 
 fn is_relaxed_json_object(raw: &str) -> bool {
@@ -1140,6 +1244,60 @@ mod tests {
         assert_eq!(
             classify_mongo(r#"db.runCommand({ ping: 1 }).limit(1)"#).kind,
             StatementKind::Unknown
+        );
+    }
+
+    #[test]
+    fn blocks_duplicate_explain_keys_unvalidated_distinct_and_validate_repair() {
+        // 1. Duplicate "explain" key desynchronization must never classify as Read.
+        let dup_explain = classify_mongo(
+            r#"db.runCommand({ explain: { find: "users" }, explain: { aggregate: "orders", pipeline: [{ $out: "x" }], cursor: {} }, verbosity: "executionStats" })"#,
+        );
+        assert!(
+            !dup_explain.is_read_only(),
+            "duplicate explain key must not be Read: {dup_explain:?}"
+        );
+        let dup_pipeline = classify_mongo(
+            r#"db.runCommand({ explain: { aggregate: "orders", pipeline: [{ $match: {} }], pipeline: [{ $out: "x" }], cursor: {} }, verbosity: "executionStats" })"#,
+        );
+        assert!(
+            !dup_pipeline.is_read_only(),
+            "duplicate inner pipeline key must not be Read: {dup_pipeline:?}"
+        );
+        let dup_admin = classify_mongo(
+            r#"db.adminCommand({ ping: 1, ping: 1 })"#,
+        );
+        assert!(
+            !dup_admin.is_read_only(),
+            "duplicate top-level adminCommand key must not be Read: {dup_admin:?}"
+        );
+
+        // 2. Unvalidated first argument in distinct must never classify as Read.
+        assert_eq!(
+            classify_mongo("db.users.distinct(db.users.drop())").kind,
+            StatementKind::Unknown
+        );
+        assert_eq!(
+            classify_mongo(r#"db.users.distinct("")"#).kind,
+            StatementKind::Unknown
+        );
+        assert_eq!(
+            classify_mongo("db.users.distinct('status', { active: true })").kind,
+            StatementKind::Read
+        );
+
+        // 3. validate with repair: true (or non-false truthy value) mutates data.
+        assert_eq!(
+            classify_mongo(r#"db.runCommand({ validate: "users", repair: true })"#).kind,
+            StatementKind::Write
+        );
+        assert_eq!(
+            classify_mongo(r#"db.runCommand({ validate: "users", repair: 1 })"#).kind,
+            StatementKind::Write
+        );
+        assert_eq!(
+            classify_mongo(r#"db.runCommand({ validate: "users", repair: false })"#).kind,
+            StatementKind::Read
         );
     }
 }
