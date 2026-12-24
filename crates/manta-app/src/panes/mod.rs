@@ -3939,6 +3939,7 @@ impl Shell {
                     .filter(|o| {
                         o.kind.eq_ignore_ascii_case("table")
                             || o.kind.eq_ignore_ascii_case("base table")
+                            || o.kind.eq_ignore_ascii_case("collection")
                     })
                     .map(|o| match &o.schema {
                         Some(s) if !s.is_empty() => format!("{s}.{}", o.name),

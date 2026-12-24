@@ -274,7 +274,10 @@ impl DashboardDialect for ClickHouseDashboard {
             | MaintenanceOp::Reindex
             | MaintenanceOp::CheckTable
             | MaintenanceOp::IntegrityCheck
-            | MaintenanceOp::Checkpoint => OpScopeKind::DatabaseOnly,
+            | MaintenanceOp::Checkpoint
+            | MaintenanceOp::MongoValidate
+            | MaintenanceOp::MongoCollStats
+            | MaintenanceOp::MongoCompact => OpScopeKind::DatabaseOnly,
         }
     }
 
@@ -295,7 +298,10 @@ impl DashboardDialect for ClickHouseDashboard {
             | MaintenanceOp::Reindex
             | MaintenanceOp::CheckTable
             | MaintenanceOp::IntegrityCheck
-            | MaintenanceOp::Checkpoint => {
+            | MaintenanceOp::Checkpoint
+            | MaintenanceOp::MongoValidate
+            | MaintenanceOp::MongoCollStats
+            | MaintenanceOp::MongoCompact => {
                 Err(format!("{} is not supported on this engine.", op.label()))
             }
         }

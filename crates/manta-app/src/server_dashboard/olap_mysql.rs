@@ -318,7 +318,10 @@ impl DashboardDialect for OlapMySqlDashboard {
             | MaintenanceOp::OptimizeTable
             | MaintenanceOp::CheckTable
             | MaintenanceOp::IntegrityCheck
-            | MaintenanceOp::Checkpoint => OpScopeKind::DatabaseOnly,
+            | MaintenanceOp::Checkpoint
+            | MaintenanceOp::MongoValidate
+            | MaintenanceOp::MongoCollStats
+            | MaintenanceOp::MongoCompact => OpScopeKind::DatabaseOnly,
         }
     }
 
@@ -339,7 +342,10 @@ impl DashboardDialect for OlapMySqlDashboard {
             | MaintenanceOp::OptimizeTable
             | MaintenanceOp::CheckTable
             | MaintenanceOp::IntegrityCheck
-            | MaintenanceOp::Checkpoint => {
+            | MaintenanceOp::Checkpoint
+            | MaintenanceOp::MongoValidate
+            | MaintenanceOp::MongoCollStats
+            | MaintenanceOp::MongoCompact => {
                 Err(format!("{} is not supported on this engine.", op.label()))
             }
         }
@@ -485,7 +491,12 @@ impl DashboardDialect for OlapMySqlDashboard {
                             Privilege::Update
                             | Privilege::Delete
                             | Privilege::References
-                            | Privilege::Connect => None,
+                            | Privilege::Connect
+                            | Privilege::MongoRead
+                            | Privilege::MongoReadWrite
+                            | Privilege::MongoDbAdmin
+                            | Privilege::MongoUserAdmin
+                            | Privilege::MongoDbOwner => None,
                         })
                         .collect::<Vec<_>>()
                         .join(", ")
@@ -519,7 +530,13 @@ impl DashboardDialect for OlapMySqlDashboard {
                                 Privilege::Update => Some("UPDATE"),
                                 Privilege::Delete => Some("DELETE"),
                                 Privilege::Create => Some("CREATE TABLE"),
-                                Privilege::References | Privilege::Connect => None,
+                                Privilege::References
+                                | Privilege::Connect
+                                | Privilege::MongoRead
+                                | Privilege::MongoReadWrite
+                                | Privilege::MongoDbAdmin
+                                | Privilege::MongoUserAdmin
+                                | Privilege::MongoDbOwner => None,
                             })
                             .collect::<Vec<_>>()
                             .join(", ")

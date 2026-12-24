@@ -7,6 +7,7 @@ mod databricks;
 pub mod dialect;
 mod druid;
 mod duckdb;
+mod mongo;
 mod mysql;
 mod olap_mysql;
 mod postgres;
@@ -259,6 +260,9 @@ pub enum MaintenanceOp {
     CheckTable,
     IntegrityCheck,
     Checkpoint,
+    MongoValidate,
+    MongoCollStats,
+    MongoCompact,
 }
 
 /// Whether a maintenance operation targets the whole database, a single table, or either.
@@ -280,6 +284,9 @@ impl MaintenanceOp {
             Self::CheckTable => "CHECK TABLE",
             Self::IntegrityCheck => "Integrity check",
             Self::Checkpoint => "CHECKPOINT",
+            Self::MongoValidate => "Validate Collection",
+            Self::MongoCollStats => "Collection Stats",
+            Self::MongoCompact => "Compact Collection",
         }
     }
 
@@ -293,12 +300,24 @@ impl MaintenanceOp {
             Self::CheckTable => "Verify table and index integrity for errors.",
             Self::IntegrityCheck => "Run read-only PRAGMA integrity_check over the SQLite file.",
             Self::Checkpoint => "Flush the DuckDB write-ahead log into the database file.",
+            Self::MongoValidate => {
+                "Verify collection data and index structure without modifying documents."
+            }
+            Self::MongoCollStats => {
+                "Inspect collection storage size, document count, and index sizes."
+            }
+            Self::MongoCompact => {
+                "Rewrite and defragment collection data and indexes to reclaim disk space."
+            }
         }
     }
 
     /// True when the operation is strictly read-only and allowed on Read-Only connections.
     pub fn is_read_only(self) -> bool {
-        matches!(self, Self::IntegrityCheck)
+        matches!(
+            self,
+            Self::IntegrityCheck | Self::MongoValidate | Self::MongoCollStats
+        )
     }
 
     /// Scope capability of `self` on `engine`.
@@ -440,7 +459,7 @@ pub fn preview_sql(sql: &str, max_chars: usize) -> String {
 }
 
 /// One database role (PostgreSQL) or user account (`'user'@'host'` on MySQL/MariaDB).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServerRole {
     pub name: String,
     pub host: Option<String>,
@@ -470,6 +489,14 @@ impl ServerRole {
 /// Read-only query listing database roles / users for `engine`.
 pub fn roles_query(engine: EngineKind) -> Option<&'static str> {
     dashboard_dialect(engine).as_supported()?.roles_query()
+}
+
+/// Optional fallback read-only query listing users/roles if [`roles_query`] fails (e.g.
+/// when a MongoDB user lacks cluster-wide `viewUser` privilege on `admin`).
+pub fn fallback_roles_query(engine: EngineKind) -> Option<&'static str> {
+    dashboard_dialect(engine)
+        .as_supported()?
+        .fallback_roles_query()
 }
 
 pub(super) fn parse_roles_with_default_login(
@@ -531,20 +558,26 @@ pub(super) fn quote_sql_string(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-/// Read-only query listing existing grants for `role`.
-pub fn role_grants_query(engine: EngineKind, role: &ServerRole) -> Option<String> {
+/// Read-only query listing existing grants for `role` within `database`.
+pub fn role_grants_query(engine: EngineKind, role: &ServerRole, database: &str) -> Option<String> {
     dashboard_dialect(engine)
         .as_supported()?
-        .role_grants_query(role)
+        .role_grants_query_for_db(role, database)
 }
 
-/// Parses [`role_grants_query`] output into human-readable grant lines.
-pub fn parse_role_grants(result: &QueryResult) -> Vec<String> {
+pub(super) fn default_parse_role_grants(result: &QueryResult) -> Vec<String> {
     result
         .rows
         .iter()
         .filter_map(|row| row.first().map(val_text).filter(|s| !s.trim().is_empty()))
         .collect()
+}
+
+/// Parses [`role_grants_query`] output into human-readable grant lines.
+pub fn parse_role_grants(engine: EngineKind, result: &QueryResult) -> Vec<String> {
+    dashboard_dialect(engine)
+        .as_supported()
+        .map_or_else(|| default_parse_role_grants(result), |d| d.parse_role_grants(result))
 }
 
 /// Whether to grant or revoke privileges.
@@ -594,6 +627,11 @@ pub enum Privilege {
     References,
     Create,
     Connect,
+    MongoRead,
+    MongoReadWrite,
+    MongoDbAdmin,
+    MongoUserAdmin,
+    MongoDbOwner,
 }
 
 impl Privilege {
@@ -607,6 +645,11 @@ impl Privilege {
             Self::References => "REFERENCES",
             Self::Create => "CREATE",
             Self::Connect => "CONNECT",
+            Self::MongoRead => "read",
+            Self::MongoReadWrite => "readWrite",
+            Self::MongoDbAdmin => "dbAdmin",
+            Self::MongoUserAdmin => "userAdmin",
+            Self::MongoDbOwner => "dbOwner",
         }
     }
 
