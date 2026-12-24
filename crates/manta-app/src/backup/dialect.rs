@@ -2004,6 +2004,29 @@ mod tests {
         assert!(yml_contents.contains("replicaSet=rs0"));
         assert!(yml_contents.contains("readPreference=secondaryPreferred"));
         assert!(yml_contents.contains("tls=true"));
+        assert!(!yml_contents.contains("directConnection=true"));
+
+        // Tunneled backup/CLI must target 127.0.0.1:<lp>, omit replicaSet, and set directConnection=true
+        let tunneled_spec = backup
+            .build_backup_command(&mut BackupCommandContext {
+                tool: &dump_tool,
+                cfg: &cfg,
+                secrets: &secrets,
+                database: "prod",
+                tunnel_port: Some(47017),
+                opts: &opts,
+                temp_dir: &mut tmp,
+            })
+            .unwrap();
+        let tunneled_yml_path = tunneled_spec
+            .args
+            .iter()
+            .find_map(|a| a.strip_prefix("--config="))
+            .unwrap();
+        let tunneled_yml = std::fs::read_to_string(tunneled_yml_path).unwrap();
+        assert!(tunneled_yml.contains("127.0.0.1:47017"), "{tunneled_yml}");
+        assert!(tunneled_yml.contains("directConnection=true"), "{tunneled_yml}");
+        assert!(!tunneled_yml.contains("replicaSet="), "{tunneled_yml}");
 
         // Single collection uses --collection=<c>
         let mut single_opts = BackupOptions::default_for(EngineKind::MongoDb);

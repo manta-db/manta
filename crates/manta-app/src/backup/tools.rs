@@ -1610,9 +1610,9 @@ fn build_mongo_uri(
             utf8_percent_encode(auth_src, NON_ALPHANUMERIC).to_string(),
         ));
     }
-    if tunnel_port.is_none()
-        && let Some(rs) = replica_set.map(str::trim).filter(|s| !s.is_empty())
-    {
+    if tunnel_port.is_some() {
+        params.push(("directConnection", "true".to_string()));
+    } else if let Some(rs) = replica_set.map(str::trim).filter(|s| !s.is_empty()) {
         params.push((
             "replicaSet",
             utf8_percent_encode(rs, NON_ALPHANUMERIC).to_string(),
