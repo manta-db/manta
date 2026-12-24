@@ -78,6 +78,12 @@ pub enum TabKind {
     },
     CompareSync,
     ServerDashboard,
+    /// Standalone document collection browser (`DataModel::Document`).
+    Document {
+        object: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_filter: Option<String>,
+    },
     /// Interactive native database CLI (`psql`, `mysql`, `sqlite3`, `duckdb`) on a PTY.
     Cli {
         label: String,
@@ -87,7 +93,9 @@ pub enum TabKind {
 impl TabKind {
     fn default_title(&self) -> String {
         match self {
-            Self::Table { object, .. } | Self::Schema { object } => object.clone(),
+            Self::Table { object, .. }
+            | Self::Schema { object }
+            | Self::Document { object, .. } => object.clone(),
             Self::NewTable { .. } => "New Table".into(),
             Self::Query { .. } => "Query".into(),
             Self::Agent { .. } => "Agent".into(),
@@ -494,6 +502,32 @@ impl WorktreeState {
         }
     }
 
+    /// Shows `object`'s Document tab (`DataModel::Document`). Reuses an open plain Document tab
+    /// when `initial_filter` is `None`; opens a new tab when `initial_filter` is `Some`.
+    pub fn open_document(&mut self, object: String, initial_filter: Option<String>) -> TabId {
+        if initial_filter.is_none()
+            && let Some(id) = self.plain_document_tab(&object)
+        {
+            self.activate_tab(id);
+            return id;
+        }
+        self.open_tab(TabKind::Document {
+            object,
+            initial_filter,
+        })
+    }
+
+    /// The open Document tab of `object` without an initial filter.
+    fn plain_document_tab(&self, object: &str) -> Option<TabId> {
+        self.tabs.iter().find_map(|t| match &t.kind {
+            TabKind::Document {
+                object: o,
+                initial_filter: None,
+            } if o == object => Some(t.id),
+            _ => None,
+        })
+    }
+
     /// Opens `kind` for an agent (`manta open`, `manta query --open-tab`). With a live agent
     /// pane for `agent_session_id` it lands beside it: right of the agent, then stacked below
     /// the previous companion, up to [`Self::MAX_AGENT_COMPANIONS`]; further opens overflow into
@@ -723,19 +757,28 @@ impl WorktreeState {
                     t.title = t.kind.default_title();
                     updated.push(t.id);
                 }
+                TabKind::Document { object, .. } if object == old => {
+                    *object = new.to_string();
+                    t.title = t.kind.default_title();
+                    updated.push(t.id);
+                }
                 _ => {}
             }
         }
         updated
     }
 
-    /// Closes all `Table` and `Schema` tabs referencing `object`, returning the closed tab ids.
+    /// Closes all `Table`, `Schema`, and `Document` tabs referencing `object`, returning the closed tab ids.
     pub fn close_object_tabs(&mut self, object: &str) -> Vec<TabId> {
         let ids: Vec<TabId> = self
             .tabs
             .iter()
             .filter_map(|t| match &t.kind {
-                TabKind::Table { object: o, .. } | TabKind::Schema { object: o } if o == object => {
+                TabKind::Table { object: o, .. }
+                | TabKind::Schema { object: o }
+                | TabKind::Document { object: o, .. }
+                    if o == object =>
+                {
                     Some(t.id)
                 }
                 _ => None,
@@ -2654,5 +2697,43 @@ mod tests {
         let sql = set.preview_sql(EngineKind::MsSql, "dbo.orders");
         assert_eq!(sql.len(), 1);
         assert!(sql[0].contains("UPDATE [dbo].[orders]"), "{}", sql[0]);
+    }
+
+    #[test]
+    fn document_tab_opens_dedupes_renames_closes_and_round_trips() {
+        let k = key("mongo-1");
+        let ws = workspace_with(&k, |wt| {
+            let d1 = wt.open_document("orders".into(), None);
+            assert_eq!(wt.open_document("orders".into(), None), d1);
+            let d2 = wt.open_document("orders".into(), Some(r#"{"status":"open"}"#.into()));
+            assert_ne!(d1, d2);
+            assert_eq!(wt.tabs.len(), 2);
+        });
+
+        let (mut back, _) = round_trip(&ws);
+        let wt = back.worktree_mut(&k);
+        assert_eq!(wt.tabs.len(), 2);
+        assert_eq!(
+            wt.tabs[0].kind,
+            TabKind::Document {
+                object: "orders".into(),
+                initial_filter: None,
+            }
+        );
+        assert_eq!(
+            wt.tabs[1].kind,
+            TabKind::Document {
+                object: "orders".into(),
+                initial_filter: Some(r#"{"status":"open"}"#.into()),
+            }
+        );
+
+        let renamed = wt.rename_object_tabs("orders", "orders_v2");
+        assert_eq!(renamed.len(), 2);
+        assert_eq!(wt.tabs[0].title, "orders_v2");
+
+        let closed = wt.close_object_tabs("orders_v2");
+        assert_eq!(closed.len(), 2);
+        assert!(wt.tabs.is_empty());
     }
 }

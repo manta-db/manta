@@ -16,7 +16,7 @@
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _, popover_frame};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -49,6 +49,8 @@ use manta_app::query::{
     run_script_with_limit, run_target_text,
 };
 pub use manta_app::query::QueryBottomTab;
+use manta_app::document::DocumentViewMode;
+use manta_app::document::table::flatten_document_page;
 use manta_app::mql_complete::complete_mql;
 use manta_app::query_params::{bind_params, param_names};
 use manta_app::sql_complete::{CompletionSchema, SuggestionKind, complete_sql};
@@ -56,8 +58,8 @@ use manta_app::sql_format::format_sql;
 use manta_app::sql_spans::split_statements_with_spans;
 use manta_app::state::now_ms;
 use manta_app::ui::chrome::{
-    TypeStyleExt, empty_state, partition_toolbar_actions, section_tab_item, sub_strip_frame,
-    ui_rem,
+    TypeStyleExt, empty_state, partition_toolbar_actions, section_tab_item, segmented_switch,
+    sub_strip_frame, ui_rem,
 };
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use manta_app::ui::components::{
@@ -75,7 +77,7 @@ use manta_app::ui::tokens::{GridDensity, TypeRole};
 use manta_app::vim::{VimState, apply_vim_key, byte_offset_to_line_utf16_col};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{
-    ColumnInfo, DriverProvider as _, ObjectSchema, PageRequest, QueryResult, Value,
+    ColumnInfo, DataModel, DriverProvider as _, ObjectSchema, PageRequest, QueryResult, Value,
 };
 use manta_core::engine_spec::ClassifierKind;
 use manta_drivers::manager::ConnectionManager;
@@ -89,6 +91,7 @@ use crate::views::cell_inspector::CellInspector;
 use crate::views::chart_panel::{ChartPanel, ChartStatusMessage};
 use crate::views::map_panel::MapPanel;
 use crate::views::data_grid::{self, COPIED_FEEDBACK_DELAY};
+use crate::views::document_tree::render_readonly_bson_tree;
 use crate::views::er_diagram::helpers::atomic_write_bytes;
 use crate::views::HoistedModalChanged;
 use crate::views::export_controller::{ExportController, ExportSource};
@@ -338,6 +341,10 @@ pub struct QueryView {
     plan_tab: PlanTab,
     /// Shared wide-grid, ColumnsPopover, and read-only CellInspector state.
     grid: ResultGridState,
+    /// Document result view mode (`Table | Tree | JSON`) for `DataModel::Document` engines.
+    doc_result_mode: DocumentViewMode,
+    /// Collapsed node keys in Document Tree result mode.
+    doc_tree_collapsed: HashSet<String>,
     toolbar_width: Rc<Cell<Pixels>>,
     /// Editor share (`EDITOR_SHARE_MIN..=EDITOR_SHARE_MAX`) of the vertical split.
     editor_share: f32,
@@ -497,6 +504,8 @@ impl QueryView {
             plan_history: PlanHistory::default(),
             plan_tab: PlanTab::Diagram,
             grid,
+            doc_result_mode: DocumentViewMode::Table,
+            doc_tree_collapsed: HashSet::new(),
             toolbar_width: Rc::new(Cell::new(px(0.))),
             editor_share,
             runtime: services.runtime.clone(),
@@ -2274,8 +2283,96 @@ impl QueryView {
             && !self.result_is_explain
     }
 
-    /// The result set as the grid, or as the text view the switch picked.
+    /// The result set as the grid, or as the text/document view the switch picked.
     fn render_result_body(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.engine.spec().data_model == DataModel::Document && !self.result_is_explain {
+            match self.doc_result_mode {
+                DocumentViewMode::Table => return render_grid_frame(self, "query", window, cx),
+                DocumentViewMode::Tree => {
+                    let p = palette(cx);
+                    let mono = mono_font(cx);
+                    let mono_px = mono_font_size(cx);
+                    let Some(res) = self.bottom.result.as_ref() else {
+                        return div().into_any_element();
+                    };
+                    let flat = flatten_document_page(res, 24);
+                    let weak = cx.entity().downgrade();
+                    return render_readonly_bson_tree(
+                        "query-doc-tree",
+                        &flat.raw_docs,
+                        &self.doc_tree_collapsed,
+                        move |key, _, cx| {
+                            weak.update(cx, |this, cx| {
+                                if !this.doc_tree_collapsed.remove(&key) {
+                                    this.doc_tree_collapsed.insert(key);
+                                }
+                                cx.notify();
+                            })
+                            .ok();
+                        },
+                        &p,
+                        mono,
+                        mono_px,
+                    );
+                }
+                DocumentViewMode::Json => {
+                    let p = palette(cx);
+                    let mono = mono_font(cx);
+                    let mono_px = mono_font_size(cx);
+                    let Some(res) = self.bottom.result.as_ref() else {
+                        return div().into_any_element();
+                    };
+                    let flat = flatten_document_page(res, 24);
+                    let pretty = serde_json::to_string_pretty(&flat.raw_docs)
+                        .unwrap_or_else(|_| "[]".into());
+                    let copy_text = pretty.clone();
+                    return div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_none()
+                                .px_3()
+                                .py_1()
+                                .border_b_1()
+                                .border_color(rgb(p.border))
+                                .bg(rgb(p.sidebar))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .type_role(TypeRole::Micro)
+                                        .text_color(rgb(p.muted))
+                                        .child(format!("{} documents (JSON)", flat.raw_docs.len())),
+                                )
+                                .child(
+                                    ghost_button("query-doc-json-copy", "Copy JSON", Some(IconName::Copy))
+                                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_text.clone(),
+                                            ));
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("query-doc-json-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .p_3()
+                                .font_family(mono)
+                                .text_size(px(mono_px))
+                                .text_color(rgb(p.text))
+                                .child(pretty),
+                        )
+                        .into_any_element();
+                }
+            }
+        }
         if self.grid.text_mode != ResultTextMode::Grid && !self.result_is_explain {
             render_text_view(self, cx)
         } else {
@@ -2413,8 +2510,33 @@ impl QueryView {
                 })),
             )
             .when(self.shows_text_mode_switch(), |d| {
+                let switch_el: AnyElement =
+                    if self.engine.spec().data_model == DataModel::Document {
+                        segmented_switch(
+                            &p,
+                            [
+                                (DocumentViewMode::Table, "Table"),
+                                (DocumentViewMode::Tree, "Tree"),
+                                (DocumentViewMode::Json, "JSON"),
+                            ]
+                            .into_iter()
+                            .map(|(mode, label)| {
+                                MantaButton::new(("query-doc-mode", mode as usize))
+                                    .label(label)
+                                    .ghost()
+                                    .selected(self.doc_result_mode == mode)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.doc_result_mode = mode;
+                                        cx.notify();
+                                    }))
+                            }),
+                        )
+                        .into_any_element()
+                    } else {
+                        render_text_mode_switch(self, "query", cx).into_any_element()
+                    };
                 d.child(div().w(px(1.)).h(px(16.)).mx_1().bg(rgb(p.border)))
-                    .child(render_text_mode_switch(self, "query", cx))
+                    .child(switch_el)
             })
             .child(
                 div()

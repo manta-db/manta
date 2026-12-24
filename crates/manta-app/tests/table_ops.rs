@@ -271,3 +271,52 @@ fn preview_sql_matches_exact_dialect_without_cascade() {
         Some("DROP TABLE \"orders\";")
     );
 }
+
+#[test]
+fn document_collection_ops_emit_mql_and_enforce_prod_confirm() {
+    let key = WorktreeKey::new("c1", "shop");
+    let drop = TableOpState::new(
+        TableOpKind::Drop,
+        EngineKind::MongoDb,
+        EnvTag::Prod,
+        key.clone(),
+        "orders",
+        vec!["orders".into()],
+    );
+    assert!(drop.requires_name_confirm());
+    assert!(!drop.can_confirm(""));
+    assert!(!drop.can_confirm("wrong"));
+    assert!(drop.can_confirm("orders"));
+    assert_eq!(
+        drop.preview_sql("").as_deref(),
+        Some(r#"db.getCollection("orders").drop()"#)
+    );
+
+    let empty = TableOpState::new(
+        TableOpKind::Truncate,
+        EngineKind::MongoDb,
+        EnvTag::Prod,
+        key.clone(),
+        "orders",
+        vec!["orders".into()],
+    );
+    assert!(empty.requires_name_confirm());
+    assert_eq!(
+        empty.preview_sql("").as_deref(),
+        Some(r#"db.getCollection("orders").deleteMany({})"#)
+    );
+
+    let rename = TableOpState::new(
+        TableOpKind::Rename,
+        EngineKind::MongoDb,
+        EnvTag::Local,
+        key,
+        "orders",
+        vec!["orders".into()],
+    );
+    assert!(!rename.requires_name_confirm());
+    assert_eq!(
+        rename.preview_sql("orders_v2").as_deref(),
+        Some(r#"db.getCollection("orders").renameCollection("orders_v2")"#)
+    );
+}
