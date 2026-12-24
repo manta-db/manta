@@ -64,6 +64,15 @@ pub struct JsonOptions {
     /// One object per line instead of an array.
     pub lines: bool,
     pub pretty: bool,
+    /// When true and rows have the Document `(_id, document)` shape, emit the
+    /// `document` JSON object directly instead of `{"_id": ..., "document": {...}}`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unwrap_document_column: bool,
+    /// When true (and unwrapping document rows), preserve Canonical Extended JSON
+    /// (`$numberInt`, `$numberLong`, `$date.$numberLong`); otherwise convert to
+    /// Relaxed Extended JSON.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub canonical_extjson: bool,
 }
 
 impl Default for JsonOptions {
@@ -71,6 +80,8 @@ impl Default for JsonOptions {
         Self {
             lines: false,
             pretty: true,
+            unwrap_document_column: false,
+            canonical_extjson: false,
         }
     }
 }

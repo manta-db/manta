@@ -1,7 +1,7 @@
 //! GUI-free model behind the Export dialog.
 
 use manta_core::connection::EngineKind;
-use manta_core::driver::{ObjectSchema, ReadSource, SortDirection, SortSpec};
+use manta_core::driver::{DataModel, ObjectSchema, ReadSource, SortDirection, SortSpec};
 use manta_drivers::sql_util::{quote_ident, quote_qualified};
 
 use crate::grid::reconstruct_ddl;
@@ -109,7 +109,13 @@ pub fn failure_text(rows: Option<u64>, reason: &str) -> (String, String) {
 }
 
 impl ExportDialogModel {
-    pub fn new(origin: ExportOrigin, engine: EngineKind, settings: ExportSettings) -> Self {
+    pub fn new(origin: ExportOrigin, engine: EngineKind, mut settings: ExportSettings) -> Self {
+        let spec = engine.spec();
+        if spec.sql.is_none() && settings.format == ExportFormat::SqlInsert {
+            settings.format = ExportFormat::Json;
+        }
+        settings.json.unwrap_document_column = spec.data_model == DataModel::Document;
+
         let sql_table = match &origin {
             ExportOrigin::Table { qualified, .. } => qualified.clone(),
             ExportOrigin::Query { .. } => String::new(),
@@ -128,6 +134,42 @@ impl ExportDialogModel {
             settings,
             rows,
             sql_table,
+        }
+    }
+
+    pub fn is_document_engine(&self) -> bool {
+        self.engine.spec().data_model == DataModel::Document
+    }
+
+    pub fn is_sql_engine(&self) -> bool {
+        self.engine.spec().sql.is_some()
+    }
+
+    /// Formats offered in the Export dialog for this engine (hides SQL INSERT on non-SQL engines).
+    pub fn available_formats(&self) -> Vec<ExportFormat> {
+        let all = [
+            ExportFormat::Csv,
+            ExportFormat::Json,
+            ExportFormat::SqlInsert,
+            ExportFormat::Xlsx,
+            ExportFormat::Markdown,
+            ExportFormat::Html,
+            ExportFormat::Xml,
+            ExportFormat::Parquet,
+        ];
+        all.into_iter()
+            .filter(|f| *f != ExportFormat::SqlInsert || self.is_sql_engine())
+            .collect()
+    }
+
+    /// Notice shown in the Export dialog when CSV is selected on a Document engine.
+    pub fn csv_document_notice(&self) -> Option<&'static str> {
+        if self.is_document_engine() && self.settings.format == ExportFormat::Csv {
+            Some(
+                "Columns are inferred in a single streaming pass from the first 500 documents. Nested objects and arrays are serialized as JSON.",
+            )
+        } else {
+            None
         }
     }
 
@@ -276,8 +318,20 @@ impl ExportDialogModel {
 
     pub fn writer(&self, ddl: Option<String>) -> RowWriter {
         match self.settings.format {
-            ExportFormat::Csv => RowWriter::Csv(CsvWriter::new(self.settings.csv)),
-            ExportFormat::Json => RowWriter::Json(JsonWriter::new(self.settings.json)),
+            ExportFormat::Csv => {
+                if self.is_document_engine() {
+                    RowWriter::Csv(CsvWriter::new_for_documents(self.settings.csv))
+                } else {
+                    RowWriter::Csv(CsvWriter::new(self.settings.csv))
+                }
+            }
+            ExportFormat::Json => {
+                let mut opts = self.settings.json;
+                if self.is_document_engine() {
+                    opts.unwrap_document_column = true;
+                }
+                RowWriter::Json(JsonWriter::new(opts))
+            }
             ExportFormat::SqlInsert => {
                 let table = match self.target() {
                     (Some(schema), name) => quote_qualified(self.engine, Some(schema), name),
@@ -674,5 +728,26 @@ mod tests {
         assert_eq!(m.source(), None);
         assert_eq!(model(query(true)).rows, RowsChoice::All);
         assert_eq!(model(table(None, Vec::new(), None)).rows, RowsChoice::All);
+    }
+
+    #[test]
+    fn document_export_dialog_hides_sql_sets_unwrap_and_shows_csv_notice() {
+        let mut settings = ExportSettings::default();
+        settings.format = ExportFormat::SqlInsert;
+        let mut m = ExportDialogModel::new(
+            table(None, Vec::new(), Some(10)),
+            EngineKind::MongoDb,
+            settings,
+        );
+        assert!(m.is_document_engine());
+        assert!(!m.is_sql_engine());
+        assert!(!m.available_formats().contains(&ExportFormat::SqlInsert));
+        // Remembered SqlInsert from a SQL tab falls back to Json on Document engines.
+        assert_eq!(m.settings.format, ExportFormat::Json);
+        assert!(m.settings.json.unwrap_document_column);
+        assert!(m.csv_document_notice().is_none());
+
+        m.settings.format = ExportFormat::Csv;
+        assert!(m.csv_document_notice().is_some());
     }
 }

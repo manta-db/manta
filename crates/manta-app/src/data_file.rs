@@ -374,6 +374,7 @@ impl DataFileDoc {
                     let mut jw = JsonWriter::new(JsonOptions {
                         lines: format == DataFormat::JsonLines,
                         pretty: format == DataFormat::JsonArray,
+                        ..Default::default()
                     });
                     jw.begin(&mut w, &result.columns)
                         .and_then(|_| jw.rows(&mut w, &result.rows))

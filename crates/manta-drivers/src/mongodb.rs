@@ -1928,8 +1928,8 @@ impl MongoDbDriver {
         let mut sent = 0u64;
         let mut buf: Vec<Vec<Value>> = Vec::with_capacity(batch);
         while let Some(d) = cursor.try_next().await.map_err(mongo_err)? {
-            let id = bson_id_to_value(d.get("_id"));
-            let json = Bson::Document(d).into_relaxed_extjson();
+            let id = bson_id_to_canonical_value(d.get("_id"));
+            let json = Bson::Document(d).into_canonical_extjson();
             buf.push(vec![id, Value::Json(json)]);
             if buf.len() >= batch {
                 let n = buf.len() as u64;

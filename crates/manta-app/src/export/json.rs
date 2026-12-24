@@ -4,13 +4,28 @@ use std::io::{self, Write};
 
 use manta_core::driver::{ColumnInfo, Value};
 
+use crate::document::bson_view::canonical_to_relaxed;
+
 use super::options::JsonOptions;
 use super::value_text::{exact_number_digits, hex, is_exact_number_type, unique_names};
+
+/// Returns the index of the `document` column when `columns` matches the
+/// Document engine `(_id, document)` or `(document)` shape.
+pub(crate) fn document_column_index(columns: &[ColumnInfo]) -> Option<usize> {
+    if columns.len() == 2 && columns[0].name == "_id" && columns[1].name == "document" {
+        Some(1)
+    } else if columns.len() == 1 && columns[0].name == "document" {
+        Some(0)
+    } else {
+        None
+    }
+}
 
 pub struct JsonWriter {
     opts: JsonOptions,
     keys: Vec<String>,
     exact: Vec<bool>,
+    doc_col_idx: Option<usize>,
     wrote_row: bool,
 }
 
@@ -20,6 +35,7 @@ impl JsonWriter {
             opts,
             keys: Vec::new(),
             exact: Vec::new(),
+            doc_col_idx: None,
             wrote_row: false,
         }
     }
@@ -30,6 +46,11 @@ impl JsonWriter {
             .iter()
             .map(|c| is_exact_number_type(&c.data_type))
             .collect();
+        self.doc_col_idx = if self.opts.unwrap_document_column {
+            document_column_index(columns)
+        } else {
+            None
+        };
         self.wrote_row = false;
         if !self.opts.lines {
             w.write_all(b"[")?;
@@ -70,8 +91,25 @@ impl JsonWriter {
     }
 
     /// Writes one compact object by hand so keys keep column order and
-    /// exact numbers keep their digits.
+    /// exact numbers keep their digits. When `doc_col_idx` is set, writes
+    /// the unwrapped document JSON directly (Relaxed unless `canonical_extjson`).
     fn object(&self, w: &mut dyn Write, row: &[Value]) -> io::Result<()> {
+        if let Some(idx) = self.doc_col_idx
+            && let Some(val) = row.get(idx)
+        {
+            let doc_json = match val {
+                Value::Json(j) => j.clone(),
+                Value::Text(s) => serde_json::from_str::<serde_json::Value>(s)
+                    .unwrap_or_else(|_| serde_json::Value::String(s.clone())),
+                other => json_value(other),
+            };
+            let out_json = if self.opts.canonical_extjson {
+                doc_json
+            } else {
+                canonical_to_relaxed(&doc_json)
+            };
+            return serde_json::to_writer(&mut *w, &out_json).map_err(io::Error::other);
+        }
         w.write_all(b"{")?;
         for (i, (key, v)) in self.keys.iter().zip(row).enumerate() {
             if i > 0 {
@@ -135,7 +173,11 @@ mod tests {
     }
 
     fn opts(lines: bool, pretty: bool) -> JsonOptions {
-        JsonOptions { lines, pretty }
+        JsonOptions {
+            lines,
+            pretty,
+            ..Default::default()
+        }
     }
 
     fn t(s: &str) -> Value {
@@ -269,5 +311,72 @@ mod tests {
         assert_eq!(out, "{\"a\":\"a\\nb\\u0001\"}\n");
         let v: serde_json::Value = serde_json::from_str(out.trim_end()).unwrap();
         assert_eq!(v["a"], "a\nb\u{1}");
+    }
+
+    #[test]
+    fn document_json_export_unwraps_document_column_and_respects_canonical_flag() {
+        let cols = vec![col("_id", "bson"), col("document", "json")];
+        let rows = vec![vec![
+            Value::Json(serde_json::json!({"$oid": "507f1f77bcf86cd799439011"})),
+            Value::Json(serde_json::json!({
+                "_id": {"$oid": "507f1f77bcf86cd799439011"},
+                "count": {"$numberInt": "7"},
+                "ts": {"$date": {"$numberLong": "1705320000000"}}
+            })),
+        ]];
+        let relaxed = run(
+            JsonOptions {
+                unwrap_document_column: true,
+                canonical_extjson: false,
+                ..Default::default()
+            },
+            &cols,
+            &rows,
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&relaxed).unwrap();
+        assert_eq!(parsed[0]["count"], serde_json::json!(7));
+        assert_eq!(
+            parsed[0]["ts"],
+            serde_json::json!({"$date": "2024-01-15T12:00:00Z"})
+        );
+        assert!(parsed[0].get("document").is_none());
+
+        let canonical = run(
+            JsonOptions {
+                unwrap_document_column: true,
+                canonical_extjson: true,
+                ..Default::default()
+            },
+            &cols,
+            &rows,
+        );
+        let parsed_c: serde_json::Value = serde_json::from_str(&canonical).unwrap();
+        assert_eq!(parsed_c[0]["count"], serde_json::json!({"$numberInt": "7"}));
+
+        let ndjson = run(
+            JsonOptions {
+                lines: true,
+                unwrap_document_column: true,
+                canonical_extjson: false,
+                ..Default::default()
+            },
+            &cols,
+            &rows,
+        );
+        let lines: Vec<&str> = ndjson.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let parsed_line: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(parsed_line["count"], serde_json::json!(7));
+        assert!(parsed_line.get("document").is_none());
+    }
+
+    #[test]
+    fn json_options_deserializes_legacy_ui_json_without_document_fields() {
+        let legacy: JsonOptions =
+            serde_json::from_str(r#"{"lines":true,"pretty":false}"#).unwrap();
+        assert!(legacy.lines);
+        assert!(!legacy.pretty);
+        assert!(!legacy.unwrap_document_column);
+        assert!(!legacy.canonical_extjson);
     }
 }

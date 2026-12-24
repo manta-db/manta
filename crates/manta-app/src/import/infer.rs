@@ -2,10 +2,14 @@
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use manta_core::connection::EngineKind;
+use manta_core::driver::DataModel;
 
 use crate::schema_edit::{EditorMode, SchemaEditorState, ddl::build_live_create_ddl};
 
 use super::{InferredColumn, RawCell, SampledData};
+
+/// Field type choices offered when importing tabular data (CSV/TSV/XLSX) into a Document collection.
+pub const DOCUMENT_FIELD_TYPES: [&str; 6] = ["String", "Int", "Float", "Bool", "Date", "Json"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -76,6 +80,16 @@ fn merge_kind(a: Kind, b: Kind) -> Kind {
 }
 
 fn dialect_type(engine: EngineKind, kind: Kind) -> &'static str {
+    if engine.spec().data_model == DataModel::Document {
+        return match kind {
+            Kind::Bool => "Bool",
+            Kind::Int => "Int",
+            Kind::Float => "Float",
+            Kind::Date | Kind::Timestamp => "Date",
+            Kind::Json => "Json",
+            Kind::Empty | Kind::Text => "String",
+        };
+    }
     match engine {
         EngineKind::Postgres => match kind {
             Kind::Bool => "BOOLEAN",

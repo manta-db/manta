@@ -107,11 +107,13 @@ pub fn format_rows_with_col(
                 JsonOptions {
                     lines: true,
                     pretty: false,
+                    ..Default::default()
                 }
             } else {
                 JsonOptions {
                     lines: false,
                     pretty: true,
+                    ..Default::default()
                 }
             };
             let mut w = JsonWriter::new(opts);
@@ -269,6 +271,7 @@ pub fn render_result_text(
             let mut w = JsonWriter::new(JsonOptions {
                 lines: false,
                 pretty: false,
+                ..Default::default()
             });
             let _ = w.begin(&mut out, &cols);
             let _ = w.rows(&mut out, &rows);

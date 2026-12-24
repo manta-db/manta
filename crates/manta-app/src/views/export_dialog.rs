@@ -153,29 +153,36 @@ impl ExportDialog {
         }
     }
 
-    /// Wrapped row of individually bordered chips so 8 formats never split a single outer border.
+    /// Wrapped row of individually bordered chips so formats never split a single outer border.
     fn format_chips(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let current = self.model.settings.format;
+        let allow_sql = self.model.is_sql_engine();
         div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap_1p5()
-            .children(FORMATS.iter().enumerate().map(|(i, &(value, label))| {
-                let handle = self.format_focus[i].clone();
-                let selected = value == current;
-                MantaButton::new(("export-format", i))
-                    .label(label)
-                    .outline()
-                    .selected(selected)
-                    .border_color(rgb(if selected { p.accent } else { p.border }))
-                    .track_focus(&handle)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.set_settings(|s| s.format = value, cx);
-                        handle.focus(window, cx);
-                    }))
-            }))
+            .children(
+                FORMATS
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (value, _))| allow_sql || *value != ExportFormat::SqlInsert)
+                    .map(|(i, &(value, label))| {
+                        let handle = self.format_focus[i].clone();
+                        let selected = value == current;
+                        MantaButton::new(("export-format", i))
+                            .label(label)
+                            .outline()
+                            .selected(selected)
+                            .border_color(rgb(if selected { p.accent } else { p.border }))
+                            .track_focus(&handle)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.set_settings(|s| s.format = value, cx);
+                                handle.focus(window, cx);
+                            }))
+                    }),
+            )
     }
 
     /// A joined row of choices; the selected one is highlighted.
@@ -332,7 +339,21 @@ impl ExportDialog {
                                 .text_color(rgb(p.muted))
                                 .child("(Excel on Windows)"),
                         ),
-                ),
+                )
+                .when_some(self.model.csv_document_notice(), |d, notice| {
+                    d.child(
+                        div()
+                            .px_2p5()
+                            .py_1p5()
+                            .corner_md()
+                            .border_1()
+                            .border_color(rgb(p.border))
+                            .bg(rgb(p.panel))
+                            .type_role(TypeRole::Secondary)
+                            .text_color(rgb(p.muted))
+                            .child(notice),
+                    )
+                }),
             ExportFormat::Json => options
                 .child(option_row(
                     "Shape",
@@ -352,7 +373,28 @@ impl ExportDialog {
                     s.json.pretty,
                     |s, v| s.json.pretty = v,
                     cx,
-                )),
+                ))
+                .when(self.model.is_document_engine(), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(self.check(
+                                "export-json-canonical",
+                                "Canonical Extended JSON",
+                                s.json.canonical_extjson,
+                                |s, v| s.json.canonical_extjson = v,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .type_role(TypeRole::Secondary)
+                                    .text_color(rgb(p.muted))
+                                    .child("(preserve $numberInt / $numberLong / $date)"),
+                            ),
+                    )
+                }),
             ExportFormat::SqlInsert => options
                 .child(option_row(
                     "Table name",

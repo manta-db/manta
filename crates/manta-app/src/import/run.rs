@@ -64,6 +64,9 @@ pub struct DataImportRequest {
     pub target_table: String,
     /// `(source_column_index, target_ColumnInfo)` in insert column order.
     pub mapped_columns: Vec<(usize, ColumnInfo)>,
+    /// When true, stream raw JSON/NDJSON objects directly as single-column `"document"` rows
+    /// without key projection (used for `DataModel::Document` JSON/NDJSON imports).
+    pub document_raw_mode: bool,
     pub single_transaction: bool,
     pub on_error: RowErrorPolicy,
 }
@@ -194,13 +197,17 @@ pub async fn run_data_import(
     let prod_parse_failed = parse_failed_count.clone();
 
     let producer = tokio::task::spawn_blocking(move || -> Result<(), ImportFailure> {
-        let stream = TabularStream::open(
-            &prod_req.path,
-            prod_req.format,
-            prod_req.csv_opts,
-            prod_req.source_columns.clone(),
-            prod_bytes,
-        )
+        let stream = if prod_req.document_raw_mode {
+            TabularStream::open_raw_json(&prod_req.path, prod_req.format, prod_bytes)
+        } else {
+            TabularStream::open(
+                &prod_req.path,
+                prod_req.format,
+                prod_req.csv_opts,
+                prod_req.source_columns.clone(),
+                prod_bytes,
+            )
+        }
         .map_err(|reason| ImportFailure {
             cancelled: false,
             at_label: "Could not open file".into(),
