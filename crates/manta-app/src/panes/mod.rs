@@ -2323,7 +2323,7 @@ impl Shell {
         let mut tables = Vec::new();
         for group in groups {
             for kind_group in &group.kinds {
-                if kind_group.kind == "table" {
+                if kind_group.kind == "table" || kind_group.kind == "collection" {
                     for name in &kind_group.objects {
                         tables.push(object_ref(engine, group.schema.as_deref(), name));
                     }

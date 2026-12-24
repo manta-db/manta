@@ -11,15 +11,17 @@ pub use dialect::{
     BackupDialect, BackupStrategy, InteractiveCliDialect, backup_dialect, interactive_cli_dialect,
 };
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
-use std::io::Read;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
+use flate2::read::GzDecoder;
 use manta_core::connection::EngineKind;
+use serde::{Deserialize, Serialize};
 
 const MAX_LOG_LINES: usize = 100;
 
@@ -36,6 +38,10 @@ pub enum BackupFormat {
     SqliteFile,
     /// Native DuckDB single-file binary database copy (`.duckdb`).
     DuckDbFile,
+    /// Uncompressed MongoDB archive (`mongodump --archive`, `.archive`).
+    MongoArchive,
+    /// Gzip-compressed MongoDB archive (`mongodump --archive --gzip`, `.archive.gz`).
+    MongoArchiveGzip,
 }
 
 impl BackupFormat {
@@ -66,6 +72,8 @@ impl BackupFormat {
             Self::PgCustom => "Custom archive (.dump)",
             Self::SqliteFile => "SQLite file (.db)",
             Self::DuckDbFile => "DuckDB file (.duckdb)",
+            Self::MongoArchive => "MongoDB archive (.archive)",
+            Self::MongoArchiveGzip => "Gzip MongoDB archive (.archive.gz)",
         }
     }
 
@@ -76,6 +84,8 @@ impl BackupFormat {
             Self::PgCustom => "dump",
             Self::SqliteFile => "db",
             Self::DuckDbFile => "duckdb",
+            Self::MongoArchive => "archive",
+            Self::MongoArchiveGzip => "archive.gz",
         }
     }
 }
@@ -88,6 +98,8 @@ pub enum RestoreFormat {
     PgArchive,
     SqliteFile,
     DuckDbFile,
+    MongoArchive,
+    MongoArchiveGzip,
 }
 
 impl RestoreFormat {
@@ -98,6 +110,8 @@ impl RestoreFormat {
             Self::PgArchive => "PostgreSQL archive (pg_restore)",
             Self::SqliteFile => "SQLite database file",
             Self::DuckDbFile => "DuckDB database file",
+            Self::MongoArchive => "MongoDB archive (mongorestore)",
+            Self::MongoArchiveGzip => "Gzip MongoDB archive (mongorestore)",
         }
     }
 }
@@ -108,6 +122,8 @@ pub struct RestoreFileProbe {
     pub path: PathBuf,
     pub format: RestoreFormat,
     pub file_size: u64,
+    /// Distinct database names discovered inside the backup archive prelude (MongoDB archives).
+    pub source_databases: Vec<String>,
 }
 
 /// Options controlling a database backup operation.
@@ -119,8 +135,11 @@ pub struct BackupOptions {
     pub add_drop: bool,
     pub single_transaction: bool,
     pub include_routines: bool,
-    /// Empty means full database; non-empty restricts the backup to these tables.
+    /// Empty means full database; non-empty restricts the backup to these tables/collections.
     pub tables: Vec<String>,
+    /// Optional explicit exclusion list (populated as `available \ selected` when multiple
+    /// specific collections are chosen for `mongodump --excludeCollection`).
+    pub exclude_tables: Vec<String>,
     pub custom_tool_path: Option<PathBuf>,
 }
 
@@ -134,19 +153,26 @@ impl BackupOptions {
             single_transaction: true,
             include_routines: false,
             tables: Vec::new(),
+            exclude_tables: Vec::new(),
             custom_tool_path: None,
         }
     }
 }
 
 /// Options controlling a database restore operation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RestoreOptions {
-    /// `--clean --if-exists` for `pg_restore`, or clean empty staging DB for SQLite `.sql` restore.
+    /// `--clean --if-exists` for `pg_restore`, `--drop` for `mongorestore`, or clean empty staging
+    /// DB for SQLite `.sql` restore.
     pub clean_before_restore: bool,
     pub stop_on_error: bool,
     /// PostgreSQL only: `--single-transaction`, so a failed restore leaves the database untouched.
     pub single_transaction: bool,
+    /// Explicit source database name to restore from a MongoDB archive (used for `--nsInclude` /
+    /// `--nsFrom` / `--nsTo` cross-DB remapping).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_database: Option<String>,
     pub custom_tool_path: Option<PathBuf>,
 }
 
@@ -156,6 +182,7 @@ impl Default for RestoreOptions {
             clean_before_restore: false,
             stop_on_error: true,
             single_transaction: true,
+            source_database: None,
             custom_tool_path: None,
         }
     }
@@ -319,7 +346,17 @@ pub fn rewrite_extension(path: &Path, format: BackupFormat) -> PathBuf {
     let raw = path.to_string_lossy();
     let lower = raw.to_ascii_lowercase();
     let stripped = [
-        ".sql.gz", ".sql", ".dump", ".backup", ".tar", ".duckdb", ".sqlite3", ".sqlite", ".db",
+        ".sql.gz",
+        ".archive.gz",
+        ".archive",
+        ".sql",
+        ".dump",
+        ".backup",
+        ".tar",
+        ".duckdb",
+        ".sqlite3",
+        ".sqlite",
+        ".db",
     ]
     .iter()
     .find_map(|ext| {
@@ -406,6 +443,219 @@ pub(super) fn copy_file_with_cancel(
     Ok(total)
 }
 
+/// MongoDB archive 4-byte magic values:
+/// - `0x6de29981` LE (`[0x81, 0x99, 0xe2, 0x6d]`)
+/// - `0x8199e26d` LE (`[0x6d, 0xe2, 0x99, 0x81]`, emitted by `mongodump --archive` on LE hosts)
+pub(crate) fn is_mongo_archive_magic(header: &[u8]) -> bool {
+    if header.len() < 4 {
+        return false;
+    }
+    let magic = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    magic == 0x6de2_9981 || magic == 0x8199_e26d
+}
+
+/// Parses a MongoDB `--archive` prelude stream (already gunzipped if `.archive.gz`) and returns
+/// the sorted, deduplicated list of source database names found in collection metadata documents.
+pub fn parse_mongo_archive_source_dbs(reader: &mut dyn Read) -> Result<Vec<String>, String> {
+    const MAX_PRELUDE_DOC_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_PRELUDE_DOCS: usize = 100_000;
+
+    let mut magic = [0u8; 4];
+    reader
+        .read_exact(&mut magic)
+        .map_err(|e| format!("Cannot read MongoDB archive magic header: {e}"))?;
+    if !is_mongo_archive_magic(&magic) {
+        return Err("File does not have a valid MongoDB archive magic header".into());
+    }
+
+    let mut dbs = BTreeSet::new();
+    for doc_idx in 0..MAX_PRELUDE_DOCS {
+        let mut size_buf = [0u8; 4];
+        match read_exact_or_eof(reader, &mut size_buf)? {
+            false => break, // clean EOF between prelude docs
+            true => {}
+        }
+        // `mongodump --archive` terminates the prelude with 0xFFFFFFFF (-1i32).
+        if size_buf == [0xFF, 0xFF, 0xFF, 0xFF] {
+            break;
+        }
+        let doc_size = i32::from_le_bytes(size_buf);
+        if doc_size < 5 || (doc_size as usize) > MAX_PRELUDE_DOC_BYTES {
+            return Err(format!(
+                "Invalid BSON document size ({doc_size}) in MongoDB archive prelude"
+            ));
+        }
+        let mut buf = vec![0u8; doc_size as usize];
+        buf[..4].copy_from_slice(&size_buf);
+        reader
+            .read_exact(&mut buf[4..])
+            .map_err(|e| format!("Truncated BSON document in MongoDB archive prelude: {e}"))?;
+        if *buf.last().unwrap_or(&1) != 0 {
+            return Err("Malformed BSON document in MongoDB archive prelude (missing NUL terminator)".into());
+        }
+        // Document 0 is the archive Header; subsequent documents are CollectionMetadata docs.
+        if doc_idx > 0
+            && let Some(db_name) = extract_bson_string_field(&buf, "db")?
+            && !db_name.is_empty()
+        {
+            dbs.insert(db_name);
+        }
+    }
+
+    Ok(dbs.into_iter().collect())
+}
+
+fn read_exact_or_eof(reader: &mut dyn Read, buf: &mut [u8]) -> Result<bool, String> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = reader
+            .read(&mut buf[filled..])
+            .map_err(|e| format!("Cannot read MongoDB archive prelude: {e}"))?;
+        if n == 0 {
+            if filled == 0 {
+                return Ok(false);
+            }
+            return Err("Unexpected EOF while reading MongoDB archive prelude".into());
+        }
+        filled += n;
+    }
+    Ok(true)
+}
+
+fn extract_bson_string_field(doc: &[u8], target_key: &str) -> Result<Option<String>, String> {
+    let end = doc.len().saturating_sub(1); // exclude trailing 0x00
+    let mut pos = 4usize; // skip 4-byte doc size
+    while pos < end {
+        let elem_type = doc[pos];
+        pos += 1;
+        let key_end = doc[pos..end]
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| "Unterminated BSON field name in archive prelude".to_string())?;
+        let key = std::str::from_utf8(&doc[pos..pos + key_end])
+            .map_err(|_| "Invalid UTF-8 BSON field name in archive prelude".to_string())?;
+        pos += key_end + 1;
+
+        match elem_type {
+            0x01 | 0x09 | 0x11 | 0x12 => {
+                // Double, UTC Datetime, Timestamp, Int64
+                pos = pos
+                    .checked_add(8)
+                    .filter(|&p| p <= end)
+                    .ok_or_else(|| "Truncated 8-byte BSON value in archive prelude".to_string())?;
+            }
+            0x02 | 0x0D | 0x0E => {
+                // UTF-8 String, JS Code, Symbol
+                let s_len = read_bson_i32(doc, pos, end)?;
+                pos += 4;
+                if s_len < 1 || pos.checked_add(s_len as usize).is_none_or(|p| p > end) {
+                    return Err("Truncated BSON string in archive prelude".into());
+                }
+                let raw = &doc[pos..pos + (s_len as usize) - 1];
+                pos += s_len as usize;
+                if elem_type == 0x02 && key == target_key {
+                    let s = std::str::from_utf8(raw)
+                        .map_err(|_| "Invalid UTF-8 database name in archive prelude".to_string())?;
+                    return Ok(Some(s.to_string()));
+                }
+            }
+            0x03 | 0x04 | 0x0F => {
+                // Embedded Document, Array, Code with Scope (size includes the 4-byte length)
+                let sub_len = read_bson_i32(doc, pos, end)?;
+                if sub_len < 5 || pos.checked_add(sub_len as usize).is_none_or(|p| p > end) {
+                    return Err("Truncated embedded BSON document in archive prelude".into());
+                }
+                pos += sub_len as usize;
+            }
+            0x05 => {
+                // Binary: 4-byte len + 1-byte subtype + len bytes
+                let bin_len = read_bson_i32(doc, pos, end)?;
+                pos += 4;
+                if bin_len < 0
+                    || pos
+                        .checked_add(1 + bin_len as usize)
+                        .is_none_or(|p| p > end)
+                {
+                    return Err("Truncated BSON binary value in archive prelude".into());
+                }
+                pos += 1 + bin_len as usize;
+            }
+            0x06 | 0x0A | 0x7F | 0xFF => {
+                // Undefined, Null, MaxKey, MinKey (0 bytes)
+            }
+            0x07 => {
+                // ObjectId (12 bytes)
+                pos = pos
+                    .checked_add(12)
+                    .filter(|&p| p <= end)
+                    .ok_or_else(|| "Truncated BSON ObjectId in archive prelude".to_string())?;
+            }
+            0x08 => {
+                // Boolean (1 byte)
+                pos = pos
+                    .checked_add(1)
+                    .filter(|&p| p <= end)
+                    .ok_or_else(|| "Truncated BSON boolean in archive prelude".to_string())?;
+            }
+            0x0B => {
+                // Regex: two C-strings
+                for _ in 0..2 {
+                    let nul = doc[pos..end]
+                        .iter()
+                        .position(|&b| b == 0)
+                        .ok_or_else(|| "Unterminated BSON regex in archive prelude".to_string())?;
+                    pos += nul + 1;
+                }
+            }
+            0x0C => {
+                // DBPointer: string + 12 bytes
+                let s_len = read_bson_i32(doc, pos, end)?;
+                pos += 4;
+                if s_len < 1
+                    || pos
+                        .checked_add(s_len as usize + 12)
+                        .is_none_or(|p| p > end)
+                {
+                    return Err("Truncated BSON DBPointer in archive prelude".into());
+                }
+                pos += s_len as usize + 12;
+            }
+            0x10 => {
+                // Int32 (4 bytes)
+                pos = pos
+                    .checked_add(4)
+                    .filter(|&p| p <= end)
+                    .ok_or_else(|| "Truncated BSON Int32 in archive prelude".to_string())?;
+            }
+            0x13 => {
+                // Decimal128 (16 bytes)
+                pos = pos
+                    .checked_add(16)
+                    .filter(|&p| p <= end)
+                    .ok_or_else(|| "Truncated BSON Decimal128 in archive prelude".to_string())?;
+            }
+            other => {
+                return Err(format!(
+                    "Unsupported BSON element type 0x{other:02x} in MongoDB archive prelude"
+                ));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn read_bson_i32(doc: &[u8], pos: usize, end: usize) -> Result<i32, String> {
+    if pos.checked_add(4).is_none_or(|p| p > end) {
+        return Err("Truncated BSON length in archive prelude".into());
+    }
+    Ok(i32::from_le_bytes([
+        doc[pos],
+        doc[pos + 1],
+        doc[pos + 2],
+        doc[pos + 3],
+    ]))
+}
+
 /// Probes `path` to determine its [`RestoreFormat`] and verify compatibility with `engine`.
 pub fn probe_restore_file(path: &Path, engine: EngineKind) -> Result<RestoreFileProbe, String> {
     let dialect = backup_dialect(engine)
@@ -426,10 +676,26 @@ pub fn probe_restore_file(path: &Path, engine: EngineKind) -> Result<RestoreFile
         .read(&mut header)
         .map_err(|e| format!("Cannot read file header: {e}"))?;
     let format = dialect.probe_restore_file(&header[..n], path)?;
+    let source_databases = match format {
+        RestoreFormat::MongoArchive => {
+            f.seek(SeekFrom::Start(0))
+                .map_err(|e| format!("Cannot seek archive file: {e}"))?;
+            let mut reader = BufReader::new(f);
+            parse_mongo_archive_source_dbs(&mut reader)?
+        }
+        RestoreFormat::MongoArchiveGzip => {
+            f.seek(SeekFrom::Start(0))
+                .map_err(|e| format!("Cannot seek archive file: {e}"))?;
+            let mut decoder = GzDecoder::new(BufReader::new(f));
+            parse_mongo_archive_source_dbs(&mut decoder)?
+        }
+        _ => Vec::new(),
+    };
     Ok(RestoreFileProbe {
         path: path.to_path_buf(),
         format,
         file_size,
+        source_databases,
     })
 }
 
@@ -487,6 +753,71 @@ mod tests {
             rewrite_extension(Path::new("/tmp/app"), BackupFormat::DuckDbFile),
             PathBuf::from("/tmp/app.duckdb")
         );
+        assert_eq!(
+            rewrite_extension(Path::new("/tmp/app.archive.gz"), BackupFormat::MongoArchive),
+            PathBuf::from("/tmp/app.archive")
+        );
+        assert_eq!(
+            rewrite_extension(Path::new("/tmp/app.archive"), BackupFormat::MongoArchiveGzip),
+            PathBuf::from("/tmp/app.archive.gz")
+        );
+    }
+
+    #[test]
+    fn probe_mongo_archive_plain_and_gzipped_extracts_sorted_unique_dbs() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        let make_doc = |fields: &[(&str, &str)]| {
+            let mut body = Vec::new();
+            for (k, v) in fields {
+                body.push(0x02);
+                body.extend_from_slice(k.as_bytes());
+                body.push(0x00);
+                body.extend_from_slice(&((v.len() + 1) as i32).to_le_bytes());
+                body.extend_from_slice(v.as_bytes());
+                body.push(0x00);
+            }
+            let total = (4 + body.len() + 1) as i32;
+            let mut d = Vec::with_capacity(total as usize);
+            d.extend_from_slice(&total.to_le_bytes());
+            d.extend_from_slice(&body);
+            d.push(0x00);
+            d
+        };
+
+        let mut raw = Vec::new();
+        // Test real mongodump LE magic 0x8199e26d as well
+        raw.extend_from_slice(&0x8199_e26du32.to_le_bytes());
+        raw.extend_from_slice(&make_doc(&[("version", "0.1")]));
+        raw.extend_from_slice(&make_doc(&[("db", "zeta"), ("collection", "c1")]));
+        raw.extend_from_slice(&make_doc(&[("db", "alpha"), ("collection", "c2")]));
+        raw.extend_from_slice(&make_doc(&[("db", "zeta"), ("collection", "c3")]));
+        raw.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("dump.archive");
+        std::fs::write(&plain, &raw).unwrap();
+        let p1 = probe_restore_file(&plain, EngineKind::MongoDb).unwrap();
+        assert_eq!(p1.format, RestoreFormat::MongoArchive);
+        assert_eq!(p1.source_databases, vec!["alpha", "zeta"]);
+        assert!(probe_restore_file(&plain, EngineKind::Postgres).is_err());
+
+        let gz = dir.path().join("dump.archive.gz");
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&raw).unwrap();
+        std::fs::write(&gz, enc.finish().unwrap()).unwrap();
+        let p2 = probe_restore_file(&gz, EngineKind::MongoDb).unwrap();
+        assert_eq!(p2.format, RestoreFormat::MongoArchiveGzip);
+        assert_eq!(p2.source_databases, vec!["alpha", "zeta"]);
+
+        // A gzipped plain SQL file must be rejected by MongoDB probe (invalid archive magic inside gzip).
+        let sql_gz = dir.path().join("bad.sql.gz");
+        let mut enc2 = GzEncoder::new(Vec::new(), Compression::default());
+        enc2.write_all(b"SELECT 1;\n").unwrap();
+        std::fs::write(&sql_gz, enc2.finish().unwrap()).unwrap();
+        assert!(probe_restore_file(&sql_gz, EngineKind::MongoDb).is_err());
     }
 
     #[test]

@@ -7,12 +7,14 @@ use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, ResolvedS
 use manta_core::engine_spec::DialectSupport;
 
 use super::duckdb::is_duckdb_magic;
+use super::is_mongo_archive_magic;
 use super::temp_secrets::TempSecretDir;
 use super::tools::{
     CommandSpec, MysqlFlavor, ToolInfo, ToolKind, append_bigquery_cli_connection,
     append_clickhouse_connection, append_databricks_cli_connection, append_mysql_connection,
     append_pg_connection_with_user, append_snowflake_cli_connection,
-    append_trino_presto_connection, build_mysql_dump_command_with_flavor,
+    append_trino_presto_connection, build_mongo_dump_command, build_mongo_restore_command,
+    build_mongosh_command, build_mysql_dump_command_with_flavor,
     build_mysql_restore_command_with_flavor, build_pg_dump_command, build_pg_restore_command,
     clickhouse_native_port, default_env_removals,
 };
@@ -86,6 +88,7 @@ pub struct RestoreCommandContext<'a> {
     pub format: RestoreFormat,
     pub input_path: &'a Path,
     pub opts: &'a RestoreOptions,
+    pub source_databases: &'a [String],
     pub temp_dir: &'a mut TempSecretDir,
 }
 
@@ -113,6 +116,12 @@ pub trait BackupDialect: Send + Sync {
 
     fn supports_backup_routines(&self) -> bool {
         false
+    }
+
+    /// True when the backup dialog should display SQL-specific dump switches (`Include schema`,
+    /// `Include data`, `Add DROP statements`). False for document archives like `mongodump`.
+    fn supports_sql_dump_options(&self) -> bool {
+        true
     }
 
     fn restore_clean_label(&self, _format: RestoreFormat) -> Option<&'static str> {
@@ -151,6 +160,7 @@ pub struct TrinoCli {
 pub struct SnowCli;
 pub struct BigQueryCli;
 pub struct DatabricksCli;
+pub struct MongoCli;
 
 pub static POSTGRES_CLI: PostgresCli = PostgresCli {
     default_user: "postgres",
@@ -184,6 +194,7 @@ pub static PRESTO_CLI: TrinoCli = TrinoCli {
 pub static SNOW_CLI: SnowCli = SnowCli;
 pub static BIGQUERY_CLI: BigQueryCli = BigQueryCli;
 pub static DATABRICKS_CLI: DatabricksCli = DatabricksCli;
+pub static MONGO_CLI: MongoCli = MongoCli;
 
 impl InteractiveCliDialect for PostgresCli {
     fn cli_tool(&self) -> ToolKind {
@@ -505,6 +516,31 @@ impl InteractiveCliDialect for DatabricksCli {
     }
 }
 
+impl InteractiveCliDialect for MongoCli {
+    fn cli_tool(&self) -> ToolKind {
+        ToolKind::Mongosh
+    }
+
+    fn display_name(&self) -> &'static str {
+        ToolKind::Mongosh.display_name_for(false)
+    }
+
+    fn install_hint(&self) -> &'static str {
+        ToolKind::Mongosh.install_hint_for(false)
+    }
+
+    fn build_cli_command(&self, ctx: &mut CliCommandContext<'_>) -> Result<CommandSpec, String> {
+        build_mongosh_command(
+            ctx.tool,
+            ctx.cfg,
+            ctx.secrets,
+            ctx.database,
+            ctx.tunnel_port,
+            ctx.temp_dir,
+        )
+    }
+}
+
 // ------------------------------------------------------------------ Backup & Restore dialects
 
 pub struct PostgresBackup;
@@ -513,6 +549,7 @@ pub struct MysqlBackup {
 }
 pub struct SqliteBackup;
 pub struct DuckDbBackup;
+pub struct MongoBackup;
 
 pub static POSTGRES_BACKUP: PostgresBackup = PostgresBackup;
 pub static MYSQL_BACKUP: MysqlBackup = MysqlBackup {
@@ -523,6 +560,7 @@ pub static MARIADB_BACKUP: MysqlBackup = MysqlBackup {
 };
 pub static SQLITE_BACKUP: SqliteBackup = SqliteBackup;
 pub static DUCKDB_BACKUP: DuckDbBackup = DuckDbBackup;
+pub static MONGO_BACKUP: MongoBackup = MongoBackup;
 
 const PG_BACKUP_FORMATS: &[BackupFormat] = &[
     BackupFormat::SqlPlain,
@@ -542,6 +580,11 @@ const SQLITE_BACKUP_FORMATS: &[BackupFormat] = &[
     BackupFormat::SqlGzip,
 ];
 const DUCKDB_BACKUP_FORMATS: &[BackupFormat] = &[BackupFormat::DuckDbFile];
+const MONGO_BACKUP_FORMATS: &[BackupFormat] = &[
+    BackupFormat::MongoArchiveGzip,
+    BackupFormat::MongoArchive,
+];
+const MONGO_RESTORE_TOOLS: &[ToolKind] = &[ToolKind::MongoRestore];
 
 #[derive(Clone, Copy)]
 struct ProbeAccepts {
@@ -623,6 +666,11 @@ fn probe_restore_header(
         if header.contains(&0) || is_duck_ext {
             return Err("DuckDB database files can only be restored into DuckDB".into());
         }
+    }
+
+    // 3b. MongoDB archive magic header.
+    if is_mongo_archive_magic(header) {
+        return Err("MongoDB archive files can only be restored into MongoDB".into());
     }
 
     if !accepts.sql_scripts {
@@ -881,6 +929,99 @@ impl BackupDialect for DuckDbBackup {
     }
 }
 
+impl BackupDialect for MongoBackup {
+    fn strategy(&self) -> BackupStrategy {
+        BackupStrategy::ExternalCli
+    }
+
+    fn backup_tool(&self) -> Option<ToolKind> {
+        Some(ToolKind::MongoDump)
+    }
+
+    fn restore_tools(&self, _probe: Option<&RestoreFileProbe>) -> &'static [ToolKind] {
+        MONGO_RESTORE_TOOLS
+    }
+
+    fn supported_backup_formats(&self) -> &'static [BackupFormat] {
+        MONGO_BACKUP_FORMATS
+    }
+
+    fn default_backup_format(&self) -> BackupFormat {
+        BackupFormat::MongoArchiveGzip
+    }
+
+    fn probe_restore_file(&self, header: &[u8], path: &Path) -> Result<RestoreFormat, String> {
+        let lower_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if lower_name.ends_with(".tar.gz") || lower_name.ends_with(".tgz") {
+            return Err(
+                "Gzipped tarballs (.tar.gz / .tgz) are not supported; use a mongodump .archive or .archive.gz file"
+                    .into(),
+            );
+        }
+        if (header.len() >= 5 && &header[..5] == b"PGDMP")
+            || (header.len() >= 262 && &header[257..262] == b"ustar")
+        {
+            return Err("PostgreSQL archive files cannot be restored into MongoDB".into());
+        }
+        if header.len() >= 16 && &header[..16] == SQLITE_MAGIC {
+            return Err("SQLite database files cannot be restored into MongoDB".into());
+        }
+        if is_duckdb_magic(header) {
+            return Err("DuckDB database files cannot be restored into MongoDB".into());
+        }
+        if header.len() >= 2 && header[0] == 0x1f && header[1] == 0x8b {
+            return Ok(RestoreFormat::MongoArchiveGzip);
+        }
+        if is_mongo_archive_magic(header) {
+            return Ok(RestoreFormat::MongoArchive);
+        }
+        Err(
+            "File does not have a valid MongoDB archive header (expected .archive or .archive.gz)"
+                .into(),
+        )
+    }
+
+    fn build_backup_command(&self, ctx: &mut BackupCommandContext<'_>) -> Result<CommandSpec, String> {
+        build_mongo_dump_command(
+            ctx.tool,
+            ctx.cfg,
+            ctx.secrets,
+            ctx.database,
+            ctx.tunnel_port,
+            ctx.opts,
+            ctx.temp_dir,
+        )
+    }
+
+    fn build_restore_command(
+        &self,
+        ctx: &mut RestoreCommandContext<'_>,
+    ) -> Result<CommandSpec, String> {
+        build_mongo_restore_command(
+            ctx.tool,
+            ctx.cfg,
+            ctx.secrets,
+            ctx.database,
+            ctx.tunnel_port,
+            ctx.format,
+            ctx.opts,
+            ctx.source_databases,
+            ctx.temp_dir,
+        )
+    }
+
+    fn supports_sql_dump_options(&self) -> bool {
+        false
+    }
+
+    fn restore_clean_label(&self, _format: RestoreFormat) -> Option<&'static str> {
+        Some("Drop existing collections before restore (--drop)")
+    }
+}
+
 /// Resolves the [`BackupDialect`] implementation or explicit gap state for `engine`.
 pub fn backup_dialect(engine: EngineKind) -> DialectSupport<dyn BackupDialect> {
     match engine {
@@ -923,7 +1064,7 @@ pub fn backup_dialect(engine: EngineKind) -> DialectSupport<dyn BackupDialect> {
         EngineKind::Athena => DialectSupport::NotApplicable(
             "Amazon Athena is a serverless query engine over S3 and owns no local storage for client-side dumps",
         ),
-        EngineKind::MongoDb => DialectSupport::Todo("MongoDB mongodump/mongorestore"),
+        EngineKind::MongoDb => DialectSupport::Supported(&MONGO_BACKUP),
         EngineKind::Redis => DialectSupport::Todo("Redis RDB/AOF backup & restore"),
     }
 }
@@ -955,7 +1096,7 @@ pub fn interactive_cli_dialect(engine: EngineKind) -> DialectSupport<dyn Interac
         EngineKind::Athena => DialectSupport::NotApplicable(
             "Amazon Athena is queried via AWS API and does not ship an interactive SQL shell CLI",
         ),
-        EngineKind::MongoDb => DialectSupport::Todo("MongoDB mongosh interactive CLI"),
+        EngineKind::MongoDb => DialectSupport::Supported(&MONGO_CLI),
         EngineKind::Redis => DialectSupport::Todo("Redis redis-cli interactive CLI"),
     }
 }
@@ -980,6 +1121,7 @@ mod tests {
             path: PathBuf::from("a.dump"),
             format: RestoreFormat::PgArchive,
             file_size: 100,
+            source_databases: Vec::new(),
         };
         assert_eq!(
             pg.restore_tools(Some(&pg_archive_probe)),
@@ -989,6 +1131,7 @@ mod tests {
             path: PathBuf::from("a.sql"),
             format: RestoreFormat::SqlPlain,
             file_size: 100,
+            source_databases: Vec::new(),
         };
         assert_eq!(
             pg.restore_tools(Some(&sql_script_probe)),
@@ -1123,7 +1266,6 @@ mod tests {
 
         for engine in [
             EngineKind::MsSql,
-            EngineKind::MongoDb,
             EngineKind::Redis,
         ] {
             assert!(
@@ -1244,7 +1386,6 @@ mod tests {
 
         for engine in [
             EngineKind::MsSql,
-            EngineKind::MongoDb,
             EngineKind::Redis,
         ] {
             assert!(
@@ -1754,5 +1895,239 @@ mod tests {
             assert!(!bearer_spec.args.iter().any(|a| a.contains("jwt-token")));
             assert!(!bearer_spec.args.iter().any(|a| a.contains("stale-basic-pw")));
         }
+    }
+
+    fn synthetic_bson_doc(fields: &[(&str, &str)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (k, v) in fields {
+            body.push(0x02); // UTF-8 string
+            body.extend_from_slice(k.as_bytes());
+            body.push(0x00);
+            let str_len = (v.len() + 1) as i32;
+            body.extend_from_slice(&str_len.to_le_bytes());
+            body.extend_from_slice(v.as_bytes());
+            body.push(0x00);
+        }
+        let total_len = (4 + body.len() + 1) as i32;
+        let mut doc = Vec::with_capacity(total_len as usize);
+        doc.extend_from_slice(&total_len.to_le_bytes());
+        doc.extend_from_slice(&body);
+        doc.push(0x00);
+        doc
+    }
+
+    fn synthetic_mongo_archive_header(dbs: &[&str]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x6de2_9981u32.to_le_bytes());
+        // Archive prelude header doc (no "db" field)
+        out.extend_from_slice(&synthetic_bson_doc(&[("version", "0.1")]));
+        // Collection metadata docs
+        for (idx, db) in dbs.iter().enumerate() {
+            let coll = format!("coll_{idx}");
+            out.extend_from_slice(&synthetic_bson_doc(&[("db", db), ("collection", &coll)]));
+        }
+        // Terminator 0xFFFFFFFF
+        out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn mongo_backup_and_cli_never_put_secrets_in_args_and_escape_yaml() {
+        use manta_core::connection::{EngineOptions, EnvTag};
+
+        let secret = "p@ss: \"#word'\nline2";
+        let base = tempfile::tempdir().unwrap();
+        let mut tmp = TempSecretDir::new(base.path()).unwrap();
+
+        let mut cfg = ConnectionConfig::new("mongo", EngineKind::MongoDb, EnvTag::Prod);
+        cfg.host = Some("db1.internal".into());
+        cfg.port = Some(27017);
+        cfg.username = Some("admin:user".into());
+        cfg.tls.enabled = true;
+        cfg.engine_options = Some(EngineOptions::MongoDb {
+            use_srv: false,
+            additional_hosts: vec!["db2.internal:27017".into()],
+            auth_source: Some("admin".into()),
+            replica_set: Some("rs0".into()),
+            read_preference: Some("secondaryPreferred".into()),
+        });
+        let secrets = ResolvedSecrets {
+            password: Some(secret.into()),
+            ..Default::default()
+        };
+
+        let backup = backup_dialect(EngineKind::MongoDb)
+            .as_supported()
+            .expect("MongoDb backup should be Supported");
+        assert_eq!(backup.backup_tool(), Some(ToolKind::MongoDump));
+        assert_eq!(backup.default_backup_format(), BackupFormat::MongoArchiveGzip);
+
+        let mut opts = BackupOptions::default_for(EngineKind::MongoDb);
+        opts.tables = vec!["users".into(), "orders".into()];
+        opts.exclude_tables = vec!["logs".into()];
+
+        let dump_tool = ToolInfo {
+            path: PathBuf::from("/usr/bin/mongodump"),
+            version_line: None,
+            mysql_flavor: None,
+        };
+        let spec = backup
+            .build_backup_command(&mut BackupCommandContext {
+                tool: &dump_tool,
+                cfg: &cfg,
+                secrets: &secrets,
+                database: "prod",
+                tunnel_port: None,
+                opts: &opts,
+                temp_dir: &mut tmp,
+            })
+            .unwrap();
+
+        assert!(!spec.args.iter().any(|a| a.contains("p@ss") || a.contains("word")));
+        assert!(!format!("{spec:?}").contains("p@ss"));
+        let cfg_arg = spec
+            .args
+            .iter()
+            .find(|a| a.starts_with("--config="))
+            .expect("mongodump must pass --config=<yml>");
+        assert!(spec.args.iter().any(|a| a == "--db=prod"));
+        assert!(spec.args.iter().any(|a| a == "--archive"));
+        assert!(spec.args.iter().any(|a| a == "--gzip"));
+        assert!(spec.args.iter().any(|a| a == "--excludeCollection=logs"));
+
+        let yml_path = cfg_arg.strip_prefix("--config=").unwrap();
+        let yml_contents = std::fs::read_to_string(yml_path).unwrap();
+        assert!(yml_contents.starts_with("uri: \""), "{yml_contents}");
+        assert_eq!(yml_contents.lines().count(), 1, "{yml_contents}");
+        assert!(yml_contents.contains("db1.internal:27017,db2.internal:27017"));
+        assert!(yml_contents.contains("authSource=admin"));
+        assert!(yml_contents.contains("replicaSet=rs0"));
+        assert!(yml_contents.contains("readPreference=secondaryPreferred"));
+        assert!(yml_contents.contains("tls=true"));
+
+        // Single collection uses --collection=<c>
+        let mut single_opts = BackupOptions::default_for(EngineKind::MongoDb);
+        single_opts.format = BackupFormat::MongoArchive;
+        single_opts.tables = vec!["users".into()];
+        let single_spec = backup
+            .build_backup_command(&mut BackupCommandContext {
+                tool: &dump_tool,
+                cfg: &cfg,
+                secrets: &secrets,
+                database: "prod",
+                tunnel_port: None,
+                opts: &single_opts,
+                temp_dir: &mut tmp,
+            })
+            .unwrap();
+        assert!(single_spec.args.iter().any(|a| a == "--collection=users"));
+        assert!(!single_spec.args.iter().any(|a| a == "--gzip"));
+
+        // Interactive CLI (`mongosh`): zero secrets in args, MANTA_MONGO_URI in env + connect.js
+        let cli_dialect = interactive_cli_dialect(EngineKind::MongoDb)
+            .as_supported()
+            .expect("MongoDb interactive CLI should be Supported");
+        assert_eq!(cli_dialect.cli_tool(), ToolKind::Mongosh);
+        let mongosh_tool = ToolInfo {
+            path: PathBuf::from("/usr/bin/mongosh"),
+            version_line: None,
+            mysql_flavor: None,
+        };
+        let cli = cli_dialect
+            .build_cli_command(&mut CliCommandContext {
+                tool: &mongosh_tool,
+                cfg: &cfg,
+                secrets: &secrets,
+                database: "prod",
+                tunnel_port: None,
+                temp_dir: &mut tmp,
+            })
+            .unwrap();
+        assert!(!cli.args.iter().any(|a| a.contains("p@ss") || a.contains("word")));
+        assert!(!format!("{cli:?}").contains("p@ss"));
+        assert!(cli.args.contains(&"--nodb".to_string()));
+        assert!(cli.args.contains(&"--shell".to_string()));
+        assert!(cli.env_additions.iter().any(|(k, _)| k == "MANTA_MONGO_URI"));
+        let file_idx = cli
+            .args
+            .iter()
+            .position(|a| a == "--file")
+            .expect("mongosh must pass --file <connect.js>");
+        let js_contents = std::fs::read_to_string(&cli.args[file_idx + 1]).unwrap();
+        assert!(js_contents.contains("delete process.env.MANTA_MONGO_URI"));
+        assert!(js_contents.contains("db = connect("));
+    }
+
+    #[test]
+    fn mongo_archive_probe_extracts_source_dbs_and_remaps_namespaces() {
+        use manta_core::connection::EnvTag;
+
+        let archive_bytes = synthetic_mongo_archive_header(&["prod", "prod"]);
+        let dbs = crate::backup::parse_mongo_archive_source_dbs(&mut &archive_bytes[..]).unwrap();
+        assert_eq!(dbs, vec!["prod"]);
+
+        let base = tempfile::tempdir().unwrap();
+        let mut tmp = TempSecretDir::new(base.path()).unwrap();
+        let mut cfg = ConnectionConfig::new("mongo", EngineKind::MongoDb, EnvTag::Local);
+        cfg.host = Some("127.0.0.1".into());
+        cfg.tls.enabled = false;
+        let restore_tool = ToolInfo {
+            path: PathBuf::from("/usr/bin/mongorestore"),
+            version_line: None,
+            mysql_flavor: None,
+        };
+        let backup = backup_dialect(EngineKind::MongoDb).as_supported().unwrap();
+
+        let opts = RestoreOptions {
+            clean_before_restore: true,
+            stop_on_error: true,
+            single_transaction: false,
+            source_database: Some("prod".into()),
+            custom_tool_path: None,
+        };
+        let source_dbs = vec!["prod".to_string()];
+        let spec = backup
+            .build_restore_command(&mut RestoreCommandContext {
+                tool: &restore_tool,
+                cfg: &cfg,
+                secrets: &ResolvedSecrets::default(),
+                database: "staging",
+                tunnel_port: None,
+                format: RestoreFormat::MongoArchiveGzip,
+                input_path: Path::new("/tmp/prod.archive.gz"),
+                opts: &opts,
+                source_databases: &source_dbs,
+                temp_dir: &mut tmp,
+            })
+            .unwrap();
+        assert!(spec.args.contains(&"--archive".to_string()));
+        assert!(spec.args.contains(&"--gzip".to_string()));
+        assert!(spec.args.contains(&"--nsInclude=prod.*".to_string()));
+        assert!(spec.args.contains(&"--nsFrom=prod.*".to_string()));
+        assert!(spec.args.contains(&"--nsTo=staging.*".to_string()));
+        assert!(spec.args.contains(&"--drop".to_string()));
+        assert!(spec.args.contains(&"--stopOnError".to_string()));
+
+        // Multi-DB archive without explicit source_database must be rejected!
+        let multi_dbs = vec!["analytics".to_string(), "prod".to_string()];
+        let ambiguous_opts = RestoreOptions {
+            source_database: None,
+            ..Default::default()
+        };
+        let err = backup
+            .build_restore_command(&mut RestoreCommandContext {
+                tool: &restore_tool,
+                cfg: &cfg,
+                secrets: &ResolvedSecrets::default(),
+                database: "staging",
+                tunnel_port: None,
+                format: RestoreFormat::MongoArchiveGzip,
+                input_path: Path::new("/tmp/multi.archive.gz"),
+                opts: &ambiguous_opts,
+                source_databases: &multi_dbs,
+                temp_dir: &mut tmp,
+            })
+            .unwrap_err();
+        assert!(err.contains("multiple databases"), "{err}");
     }
 }

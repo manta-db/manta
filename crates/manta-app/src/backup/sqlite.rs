@@ -94,9 +94,13 @@ pub fn backup_sqlite(
         BackupFormat::SqlGzip => {
             backup_sqlite_sql(&db_path, output_path, true, opts, progress, cancel, started)
         }
-        BackupFormat::PgCustom | BackupFormat::DuckDbFile => Err(BackupError::UnsupportedFormat(
-            format!("{} format is not supported for SQLite", opts.format.label()),
-        )),
+        BackupFormat::PgCustom
+        | BackupFormat::DuckDbFile
+        | BackupFormat::MongoArchive
+        | BackupFormat::MongoArchiveGzip => Err(BackupError::UnsupportedFormat(format!(
+            "{} format is not supported for SQLite",
+            opts.format.label()
+        ))),
     }
 }
 
@@ -588,9 +592,13 @@ pub fn restore_sqlite(
         RestoreFormat::SqlGzip => {
             restore_sqlite_sql(&db_path, input_path, true, opts, progress, cancel, started)
         }
-        RestoreFormat::PgArchive | RestoreFormat::DuckDbFile => Err(BackupError::UnsupportedFormat(
-            format!("{} cannot be restored into SQLite", format.label()),
-        )),
+        RestoreFormat::PgArchive
+        | RestoreFormat::DuckDbFile
+        | RestoreFormat::MongoArchive
+        | RestoreFormat::MongoArchiveGzip => Err(BackupError::UnsupportedFormat(format!(
+            "{} cannot be restored into SQLite",
+            format.label()
+        ))),
     }
 }
 
@@ -1066,7 +1074,7 @@ mod tests {
                 clean_before_restore: true,
                 stop_on_error: true,
                 single_transaction: false,
-                custom_tool_path: None,
+                ..Default::default()
             },
             &BackupProgress::new(),
             &cancel,
@@ -1152,7 +1160,7 @@ mod tests {
                 clean_before_restore: false,
                 stop_on_error: true,
                 single_transaction: false,
-                custom_tool_path: None,
+                ..Default::default()
             },
             &BackupProgress::new(),
             &cancel,
@@ -1261,7 +1269,7 @@ mod tests {
                 clean_before_restore: true,
                 stop_on_error: true,
                 single_transaction: false,
-                custom_tool_path: None,
+                ..Default::default()
             },
             &BackupProgress::new(),
             &cancel,
@@ -1279,7 +1287,7 @@ mod tests {
                 clean_before_restore: true,
                 stop_on_error: true,
                 single_transaction: false,
-                custom_tool_path: None,
+                ..Default::default()
             },
             &BackupProgress::new(),
             &cancel,
@@ -1294,7 +1302,7 @@ mod tests {
                 clean_before_restore: true,
                 stop_on_error: true,
                 single_transaction: false,
-                custom_tool_path: None,
+                ..Default::default()
             },
             &BackupProgress::new(),
             &cancel,
