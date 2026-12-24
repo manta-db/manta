@@ -15,6 +15,7 @@ pub mod data_file;
 pub mod db_tree;
 pub mod ddl;
 pub mod deep_link;
+pub mod document;
 pub mod er;
 pub mod explain;
 pub mod explorer;
