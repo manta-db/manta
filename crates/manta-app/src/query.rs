@@ -157,10 +157,6 @@ fn is_redis_read_query(sql: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn is_mongo_read_query(sql: &str) -> bool {
-    manta_drivers::mongodb::is_read_only_mql(sql)
-}
-
 enum NonSqlOutcome {
     Read,
     Write,
@@ -172,8 +168,7 @@ fn check_non_sql(
     text: &str,
 ) -> Option<Result<NonSqlOutcome>> {
     let is_read = match engine.spec().classifier {
-        ClassifierKind::Sql => return None,
-        ClassifierKind::MongoMql => is_mongo_read_query(text),
+        ClassifierKind::Sql | ClassifierKind::MongoMql => return None,
         ClassifierKind::RedisCli => is_redis_read_query(text),
     };
     if is_read {
@@ -851,6 +846,44 @@ mod tests {
                 assert!(exportable(engine, access, "EXPLAIN SELECT 1"), "{engine:?}");
             }
         }
+        for access in [AccessMode::ReadOnly, AccessMode::AutoApprove] {
+            assert!(exportable(
+                EngineKind::MongoDb,
+                access,
+                "db.users.find({ active: true }).sort({ age: -1 }).limit(10)"
+            ));
+            assert!(!exportable(
+                EngineKind::MongoDb,
+                access,
+                "db.users.deleteOne({ _id: 1 })"
+            ));
+            assert!(!exportable(
+                EngineKind::MongoDb,
+                access,
+                "db.orders.aggregate([{ $out: 'x' }]).explain('executionStats')"
+            ));
+        }
+    }
+
+    #[test]
+    fn resolve_run_target_splits_mql_selection_and_cursor() {
+        let script = "db.users.find({ a: 1 }).limit(5);\ndb.orders.countDocuments({})";
+        let target = resolve_run_target(EngineKind::MongoDb, script, script, 0).unwrap();
+        assert_eq!(
+            target,
+            RunTarget::Script {
+                raw: script.to_string(),
+                statements: vec![
+                    "db.users.find({ a: 1 }).limit(5)".to_string(),
+                    "db.orders.countDocuments({})".to_string(),
+                ],
+            }
+        );
+        let single = resolve_run_target(EngineKind::MongoDb, script, "", 5).unwrap();
+        assert_eq!(
+            single,
+            RunTarget::Single("db.users.find({ a: 1 }).limit(5)".to_string())
+        );
     }
 
     #[test]

@@ -49,6 +49,7 @@ use manta_app::query::{
     run_script_with_limit, run_target_text,
 };
 pub use manta_app::query::QueryBottomTab;
+use manta_app::mql_complete::complete_mql;
 use manta_app::query_params::{bind_params, param_names};
 use manta_app::sql_complete::{CompletionSchema, SuggestionKind, complete_sql};
 use manta_app::sql_format::format_sql;
@@ -76,6 +77,7 @@ use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeK
 use manta_core::driver::{
     ColumnInfo, DriverProvider as _, ObjectSchema, PageRequest, QueryResult, Value,
 };
+use manta_core::engine_spec::ClassifierKind;
 use manta_drivers::manager::ConnectionManager;
 use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
@@ -173,13 +175,40 @@ pub struct QuerySeed {
 
 /// Structured schema of the worktree, shared with the completion provider.
 type SharedSchema = Rc<RefCell<CompletionSchema>>;
+/// Sampled document field names per collection, shared with MQL completion.
+type SharedSampledFields = Rc<RefCell<HashMap<String, Vec<String>>>>;
+
+fn editor_language_for_classifier(classifier: ClassifierKind) -> Option<&'static str> {
+    match classifier {
+        ClassifierKind::Sql => Some("sql"),
+        ClassifierKind::MongoMql => Some("json"),
+        ClassifierKind::RedisCli => None,
+    }
+}
+
+fn code_fence_for_classifier(classifier: ClassifierKind) -> &'static str {
+    match classifier {
+        ClassifierKind::Sql => "sql",
+        ClassifierKind::MongoMql => "javascript",
+        ClassifierKind::RedisCli => "text",
+    }
+}
 
 struct SqlCompletion {
+    classifier: ClassifierKind,
     schema: SharedSchema,
+    sampled_fields: SharedSampledFields,
 }
 
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+fn is_completion_char(classifier: ClassifierKind, c: char) -> bool {
+    match classifier {
+        ClassifierKind::MongoMql => is_word(c) || c == '$',
+        ClassifierKind::Sql | ClassifierKind::RedisCli => is_word(c),
+    }
 }
 
 fn lsp_kind(kind: SuggestionKind) -> CompletionItemKind {
@@ -202,11 +231,12 @@ impl CompletionProvider for SqlCompletion {
         _: &mut Window,
         _: &mut App,
     ) -> Task<Result<CompletionResponse>> {
-        let full_sql = text.to_string();
+        let full_text = text.to_string();
+        let classifier = self.classifier;
         let prefix_len: usize = text
             .chars_at(offset)
             .reversed()
-            .take_while(|c| is_word(*c))
+            .take_while(|c| is_completion_char(classifier, *c))
             .map(char::len_utf8)
             .sum();
         let replace_start = offset.saturating_sub(prefix_len);
@@ -214,7 +244,17 @@ impl CompletionProvider for SqlCompletion {
             text.offset_to_position(replace_start),
             text.offset_to_position(offset),
         );
-        let items = complete_sql(&self.schema.borrow(), &full_sql, offset)
+        let suggestions = match classifier {
+            ClassifierKind::Sql => complete_sql(&self.schema.borrow(), &full_text, offset),
+            ClassifierKind::MongoMql => complete_mql(
+                &self.schema.borrow(),
+                &self.sampled_fields.borrow(),
+                &full_text,
+                offset,
+            ),
+            ClassifierKind::RedisCli => Vec::new(),
+        };
+        let items = suggestions
             .into_iter()
             .map(|s| CompletionItem {
                 label: s.label.clone(),
@@ -231,7 +271,17 @@ impl CompletionProvider for SqlCompletion {
     }
 
     fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
-        new_text == "." || (!new_text.is_empty() && new_text.chars().all(is_word))
+        match self.classifier {
+            ClassifierKind::MongoMql => {
+                new_text == "."
+                    || new_text == "$"
+                    || (!new_text.is_empty()
+                        && new_text.chars().all(|c| is_word(c) || c == '$'))
+            }
+            ClassifierKind::Sql | ClassifierKind::RedisCli => {
+                new_text == "." || (!new_text.is_empty() && new_text.chars().all(is_word))
+            }
+        }
     }
 }
 
@@ -252,6 +302,8 @@ pub struct QueryView {
     access: AccessMode,
     editor: Entity<EditorState>,
     schema: SharedSchema,
+    #[allow(dead_code)] // Populated by DocumentView / Shell wiring in Task 6.
+    sampled_fields: SharedSampledFields,
     /// The running query; aborting it drops the driver future, which cancels the query.
     running: Option<AbortHandle>,
     /// Bumped by every run and cancel, so a stale result never replaces a newer one.
@@ -360,13 +412,18 @@ impl QueryView {
         cx: &mut Context<Self>,
     ) -> Self {
         let QueryStores { library, history } = stores;
+        let classifier = connection.engine.spec().classifier;
         let schema: SharedSchema = Rc::new(RefCell::new(seed.schema));
+        let sampled_fields: SharedSampledFields = Rc::new(RefCell::new(HashMap::new()));
         let editor = cx.new(|cx| {
-            let mut editor = EditorState::new(window, cx)
-                .language("sql")
-                .default_value(seed.draft);
+            let mut editor = EditorState::new(window, cx).default_value(seed.draft);
+            if let Some(lang) = editor_language_for_classifier(classifier) {
+                editor = editor.language(lang);
+            }
             editor.lsp_mut().completion_provider = Some(Rc::new(SqlCompletion {
+                classifier,
                 schema: schema.clone(),
+                sampled_fields: sampled_fields.clone(),
             }));
             editor
         });
@@ -420,6 +477,7 @@ impl QueryView {
             access: connection.access_mode,
             editor,
             schema,
+            sampled_fields,
             running: None,
             generation: 0,
             status: None,
@@ -632,6 +690,12 @@ impl QueryView {
     /// Replaces the structured schema offered by context-aware completion.
     pub fn set_schema(&mut self, schema: CompletionSchema) {
         *self.schema.borrow_mut() = schema;
+    }
+
+    /// Updates sampled document field names per collection offered by MQL completion.
+    #[allow(dead_code)] // Called by DocumentView / Shell wiring in Task 6.
+    pub fn set_sampled_fields(&mut self, fields: HashMap<String, Vec<String>>) {
+        *self.sampled_fields.borrow_mut() = fields;
     }
 
     /// Collects current parameter values from the Parameters strip.
@@ -1083,8 +1147,9 @@ impl QueryView {
             .as_ref()
             .map(|(_, e)| format!("\n\nError returned by {}:\n{}", engine_label(self.engine), e))
             .unwrap_or_default();
+        let fence = code_fence_for_classifier(self.engine.spec().classifier);
         let prompt = format!(
-            "{task} this {} query on database `{}` (connection `{}`):\n```sql\n{sql_trimmed}\n```{err_block}",
+            "{task} this {} query on database `{}` (connection `{}`):\n```{fence}\n{sql_trimmed}\n```{err_block}",
             engine_label(self.engine),
             self.key.database,
             self.connection_name,

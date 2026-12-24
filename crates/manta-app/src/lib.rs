@@ -32,6 +32,8 @@ pub mod layout;
 pub mod license;
 pub mod manta_bundle;
 pub mod mcp;
+pub mod mql_complete;
+pub mod mql_format;
 pub mod plus_menu;
 pub mod project_detect;
 pub mod query;

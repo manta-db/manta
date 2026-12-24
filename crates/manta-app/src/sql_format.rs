@@ -5,7 +5,7 @@
 //! quoted identifiers, and post-dot identifiers (`u.order`) verbatim, and is idempotent.
 
 use manta_core::connection::EngineKind;
-use manta_core::engine_spec::{BindParamStyle, IdentQuoteStyle, SqlParserDialectKind};
+use manta_core::engine_spec::{BindParamStyle, ClassifierKind, IdentQuoteStyle, SqlParserDialectKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TokKind {
@@ -633,9 +633,25 @@ fn push_indent(out: &mut String, spaces: usize) {
     }
 }
 
-/// Formats one or more SQL statements with uppercase keywords, 2-space clause/subquery
-/// indentation, and blank-line separation between statements.
+fn format_redis_cli(input: &str) -> String {
+    let lines: Vec<&str> = input
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    lines.join("\n")
+}
+
+/// Formats one or more queries according to `engine.spec().classifier`:
+/// - SQL engines: uppercase keywords, 2-space clause/subquery indentation, blank-line separation.
+/// - MongoDB MQL: 2-space pretty-printed arguments and chained cursor calls.
+/// - Redis CLI: trimmed non-empty command lines.
 pub fn format_sql(engine: EngineKind, input: &str) -> String {
+    match engine.spec().classifier {
+        ClassifierKind::Sql => {}
+        ClassifierKind::MongoMql => return crate::mql_format::format_mql(input),
+        ClassifierKind::RedisCli => return format_redis_cli(input),
+    }
     let tokens = tokenize(engine, input);
     if tokens.is_empty() {
         return String::new();
@@ -1225,5 +1241,18 @@ mod tests {
 
         let maria = format_sql(EngineKind::MariaDb, "# note\nselect 1;");
         assert_eq!(maria, "# note\nSELECT 1;");
+    }
+
+    #[test]
+    fn format_sql_dispatches_mongo_mql_and_redis_cli() {
+        let mql = format_sql(
+            EngineKind::MongoDb,
+            r#"db.users.find({"active":true}).limit(5)"#,
+        );
+        assert!(mql.contains("db.users.find("), "{mql}");
+        assert!(mql.contains("\n  .limit(5)"), "{mql}");
+
+        let redis = format_sql(EngineKind::Redis, "  GET a  \n\n  SET b 1  ");
+        assert_eq!(redis, "GET a\nSET b 1");
     }
 }
