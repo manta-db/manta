@@ -376,6 +376,81 @@ fn classify_collection_op(
             // Write pipelines (`$out` / `$merge`) remain Write even when chained with `.explain(...)`.
             base
         }
+        "getIndexes" | "listIndexes" | "stats" => {
+            if !chains.is_empty() {
+                return Classification {
+                    kind: StatementKind::Unknown,
+                    statement_count: 0,
+                    reason: format!("cursor chains are not supported on MongoDB `{op}`"),
+                };
+            }
+            if !args.is_empty() {
+                return Classification {
+                    kind: StatementKind::Unknown,
+                    statement_count: 0,
+                    reason: format!("MongoDB `{op}` does not accept arguments"),
+                };
+            }
+            Classification {
+                kind: StatementKind::Read,
+                statement_count: 1,
+                reason: format!("read-only MongoDB `{op}` metadata query"),
+            }
+        }
+        "validate" => {
+            if !chains.is_empty() {
+                return Classification {
+                    kind: StatementKind::Unknown,
+                    statement_count: 0,
+                    reason: "cursor chains are not supported on MongoDB `validate`".into(),
+                };
+            }
+            if args.len() > 1 {
+                return Classification {
+                    kind: StatementKind::Unknown,
+                    statement_count: 0,
+                    reason: "too many arguments for MongoDB `validate`".into(),
+                };
+            }
+            if let Some(arg) = args.first().filter(|a| !a.is_empty()) {
+                let Ok(norm) = normalize_relaxed_mql_json(arg) else {
+                    return Classification {
+                        kind: StatementKind::Unknown,
+                        statement_count: 0,
+                        reason: "invalid relaxed JSON in MongoDB `validate` options".into(),
+                    };
+                };
+                let Ok(JsonValue::Object(map)) = serde_json::from_str::<JsonValue>(&norm) else {
+                    return Classification {
+                        kind: StatementKind::Unknown,
+                        statement_count: 0,
+                        reason: "MongoDB `validate` options must be a valid JSON object".into(),
+                    };
+                };
+                if let Err(reason) = top_level_object_keys(&norm) {
+                    return Classification {
+                        kind: StatementKind::Unknown,
+                        statement_count: 0,
+                        reason: format!("{reason} in MongoDB `validate` options"),
+                    };
+                }
+                if map
+                    .get("repair")
+                    .is_some_and(|v| !matches!(v, JsonValue::Bool(false)))
+                {
+                    return Classification {
+                        kind: StatementKind::Write,
+                        statement_count: 1,
+                        reason: "MongoDB `validate` with `repair` mutates collection data".into(),
+                    };
+                }
+            }
+            Classification {
+                kind: StatementKind::Read,
+                statement_count: 1,
+                reason: "read-only MongoDB `validate` query".into(),
+            }
+        }
         "insertOne" | "insertMany" | "insert" | "updateOne" | "updateMany" | "update"
         | "replaceOne" | "deleteOne" | "deleteMany" | "remove" | "findOneAndUpdate"
         | "findOneAndReplace" | "findOneAndDelete" | "bulkWrite" => {
@@ -1298,6 +1373,68 @@ mod tests {
         assert_eq!(
             classify_mongo(r#"db.runCommand({ validate: "users", repair: false })"#).kind,
             StatementKind::Read
+        );
+    }
+
+    #[test]
+    fn classifies_collection_metadata_and_validate_methods() {
+        assert_eq!(
+            classify_mongo("db.users.getIndexes()").kind,
+            StatementKind::Read
+        );
+        assert_eq!(
+            classify_mongo("db.users.listIndexes()").kind,
+            StatementKind::Read
+        );
+        assert_eq!(
+            classify_mongo("db.users.stats()").kind,
+            StatementKind::Read
+        );
+        assert_eq!(
+            classify_mongo("db.users.validate()").kind,
+            StatementKind::Read
+        );
+        assert_eq!(
+            classify_mongo("db.users.validate({ full: true })").kind,
+            StatementKind::Read
+        );
+        assert_eq!(
+            classify_mongo("db.users.validate({ repair: true })").kind,
+            StatementKind::Write
+        );
+        assert_eq!(
+            classify_mongo("db.users.validate({ repair: 1 })").kind,
+            StatementKind::Write
+        );
+        assert_eq!(
+            classify_mongo("db.users.validate({ repair: false })").kind,
+            StatementKind::Read
+        );
+
+        // Reject extra args, cursor chains, invalid options, and duplicate keys
+        assert_eq!(
+            classify_mongo("db.users.getIndexes({ foo: 1 })").kind,
+            StatementKind::Unknown
+        );
+        assert_eq!(
+            classify_mongo("db.users.listIndexes().limit(1)").kind,
+            StatementKind::Unknown
+        );
+        assert_eq!(
+            classify_mongo("db.users.stats(1)").kind,
+            StatementKind::Unknown
+        );
+        assert_eq!(
+            classify_mongo("db.users.validate({ repair: true, repair: false })").kind,
+            StatementKind::Unknown
+        );
+        assert_eq!(
+            classify_mongo("db.users.validate({ full: true }).limit(1)").kind,
+            StatementKind::Unknown
+        );
+        assert_eq!(
+            classify_mongo(r#"db.users.validate("bad")"#).kind,
+            StatementKind::Unknown
         );
     }
 }

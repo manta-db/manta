@@ -1579,6 +1579,15 @@ fn build_mongo_uri(
                 let extra = extra.trim();
                 if !extra.is_empty() {
                     let extra = validate_cli_value("Additional host", extra)?;
+                    if extra
+                        .chars()
+                        .any(|c| c.is_whitespace() || matches!(c, '/' | '@' | '?' | '#' | ','))
+                    {
+                        return Err(
+                            "Additional host contains disallowed whitespace or URL delimiter characters"
+                                .into(),
+                        );
+                    }
                     uri.push(',');
                     uri.push_str(extra);
                 }
@@ -1587,6 +1596,7 @@ fn build_mongo_uri(
     }
 
     uri.push('/');
+    let mut appended_db: Option<&str> = None;
     if include_db_in_path {
         let resolved_db = if !database.trim().is_empty() {
             database.trim()
@@ -1600,6 +1610,7 @@ fn build_mongo_uri(
         };
         if !resolved_db.is_empty() {
             uri.push_str(&utf8_percent_encode(resolved_db, NON_ALPHANUMERIC).to_string());
+            appended_db = Some(resolved_db);
         }
     }
 
@@ -1609,6 +1620,8 @@ fn build_mongo_uri(
             "authSource",
             utf8_percent_encode(auth_src, NON_ALPHANUMERIC).to_string(),
         ));
+    } else if user.is_some() && !use_srv && appended_db.is_some_and(|db| db != "admin") {
+        params.push(("authSource", "admin".to_string()));
     }
     if tunnel_port.is_some() {
         params.push(("directConnection", "true".to_string()));
@@ -1740,12 +1753,14 @@ pub(super) fn build_mongo_dump_command(
         .filter(|s| !s.is_empty())
         .collect();
     if selected.len() == 1 {
-        args.push(format!("--collection={}", selected[0]));
+        let coll = validate_cli_value("Collection", selected[0])?;
+        args.push(format!("--collection={coll}"));
     } else if selected.len() > 1 {
         for excl in &opts.exclude_tables {
             let trimmed = excl.trim();
             if !trimmed.is_empty() {
-                args.push(format!("--excludeCollection={trimmed}"));
+                let excl_coll = validate_cli_value("Excluded collection", trimmed)?;
+                args.push(format!("--excludeCollection={excl_coll}"));
             }
         }
     }

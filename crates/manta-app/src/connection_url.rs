@@ -332,9 +332,16 @@ pub fn parse_connection_url(text: &str) -> Result<UrlFill, UrlError> {
 
 /// Validates an extra `host[:port]` entry (including `[ipv6]:port`) from a multi-host URI.
 fn validate_host_port(entry: &str) -> Result<(), UrlError> {
+    if entry.is_empty()
+        || entry
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '@' | '?' | '#' | ','))
+    {
+        return Err(UrlError::NotAUrl);
+    }
     if let Some(rest) = entry.strip_prefix('[') {
         let (host, after) = rest.split_once(']').ok_or(UrlError::NotAUrl)?;
-        if host.is_empty() {
+        if host.is_empty() || host.contains('[') || host.contains(']') {
             return Err(UrlError::NotAUrl);
         }
         if let Some(port_s) = after.strip_prefix(':') {
@@ -347,10 +354,11 @@ fn validate_host_port(entry: &str) -> Result<(), UrlError> {
         }
         return Ok(());
     }
-    if let Some((host, port_s)) = entry.rsplit_once(':')
-        && !host.contains(':')
-    {
-        if host.is_empty() {
+    if entry.contains('[') || entry.contains(']') {
+        return Err(UrlError::NotAUrl);
+    }
+    if let Some((host, port_s)) = entry.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
             return Err(UrlError::NotAUrl);
         }
         let p = port_s.parse::<u16>().map_err(|_| UrlError::BadPort)?;
@@ -575,6 +583,7 @@ impl ConnectionForm {
         if fill.engine.spec().options_kind == EngineOptionsKind::MongoDb {
             if fill.mongo_use_srv {
                 self.extra_fields.insert("use_srv".into(), "true".into());
+                self.extra_fields.remove("additional_hosts");
                 self.port.clear();
             } else {
                 self.extra_fields.remove("use_srv");
@@ -740,5 +749,42 @@ mod tests {
             multi_url,
             "mongodb://h1.internal:27017,h2.internal:27018/app?replicaSet=rs0&authSource=admin&tls=true"
         );
+
+        // Switching an existing multi-host form to mongodb+srv:// clears stale additional_hosts
+        multi_form.apply_url(&srv);
+        assert!(multi_form.extra_fields.get("additional_hosts").is_none());
+        assert_eq!(
+            multi_form.extra_fields.get("use_srv").map(String::as_str),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn validate_host_port_rejects_whitespace_and_unbracketed_multi_colon() {
+        assert!(validate_host_port("h2.internal:27018").is_ok());
+        assert!(validate_host_port("h2.internal").is_ok());
+        assert!(validate_host_port("[::1]:27018").is_ok());
+        assert!(validate_host_port("[::1]").is_ok());
+
+        for bad in [
+            "a:b:c",
+            "h2 bad:27017",
+            "[::1 ]:27017",
+            "h2.internal:27017/evil",
+            "user@h2.internal:27017",
+            "h2.internal:27017?tls=false",
+            "h2.internal:27017#frag",
+            "h2.internal:0",
+            "h2.internal:notaport",
+            ":27017",
+        ] {
+            assert!(
+                validate_host_port(bad).is_err(),
+                "expected validate_host_port to reject `{bad}`"
+            );
+        }
+
+        assert!(parse_connection_url("mongodb://h1:27017,a:b:c/app").is_err());
+        assert!(parse_connection_url("mongodb://h1:27017,h2 bad:27017/app").is_err());
     }
 }

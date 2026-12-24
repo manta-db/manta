@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use manta_core::connection::{
     AccessMode, ConnectionConfig, ResolvedSecrets, WorktreeKey,
 };
@@ -60,6 +61,14 @@ fn secret_redactions(secrets: &ResolvedSecrets) -> Vec<String> {
     {
         if s.len() >= 6 {
             out.push(s.clone());
+        }
+    }
+    if let Some(pw) = &secrets.password
+        && pw.len() >= 6
+    {
+        let encoded = utf8_percent_encode(pw, NON_ALPHANUMERIC).to_string();
+        if encoded.len() >= 6 && encoded != *pw {
+            out.push(encoded);
         }
     }
     // Longest first so a shorter secret never partially redacts a longer one.
@@ -877,5 +886,19 @@ exec sleep 30
         .unwrap();
         assert_eq!(restore_sum.bytes_read as usize, expected_gz_bytes.len());
         assert_eq!(std::fs::read(&captured_stdin).unwrap(), expected_gz_bytes);
+    }
+
+    #[test]
+    fn secret_redactions_include_percent_encoded_password() {
+        let secrets = ResolvedSecrets {
+            password: Some("p@ss:w#rd!".into()),
+            ..Default::default()
+        };
+        let redacted = secret_redactions(&secrets);
+        let encoded = utf8_percent_encode("p@ss:w#rd!", NON_ALPHANUMERIC).to_string();
+        assert!(redacted.contains(&"p@ss:w#rd!".to_string()));
+        assert!(redacted.contains(&encoded));
+        // Longest-first order so percent-encoded form precedes shorter raw form
+        assert_eq!(redacted[0], encoded);
     }
 }

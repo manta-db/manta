@@ -1257,7 +1257,10 @@ impl MongoDbDriver {
             .filter(|u| !u.is_empty())
             .map(str::to_string);
         if username.is_some() || secrets.password.is_some() {
-            let source = plan.auth_source.or_else(|| Some("admin".to_string()));
+            let source = plan
+                .auth_source
+                .or_else(|| opts.credential.as_ref().and_then(|c| c.source.clone()))
+                .or_else(|| Some("admin".to_string()));
             opts.credential = Some(
                 Credential::builder()
                     .username(username)

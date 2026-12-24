@@ -32,10 +32,11 @@ use manta_app::table_prefs::{
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use manta_app::ui::chrome::{
     CornerExt as _, ModalKind, TypeStyleExt as _, empty_state, modal_shell, modal_spec,
-    pane_footer_frame, section_tab_item, segmented_switch, sub_strip_frame, ui_rem,
+    pane_footer_frame, prod_safety_strip, section_tab_item, segmented_switch, sub_strip_frame,
+    ui_rem,
 };
 use manta_app::ui::components::{
-    InputSize, MantaInputExt as _, ghost_button, icon_button, pill, primary_button,
+    InputSize, MantaInputExt as _, danger_button, ghost_button, icon_button, pill, primary_button,
 };
 use manta_app::ui::shortcuts::CloseOverlay;
 use manta_app::ui::theme_runtime::{
@@ -137,6 +138,7 @@ pub struct DocumentView {
     selected_row: Option<usize>,
     selected_col: usize,
     staged: StagedDocumentChanges,
+    confirm_delete_commit: bool,
     committing: bool,
     commit_abort: Option<AbortHandle>,
 
@@ -334,6 +336,7 @@ impl DocumentView {
             selected_row: None,
             selected_col: 0,
             staged: StagedDocumentChanges::new(),
+            confirm_delete_commit: false,
             committing: false,
             commit_abort: None,
             list_scroll: UniformListScrollHandle::new(),
@@ -463,6 +466,7 @@ impl DocumentView {
         self.env_tag = connection.env_tag;
         if self.access == AccessMode::ReadOnly {
             self.staged.clear();
+            self.confirm_delete_commit = false;
             self.tree_edit = None;
             self.tree_add_field = None;
             self.indexes_state.drawer_open = false;
@@ -484,6 +488,7 @@ impl DocumentView {
 
     pub fn reload_after_truncate(&mut self, cx: &mut Context<Self>) {
         self.staged.clear();
+        self.confirm_delete_commit = false;
         self.page_offset = 0;
         self.fetch_page(cx);
     }
@@ -806,6 +811,7 @@ impl DocumentView {
         self.loading = true;
         self.error = None;
         self.staged.clear();
+        self.confirm_delete_commit = false;
         self.tree_edit = None;
         self.tree_add_field = None;
         self.json_doc_synced_row = None;
@@ -1213,6 +1219,9 @@ impl DocumentView {
             return;
         };
         self.staged.toggle_delete(row_idx, id);
+        if self.staged.deletes_is_empty() {
+            self.confirm_delete_commit = false;
+        }
         self.inspector_dirty = true;
         cx.notify();
     }
@@ -1381,10 +1390,28 @@ impl DocumentView {
     // Commit / Discard / Undo Staged Mutations (NO SQL Data Rewind)
     // -------------------------------------------------------------------------
 
+    fn request_commit_staged(&mut self, cx: &mut Context<Self>) {
+        if self.is_read_only() || self.committing || self.staged.is_empty() {
+            return;
+        }
+        if !self.staged.deletes_is_empty() {
+            self.confirm_delete_commit = true;
+            cx.notify();
+            return;
+        }
+        self.commit_staged(cx);
+    }
+
+    fn cancel_delete_commit(&mut self, cx: &mut Context<Self>) {
+        self.confirm_delete_commit = false;
+        cx.notify();
+    }
+
     fn commit_staged(&mut self, cx: &mut Context<Self>) {
         if self.is_read_only() || self.committing || self.staged.is_empty() {
             return;
         }
+        self.confirm_delete_commit = false;
         let mutations = match self.staged.to_mutations(self.projection_active()) {
             Ok(m) => m,
             Err(err) => {
@@ -3281,6 +3308,9 @@ impl DocumentView {
                                 .disabled(self.committing)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.staged.undo();
+                                    if this.staged.deletes_is_empty() {
+                                        this.confirm_delete_commit = false;
+                                    }
                                     this.inspector_dirty = true;
                                     cx.notify();
                                 })),
@@ -3290,6 +3320,7 @@ impl DocumentView {
                                 .disabled(self.committing)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.staged.clear();
+                                    this.confirm_delete_commit = false;
                                     this.inspector_dirty = true;
                                     cx.notify();
                                 })),
@@ -3298,11 +3329,140 @@ impl DocumentView {
                             primary_button("doc-stage-commit", label, Some(IconName::Check))
                                 .disabled(self.committing || self.is_read_only())
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.commit_staged(cx);
+                                    this.request_commit_staged(cx);
                                 })),
                         ),
                 )
             })
+    }
+
+    fn render_delete_confirm_banner(
+        &self,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.confirm_delete_commit || self.staged.deletes_is_empty() || self.is_read_only() {
+            return None;
+        }
+        let delete_count = self.staged.delete_count();
+        let total_changes = self.staged.change_count();
+        let is_prod = self.env_tag == EnvTag::Prod;
+        let doc_noun = if delete_count == 1 {
+            "document"
+        } else {
+            "documents"
+        };
+        let other_changes = total_changes.saturating_sub(delete_count);
+        let detail = if other_changes > 0 {
+            let change_noun = if other_changes == 1 {
+                "change"
+            } else {
+                "changes"
+            };
+            format!(
+                "Permanently deletes {delete_count} {doc_noun} from \"{}\" and applies {other_changes} other staged {change_noun}. This action cannot be undone.",
+                self.object
+            )
+        } else {
+            format!(
+                "Permanently deletes {delete_count} {doc_noun} from \"{}\". This action cannot be undone.",
+                self.object
+            )
+        };
+        let border_color = if is_prod {
+            rgb(p.danger)
+        } else {
+            with_alpha(p.danger, 0.45)
+        };
+        let bg_color = if is_prod {
+            with_alpha(p.danger, 0.10)
+        } else {
+            with_alpha(p.danger, 0.06)
+        };
+
+        Some(
+            div()
+                .flex_none()
+                .border_t_1()
+                .border_color(border_color)
+                .bg(bg_color)
+                .overflow_hidden()
+                .children(prod_safety_strip(self.env_tag))
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .when(is_prod, |d| {
+                                    d.child(pill(
+                                        "PRODUCTION",
+                                        None,
+                                        p.danger,
+                                        with_alpha(p.danger, 0.16),
+                                    ))
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .type_role(TypeRole::Body)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(p.text))
+                                                .child(format!(
+                                                    "Confirm deletion of {delete_count} {doc_noun}"
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .type_role(TypeRole::Secondary)
+                                                .text_color(rgb(p.muted))
+                                                .child(detail),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    ghost_button("doc-delete-confirm-cancel", "Cancel", None)
+                                        .disabled(self.committing)
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.cancel_delete_commit(cx);
+                                        })),
+                                )
+                                .child(
+                                    danger_button(
+                                        "doc-delete-confirm-commit",
+                                        "Confirm Delete & Commit",
+                                        Some(IconName::Trash),
+                                    )
+                                    .disabled(self.committing || self.is_read_only())
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.commit_staged(cx);
+                                    })),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Renders the Insert / Duplicate modal for hoisting at `Shell::render` root.
@@ -3450,6 +3610,7 @@ impl Render for DocumentView {
                     .child(self.render_query_bar(&p, cx))
                     .child(div().flex_1().min_h_0().flex().flex_col().child(content))
                     .children(self.export.render_strip(cx))
+                    .children(self.render_delete_confirm_banner(&p, cx))
                     .child(self.render_footer(&p, cx))
                     .into_any_element()
             }
@@ -3470,6 +3631,8 @@ impl Render for DocumentView {
             .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
                 if this.insert_modal_open {
                     this.close_insert_modal(window, cx);
+                } else if this.confirm_delete_commit {
+                    this.cancel_delete_commit(cx);
                 } else if this.tree_edit.is_some() {
                     this.cancel_tree_edit(cx);
                 } else if this.tree_add_field.is_some() {

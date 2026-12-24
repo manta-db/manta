@@ -2153,4 +2153,164 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("multiple databases"), "{err}");
     }
+
+    #[test]
+    fn mongo_uri_rejects_delimiters_in_additional_hosts_and_sets_default_auth_source_for_mongosh() {
+        use manta_core::connection::{EngineOptions, EnvTag};
+
+        let base = tempfile::tempdir().unwrap();
+        let mut tmp = TempSecretDir::new(base.path()).unwrap();
+        let backup = backup_dialect(EngineKind::MongoDb).as_supported().unwrap();
+        let cli_dialect = interactive_cli_dialect(EngineKind::MongoDb)
+            .as_supported()
+            .unwrap();
+        let dump_tool = ToolInfo {
+            path: PathBuf::from("/usr/bin/mongodump"),
+            version_line: None,
+            mysql_flavor: None,
+        };
+        let mongosh_tool = ToolInfo {
+            path: PathBuf::from("/usr/bin/mongosh"),
+            version_line: None,
+            mysql_flavor: None,
+        };
+        let opts = BackupOptions::default_for(EngineKind::MongoDb);
+
+        // Reject whitespace and URL delimiter injection in additional_hosts
+        for bad_host in [
+            "db2.internal:27017/evil",
+            "user@db2.internal:27017",
+            "db2.internal:27017?tls=false",
+            "db2.internal:27017#frag",
+            "db2.internal:27017,db3.internal:27017",
+            "db2 bad:27017",
+        ] {
+            let mut cfg = ConnectionConfig::new("mongo", EngineKind::MongoDb, EnvTag::Local);
+            cfg.host = Some("db1.internal".into());
+            cfg.engine_options = Some(EngineOptions::MongoDb {
+                use_srv: false,
+                additional_hosts: vec![bad_host.into()],
+                auth_source: None,
+                replica_set: None,
+                read_preference: None,
+            });
+            let err = backup
+                .build_backup_command(&mut BackupCommandContext {
+                    tool: &dump_tool,
+                    cfg: &cfg,
+                    secrets: &ResolvedSecrets::default(),
+                    database: "app",
+                    tunnel_port: None,
+                    opts: &opts,
+                    temp_dir: &mut tmp,
+                })
+                .unwrap_err();
+            assert!(
+                err.contains("Additional host"),
+                "expected rejection for `{bad_host}`, got: {err}"
+            );
+        }
+
+        // Reject control chars in --collection and --excludeCollection
+        let mut base_cfg = ConnectionConfig::new("mongo", EngineKind::MongoDb, EnvTag::Local);
+        base_cfg.host = Some("db1.internal".into());
+        let mut bad_coll_opts = BackupOptions::default_for(EngineKind::MongoDb);
+        bad_coll_opts.tables = vec!["users\n--evil".into()];
+        assert!(
+            backup
+                .build_backup_command(&mut BackupCommandContext {
+                    tool: &dump_tool,
+                    cfg: &base_cfg,
+                    secrets: &ResolvedSecrets::default(),
+                    database: "app",
+                    tunnel_port: None,
+                    opts: &bad_coll_opts,
+                    temp_dir: &mut tmp,
+                })
+                .is_err()
+        );
+        let mut bad_excl_opts = BackupOptions::default_for(EngineKind::MongoDb);
+        bad_excl_opts.tables = vec!["users".into(), "orders".into()];
+        bad_excl_opts.exclude_tables = vec!["logs\x00bad".into()];
+        assert!(
+            backup
+                .build_backup_command(&mut BackupCommandContext {
+                    tool: &dump_tool,
+                    cfg: &base_cfg,
+                    secrets: &ResolvedSecrets::default(),
+                    database: "app",
+                    tunnel_port: None,
+                    opts: &bad_excl_opts,
+                    temp_dir: &mut tmp,
+                })
+                .is_err()
+        );
+
+        // mongosh URI emits authSource=admin when user is set, auth_source is empty, !use_srv, and db != "admin"
+        let mut cli_cfg = ConnectionConfig::new("mongo", EngineKind::MongoDb, EnvTag::Local);
+        cli_cfg.host = Some("db1.internal".into());
+        cli_cfg.port = Some(27017);
+        cli_cfg.username = Some("alice".into());
+        cli_cfg.engine_options = Some(EngineOptions::MongoDb {
+            use_srv: false,
+            additional_hosts: Vec::new(),
+            auth_source: None,
+            replica_set: None,
+            read_preference: None,
+        });
+        let cli = cli_dialect
+            .build_cli_command(&mut CliCommandContext {
+                tool: &mongosh_tool,
+                cfg: &cli_cfg,
+                secrets: &ResolvedSecrets {
+                    password: Some("secret123".into()),
+                    ..Default::default()
+                },
+                database: "app",
+                tunnel_port: None,
+                temp_dir: &mut tmp,
+            })
+            .unwrap();
+        let uri = cli
+            .env_additions
+            .iter()
+            .find_map(|(k, v)| (k == "MANTA_MONGO_URI").then_some(v.as_str()))
+            .expect("MANTA_MONGO_URI present");
+        assert!(
+            uri.contains("/app?authSource=admin") || uri.contains("authSource=admin"),
+            "expected authSource=admin in mongosh URI: {uri}"
+        );
+
+        // SRV with empty auth_source must NOT force authSource=admin (preserve DNS TXT authSource)
+        let mut srv_cfg = cli_cfg.clone();
+        srv_cfg.engine_options = Some(EngineOptions::MongoDb {
+            use_srv: true,
+            additional_hosts: Vec::new(),
+            auth_source: None,
+            replica_set: None,
+            read_preference: None,
+        });
+        let srv_cli = cli_dialect
+            .build_cli_command(&mut CliCommandContext {
+                tool: &mongosh_tool,
+                cfg: &srv_cfg,
+                secrets: &ResolvedSecrets {
+                    password: Some("secret123".into()),
+                    ..Default::default()
+                },
+                database: "app",
+                tunnel_port: None,
+                temp_dir: &mut tmp,
+            })
+            .unwrap();
+        let srv_uri = srv_cli
+            .env_additions
+            .iter()
+            .find_map(|(k, v)| (k == "MANTA_MONGO_URI").then_some(v.as_str()))
+            .expect("MANTA_MONGO_URI present");
+        assert!(
+            !srv_uri.contains("authSource="),
+            "SRV URI should not force authSource=admin: {srv_uri}"
+        );
+    }
 }

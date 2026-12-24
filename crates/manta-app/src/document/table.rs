@@ -244,6 +244,14 @@ impl StagedDocumentChanges {
         self.deletes.contains_key(&row_idx)
     }
 
+    pub fn delete_count(&self) -> usize {
+        self.deletes.len()
+    }
+
+    pub fn deletes_is_empty(&self) -> bool {
+        self.deletes.is_empty()
+    }
+
     pub fn field_patch_for(&self, row_idx: usize) -> Option<&RowFieldPatch> {
         self.field_patches.get(&row_idx)
     }
