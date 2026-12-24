@@ -49,6 +49,7 @@ fn stage_two_cells_preview_discard_commit() {
                 new_value: Value::Text("a".into()),
                 extra_sets: vec![],
                 limit_one: false,
+                unset_columns: Vec::new(),
             },
             CellEdit {
                 primary_key: pk(2),
@@ -56,6 +57,7 @@ fn stage_two_cells_preview_discard_commit() {
                 new_value: Value::Text("b".into()),
                 extra_sets: vec![],
                 limit_one: false,
+                unset_columns: Vec::new(),
             },
         ]
     );

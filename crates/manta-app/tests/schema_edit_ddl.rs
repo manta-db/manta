@@ -51,6 +51,7 @@ fn pg_alter_base() -> ObjectSchema {
                 is_primary: true,
                 constraint_name: None,
                 is_immutable: false,
+                ..Default::default()
             },
             IndexInfo {
                 name: "idx_foo".to_string(),
@@ -59,6 +60,7 @@ fn pg_alter_base() -> ObjectSchema {
                 is_primary: false,
                 constraint_name: None,
                 is_immutable: false,
+                ..Default::default()
             },
             IndexInfo {
                 name: "users_email_key".to_string(),
@@ -67,6 +69,7 @@ fn pg_alter_base() -> ObjectSchema {
                 is_primary: false,
                 constraint_name: Some("users_email_key".to_string()),
                 is_immutable: false,
+                ..Default::default()
             },
         ],
         foreign_keys: vec![ForeignKeyInfo {
@@ -354,6 +357,7 @@ fn mysql_and_mariadb_alter_review_focus_single_combined_alter_statement() {
                     is_primary: true,
                     constraint_name: None,
                     is_immutable: false,
+                    ..Default::default()
                 },
                 IndexInfo {
                     name: "idx_obsolete".to_string(),
@@ -362,6 +366,7 @@ fn mysql_and_mariadb_alter_review_focus_single_combined_alter_statement() {
                     is_primary: false,
                     constraint_name: None,
                     is_immutable: false,
+                    ..Default::default()
                 },
             ],
             foreign_keys: vec![ForeignKeyInfo {
@@ -538,6 +543,7 @@ fn sqlite_create_and_alter_ddl_rules() {
             is_primary: false,
             constraint_name: None,
             is_immutable: false,
+            ..Default::default()
         }],
         foreign_keys: vec![],
     };

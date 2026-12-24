@@ -598,6 +598,7 @@ mod tests {
             is_primary: false,
             constraint_name: None,
             is_immutable: false,
+            ..Default::default()
         }
     }
 

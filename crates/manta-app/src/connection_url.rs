@@ -4,10 +4,13 @@
 use std::fmt;
 
 use manta_core::connection::{ConnectionConfig, EngineKind};
-use manta_core::engine_spec::{ConnectionFormKind, DdlSyncGroup};
+use manta_core::engine_spec::{ConnectionFormKind, DdlSyncGroup, EngineOptionsKind};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
-use crate::form::{ConnectionForm, FormKind, SshAuth, TunnelMode, engine_label, form_kind};
+use crate::form::{
+    ConnectionForm, FormKind, SshAuth, TunnelMode, engine_label, form_kind,
+    parse_additional_hosts, parse_bool_extra,
+};
 
 /// What a database name keeps unescaped in a URL path (RFC 3986 unreserved).
 const PATH_KEEP: &AsciiSet = &NON_ALPHANUMERIC
@@ -42,6 +45,16 @@ pub struct UrlFill {
     pub tls: bool,
     /// SSH tunnel settings when the URL uses a `+ssh` scheme or SSH query parameters.
     pub ssh: Option<UrlSshFill>,
+    /// MongoDB SRV DNS discovery (`mongodb+srv://`).
+    pub mongo_use_srv: bool,
+    /// Additional MongoDB seed hosts (`host2:port2`, ...) parsed from multi-host URIs.
+    pub mongo_additional_hosts: Vec<String>,
+    /// MongoDB `authSource` query option.
+    pub mongo_auth_source: Option<String>,
+    /// MongoDB `replicaSet` query option.
+    pub mongo_replica_set: Option<String>,
+    /// MongoDB `readPreference` query option.
+    pub mongo_read_preference: Option<String>,
 }
 
 /// Why a URL was not used. Its text never includes the URL (it may hold a password).
@@ -142,12 +155,54 @@ pub fn parse_connection_url(text: &str) -> Result<UrlFill, UrlError> {
     if !after_scheme.starts_with("//") {
         return Err(UrlError::NotAUrl);
     }
-    let url = url::Url::parse(text).map_err(|e| match e {
+    let is_mongo_opts = engine.spec().options_kind == EngineOptionsKind::MongoDb;
+    let mongo_use_srv = is_mongo_opts && base_scheme == "mongodb+srv";
+    let mut mongo_additional_hosts = Vec::new();
+    let parse_target = if is_mongo_opts {
+        let after_slashes = &after_scheme[2..];
+        let auth_end = after_slashes
+            .find(['/', '?', '#'])
+            .unwrap_or(after_slashes.len());
+        let authority = &after_slashes[..auth_end];
+        let rest = &after_slashes[auth_end..];
+        let (userinfo, hosts_part) = match authority.rsplit_once('@') {
+            Some((u, h)) => (Some(u), h),
+            None => (None, authority),
+        };
+        if hosts_part.contains(',') {
+            if mongo_use_srv {
+                return Err(UrlError::NotAUrl);
+            }
+            let mut parts = hosts_part.split(',');
+            let primary = parts.next().unwrap_or_default().trim();
+            if primary.is_empty() {
+                return Err(UrlError::NotAUrl);
+            }
+            for extra in parts {
+                let extra = extra.trim();
+                if extra.is_empty() {
+                    continue;
+                }
+                validate_host_port(extra)?;
+                mongo_additional_hosts.push(extra.to_string());
+            }
+            match userinfo {
+                Some(u) => format!("{raw_scheme}://{u}@{primary}{rest}"),
+                None => format!("{raw_scheme}://{primary}{rest}"),
+            }
+        } else {
+            text.to_string()
+        }
+    } else {
+        text.to_string()
+    };
+    let url = url::Url::parse(&parse_target).map_err(|e| match e {
         url::ParseError::InvalidPort => UrlError::BadPort,
         _ => UrlError::NotAUrl,
     })?;
     let port = match url.port() {
         Some(0) => return Err(UrlError::BadPort),
+        Some(_) if mongo_use_srv => return Err(UrlError::BadPort),
         port => port,
     };
     let host = url
@@ -175,6 +230,9 @@ pub fn parse_connection_url(text: &str) -> Result<UrlFill, UrlError> {
     );
     let mut ssh = UrlSshFill::default();
     let mut saw_ssh_param = has_ssh_suffix;
+    let mut mongo_auth_source = None;
+    let mut mongo_replica_set = None;
+    let mut mongo_read_preference = None;
 
     for (key, value) in url.query_pairs() {
         let k = key.to_ascii_lowercase();
@@ -190,6 +248,15 @@ pub fn parse_connection_url(text: &str) -> Result<UrlFill, UrlError> {
                 if matches!(v_lower.as_str(), "true" | "1") {
                     tls = true;
                 }
+            }
+            "authsource" if is_mongo_opts => {
+                mongo_auth_source = non_empty(v_trimmed.to_string());
+            }
+            "replicaset" if is_mongo_opts => {
+                mongo_replica_set = non_empty(v_trimmed.to_string());
+            }
+            "readpreference" if is_mongo_opts => {
+                mongo_read_preference = non_empty(v_trimmed.to_string());
             }
             "user" | "username" if username.is_none() => {
                 username = non_empty(value.into_owned());
@@ -255,7 +322,43 @@ pub fn parse_connection_url(text: &str) -> Result<UrlFill, UrlError> {
         file_path: None,
         tls,
         ssh: saw_ssh_param.then_some(ssh),
+        mongo_use_srv,
+        mongo_additional_hosts,
+        mongo_auth_source,
+        mongo_replica_set,
+        mongo_read_preference,
     })
+}
+
+/// Validates an extra `host[:port]` entry (including `[ipv6]:port`) from a multi-host URI.
+fn validate_host_port(entry: &str) -> Result<(), UrlError> {
+    if let Some(rest) = entry.strip_prefix('[') {
+        let (host, after) = rest.split_once(']').ok_or(UrlError::NotAUrl)?;
+        if host.is_empty() {
+            return Err(UrlError::NotAUrl);
+        }
+        if let Some(port_s) = after.strip_prefix(':') {
+            let p = port_s.parse::<u16>().map_err(|_| UrlError::BadPort)?;
+            if p == 0 {
+                return Err(UrlError::BadPort);
+            }
+        } else if !after.is_empty() {
+            return Err(UrlError::NotAUrl);
+        }
+        return Ok(());
+    }
+    if let Some((host, port_s)) = entry.rsplit_once(':')
+        && !host.contains(':')
+    {
+        if host.is_empty() {
+            return Err(UrlError::NotAUrl);
+        }
+        let p = port_s.parse::<u16>().map_err(|_| UrlError::BadPort)?;
+        if p == 0 {
+            return Err(UrlError::BadPort);
+        }
+    }
+    Ok(())
 }
 
 /// Parses a compact `[user@]host[:port]` SSH target (e.g. `ops@bastion.internal:2222`).
@@ -309,7 +412,14 @@ pub fn connection_url(form: &ConnectionForm) -> Option<String> {
     if form_kind(form.engine) != FormKind::Server {
         return None;
     }
-    let scheme = url_scheme(form.engine)?;
+    let is_mongo_opts = form.engine.spec().options_kind == EngineOptionsKind::MongoDb;
+    let mongo_srv = is_mongo_opts
+        && parse_bool_extra(form.extra_fields.get("use_srv").map(String::as_str)).unwrap_or(false);
+    let scheme = if mongo_srv {
+        "mongodb+srv"
+    } else {
+        url_scheme(form.engine)?
+    };
     let host = form.host.trim();
     if host.is_empty() {
         return None;
@@ -319,15 +429,74 @@ pub fn connection_url(form: &ConnectionForm) -> Option<String> {
     } else {
         format!("{scheme}://{host}")
     };
-    let port = form.port.trim();
-    if !port.is_empty() {
-        url.push(':');
-        url.push_str(port);
+    if !mongo_srv {
+        let port = form.port.trim();
+        if !port.is_empty() {
+            url.push(':');
+            url.push_str(port);
+        }
+        if is_mongo_opts {
+            for extra in parse_additional_hosts(
+                form.extra_fields
+                    .get("additional_hosts")
+                    .map(String::as_str),
+            ) {
+                url.push(',');
+                url.push_str(&extra);
+            }
+        }
     }
     let database = form.database.trim();
     if !database.is_empty() {
         url.push('/');
         url.extend(utf8_percent_encode(database, PATH_KEEP));
+    }
+    if is_mongo_opts {
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(rs) = form
+            .extra_fields
+            .get("replica_set")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            params.push(("replicaSet", utf8_percent_encode(rs, PATH_KEEP).to_string()));
+        }
+        if let Some(auth_src) = form
+            .extra_fields
+            .get("auth_source")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            params.push((
+                "authSource",
+                utf8_percent_encode(auth_src, PATH_KEEP).to_string(),
+            ));
+        }
+        if let Some(rp) = form
+            .extra_fields
+            .get("read_preference")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            params.push((
+                "readPreference",
+                utf8_percent_encode(rp, PATH_KEEP).to_string(),
+            ));
+        }
+        if !mongo_srv && form.tls_enabled {
+            params.push(("tls", "true".to_string()));
+        }
+        if !params.is_empty() {
+            url.push('?');
+            for (i, (k, v)) in params.iter().enumerate() {
+                if i > 0 {
+                    url.push('&');
+                }
+                url.push_str(k);
+                url.push('=');
+                url.push_str(v);
+            }
+        }
     }
     Some(url)
 }
@@ -376,6 +545,11 @@ fn parse_file_url(engine: EngineKind, rest: &str) -> Result<UrlFill, UrlError> {
         file_path: Some(path),
         tls: false,
         ssh: None,
+        mongo_use_srv: false,
+        mongo_additional_hosts: Vec::new(),
+        mongo_auth_source: None,
+        mongo_replica_set: None,
+        mongo_read_preference: None,
     })
 }
 
@@ -397,6 +571,29 @@ impl ConnectionForm {
         set(&mut self.file_path, &fill.file_path);
         if let Some(port) = fill.port {
             self.port = port.to_string();
+        }
+        if fill.engine.spec().options_kind == EngineOptionsKind::MongoDb {
+            if fill.mongo_use_srv {
+                self.extra_fields.insert("use_srv".into(), "true".into());
+                self.port.clear();
+            } else {
+                self.extra_fields.remove("use_srv");
+            }
+            if !fill.mongo_additional_hosts.is_empty() {
+                self.extra_fields.insert(
+                    "additional_hosts".into(),
+                    fill.mongo_additional_hosts.join(", "),
+                );
+            }
+            for (key, val) in [
+                ("auth_source", &fill.mongo_auth_source),
+                ("replica_set", &fill.mongo_replica_set),
+                ("read_preference", &fill.mongo_read_preference),
+            ] {
+                if let Some(v) = val {
+                    self.extra_fields.insert(key.into(), v.clone());
+                }
+            }
         }
         if fill.tls {
             self.tls_enabled = true;
@@ -493,6 +690,55 @@ mod tests {
         assert_eq!(
             parse_for_engine("redis://h/0", EngineKind::MongoDb).err(),
             Some(UrlError::WrongEngine(EngineKind::MongoDb))
+        );
+    }
+
+    #[test]
+    fn parses_mongodb_srv_and_multihost_urls() {
+        let srv = parse_connection_url(
+            "mongodb+srv://alice:s3cr3t@cluster0.example.net/shop?authSource=admin&readPreference=secondaryPreferred",
+        )
+        .unwrap();
+        assert_eq!(srv.engine, EngineKind::MongoDb);
+        assert!(srv.tls);
+        assert!(srv.mongo_use_srv);
+        assert_eq!(srv.host.as_deref(), Some("cluster0.example.net"));
+        assert_eq!(srv.port, None);
+        assert_eq!(srv.database.as_deref(), Some("shop"));
+        assert_eq!(srv.mongo_auth_source.as_deref(), Some("admin"));
+        assert_eq!(
+            srv.mongo_read_preference.as_deref(),
+            Some("secondaryPreferred")
+        );
+
+        let multi = parse_connection_url(
+            "mongodb://u:p@h1.internal:27017,h2.internal:27018/app?replicaSet=rs0&authSource=admin&tls=true",
+        )
+        .unwrap();
+        assert_eq!(multi.engine, EngineKind::MongoDb);
+        assert!(!multi.mongo_use_srv);
+        assert_eq!(multi.host.as_deref(), Some("h1.internal"));
+        assert_eq!(multi.port, Some(27017));
+        assert_eq!(multi.mongo_additional_hosts, vec!["h2.internal:27018"]);
+        assert_eq!(multi.mongo_replica_set.as_deref(), Some("rs0"));
+        assert_eq!(multi.mongo_auth_source.as_deref(), Some("admin"));
+        assert!(multi.tls);
+
+        // Round-trip via ConnectionForm::apply_url and connection_url
+        let mut srv_form = ConnectionForm::new(EngineKind::MongoDb);
+        srv_form.apply_url(&srv);
+        let srv_url = connection_url(&srv_form).unwrap();
+        assert_eq!(
+            srv_url,
+            "mongodb+srv://cluster0.example.net/shop?authSource=admin&readPreference=secondaryPreferred"
+        );
+
+        let mut multi_form = ConnectionForm::new(EngineKind::MongoDb);
+        multi_form.apply_url(&multi);
+        let multi_url = connection_url(&multi_form).unwrap();
+        assert_eq!(
+            multi_url,
+            "mongodb://h1.internal:27017,h2.internal:27018/app?replicaSet=rs0&authSource=admin&tls=true"
         );
     }
 }

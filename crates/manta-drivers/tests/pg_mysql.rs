@@ -38,6 +38,7 @@ fn page_req() -> PageRequest {
         }],
         filter: Some("total > 5".into()),
         include_row_id: false,
+        ..Default::default()
     }
 }
 
@@ -48,6 +49,7 @@ fn edit() -> CellEdit {
         new_value: Value::Text("shipped".into()),
         extra_sets: vec![],
         limit_one: false,
+        unset_columns: Vec::new(),
     }
 }
 
@@ -511,6 +513,7 @@ async fn live_pg_roundtrip() {
                 }],
                 filter: Some("id > 0".into()),
                 include_row_id: false,
+                ..Default::default()
             },
         )
         .await
@@ -539,6 +542,7 @@ async fn live_pg_roundtrip() {
                     new_value: Value::Text("A".into()),
                     extra_sets: vec![],
                     limit_one: false,
+                    unset_columns: Vec::new(),
                 },
                 CellEdit {
                     primary_key: vec![("id".into(), Value::Int(2))],
@@ -546,6 +550,7 @@ async fn live_pg_roundtrip() {
                     new_value: Value::Text("9.25".into()),
                     extra_sets: vec![],
                     limit_one: false,
+                    unset_columns: Vec::new(),
                 },
             ],
         )
@@ -564,6 +569,7 @@ async fn live_pg_roundtrip() {
                     new_value: Value::Text("C".into()),
                     extra_sets: vec![],
                     limit_one: false,
+                    unset_columns: Vec::new(),
                 },
                 CellEdit {
                     primary_key: vec![("id".into(), Value::Int(3))],
@@ -571,6 +577,7 @@ async fn live_pg_roundtrip() {
                     new_value: Value::Null,
                     extra_sets: vec![],
                     limit_one: false,
+                    unset_columns: Vec::new(),
                 },
             ],
         )
@@ -595,6 +602,7 @@ async fn live_pg_roundtrip() {
                 new_value: Value::Text("x".into()),
                 extra_sets: vec![],
                 limit_one: false,
+                unset_columns: Vec::new(),
             }],
         )
         .await;
@@ -652,6 +660,7 @@ async fn live_pg_read_layer_blocks_nextval_and_insert() {
                 sort: Vec::new(),
                 filter: Some(format!("nextval('{s}') > 0")),
                 include_row_id: false,
+                ..Default::default()
             },
         )
         .await;
@@ -954,6 +963,7 @@ async fn live_mysql_roundtrip() {
                 }],
                 filter: Some("id > 0".into()),
                 include_row_id: false,
+                ..Default::default()
             },
         )
         .await
@@ -990,6 +1000,7 @@ async fn live_mysql_roundtrip() {
                     new_value: Value::Text("A".into()),
                     extra_sets: vec![],
                     limit_one: false,
+                    unset_columns: Vec::new(),
                 },
                 CellEdit {
                     primary_key: vec![("id".into(), Value::Int(2))],
@@ -997,6 +1008,7 @@ async fn live_mysql_roundtrip() {
                     new_value: Value::Text("9.25".into()),
                     extra_sets: vec![],
                     limit_one: false,
+                    unset_columns: Vec::new(),
                 },
             ],
         )
@@ -1014,6 +1026,7 @@ async fn live_mysql_roundtrip() {
                     new_value: Value::Text("C".into()),
                     extra_sets: vec![],
                     limit_one: false,
+                    unset_columns: Vec::new(),
                 },
                 CellEdit {
                     primary_key: vec![("id".into(), Value::Int(3))],
@@ -1021,6 +1034,7 @@ async fn live_mysql_roundtrip() {
                     new_value: Value::Null,
                     extra_sets: vec![],
                     limit_one: false,
+                    unset_columns: Vec::new(),
                 },
             ],
         )
@@ -1041,6 +1055,7 @@ async fn live_mysql_roundtrip() {
                 new_value: Value::Text("x".into()),
                 extra_sets: vec![],
                 limit_one: false,
+                unset_columns: Vec::new(),
             }],
         )
         .await;
@@ -1094,6 +1109,7 @@ async fn live_mysql_read_layer_blocks_insert() {
                 sort: Vec::new(),
                 filter: Some("1=1) UNION ALL SELECT 1 FROM (SELECT 1".into()),
                 include_row_id: false,
+                ..Default::default()
             },
         )
         .await;
@@ -1471,6 +1487,7 @@ async fn live_mysql_failed_edits_do_not_fire_cancels() {
         new_value: v,
         extra_sets: vec![],
         limit_one: false,
+        unset_columns: Vec::new(),
     };
     // Duplicate key, unknown column, empty primary key: routine errors.
     assert!(
@@ -1489,6 +1506,7 @@ async fn live_mysql_failed_edits_do_not_fire_cancels() {
         new_value: Value::Int(9),
         extra_sets: vec![],
         limit_one: false,
+        unset_columns: Vec::new(),
     };
     assert!(d.apply_edits(db, &t, &[no_pk]).await.is_err());
     // Failed reads and writes too.
@@ -1527,6 +1545,7 @@ async fn live_pg_failed_edits_do_not_fire_cancels() {
         new_value: v,
         extra_sets: vec![],
         limit_one: false,
+        unset_columns: Vec::new(),
     };
     assert!(
         d.apply_edits("postgres", &t, &[edit("id", Value::Int(2))])
@@ -2199,6 +2218,7 @@ async fn live_pg_apply_mutations_and_rollback() {
                     new_value: Value::Text("kept".into()),
                     extra_sets: vec![],
                     limit_one: false,
+                    unset_columns: Vec::new(),
                 }),
                 RowMutation::Delete(RowDelete {
                     primary_key: vec![("id".into(), Value::Int(2))],
@@ -2569,6 +2589,7 @@ async fn live_mysql_apply_mutations_and_rollback() {
                     new_value: Value::Text("kept".into()),
                     extra_sets: vec![],
                     limit_one: false,
+                    unset_columns: Vec::new(),
                 }),
                 RowMutation::Delete(RowDelete {
                     primary_key: vec![("id".into(), Value::Int(2))],
@@ -3038,6 +3059,7 @@ async fn ids_by_two_keys(d: &Arc<dyn DriverAdapter>, db: &str, t: &str) -> Vec<V
                 ],
                 filter: None,
                 include_row_id: false,
+                ..Default::default()
             },
         )
         .await

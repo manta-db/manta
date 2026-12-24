@@ -3531,7 +3531,8 @@ fn extract_snowflake_options(cfg: &ConnectionConfig) -> Result<ExtractedSnowflak
             | EngineOptions::Pinot { .. }
             | EngineOptions::BigQuery { .. }
             | EngineOptions::Databricks { .. }
-            | EngineOptions::Athena { .. },
+            | EngineOptions::Athena { .. }
+            | EngineOptions::MongoDb { .. },
         ) => Err(MantaError::Connection(
             "SnowflakeDriver requires Snowflake engine options".into(),
         )),
@@ -5302,6 +5303,7 @@ UhnnaHwk0w3EijNKgBrV2U5gXUI41dcmjTUqOhV4IYkxfVDfhHbBeUC0ylJ3pFM7\n\
                     }],
                     filter: Some("ID > 0".into()),
                     include_row_id: false,
+                    ..Default::default()
                 },
             )
             .await

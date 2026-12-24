@@ -798,6 +798,7 @@ impl DriverAdapter for MongoDbDriver {
                         is_primary,
                         constraint_name: None,
                         is_immutable: is_primary,
+                        ..Default::default()
                     });
                 }
             }

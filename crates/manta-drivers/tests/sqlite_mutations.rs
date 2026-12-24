@@ -42,6 +42,7 @@ async fn insert_update_delete_in_one_transaction() {
             new_value: Value::Text("renamed".into()),
             extra_sets: vec![],
             limit_one: false,
+            unset_columns: Vec::new(),
         }),
         RowMutation::Insert(RowInsert {
             values: vec![
@@ -160,6 +161,7 @@ async fn keyless_table_rowid_updates_and_deletes_single_duplicate_row() {
                 filter: None,
                 sort: Vec::new(),
                 include_row_id: true,
+                ..Default::default()
             },
         )
         .await
@@ -183,6 +185,7 @@ async fn keyless_table_rowid_updates_and_deletes_single_duplicate_row() {
                 new_value: Value::Text("edited".into()),
                 extra_sets: vec![("body".into(), Value::Null)],
                 limit_one: false,
+                unset_columns: Vec::new(),
             })],
         )
         .await
@@ -235,6 +238,7 @@ async fn keyless_table_rowid_updates_and_deletes_single_duplicate_row() {
                 filter: None,
                 sort: Vec::new(),
                 include_row_id: true,
+                ..Default::default()
             },
         )
         .await

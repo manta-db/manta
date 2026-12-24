@@ -471,6 +471,7 @@ impl DriverAdapter for MsSqlDriver {
                 is_primary: matches!(r[4], Value::Bool(true) | Value::Int(1)),
                 constraint_name: None,
                 is_immutable: false,
+                ..Default::default()
             });
             entry.columns.push(r[5].to_string());
         }
@@ -730,6 +731,7 @@ mod tests {
                 sort: vec![],
                 filter: Some("total > 10".into()),
                 include_row_id: false,
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -754,6 +756,7 @@ mod tests {
                 }],
                 filter: None,
                 include_row_id: false,
+                ..Default::default()
             },
         );
         assert_eq!(

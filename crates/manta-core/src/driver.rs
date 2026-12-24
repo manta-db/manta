@@ -67,6 +67,12 @@ pub struct PageRequest {
     /// PostgreSQL) return them in [`QueryResult::row_ids`] without adding a visible column.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_row_id: bool,
+    /// Optional projection document (e.g. MongoDB `{ "name": 1, "email": 1 }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection: Option<String>,
+    /// When true on Document engines, serialize documents in lossless Canonical Extended JSON.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub canonical_extjson: bool,
 }
 
 /// Typed cell or field value returned by driver queries.
@@ -129,7 +135,7 @@ pub struct ColumnInfo {
 }
 
 /// Metadata describing an index on a database object.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexInfo {
     pub name: String,
     pub columns: Vec<String>,
@@ -142,6 +148,21 @@ pub struct IndexInfo {
     /// True for non-droppable engine-managed / EXCLUDE-backed indexes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_immutable: bool,
+    /// Raw engine key specification JSON/expression (e.g. MongoDB `{ "email": 1 }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_spec: Option<String>,
+    /// True when the index is sparse (only indexes documents containing the indexed field).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_sparse: bool,
+    /// Optional TTL expiration in seconds (`expireAfterSeconds` on MongoDB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<i64>,
+    /// Optional partial filter expression JSON/SQL (`partialFilterExpression` on MongoDB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_filter: Option<String>,
+    /// Optional index storage size in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
 }
 
 /// Metadata describing a foreign key constraint on a database object.
@@ -332,6 +353,9 @@ pub struct CellEdit {
     /// When true on MySQL/MariaDB, appends `LIMIT 1` to guard keyless all-column updates.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub limit_one: bool,
+    /// Field paths to remove from a document (`$unset` on MongoDB).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unset_columns: Vec<String>,
 }
 
 /// New row to insert. Omitted columns use the table's DEFAULT / NULL.
@@ -974,6 +998,11 @@ mod tests {
             is_primary: false,
             constraint_name: None,
             is_immutable: false,
+            key_spec: None,
+            is_sparse: false,
+            ttl_seconds: None,
+            partial_filter: None,
+            size_bytes: None,
         };
         let v = serde_json::to_value(&idx).unwrap();
         let obj = v.as_object().unwrap();
@@ -1061,6 +1090,45 @@ mod tests {
         assert!(!del.limit_one);
         let del_v = serde_json::to_value(&del).unwrap();
         assert!(del_v.get("limit_one").is_none());
+    }
+
+    #[test]
+    fn page_request_and_cell_edit_backward_compat_json() {
+        let req: PageRequest =
+            serde_json::from_str(r#"{"object":"users","limit":50,"offset":0}"#).unwrap();
+        assert_eq!(req.projection, None);
+        assert!(!req.canonical_extjson);
+        let req_v = serde_json::to_value(&req).unwrap();
+        assert!(req_v.get("projection").is_none());
+        assert!(req_v.get("canonical_extjson").is_none());
+
+        let idx: IndexInfo = serde_json::from_str(
+            r#"{"name":"email_1","columns":["email"],"is_unique":true,"is_primary":false}"#,
+        )
+        .unwrap();
+        assert_eq!(idx.key_spec, None);
+        assert!(!idx.is_sparse);
+        assert_eq!(idx.ttl_seconds, None);
+        assert_eq!(idx.partial_filter, None);
+        assert_eq!(idx.size_bytes, None);
+        let idx_v = serde_json::to_value(&idx).unwrap();
+        for key in [
+            "key_spec",
+            "is_sparse",
+            "ttl_seconds",
+            "partial_filter",
+            "size_bytes",
+        ] {
+            assert!(idx_v.get(key).is_none(), "expected {key} to be omitted");
+        }
+
+        let edit: CellEdit = serde_json::from_str(
+            r#"{"primary_key":[["_id",{"Text":"1"}]],"column":"name","new_value":{"Text":"Alice"}}"#,
+        )
+        .unwrap();
+        assert!(edit.unset_columns.is_empty());
+        let edit_v = serde_json::to_value(&edit).unwrap();
+        assert!(edit_v.get("unset_columns").is_none());
     }
 
     fn routine(kind: RoutineKind, name: &str) -> RoutineInfo {

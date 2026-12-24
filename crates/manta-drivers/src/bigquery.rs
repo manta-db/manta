@@ -3422,7 +3422,8 @@ fn extract_bigquery_options(cfg: &ConnectionConfig) -> Result<ExtractedBigQueryO
             | EngineOptions::Pinot { .. }
             | EngineOptions::Snowflake { .. }
             | EngineOptions::Databricks { .. }
-            | EngineOptions::Athena { .. },
+            | EngineOptions::Athena { .. }
+            | EngineOptions::MongoDb { .. },
         )
         | None => Err(MantaError::Connection(
             "BigQuery connection requires BigQuery engine options (`project_id`)".into(),
@@ -4278,6 +4279,7 @@ UhnnaHwk0w3EijNKgBrV2U5gXUI41dcmjTUqOhV4IYkxfVDfhHbBeUC0ylJ3pFM7\n\
                     sort: Vec::new(),
                     filter: None,
                     include_row_id: false,
+                    ..Default::default()
                 },
             )
             .await
@@ -4323,6 +4325,7 @@ UhnnaHwk0w3EijNKgBrV2U5gXUI41dcmjTUqOhV4IYkxfVDfhHbBeUC0ylJ3pFM7\n\
                     }],
                     filter: Some("event_name = 'purchase'".into()),
                     include_row_id: false,
+                    ..Default::default()
                 },
             )
             .await
@@ -5494,6 +5497,7 @@ UhnnaHwk0w3EijNKgBrV2U5gXUI41dcmjTUqOhV4IYkxfVDfhHbBeUC0ylJ3pFM7\n\
                     sort: Vec::new(),
                     filter: None,
                     include_row_id: false,
+                    ..Default::default()
                 },
             )
             .await
@@ -5727,6 +5731,7 @@ UhnnaHwk0w3EijNKgBrV2U5gXUI41dcmjTUqOhV4IYkxfVDfhHbBeUC0ylJ3pFM7\n\
                     sort: Vec::new(),
                     filter: None,
                     include_row_id: false,
+                    ..Default::default()
                 },
             )
             .await

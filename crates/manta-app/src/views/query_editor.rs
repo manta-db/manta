@@ -713,6 +713,7 @@ impl QueryView {
             sort: Vec::new(),
             filter: Some(target.filter),
             include_row_id: false,
+            ..Default::default()
         };
         let job = self.runtime.spawn(async move {
             let driver = manager.driver(&conn).await?;

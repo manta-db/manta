@@ -1922,6 +1922,7 @@ impl StagedEdits {
                 new_value: value,
                 extra_sets: Vec::new(),
                 limit_one: false,
+                unset_columns: Vec::new(),
             }),
         }
     }

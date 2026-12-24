@@ -50,6 +50,7 @@ fn page(object: &str, sort: Vec<SortSpec>, filter: Option<&str>) -> PageRequest 
         sort,
         filter: filter.map(str::to_string),
         include_row_id: true,
+        ..Default::default()
     }
 }
 
@@ -210,6 +211,7 @@ async fn writes_mutations_and_stream() {
                     new_value: Value::Text("Cyd".into()),
                     extra_sets: vec![],
                     limit_one: false,
+                    unset_columns: Vec::new(),
                 }),
             ],
         )

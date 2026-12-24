@@ -366,6 +366,7 @@ fn object_schema(
                     is_primary,
                     constraint_name: cname,
                     is_immutable: false,
+                    ..Default::default()
                 });
             }
         }
@@ -394,6 +395,7 @@ fn object_schema(
                 is_primary: false,
                 constraint_name: None,
                 is_immutable: false,
+                ..Default::default()
             })
         })
         .map_err(db_err)?

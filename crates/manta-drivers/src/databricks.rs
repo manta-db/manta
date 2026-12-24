@@ -2725,7 +2725,8 @@ fn extract_databricks_options(cfg: &ConnectionConfig) -> Result<ExtractedDatabri
             | EngineOptions::Pinot { .. }
             | EngineOptions::Snowflake { .. }
             | EngineOptions::BigQuery { .. }
-            | EngineOptions::Athena { .. },
+            | EngineOptions::Athena { .. }
+            | EngineOptions::MongoDb { .. },
         ) => Err(MantaError::Connection(
             "DatabricksDriver requires Databricks engine options".into(),
         )),
@@ -4041,6 +4042,7 @@ mod tests {
                     }],
                     filter: Some("id > 0".into()),
                     include_row_id: false,
+                    ..Default::default()
                 },
             )
             .await
@@ -4615,6 +4617,7 @@ mod tests {
                     sort: vec![],
                     filter: Some("1=1); DROP TABLE events; --".into()),
                     include_row_id: false,
+                    ..Default::default()
                 },
             )
             .await

@@ -492,6 +492,7 @@ mod tests {
             new_value: Value::Text("b".into()),
             extra_sets: vec![],
             limit_one: true,
+            unset_columns: Vec::new(),
         };
         assert_eq!(
             build_edit_sql_in(EngineKind::MsSql, Some("dbo"), "users", &edit).unwrap(),
@@ -555,6 +556,7 @@ mod tests {
                 key("total", SortDirection::Desc),
             ],
             include_row_id: false,
+            ..Default::default()
         };
         let (my, _) = build_page_sql_in(EngineKind::MySql, None, &req);
         assert_eq!(
@@ -572,6 +574,7 @@ mod tests {
             filter: None,
             sort: Vec::new(),
             include_row_id: true,
+            ..Default::default()
         };
         let (sq, _) = build_page_sql_in(EngineKind::Sqlite, None, &req);
         assert_eq!(
@@ -596,6 +599,7 @@ mod tests {
             new_value: Value::Text("a".into()),
             extra_sets: vec![("body".into(), Value::Null)],
             limit_one: false,
+            unset_columns: Vec::new(),
         };
         assert_eq!(
             build_edit_sql_in(EngineKind::Postgres, Some("public"), "notes", &pg_edit).unwrap(),
@@ -617,6 +621,7 @@ mod tests {
             new_value: Value::Text("b".into()),
             extra_sets: vec![],
             limit_one: true, // ignored on SQLite
+            unset_columns: Vec::new(),
         };
         assert_eq!(
             build_edit_sql_in(EngineKind::Sqlite, None, "notes", &sq_edit).unwrap(),
@@ -638,6 +643,7 @@ mod tests {
             new_value: Value::Text("new".into()),
             extra_sets: vec![("score".into(), Value::Int(8))],
             limit_one: true,
+            unset_columns: Vec::new(),
         };
         assert_eq!(
             build_edit_sql_in(EngineKind::MySql, Some("shop"), "notes", &my_edit).unwrap(),

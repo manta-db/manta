@@ -49,6 +49,7 @@ fn events() -> ObjectSchema {
                 is_primary: false,
                 constraint_name: None,
                 is_immutable: false,
+                ..Default::default()
             },
             IndexInfo {
                 name: "sqlite_autoindex_events_1".into(),
@@ -57,6 +58,7 @@ fn events() -> ObjectSchema {
                 is_primary: false,
                 constraint_name: None,
                 is_immutable: false,
+                ..Default::default()
             },
         ],
         foreign_keys: vec![ForeignKeyInfo {

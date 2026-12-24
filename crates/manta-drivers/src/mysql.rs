@@ -1520,6 +1520,7 @@ impl DriverAdapter for MySqlDriver {
                     columns: Vec::new(),
                     constraint_name: None,
                     is_immutable: false,
+                    ..Default::default()
                 });
             }
             indexes.last_mut().expect("pushed").columns.push(col_name);

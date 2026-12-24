@@ -52,6 +52,7 @@ async fn filter_sort_stage_two_cells_commit_and_reload() {
         sort: next_sort(&next_sort(&[], "id", false), "id", false),
         filter,
         include_row_id: false,
+        ..Default::default()
     };
     let page = d.fetch_page("main", request.clone()).await.unwrap();
     assert_eq!(page.rows.len(), PAGE_SIZE);

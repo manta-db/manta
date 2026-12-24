@@ -440,6 +440,7 @@ pub(crate) fn parse_questdb_columns(
                 is_primary: false,
                 constraint_name: None,
                 is_immutable: true,
+                ..Default::default()
             });
         }
     }
@@ -612,7 +613,8 @@ pub(crate) fn should_resolve_redshift_iam(
                     | EngineOptions::Snowflake { .. }
                     | EngineOptions::BigQuery { .. }
                     | EngineOptions::Databricks { .. }
-                    | EngineOptions::Athena { .. },
+                    | EngineOptions::Athena { .. }
+                    | EngineOptions::MongoDb { .. },
                 ) => cfg.aws_iam.is_some() && password_empty,
             }
         }
@@ -1752,6 +1754,7 @@ async fn pg_objects_schema(
                 _ => None,
             },
             is_immutable: contype.as_deref() == Some("x"),
+            ..Default::default()
         });
     }
     for r in &foreign_keys {
@@ -1871,6 +1874,7 @@ async fn redshift_objects_schema(
                 is_primary,
                 constraint_name: Some(cname),
                 is_immutable: false,
+                ..Default::default()
             });
         }
     }
@@ -3874,6 +3878,7 @@ mod tests {
             }],
             filter: Some("sym = 'BTC'".into()),
             include_row_id: true,
+            ..Default::default()
         };
         let (page0, count0) =
             build_page_sql_for_flavor(PostgresFlavor::QuestDb, EngineKind::QuestDb, None, &req0);
@@ -3952,6 +3957,7 @@ mod tests {
             new_value: Value::Float(2.0),
             extra_sets: vec![],
             limit_one: false,
+            unset_columns: Vec::new(),
         };
         assert!(matches!(
             driver.apply_edits("qdb", "trades", std::slice::from_ref(&edit)).await,
@@ -4612,6 +4618,7 @@ mod tests {
                         sort: Vec::new(),
                         filter: Some("1=1); DROP TABLE trades; --".into()),
                         include_row_id: false,
+                        ..Default::default()
                     },
                 )
                 .await,
@@ -4629,6 +4636,7 @@ mod tests {
                         sort: Vec::new(),
                         filter: None,
                         include_row_id: false,
+                        ..Default::default()
                     },
                 )
                 .await

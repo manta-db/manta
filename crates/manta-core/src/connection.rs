@@ -420,6 +420,18 @@ pub enum EngineOptions {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         aws_profile: Option<String>,
     },
+    MongoDb {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        use_srv: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        additional_hosts: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_source: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replica_set: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read_preference: Option<String>,
+    },
 }
 
 /// Persistent connection metadata (excluding raw secret material).
@@ -828,6 +840,35 @@ mod tests {
         assert_eq!(val["engine_options"]["kind"], "snowflake");
         let round_trip: ConnectionConfig = serde_json::from_value(val).unwrap();
         assert_eq!(round_trip.engine_options, cfg.engine_options);
+    }
+
+    #[test]
+    fn engine_options_mongodb_round_trip() {
+        let minimal: EngineOptions = serde_json::from_str(r#"{"kind":"mongo_db"}"#).unwrap();
+        assert_eq!(
+            minimal,
+            EngineOptions::MongoDb {
+                use_srv: false,
+                additional_hosts: Vec::new(),
+                auth_source: None,
+                replica_set: None,
+                read_preference: None,
+            }
+        );
+        let minimal_json = serde_json::to_string(&minimal).unwrap();
+        assert_eq!(minimal_json, r#"{"kind":"mongo_db"}"#);
+
+        let full = EngineOptions::MongoDb {
+            use_srv: true,
+            additional_hosts: vec!["h2.internal:27018".into()],
+            auth_source: Some("admin".into()),
+            replica_set: Some("rs0".into()),
+            read_preference: Some("secondaryPreferred".into()),
+        };
+        let val = serde_json::to_value(&full).unwrap();
+        assert_eq!(val["kind"], "mongo_db");
+        let back: EngineOptions = serde_json::from_value(val).unwrap();
+        assert_eq!(back, full);
     }
 
     #[test]

@@ -237,7 +237,8 @@ fn extract_pinot_options(cfg: &ConnectionConfig) -> (Option<&str>, HttpAuthMode)
             | EngineOptions::Snowflake { .. }
             | EngineOptions::BigQuery { .. }
             | EngineOptions::Databricks { .. }
-            | EngineOptions::Athena { .. },
+            | EngineOptions::Athena { .. }
+            | EngineOptions::MongoDb { .. },
         )
         | None => (None, HttpAuthMode::None),
     }
@@ -2001,6 +2002,7 @@ mod tests {
             filter: Some("1=1); DROP TABLE events --".into()),
             sort: vec![],
             include_row_id: false,
+            ..Default::default()
         };
         let err = drv.fetch_page("default", bad_page).await.unwrap_err();
         assert!(matches!(err, MantaError::QueryRejected(_)), "got {err:?}");
@@ -2197,6 +2199,7 @@ mod tests {
                         direction: SortDirection::Desc,
                     }],
                     include_row_id: false,
+                    ..Default::default()
                 },
             )
             .await
@@ -2213,6 +2216,7 @@ mod tests {
                     filter: None,
                     sort: vec![],
                     include_row_id: false,
+                    ..Default::default()
                 },
             )
             .await

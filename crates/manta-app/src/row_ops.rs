@@ -735,6 +735,7 @@ mod tests {
                 new_value: Value::Text("Edited".into()),
                 extra_sets: vec![],
                 limit_one: false,
+                unset_columns: Vec::new(),
             })]
         );
     }
@@ -766,6 +767,7 @@ mod tests {
                     new_value: Value::Text("Upd".into()),
                     extra_sets: vec![],
                     limit_one: false,
+                    unset_columns: Vec::new(),
                 }),
                 RowMutation::Insert(RowInsert {
                     values: vec![("name".into(), Value::Text("New".into()))],
@@ -958,6 +960,7 @@ mod tests {
                 new_value: Value::Text("New".into()),
                 extra_sets: vec![("body".into(), Value::Null)],
                 limit_one: false,
+                unset_columns: Vec::new(),
             })
         );
         let pg_sql = pg.preview_sql_with_limit(EngineKind::Postgres, "public.notes", false);

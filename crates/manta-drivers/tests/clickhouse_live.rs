@@ -111,6 +111,7 @@ async fn live_clickhouse_smoke() {
                 sort: Vec::new(),
                 filter: None,
                 include_row_id: false,
+                ..Default::default()
             },
         )
         .await

@@ -515,6 +515,7 @@ pub fn build_restore_mutations(reviews: &[RowReview]) -> Vec<RowMutation> {
                         .map(|c| (c.column.clone(), c.before.clone()))
                         .collect(),
                     limit_one: false,
+                    unset_columns: Vec::new(),
                 }));
             }
             ReviewKind::Delete(d) => {

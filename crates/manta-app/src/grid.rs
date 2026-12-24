@@ -1635,6 +1635,7 @@ mod tests {
                 is_primary: false,
                 constraint_name: None,
                 is_immutable: false,
+                ..Default::default()
             }],
         );
         assert_eq!(
@@ -1653,6 +1654,7 @@ mod tests {
                     is_primary: false,
                     constraint_name: None,
                     is_immutable: false,
+                    ..Default::default()
                 },
                 IndexInfo {
                     name: "idx_slug".into(),
@@ -1661,6 +1663,7 @@ mod tests {
                     is_primary: false,
                     constraint_name: None,
                     is_immutable: false,
+                    ..Default::default()
                 },
             ],
         );
