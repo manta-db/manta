@@ -6,7 +6,7 @@ Manta is a Cargo workspace with seven crates. Two binaries ship together: `manta
 
 - `Cargo.toml` (root): workspace members, `[workspace.dependencies]`, `[patch.crates-io]` for vendored XIM crates, `[profile.dev]` debug settings.
 - `crates/manta-app/Cargo.toml`: app deps (gpui-kit with `tree-sitter-sql`, rusqlite, ring, resvg, ...). It has no features of its own.
-- `crates/manta-drivers/Cargo.toml`: engine feature flags (`sqlite`, `sqlcipher`, `postgres`, `mysql`, `duckdb`, `clickhouse`, `mssql`, `redis`, `mongodb`).
+- `crates/manta-drivers/Cargo.toml`: engine feature flags (`sqlite`, `sqlcipher`, `postgres`, `redshift`, `questdb`, `mysql`, `doris`, `starrocks`, `duckdb`, `clickhouse`, `trino`, `presto`, `druid`, `pinot`, `snowflake`, `bigquery`, `databricks`, `athena`, `mssql`, `redis`, `mongodb`).
 - `crates/manta-e2e/`: test-only crate (`publish = false`, empty `src/lib.rs`). Its test is `tests/sqlite_agent_flow.rs`.
 - `crates/manta-app/examples/license.rs`: offline tool to `keygen` and `issue` Pro license keys.
 - `.github/workflows/ci.yml`: build, test and clippy on Linux, macOS and Windows. `release.yml` also calls it (`workflow_call`) on tags.

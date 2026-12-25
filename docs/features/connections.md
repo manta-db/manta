@@ -54,7 +54,9 @@ A connection is a persisted `ConnectionConfig`: JSON with no secrets, plus one s
    - Choosing a tile creates `ConnectionForm::new(engine)`, with the port prefilled by `default_port`.
 2. Form tabs come from `tabs_for_engine`:
    - Server engines: General, Ssh, Tls, Safety.
-   - File engines: General, Safety.
+   - File engines: General, Safety (SQLite also has Ssh).
+   - Cloud engines (Snowflake, BigQuery, Databricks, Athena): fields and auth modes come from the engine's declarative `CloudFormSpec`; there is no Ssh tab. Interactive auth modes use the PKCE browser flow in `manta-drivers` and store tokens in the keyring.
+   - Engine-specific settings (`EngineSpec::server_extra_fields`, for example MongoDB's replica set) are saved in `ConnectionConfig::engine_options` (`EngineOptions`).
    - SQLite additionally gets Ssh, for remote SQLite over SSH.
    - The Ssh tab carries a `TunnelMode` (Off / Ssh / Command). SSH-profile, SOCKS5 and IAM fields are also on the form.
 3. Paste URL: `parse_for_engine` → `apply_url`.

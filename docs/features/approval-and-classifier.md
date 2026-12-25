@@ -36,8 +36,8 @@ Every agent statement is classified before it reaches a driver. The connection's
 
 ### Classification
 
-1. **SQL engines** (Postgres, MySQL/MariaDB, SQLite, MSSQL, ClickHouse, DuckDB):
-   - `Parser::parse_sql` runs with the engine's dialect. A parse error gives `Unknown`, with two exceptions:
+1. **SQL engines** (`ClassifierKind::Sql`, every engine except MongoDB and Redis):
+   - `Parser::parse_sql` runs with the dialect in the engine's `SqlSyntaxSpec::parser_dialect` (`SqlParserDialectKind`). A parse error gives `Unknown`, with two exceptions:
      - ClickHouse `INTO OUTFILE` gives `Write`.
      - DuckDB `SUMMARIZE <table>` gives `Read`.
    - An empty batch gives `Unknown`.
@@ -49,16 +49,16 @@ Every agent statement is classified before it reaches a driver. The connection's
      - `Create*`, `Alter*`, `Drop`, `Truncate`, grants -> `Ddl`.
    - `SELECT ... INTO` -> `Write`.
    - Postgres `SET LOCAL` and `SET TRANSACTION` (`is_transaction_scoped_set`) -> `Write` instead of `SessionSwitch`.
-   - Function calls in expressions or table factors are checked by `function_effect` per engine (e.g. PG `set_config`, `pg_advisory_*` -> `SessionSwitch`; MySQL `load_file`, SQLite `load_extension`/`writefile` -> `Write`). A trailing `*` in a table entry is a prefix glob (`pattern_matches`).
+   - Function calls in expressions or table factors are checked by `function_effect` per engine (e.g. PG `set_config`, `pg_advisory_*` -> `SessionSwitch`; MySQL `load_file`, SQLite `load_extension`/`writefile` -> `Write`). A trailing `*` in a table entry is a prefix glob (`pattern_matches`). `SqlSyntaxSpec::extra_dangerous_functions` adds engine-specific entries on top.
    - A mixed batch takes the highest-ranked kind.
 3. **Mongo** (`classify_mongo`):
    - `use <db>` -> `SessionSwitch`.
-   - Input must be `db.<coll>.<op>(...)`, `db.getCollection(...).<op>(...)` or `db.runCommand({...})`. Trailing content after the call's closing `)` -> `Unknown`, which blocks `; db.x.drop()` smuggling.
-   - `find`, `count*`, `distinct` (with JSON-object filters) -> `Read`.
+   - Input must be `db.<coll>.<op>(...)`, `db.getCollection(...).<op>(...)` `db.runCommand({...})`, `db.adminCommand({...})` or `db.createCollection(...)`. Arguments may use relaxed JSON (`classifier/mql_relax.rs`). Only the cursor chains in `ALLOWED_CURSOR_CHAINS` (`sort`, `skip`, `limit`, `projection`, `maxTimeMS`, `explain`) may follow. Any other trailing content -> `Unknown`, which blocks `; db.x.drop()` smuggling.
+   - `find`, `count*`, `distinct` (with JSON-object filters), `getIndexes`, `listIndexes`, `stats` and `validate` without `repair` -> `Read`.
    - `insert*`, `update*`, `replaceOne`, `delete*`, `findOneAnd*`, `bulkWrite` -> `Write`.
    - Index and collection create/drop/rename -> `Ddl`.
    - `aggregate` with `$out` or `$merge` -> `Write`.
-   - `runCommand` is checked against `READ_ONLY_RUN_COMMANDS`.
+   - `runCommand` is checked against `READ_ONLY_RUN_COMMANDS`, `adminCommand` against `READ_ONLY_ADMIN_COMMANDS`. The first key in document order is the command; duplicate top-level keys -> `Unknown`.
 4. **Redis** (`classify_redis`):
    - `parse_cli_tokens` handles quotes and escapes, and rejects unquoted `\r`/`\n` (no multi-command batches).
    - The first token is looked up in `READ_ONLY_COMMANDS`, `SESSION_SWITCH_COMMANDS` (`SELECT`, `AUTH`, `HELLO`, `SUBSCRIBE`, `MONITOR`, `QUIT`, `RESET`, ...), `WRITE_COMMANDS` and `DDL_ADMIN_COMMANDS`.

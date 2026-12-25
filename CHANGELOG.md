@@ -1,5 +1,35 @@
 # Manta changelog
 
+## [0.2.0] - Unreleased
+
+Twelve analytics engines, and a full workspace for MongoDB. Manta now connects to 21 database engines.
+
+### New
+- **Twelve new engines, all for analytics.**
+  - Amazon Redshift, Apache Doris, StarRocks and QuestDB.
+  - Trino, Presto, Apache Druid and Apache Pinot, over HTTP with no sign-in, a username and password, or a bearer token.
+  - Snowflake, Google BigQuery, Databricks SQL and Amazon Athena, each with its own connection form.
+  - Agent statements on every new engine are classified before they run, and functions that write or export data count as writes.
+- **Cloud sign-in.**
+  - Sign in through your browser for Snowflake, BigQuery and Databricks.
+  - Snowflake key pairs and access tokens, BigQuery service accounts and Google application default credentials, Databricks access tokens and service principals.
+  - AWS profiles, environment variables, access keys and AWS CLI SSO for Athena. IAM sign-in for Redshift, provisioned and Serverless.
+  - Tokens and keys live in your OS keyring.
+- **MongoDB collections open in their own tab.**
+  - Documents as a table, a tree or JSON. Edits are staged, and a commit changes only the fields you touched.
+  - Create and drop indexes, sample a collection to see its schema, and build aggregation pipelines stage by stage.
+  - Filter, project and sort, and save filters per collection.
+  - Import JSON, NDJSON, CSV and XLSX. Export documents as JSON, NDJSON or CSV.
+  - Connect with mongodb+srv, several hosts, a replica set, an auth source and a read preference.
+  - Queries accept shell-style syntax such as unquoted keys, and chained calls such as .sort() and .limit().
+  - Explain with execution stats, a server dashboard, backup and restore with mongodump and mongorestore, and mongosh in a terminal.
+- **More for DuckDB and ClickHouse.**
+  - Back up and restore a DuckDB file with no extra tools.
+  - Create and alter ClickHouse tables, see its server dashboard, and open clickhouse-client in a terminal.
+
+### Changed
+- ClickHouse reads are checked by Manta's classifier in the driver, as well as by the server's read-only mode.
+
 ## [0.1.0] - 2026-12-14
 
 The first release of Manta: a desktop database client where AI agents work beside your data, and every write they ask for waits for you.

@@ -1,9 +1,10 @@
 # Server Dashboard
 
-The Server Dashboard is a per-worktree workspace tab (`TabKind::ServerDashboard`) with three sub-tabs. **Sessions** shows live sessions and summary metrics, with Cancel/Terminate actions (PostgreSQL, MySQL, MariaDB). **Maintenance** runs engine-specific commands such as VACUUM, ANALYZE, REINDEX, OPTIMIZE/CHECK TABLE, PRAGMA integrity_check and CHECKPOINT (PostgreSQL, MySQL, MariaDB, SQLite, DuckDB). **Users & Roles** lists roles and their grants and builds GRANT/REVOKE statements (PostgreSQL, MySQL, MariaDB). The code has two layers. The domain layer has no GPUI and builds SQL strings, parses results and runs safety checks. The GPUI view runs those strings through the connection's driver on the tokio runtime.
+The Server Dashboard is a per-worktree workspace tab (`TabKind::ServerDashboard`) with three sub-tabs. **Sessions** shows live sessions and summary metrics, with Cancel/Terminate actions (PostgreSQL, MySQL, MariaDB, ClickHouse, Redshift, Doris, StarRocks, Trino, Presto, Druid, Snowflake, BigQuery, Databricks, MongoDB). **Maintenance** runs engine-specific commands such as VACUUM, ANALYZE, REINDEX, OPTIMIZE/CHECK TABLE, PRAGMA integrity_check and CHECKPOINT, plus validate, collStats and compact on MongoDB (PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, ClickHouse, Redshift, Doris, StarRocks, MongoDB). **Users & Roles** lists roles and their grants and builds GRANT/REVOKE statements (PostgreSQL, MySQL, MariaDB, ClickHouse, Redshift, Doris, StarRocks, MongoDB). Per-engine behavior lives in a `DashboardDialect` resolved by `server_dashboard::dashboard_dialect`; the `EngineFeatures` flags `supports_sessions`, `supports_maintenance` and `supports_users_roles` must match it. The code has two layers. The domain layer has no GPUI and builds SQL strings, parses results and runs safety checks. The GPUI view runs those strings through the connection's driver on the tokio runtime.
 
 ## Key files
-- `crates/manta-app/src/server_dashboard.rs`: GPUI-free domain logic. It holds the per-engine SQL builders, result parsers, filters, access checks and formatters, plus unit tests in `mod tests`.
+- `crates/manta-app/src/server_dashboard/mod.rs`: GPUI-free domain logic: shared types, filters, access checks and formatters.
+- `crates/manta-app/src/server_dashboard/dialect.rs`: the `DashboardDialect` trait and the `dashboard_dialect` resolver. One file per engine family next to it holds that family's SQL builders and result parsers.
 - `crates/manta-app/src/views/server_dashboard.rs`: `ServerDashboardView`. It holds view state, async loading, auto-refresh, confirmation flows, rendering, the RightDock inspector element and the header controls. Its unit tests are in `mod header_tests`.
 - `crates/manta-app/src/panes/mod.rs`: `Shell` wiring. Relevant items: the `server_dashboards` map, `ensure_server_dashboard_views`, `open_server_dashboard`, `open_server_dashboard_in_active`, event subscription, `close_tab` cleanup, connection removal cleanup, the `set_connection_meta` push on connection list changes, and the `ActiveInspectorKind::ServerDashboard` / `WeakInspectorHost::ServerDashboard` inspector plumbing.
 - `crates/manta-app/src/state.rs`: `TabKind::ServerDashboard` (title "Server Dashboard") and `Worktree::open_server_dashboard`, which keeps one tab per worktree. Its test is `open_server_dashboard_is_singleton_per_worktree`.
@@ -16,7 +17,7 @@ The Server Dashboard is a per-worktree workspace tab (`TabKind::ServerDashboard`
 ## Core types & functions
 `server_dashboard.rs` (domain):
 - `DashboardSubTab { Sessions, Maintenance, UsersRoles }`: the sub-tab selector.
-- `supports_sessions(engine)` / `supports_users_roles(engine)`: true only for Postgres, MySql and MariaDb.
+- `supports_sessions(engine)` / `supports_users_roles(engine)`: read the engine's dashboard support; see the engine lists above.
 - `default_sub_tab(engine)`: returns Sessions if the engine supports sessions, otherwise Maintenance.
 - `ServerSession`: one session row with `id`, `user`, `database`, `state`, `command`, `duration_secs`, `wait_event`, `client_addr`, `query`, `is_self` and `is_active`.
 - `ServerMetrics`: `active_connections`, `total_connections`, `max_connections`, `uptime_secs`, `server_version`, and `extra: Vec<(String, String)>` for engine-specific cards.

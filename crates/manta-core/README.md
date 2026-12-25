@@ -4,7 +4,7 @@ pure-rust domain layer shared by every crate in the workspace — zero UI and ze
 
 ## modules
 
-- `engine_spec` — declarative `EngineSpec`, `SqlSyntaxSpec`, `EngineFeatures`, `ReleaseStatus`, and `DialectSupport<T>` for all 9 engines.
+- `engine_spec` — declarative `EngineSpec`, `SqlSyntaxSpec`, `EngineFeatures`, `ReleaseStatus`, and `DialectSupport<T>` for all 21 engines.
 - `classifier` — parses and classifies SQL (`sqlparser`), MongoDB MQL, and Redis commands before they reach a driver, enforcing dialect-inherited dangerous-function blocklists.
 - `policy` — combines `ExecutionIntent` (`Read` / `Mutate`) with a connection's `AccessMode` (`read-only`, `approval-required`, `auto-approve`) into `Allow`, `NeedsApproval`, or `AutoApprove`.
 - `approval` — approval queue state machine (`pending`, `approved`, `rejected`, `expired` / `cancelled`).

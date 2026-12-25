@@ -11,7 +11,7 @@ Start with [architecture](features/architecture.md).
 - [coding-agents](features/coding-agents.md) — supported agents, detection, launch/resume, accounts, usage, embedded terminal.
 
 ## Data access
-- [drivers](features/drivers.md) — `DriverAdapter` per engine (9 engines), cancellation, value mapping, adding an engine.
+- [drivers](features/drivers.md) — `DriverAdapter` per engine (21 engines), cancellation, value mapping, adding an engine.
 - [connections](features/connections.md) — `ConnectionConfig`, keyring secrets, SSH/SOCKS5 tunnels, TLS, cloud discovery, profiles, project detection, deep links.
 - [connection-import](features/connection-import.md) — importing connections from TablePlus, DBeaver, DataGrip, Sequel Ace, Navicat, Beekeeper.
 
@@ -31,7 +31,7 @@ Start with [architecture](features/architecture.md).
 ## Data movement
 - [compare-sync](features/compare-sync.md) — schema and row compare, sync script generation, presets.
 - [data-transfer](features/data-transfer.md) — copy tables between connections/engines.
-- [backup-restore](features/backup-restore.md) — pg_dump/mysqldump/SQLite backup and restore.
+- [backup-restore](features/backup-restore.md) — pg_dump/mysqldump/mongodump and built-in SQLite/DuckDB backup and restore.
 - [data-rewind](features/data-rewind.md) — encrypted undo snapshots for grid commits.
 - [import-export](features/import-export.md) — CSV/JSON/XLSX/SQL import, CSV/JSON/SQL/XLSX/Parquet export, `.manta` bundle.
 

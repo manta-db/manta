@@ -1,6 +1,6 @@
 # Backup & Restore
 
-Backs up and restores a whole database, or selected tables, for PostgreSQL, MySQL, MariaDB and SQLite. PG and MySQL/MariaDB shell out to external CLIs (`pg_dump`, `pg_restore`, `psql`, `mysqldump`/`mariadb-dump`, `mysql`/`mariadb`). Those runs reuse the connection's saved SSH tunnel, TLS settings and keyring secrets, and pass credentials through env vars or private temp files, never argv. SQLite uses a native pure-Rust path (`rusqlite` + `flate2`) and needs no CLI. The engine is GPUI-free (`manta_app::backup`). The UI is `BackupRestoreDialog` (bin crate).
+Backs up and restores a whole database, or selected tables, for PostgreSQL, MySQL, MariaDB, SQLite, DuckDB and MongoDB. Each engine is a `BackupDialect` resolved by `backup::backup_dialect` (`crates/manta-app/src/backup/dialect.rs`); the interactive CLI is a separate `InteractiveCliDialect`, which more engines support. PG and MySQL/MariaDB shell out to external CLIs (`pg_dump`, `pg_restore`, `psql`, `mysqldump`/`mariadb-dump`, `mysql`/`mariadb`). Those runs reuse the connection's saved SSH tunnel, TLS settings and keyring secrets, and pass credentials through env vars or private temp files, never argv. SQLite uses a native pure-Rust path (`rusqlite` + `flate2`) and needs no CLI. DuckDB copies its single database file, also with no CLI. MongoDB uses `mongodump` / `mongorestore` archives. The engine is GPUI-free (`manta_app::backup`). The UI is `BackupRestoreDialog` (bin crate).
 
 ## Key files
 - `crates/manta-app/src/backup/mod.rs` — formats, options, progress/log tail, `BackupError`, filename helpers, restore file probing, `redact_secrets`.
@@ -12,8 +12,8 @@ Backs up and restores a whole database, or selected tables, for PostgreSQL, MySQ
 - `crates/manta-app/src/panes/mod.rs` — opens the dialog and handles `BackupRestoreEvent`. It also uses `tools::build_interactive_cli_command` + `TempSecretDir` to launch an interactive DB CLI in the terminal.
 
 ## Core types & functions
-- `BackupFormat` — `SqlPlain` (.sql), `SqlGzip` (.sql.gz), `PgCustom` (.dump, PG only), `SqliteFile` (.db, SQLite only). Has `formats_for(engine)`, `default_for(engine)` (SQLite→`SqliteFile`, else `SqlGzip`), `label`, `extension`.
-- `RestoreFormat` — `SqlPlain`, `SqlGzip`, `PgArchive`, `SqliteFile`. Detected by `probe_restore_file(path, engine)` from magic bytes and extension. Rejects empty files and engine mismatches.
+- `BackupFormat` — `SqlPlain` (.sql), `SqlGzip` (.sql.gz), `PgCustom` (.dump, PG only), `SqliteFile` (.db, SQLite only), `DuckDbFile` (.duckdb), `MongoArchive` (.archive) and `MongoArchiveGzip` (.archive.gz, the MongoDB default). Has `formats_for(engine)`, `default_for(engine)` (SQLite→`SqliteFile`, else `SqlGzip`), `label`, `extension`.
+- `RestoreFormat` — `SqlPlain`, `SqlGzip`, `PgArchive`, `SqliteFile`, `DuckDbFile`, `MongoArchive`, `MongoArchiveGzip`. Detected by `probe_restore_file(path, engine)` from magic bytes and extension. Rejects empty files and engine mismatches.
 - `BackupOptions` — `format`, `include_schema`, `include_data`, `add_drop`, `single_transaction`, `include_routines`, `tables` (empty = all), `custom_tool_path`.
 - `RestoreOptions` — `clean_before_restore`, `stop_on_error` (default true), `custom_tool_path`.
 - `BackupProgress` — `bytes_processed: Arc<AtomicU64>` plus a bounded log deque (`MAX_LOG_LINES` = 100). Methods: `push_log(line, redact)`, `snapshot_logs`, `tail_text`.
@@ -23,7 +23,7 @@ Backs up and restores a whole database, or selected tables, for PostgreSQL, MySQ
 - `default_backup_filename(db, format)` — `<sanitized>_<YYYYmmdd_HHMMSS>.<ext>`. `rewrite_extension(path, format)` swaps the extension when the format changes.
 - `run::BackupContext` — `worktree`, `store: ConnectionStore`, `manager`, `ssh: SshTunnelManager`, `data_dir`, `progress`, `cancel`.
 - `run::run_backup(ctx, output_path, opts)`, `run::run_restore(ctx, input_path, opts)`.
-- `tools::ToolKind` — `PgDump`, `PgRestore`, `Psql`, `MysqlDump`, `MysqlClient`, `Sqlite3`, `DuckDbCli`. Methods: `display_name`, `install_hint`.
+- `tools::ToolKind` — `PgDump`, `PgRestore`, `Psql`, `MysqlDump`, `MysqlClient`, `Sqlite3`, `DuckDbCli`, `ClickHouseClient`, `TrinoCli`, `PrestoCli`, `SnowCli`, `BigQueryCli`, `DatabricksCli`, `MongoDump`, `MongoRestore`, `Mongosh`. Methods: `display_name`, `install_hint`.
 - `tools::detect_tool(engine, kind, custom_override) -> Option<ToolInfo>` — checks the custom path, else candidate bin dirs (PATH + OS install dirs, versioned dirs newest first). For MariaDB it prefers `mariadb-*` names.
 - `tools::CommandSpec { program, args, env_additions, env_removals }`. Its `Debug` impl hides env values. `to_std_command()` applies the env changes.
 - `tools::build_pg_dump_command`, `build_pg_restore_command`, `build_mysql_dump_command`, `build_mysql_restore_command`, `build_interactive_cli_command`, `interactive_cli_tool(engine)`.

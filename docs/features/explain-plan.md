@@ -21,7 +21,7 @@ mod.rs
 - `Severity::{Neutral, Low, Medium, High}`; thresholds `MEDIUM_SHARE` 0.10, `HIGH_SHARE` 0.30.
 - `Misestimate { factor, under }`; `MISESTIMATE_FACTOR` = 10.
 - `strip_explain(sql) -> Option<(&str, bool)>` — strips a typed EXPLAIN prefix. Handles `(…)` options, `QUERY PLAN`, `ANALYZE`, `VERBOSE|EXTENDED|PARTITIONS`, `FORMAT[=]x`. The bool is whether ANALYZE was requested; `ANALYZE false|off|0` means not requested.
-- `supports_analyze(engine)` — Postgres and MySQL only.
+- `supports_analyze(engine)` — from the engine's `ExplainDialect` (`explain::explain_dialect`, `crates/manta-app/src/explain/dialect.rs`): Postgres, MySQL, Trino, Presto, BigQuery and MongoDB.
 - `explain_sql(engine, sql, analyze) -> Result<String, String>` — requires exactly one statement of `StatementKind::Read` (via `QueryClassifier`) and drops trailing `;`.
 - `run_explain(driver, engine, access, database, sql, analyze)` — `explain_sql` -> `check_execution(.., ExecutionIntent::Read, explain)` -> `driver.execute_read(database, explain, None)` -> `parse_plan`.
 - `parse_plan(engine, &QueryResult) -> Result<Plan, String>` — `parse::parse_nodes`, then `rate` + `flag_misestimates` per root; sets `raw` and `table` (only when >1 column).
@@ -55,7 +55,11 @@ Per-engine EXPLAIN form (`explain_sql`):
 - PostgreSQL: `EXPLAIN (FORMAT JSON)`, or `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` when analyzing.
 - MySQL: `EXPLAIN FORMAT=TREE`, or `EXPLAIN ANALYZE`.
 - SQLite: `EXPLAIN QUERY PLAN`. ANALYZE is ignored.
-- All other engines (MariaDB, etc.): plain `EXPLAIN`. ANALYZE is ignored.
+- Trino, Presto: `EXPLAIN`, or `EXPLAIN ANALYZE`.
+- Druid, Pinot: `EXPLAIN PLAN FOR`.
+- BigQuery: `DriverAdapter::explain_query`, a free `dryRun`, or the job's `queryPlan` stages when analyzing.
+- MongoDB: `queryPlanner`, or `executionStats` when analyzing.
+- All other SQL engines (MariaDB, etc.): plain `EXPLAIN`. ANALYZE is ignored. Redis has no plans.
 
 Parsing (`parse::parse_nodes`):
 - Postgres -> `parse_postgres`. It reads the JSON text of the first cell (`[{"Plan": …, "Planning Time", "Execution Time"}]`). `analyzed` is true when `Actual Total Time` is present. The `build` step computes each node's own share:

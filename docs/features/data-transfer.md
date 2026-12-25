@@ -1,6 +1,6 @@
 # Data Transfer (Copy table / database between connections)
 
-Copies one table, or a selected set of tables from a database, into another database on the same or a different connection, possibly a different engine. It maps column types across PostgreSQL, MySQL/MariaDB, SQLite and DuckDB, emitting warnings for lossy conversions. It can generate `CREATE TABLE` DDL on the target and stream rows in batched `INSERT`s, with progress and cancellation. The engine is GPUI-free (`manta_app::transfer`). The modal is `TransferDialog` (bin crate).
+Copies one table, or a selected set of tables from a database, into another database on the same or a different connection, possibly a different engine. It maps column types between the SQL engines through a `CanonicalType` pipeline (one `TypeMapper` per engine, resolved by `transfer::type_mapper`), emitting warnings for lossy conversions. It can generate `CREATE TABLE` DDL on the target and stream rows in batched `INSERT`s, with progress and cancellation. The engine is GPUI-free (`manta_app::transfer`). The modal is `TransferDialog` (bin crate).
 
 ## Key files
 - `crates/manta-app/src/transfer.rs` — type mapping, plan/DDL builder, safety validation, single and multi-table runners, FK ordering.

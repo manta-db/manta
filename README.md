@@ -35,13 +35,17 @@ https://github.com/user-attachments/assets/b93e97b4-999a-4017-bbec-9131d8ddd15d
 - **reads run, writes wait** — agents reach your database only through the `manta` cli or built-in `manta mcp` stdio server over native local IPC (Unix domain sockets on Linux/macOS, owner-restricted Named Pipes on Windows). every statement across SQL, MongoDB MQL, and Redis CLI is classified before it reaches the driver: reads execute immediately inside engine-enforced read-only guards, dangerous functions are blocked, and mutations pause in an approval drawer with a stated reason and optional preview until you accept or reject them.
 - **one policy per connection** — configure each connection as `read-only`, `approval-required` (default), or `auto-approve`, with per-connection agent query timeouts and production guards.
 - **ten built-in coding agents + external mcp** — launch Claude Code, Codex, Gemini CLI, OpenCode, Antigravity (`agy`), Cursor Agent, Aider, Goose, Devin, Pi, or custom CLI profiles right beside your tables. manta injects engine-tailored instructions and ephemeral MCP configuration without touching your Git repository, tracks live agent state (`working`, `needs you`, `done`, `idle`), resumes sessions across restarts, isolates multiple provider accounts with usage/quota meters, and exposes a workspace-wide `manta mcp` server for external MCP clients.
-- **nine engines, encrypted connections** — SQLite (local, optional SQLCipher, and remote SQLite over SSH), PostgreSQL, MySQL, MariaDB, DuckDB, ClickHouse, Microsoft SQL Server, Redis, and MongoDB. includes SSH tunnels (host-key checks, jump hosts, SSH agent, custom commands), SOCKS5 proxies, TLS & client certificates, Cloud SQL & Cloudflare tunnels, AWS IAM RDS auth & discovery, OS keyring secrets, credential profiles, encrypted `.manta` connection bundles, and importers for TablePlus, DBeaver, DataGrip, Sequel Ace, Navicat, and Beekeeper Studio.
+- **21 engines, encrypted connections** — SQLite (local, optional SQLCipher, and remote SQLite over SSH), PostgreSQL, MySQL, MariaDB, Microsoft SQL Server, MongoDB, Redis, and 14 analytics engines from DuckDB and ClickHouse to Snowflake, BigQuery, Databricks SQL, and Athena. includes browser sign-in for cloud warehouses, SSH tunnels (host-key checks, jump hosts, SSH agent, custom commands), SOCKS5 proxies, TLS & client certificates, Cloud SQL & Cloudflare tunnels, AWS IAM RDS auth & discovery, OS keyring secrets, credential profiles, encrypted `.manta` connection bundles, and importers for TablePlus, DBeaver, DataGrip, Sequel Ace, Navicat, and Beekeeper Studio.
 - **complete database workspace** — split-pane layout with persistent sessions, unified schema tree, SQL editor (context-aware autocomplete, comment-preserving formatter, `:parameters`, Vim mode, multi-statement scripts, Git-aware SQL folders, saved queries, inline AI SQL actions), fast editable data grid with foreign-key peeking and **data rewind** (7-day encrypted pre-commit row snapshots), charts & spatial maps, offline data file analysis (CSV/TSV/JSON/XLSX via DuckDB), visual `EXPLAIN` & plan comparison, local query insights, structure editor with staged DDL preview, ER diagrams (SVG/PNG/Mermaid), schema & row compare/sync, cross-engine data transfer, backup & restore, and a live server dashboard.
 - **native rust + gpui, no electron** — GPU-rendered desktop app with 14 built-in themes, VS Code theme import, command palette, customizable keyboard chords, and `manta://` deep links.
 
 ### supported engines
 
-PostgreSQL · MySQL · MariaDB · SQLite · DuckDB · ClickHouse · Microsoft SQL Server · MongoDB · Redis
+| group | engines |
+|---|---|
+| relational | SQLite · PostgreSQL · MySQL · MariaDB · Microsoft SQL Server |
+| analytics | DuckDB · ClickHouse · Amazon Redshift · Apache Doris · StarRocks · QuestDB · Trino · Presto · Apache Druid · Apache Pinot · Snowflake · Google BigQuery · Databricks SQL · Amazon Athena |
+| document & key-value | MongoDB · Redis |
 
 ### supported coding agents
 
@@ -71,7 +75,7 @@ irm https://github.com/manta-db/manta/releases/latest/download/install.ps1 | iex
 
 manta appears in the Start Menu and `%LOCALAPPDATA%\Programs\Manta` is added to your user `PATH` (open a new terminal to pick it up). uninstall from **Settings → Apps → Installed apps**.
 
-prefer to inspect before running? review [`packaging/install.sh`](packaging/install.sh) or [`packaging/install.ps1`](packaging/install.ps1). set `MANTA_VERSION=0.1.0` to pin a specific release.
+prefer to inspect before running? review [`packaging/install.sh`](packaging/install.sh) or [`packaging/install.ps1`](packaging/install.ps1). set `MANTA_VERSION=0.2.0` to pin a specific release.
 
 ### packages
 
@@ -166,7 +170,7 @@ install -Dm644 crates/manta-app/assets/logo/manta.desktop ~/.local/share/applica
 - **sqlcipher** — encrypted SQLite databases use the `sqlcipher` feature of `manta-drivers` instead of the default `sqlite` feature (mutually exclusive; builds vendored OpenSSL, which requires `perl`):
   ```bash
   cargo build -p manta-drivers --no-default-features \
-    --features sqlcipher,postgres,mysql,duckdb,clickhouse,mssql,redis,mongodb
+    --features sqlcipher,postgres,redshift,questdb,mysql,doris,starrocks,duckdb,clickhouse,trino,presto,druid,pinot,snowflake,bigquery,databricks,athena,mssql,redis,mongodb
   ```
   to build the app with SQLCipher, switch that dependency feature in `crates/manta-app/Cargo.toml`.
 
@@ -209,7 +213,7 @@ the name "Manta" and the Manta logo are covered separately by [`TRADEMARKS.md`](
 <details>
 <summary>third-party notices</summary>
 
-- PostgreSQL, SQLite, MySQL, MariaDB, DuckDB, ClickHouse, Microsoft SQL Server, Redis, MongoDB, Claude, Codex, Gemini, OpenCode, Antigravity, Cursor, Aider, Goose, Devin, and Pi are trademarks of their respective owners. Manta is not affiliated with or endorsed by them.
+- PostgreSQL, SQLite, MySQL, MariaDB, DuckDB, ClickHouse, Microsoft SQL Server, Amazon Redshift, Apache Doris, StarRocks, QuestDB, Trino, Presto, Apache Druid, Apache Pinot, Snowflake, Google BigQuery, Databricks, Amazon Athena, Redis, MongoDB, Claude, Codex, Gemini, OpenCode, Antigravity, Cursor, Aider, Goose, Devin, and Pi are trademarks of their respective owners. Manta is not affiliated with or endorsed by them.
 - bundled database engine and coding agent logos (`crates/manta-app/assets/brand`, Simple Icons CC0 and LobeHub MIT) are used solely to identify engines and agents; see [`NOTICE.md`](crates/manta-app/assets/brand/NOTICE.md).
 - embedded fonts Geist and JetBrains Mono are licensed under the SIL Open Font License 1.1 (license texts live in `crates/manta-app/assets/fonts`).
 - `vendor/xim-ctext` and `vendor/zed-xim` are upstream MIT crates; manta's patches (the `COMPOUND_TEXT` decoder and `decode_text`) are adapted from [herdr-app](https://github.com/herdrdev/herdr-app), licensed under Apache-2.0; see [`vendor/PATCHES.md`](vendor/PATCHES.md).

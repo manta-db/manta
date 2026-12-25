@@ -25,7 +25,7 @@ Manta is a native gpui desktop database workspace. Coding agents (Claude Code, C
 | Crate | Owns | Internal deps |
 |---|---|---|
 | `manta-core` | connection config, `EngineKind`/`AccessMode`/`EnvTag`/`WorktreeKey`, driver traits, IPC types, classifier, policy, approvals, agent launch/accounts/usage/resume, skill text | none |
-| `manta-drivers` | Postgres/MySQL/MariaDB/SQLite/DuckDB/ClickHouse/MSSQL/Redis/MongoDB drivers (cargo features), `ConnectionStore`, `ConnectionManager`, SSH tunnels, TLS, keyring | core |
+| `manta-drivers` | drivers for all 21 engines (cargo features, see [drivers](drivers.md)), `ConnectionStore`, `ConnectionManager`, SSH tunnels, TLS, keyring | core |
 | `manta-bridge` | local IPC server, session/workspace tokens, request router | core |
 | `manta-cli` | `manta` binary (lib name `manta_cli`), stdio MCP server | core only (does not link the bridge) |
 | `manta-terminal` | `PtySession`, `TerminalView`, palette | core (for `AgentLaunchSpec`) |

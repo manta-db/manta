@@ -32,7 +32,7 @@
 
 - `Services` (main.rs): runtime handle, `ConnectionStore`, `ConnectionManager`, `SshTunnelManager`, `ApprovalManager`, `bridge: Result<Bridge, String>`, agent registry/cache, `data_dir`, `cli_bin_dir`, table prefs, ER layouts, `RewindStore`, `workspace: Result<Arc<WorkspaceStore>, OpenError>`.
 - `TabId(u64)`: unique per worktree only. Views are keyed by `(WorktreeKey, TabId)`.
-- `TabKind`: `Table`, `Query`, `Schema`, `NewTable`, `Agent`, `Result`, `ErDiagram`, `Routine`, `CompareSync`, `ServerDashboard`, `Cli`. `default_title()` gives the initial title.
+- `TabKind`: `Table`, `Query`, `Schema`, `NewTable`, `Agent`, `Result`, `ErDiagram`, `Routine`, `CompareSync`, `ServerDashboard`, `Cli`, `Document`. `default_title()` gives the initial title.
 - `TabState { id, kind, title }`.
 - `WorktreeState`: `tabs`, private `layouts: Layouts`, `live_agents`, approval cards, `session_history`, `results`, `pending_placement`. Open methods: `open_tab`, `open_tab_beside`, `open_object`, `open_jump`, `open_new_table`, `open_er_diagram`, `open_routine`, `open_compare_sync`, `open_server_dashboard`, `open_saved_query`, `open_tab_for_agent`. Close methods: `close_tab`, `close_layout`. Layout methods: `split_tab`, `drop_tab`, `toggle_zoom`, `focus_neighbour`, `swap_neighbour`, `step_layout`, `settle_layout`/`unsettle_layout`.
 - `WorkspaceState`: `selected_connection`, `active_worktree`, `worktrees: HashMap<WorktreeKey, WorktreeState>`, `last_database_for_connection`. Also `select_connection`, `select_worktree`, `worktree_mut`, `apply_ui_event`, `apply_approval_event`, `capture`, `restore`, `retain_connections`.
