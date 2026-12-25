@@ -26,7 +26,7 @@ The driver layer turns a saved `ConnectionConfig` plus `ResolvedSecrets` into a 
 - `crates/manta-drivers/src/athena.rs`: Amazon Athena SigV4 JSON-RPC driver (`StartQueryExecution` / `GetQueryExecution` / `GetQueryResults` / `StopQueryExecution`, `ListTableMetadata` introspection).
 - `crates/manta-drivers/src/duckdb.rs`: embedded duckdb on `spawn_blocking`. Also exports `query_tabular_with_duckdb` and `write_parquet_bytes`.
 - `crates/manta-drivers/src/mongodb.rs`: official `mongodb` crate (`rustls-tls`, `dns-resolver`). Supports `EngineOptions::MongoDb` (SRV `mongodb+srv://`, multi-host seedlists, `authSource`, `replicaSet`, `readPreference`), lossless Canonical Extended JSON `fetch_page` with projection, field-level `$set`/`$unset` patches and `replace_one` via `apply_mutations`, cursor-based `stream_read`/`import_rows`, and the shell-style MQL parser (`parse_mql_command`, `MqlCommand`).
-- `crates/manta-drivers/src/redis.rs`: hand-written RESP2 client over TCP or TLS.
+- `crates/manta-drivers/src/redis/`: `redis` crate (RESP2) over Manta's own TCP, TLS and tunnel. `connect.rs` holds `Connector` (dial) and `Pool` (shared connections, retries), `reply.rs` turns replies into tables and hides secrets, `mod.rs` is the adapter.
 - `crates/manta-core/src/classifier/{mod,redis,mongo}.rs`: query read-only classifiers (`QueryClassifier`, `is_read_only_redis_tokens`), dispatched via `EngineSpec::classifier` (`ClassifierKind`), exhaustive `SqlParserDialectKind`, and `SqlSyntaxSpec::extra_dangerous_functions`. Several drivers use them.
 - `crates/manta-drivers/src/{ssh,tls,profiles,cloud_auth,store}.rs`: connection plumbing. See `docs/features/connections.md`.
 
@@ -106,7 +106,7 @@ The driver layer turns a saved `ConnectionConfig` plus `ResolvedSecrets` into a 
 | Athena | `AthenaDriver::connect`, port `443`, `CloudFormSpec`, AWS SigV4 JSON-RPC 1.1 (`ListTableMetadata`, skips `COUNT(*)`) | `QueryClassifier` (`SqlParserDialectKind::Trino` + `unload`/`msck`) + `StopQueryExecution` cancel-on-drop | no / no / yes / no |
 | DuckDB | `DuckDbDriver::connect`; `enable_external_access(false)`, `enable_autoload_extension(false)` | `BEGIN TRANSACTION READ ONLY` ... `ROLLBACK`; a DuckDB schema is reported as a "database" | no / yes / yes / yes |
 | MongoDB | `MongoDbDriver::connect`; `EngineOptions::MongoDb` (`use_srv`, `additional_hosts`, `auth_source`, `replica_set`, `read_preference`); `direct_connection(true)` when tunnelled; driver default db `admin` | `execute_read` rejects `!MqlCommand::is_read_only()` (aligned with `classifier::mongo`). Aggregate with `$out`/`$merge` is a write even with `.explain(...)`. `runCommand`/`adminCommand` are restricted to read-only allowlists (`ping`, `hello`, `serverStatus`, `currentOp`, `dbStats`, `validate` without `repair: true`, ...) | no / yes / no / yes (`$set`/`$unset` + `replace_one`, `stream_read`, `import_rows`, `explain`) |
-| Redis | `RedisDriver::connect`; `AUTH [user] pass`, `SELECT n`, `PING`; databases `db0..dbN` | `execute_read` rejects commands outside `is_read_only_redis_command` | no / no / no / yes |
+| Redis | `RedisDriver::connect`; `AUTH [user] pass`, `SELECT n`, `PING`; databases `db0..dbN`; one multiplexed connection per database, opened on first use; 15 s connect, 60 s response timeout | `execute_read` rejects commands outside `is_read_only_redis_command` | no / no / no / yes |
 
 Type mapping to `Value`:
 - SQLite: direct storage class; `Bool` is written as an integer.
@@ -156,6 +156,9 @@ Type mapping to `Value`:
 - SQLite: one connection per driver, behind a std `Mutex`. The progress handler must be removed after each call (`progress_handler(0, None)`).
 - DuckDB: `is_autocommit` is unreliable, so use `in_transaction()` (a `BEGIN` probe). External access is off on purpose; do not enable it, because it would let a read-only agent read local files.
 - MSSQL reads roll back their transaction, which undoes a single misclassified write (`SELECT INTO`, DML). It is weaker than PG/MySQL: `simple_query` accepts batches, so `...; COMMIT; DELETE ...` escapes the rollback. Upstream classification remains the main guard. MSSQL `tls.ca_cert_path` and client certs are ignored; only `danger_accept_invalid_certs` maps to `trust_cert()`.
+- Redis: `Pool::read` sends a command once more when the connection drops, but not after a timeout. `Pool::write` never sends twice: the error says the result is unknown. Session state (`WATCH`, `MULTI`) belongs on a `Pool::dedicated` connection only.
+- Redis: an atomic pipeline is sent in one piece. If the user may not run `MULTI`, the server still runs the other commands one by one, so `apply_mutations` tries `MULTI` + `DISCARD` first.
+- Redis: `to_query_result` replaces the passwords in `CONFIG GET` and the hashes in `ACL LIST` / `ACL GETUSER` with `<redacted>`. Every reply to a user or agent command must go through it.
 - MongoDB: the driver default database is `admin`, but `EngineKind::implicit_default_database` returns `test`.
 - `build_edit_sql_in` rejects an empty `primary_key` with `QueryRejected`, because the statement would otherwise update every row. Keep that check.
 - `PageRequest.filter` is raw SQL and cannot be bound. Run page queries only on read-only paths.
@@ -250,7 +253,7 @@ Type mapping to `Value`:
     cargo test -p manta-drivers --test mongodb_live -- --ignored
     ```
   - The same PG/MySQL env vars run the `manta-app` live tests (`data_rewind`, `server_dashboard`): `cargo test -p manta-app -- --ignored live_`.
-- No live test targets MSSQL; its coverage is the inline unit tests. `tests/redis_live.rs` (`MANTA_TEST_REDIS_URL`) covers Redis value edits.
+- No live test targets MSSQL; its coverage is the inline unit tests. `tests/redis_live.rs` (`MANTA_TEST_REDIS_URL`) covers Redis value edits and reply tables.
 
 ## Common changes
 - **Add a trait method:** add it to `DriverAdapter` with a default body that returns `Unsupported` or empty, so the other drivers still compile. Override it per engine. Add a `Mock` test in `driver.rs` for the default.

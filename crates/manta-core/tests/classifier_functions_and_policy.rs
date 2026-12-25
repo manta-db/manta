@@ -110,6 +110,23 @@ fn policy_matrix() {
 }
 
 #[test]
+fn blocked_redis_commands_get_redis_advice() {
+    for (command, reason) in [
+        ("SELECT 3", "mutates connection session state"),
+        ("BLPOP q 0", "blocks the connection"),
+        ("MULTI", "holds session state"),
+    ] {
+        for intent in [ExecutionIntent::Read, ExecutionIntent::Mutate] {
+            let err = check_execution(Redis, AccessMode::AutoApprove, intent, command).unwrap_err();
+            assert!(matches!(err, MantaError::SessionSwitchBlocked(_)), "{command}: {err}");
+            let text = err.to_string();
+            assert!(text.contains(reason) && text.contains("worktree"), "{command}: {text}");
+            assert!(!text.contains("USE") && !text.contains("redis-cli"), "{command}: {text}");
+        }
+    }
+}
+
+#[test]
 fn postgres_admin_and_sql_executing_functions_are_write() {
     let k = |q| QueryClassifier::classify(Postgres, q).kind;
     for q in [

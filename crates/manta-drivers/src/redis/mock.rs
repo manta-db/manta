@@ -1,0 +1,336 @@
+//! A small RESP server for the driver tests.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+
+/// Type, TTL in seconds and value of each key.
+type Store = BTreeMap<String, (String, i64, String)>;
+
+type CommandLog = Arc<Mutex<Vec<(u32, Vec<String>)>>>;
+
+pub(super) const HASH: &str = "5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8";
+
+#[derive(Clone, Default)]
+pub(super) struct Mock {
+    store: Arc<Mutex<Store>>,
+    /// Every command received, with the database its connection had selected.
+    log: CommandLog,
+    /// The same commands as the bytes on the wire.
+    raw: Arc<Mutex<Vec<Vec<Vec<u8>>>>>,
+    /// A command line whose next reply is held back.
+    delayed: Arc<Mutex<Option<(String, Duration)>>>,
+    /// Command lines that close the connection once, and whether they are answered first.
+    hang_ups: Arc<Mutex<Vec<(String, bool)>>>,
+    /// `HSET` is refused, as real Redis does while queueing when it is out of memory.
+    out_of_memory: Arc<AtomicBool>,
+    /// `MULTI` is refused, as real Redis does when the user lacks the permission.
+    no_multi: Arc<AtomicBool>,
+    /// Sent instead of the real `EXEC` reply.
+    exec_reply: Arc<Mutex<Option<&'static str>>>,
+    connections: Arc<AtomicUsize>,
+}
+
+impl Mock {
+    pub fn delay(&self, command: &str, by: Duration) {
+        *self.delayed.lock().unwrap() = Some((command.into(), by));
+    }
+
+    /// Closes the connection after the next `command`.
+    pub fn hang_up_after(&self, command: &str) {
+        self.hang_ups.lock().unwrap().push((command.into(), true));
+    }
+
+    /// Runs the next `command`, then closes the connection without a reply.
+    pub fn hang_up_instead_of_replying(&self, command: &str) {
+        self.hang_ups.lock().unwrap().push((command.into(), false));
+    }
+
+    pub fn run_out_of_memory(&self) {
+        self.out_of_memory.store(true, Ordering::SeqCst);
+    }
+
+    pub fn refuse_multi(&self) {
+        self.no_multi.store(true, Ordering::SeqCst);
+    }
+
+    pub fn answer_exec_with(&self, reply: &'static str) {
+        *self.exec_reply.lock().unwrap() = Some(reply);
+    }
+
+    pub fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+
+    pub fn log(&self) -> Vec<(u32, Vec<String>)> {
+        self.log.lock().unwrap().clone()
+    }
+
+    pub fn raw(&self) -> Vec<Vec<Vec<u8>>> {
+        self.raw.lock().unwrap().clone()
+    }
+
+    pub fn commands(&self) -> Vec<Vec<String>> {
+        self.log().into_iter().map(|(_, c)| c).collect()
+    }
+
+    /// How often the exact command line was received.
+    pub fn times(&self, line: &str) -> usize {
+        self.commands().iter().filter(|c| c.join(" ") == line).count()
+    }
+
+    pub fn value(&self, key: &str) -> String {
+        self.store.lock().unwrap()[key].2.clone()
+    }
+
+    pub fn kind(&self, key: &str) -> String {
+        self.store.lock().unwrap()[key].0.clone()
+    }
+
+    pub fn ttl(&self, key: &str) -> i64 {
+        self.store.lock().unwrap()[key].1
+    }
+}
+
+fn bulk(item: &[u8]) -> Vec<u8> {
+    let mut out = format!("${}\r\n", item.len()).into_bytes();
+    out.extend_from_slice(item);
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+fn array(items: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = format!("*{}\r\n", items.len()).into_bytes();
+    out.extend(items.concat());
+    out
+}
+
+fn bulk_array(items: &[&[u8]]) -> Vec<u8> {
+    array(&items.iter().map(|i| bulk(i)).collect::<Vec<_>>())
+}
+
+fn mock_reply(store: &mut Store, db: u32, toks: &[String]) -> Vec<u8> {
+    let cmd = toks.first().map(|s| s.to_ascii_uppercase()).unwrap_or_default();
+    let k = toks.get(1).cloned().unwrap_or_default();
+    let arg = |i: usize| toks.get(i).cloned().unwrap_or_default();
+    let number = |i: usize| toks.get(i).and_then(|s| s.parse::<i64>().ok()).unwrap_or(-1);
+    match cmd.as_str() {
+        "PING" => b"+PONG\r\n".to_vec(),
+        "AUTH" if toks.last().is_some_and(|p| p == "wrong") => {
+            b"-WRONGPASS invalid username-password pair or user is disabled.\r\n".to_vec()
+        }
+        "SELECT" | "AUTH" => b"+OK\r\n".to_vec(),
+        "CONFIG" if arg(2) == "*" => bulk_array(&[
+            b"requirepass",
+            b"p1",
+            b"masterauth",
+            b"p2",
+            b"primaryauth",
+            b"p3",
+            b"tls-key-file-pass",
+            b"p4",
+            b"maxmemory",
+            b"100",
+        ]),
+        // Redis repeats an exact name the way it was asked for.
+        "CONFIG" if arg(2) == "RequirePass" => bulk_array(&[b"RequirePass", b"p1"]),
+        "CONFIG" => bulk_array(&[b"databases", b"4"]),
+        "ACL" if k == "LIST" => {
+            bulk_array(&[format!("user default on #{HASH} ~* &* +@all").as_bytes()])
+        }
+        "ACL" => array(&[
+            bulk(b"flags"),
+            bulk_array(&[b"on"]),
+            bulk(b"passwords"),
+            bulk_array(&[HASH.as_bytes()]),
+            bulk(b"commands"),
+            bulk(b"+@all"),
+        ]),
+        "INFO" => bulk(b"# Server\r\nredis_version:8.0.1\r\nos:Linux: x\r\n\r\n# Keyspace\r\ndb0:keys=3\r\n"),
+        "COMMAND" => {
+            let known = |name: &[u8]| bulk_array(&[name]);
+            array(&[known(b"acl"), known(b"hpttl"), b"*-1\r\n".to_vec(), known(b"memory")])
+        }
+        "SCAN" => {
+            let pat = toks.get(3).map(String::as_str).unwrap_or("*");
+            let prefix = pat.trim_end_matches('*');
+            let matched: Vec<&[u8]> = store
+                .keys()
+                .filter(|k| pat == "*" || k.starts_with(prefix))
+                .map(|k| k.as_bytes())
+                .collect();
+            array(&[bulk(b"0"), bulk_array(&matched)])
+        }
+        "TYPE" => {
+            let ty = store.get(&k).map(|e| e.0.as_str()).unwrap_or("none");
+            format!("+{ty}\r\n").into_bytes()
+        }
+        "EXISTS" => format!(":{}\r\n", i64::from(store.contains_key(&k))).into_bytes(),
+        "TTL" => format!(":{}\r\n", store.get(&k).map(|e| e.1).unwrap_or(-2)).into_bytes(),
+        "PTTL" => {
+            let ms = match store.get(&k) {
+                Some(e) if e.1 >= 0 => e.1 * 1000,
+                Some(_) => -1,
+                None => -2,
+            };
+            format!(":{ms}\r\n").into_bytes()
+        }
+        "GET" if k == "k" => bulk(format!("from db{db}").as_bytes()),
+        "GET" if k == "bin" => bulk(&[0xff]),
+        "GET" => match store.get(&k) {
+            Some((_, _, v)) => bulk(v.as_bytes()),
+            None => b"$-1\r\n".to_vec(),
+        },
+        "HGETALL" if k == "cfg" => bulk_array(&[b"a", &[0xff, 0x00]]),
+        "HGETALL" => bulk_array(&[b"name", b"bob"]),
+        "LRANGE" | "SMEMBERS" | "ZRANGE" => bulk_array(&[b"a", b"b"]),
+        "LLEN" | "SCARD" | "ZCARD" => {
+            format!(":{}\r\n", if k.starts_with("big") { 201 } else { 2 }).into_bytes()
+        }
+        "HLEN" => b":2\r\n".to_vec(),
+        "SET" => {
+            store.insert(k, ("string".into(), -1, arg(2)));
+            b"+OK\r\n".to_vec()
+        }
+        "INCR" => {
+            let entry = store.entry(k).or_insert(("string".into(), -1, "0".into()));
+            entry.2 = (entry.2.parse::<i64>().unwrap() + 1).to_string();
+            format!(":{}\r\n", entry.2).into_bytes()
+        }
+        "HSET" | "RPUSH" => {
+            let ty = if cmd == "HSET" { "hash" } else { "list" };
+            let entry = store.entry(k).or_insert((ty.into(), -1, String::new()));
+            entry.2 = toks[2..].join(",");
+            b":1\r\n".to_vec()
+        }
+        "EXPIRE" | "PEXPIRE" => {
+            let ttl = if cmd == "EXPIRE" { number(2) } else { (number(2) + 999) / 1000 };
+            if let Some(e) = store.get_mut(&k) {
+                e.1 = ttl;
+            }
+            b":1\r\n".to_vec()
+        }
+        "PERSIST" => {
+            if let Some(e) = store.get_mut(&k) {
+                e.1 = -1;
+            }
+            b":1\r\n".to_vec()
+        }
+        "DEL" => format!(":{}\r\n", i64::from(store.remove(&k).is_some())).into_bytes(),
+        _ => b"-ERR unknown command\r\n".to_vec(),
+    }
+}
+
+/// Reads one command, which clients always send as an array of bulk strings.
+async fn read_command(reader: &mut BufReader<TcpStream>) -> Option<Vec<Vec<u8>>> {
+    let mut args = Vec::new();
+    for _ in 0..read_length(reader, '*').await? {
+        let mut arg = vec![0; read_length(reader, '$').await? + 2];
+        reader.read_exact(&mut arg).await.ok()?;
+        arg.truncate(arg.len() - 2);
+        args.push(arg);
+    }
+    Some(args)
+}
+
+async fn read_length(reader: &mut BufReader<TcpStream>, prefix: char) -> Option<usize> {
+    let mut line = String::new();
+    reader.read_line(&mut line).await.ok()?;
+    line.trim_end().strip_prefix(prefix)?.parse().ok()
+}
+
+pub(super) async fn spawn_mock_redis() -> (u16, Mock, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mock = Mock::default();
+    {
+        let mut m = mock.store.lock().unwrap();
+        m.insert("user:1".into(), ("string".into(), 120, "alice".into()));
+        m.insert("user:2".into(), ("hash".into(), -1, "name=bob".into()));
+        m.insert("session:abc".into(), ("list".into(), 60, "a,b".into()));
+        m.insert("big".into(), ("list".into(), -1, "a".into()));
+        m.insert("big_set".into(), ("set".into(), -1, "a".into()));
+        m.insert("big_zset".into(), ("zset".into(), -1, "a".into()));
+        // `PTTL` answers 0: less than a millisecond is left.
+        m.insert("expiring".into(), ("string".into(), 0, "a".into()));
+        m.insert("board".into(), ("zset".into(), -1, "a".into()));
+        m.insert("cfg".into(), ("hash".into(), -1, "a".into()));
+        m.insert("events".into(), ("stream".into(), -1, "e".into()));
+    }
+    let server = mock.clone();
+    let handle = tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            server.connections.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(serve(server.clone(), sock));
+        }
+    });
+    (port, mock, handle)
+}
+
+async fn serve(server: Mock, sock: TcpStream) {
+    let mut db = 0;
+    // `MULTI` queue, and whether a command was refused while queueing.
+    let mut queue: Option<(Vec<Vec<String>>, bool)> = None;
+    let mut reader = BufReader::new(sock);
+    while let Some(args) = read_command(&mut reader).await {
+        let toks: Vec<String> =
+            args.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+        server.raw.lock().unwrap().push(args);
+        let cmd = toks.first().map(|s| s.to_ascii_uppercase()).unwrap_or_default();
+        server.log.lock().unwrap().push((db, toks.clone()));
+        if cmd == "SELECT" {
+            db = toks.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        }
+        let reply: Vec<u8> = match (cmd.as_str(), queue.as_mut()) {
+            ("MULTI", _) if server.no_multi.load(Ordering::SeqCst) => {
+                b"-NOPERM User default has no permissions to run the 'multi' command\r\n".to_vec()
+            }
+            ("MULTI", _) => {
+                queue = Some((Vec::new(), false));
+                b"+OK\r\n".to_vec()
+            }
+            ("DISCARD", _) => {
+                queue = None;
+                b"+OK\r\n".to_vec()
+            }
+            ("EXEC", _) => match (queue.take(), *server.exec_reply.lock().unwrap()) {
+                (Some(_), Some(reply)) => reply.into(),
+                (Some((commands, false)), None) => {
+                    let mut store = server.store.lock().unwrap();
+                    let replies: Vec<Vec<u8>> =
+                        commands.iter().map(|c| mock_reply(&mut store, db, c)).collect();
+                    array(&replies)
+                }
+                _ => b"-EXECABORT Transaction discarded\r\n".to_vec(),
+            },
+            ("HSET", Some((_, aborted))) if server.out_of_memory.load(Ordering::SeqCst) => {
+                *aborted = true;
+                b"-OOM command not allowed\r\n".to_vec()
+            }
+            (_, Some((commands, _))) => {
+                commands.push(toks.clone());
+                b"+QUEUED\r\n".to_vec()
+            }
+            _ => mock_reply(&mut server.store.lock().unwrap(), db, &toks),
+        };
+        let line = toks.join(" ");
+        let held = server.delayed.lock().unwrap().take_if(|(d, _)| *d == line);
+        if let Some((_, by)) = held {
+            tokio::time::sleep(by).await;
+        }
+        let hang_up = {
+            let mut hang_ups = server.hang_ups.lock().unwrap();
+            hang_ups.iter().position(|(c, _)| *c == line).map(|i| hang_ups.remove(i).1)
+        };
+        if hang_up != Some(false) {
+            let _ = reader.get_mut().write_all(&reply).await;
+        }
+        if hang_up.is_some() {
+            return;
+        }
+    }
+}

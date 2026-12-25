@@ -1,0 +1,285 @@
+//! Connections to one Redis server: dialing, one shared connection per database, and retries.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use ::redis::aio::{AsyncStream, MultiplexedConnection};
+use ::redis::{
+    AsyncConnectionConfig, Cmd, ErrorKind, Pipeline, RedisConnectionInfo, RedisError, RedisResult,
+    ServerError, Value,
+};
+use manta_core::connection::{ConnectionConfig, ResolvedSecrets};
+use manta_core::keyvalue::KvBytes;
+use manta_core::{MantaError, Result};
+use rustls::pki_types::ServerName;
+use tokio::net::TcpStream;
+use tokio::task::AbortHandle;
+use tokio_rustls::TlsConnector;
+
+use crate::ssh::{ActiveTunnel, SshTunnelManager};
+use crate::tls::build_rustls_config;
+
+const DEFAULT_REDIS_PORT: u16 = 6379;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Opens connections with the user's settings.
+pub(super) struct Connector {
+    cfg: ConnectionConfig,
+    secrets: ResolvedSecrets,
+    tunnel: Option<ActiveTunnel>,
+    /// The tasks that drive the open connections.
+    drivers: Mutex<Vec<AbortHandle>>,
+}
+
+/// A connection and the task that drives it.
+#[derive(Clone)]
+struct Driven {
+    conn: MultiplexedConnection,
+    driver: AbortHandle,
+}
+
+impl Connector {
+    pub async fn new(
+        cfg: &ConnectionConfig,
+        secrets: &ResolvedSecrets,
+        ssh: &SshTunnelManager,
+    ) -> Result<Self> {
+        let port = cfg.port.unwrap_or(DEFAULT_REDIS_PORT);
+        Ok(Self {
+            tunnel: ssh.open_for_connection(cfg, secrets, &redis_host(cfg), port).await?,
+            cfg: cfg.clone(),
+            secrets: secrets.clone(),
+            drivers: Mutex::default(),
+        })
+    }
+
+    /// Opens a new connection with `db` selected.
+    pub async fn dial(&self, db: u32) -> Result<MultiplexedConnection> {
+        Ok(self.open(db).await?.conn)
+    }
+
+    async fn open(&self, db: u32) -> Result<Driven> {
+        let host = redis_host(&self.cfg);
+        let addr = match &self.tunnel {
+            Some(t) => format!("127.0.0.1:{}", t.local_port()),
+            None => format!("{host}:{}", self.cfg.port.unwrap_or(DEFAULT_REDIS_PORT)),
+        };
+        tokio::time::timeout(CONNECT_TIMEOUT, self.handshake(host, &addr, db))
+            .await
+            .map_err(|_| MantaError::Connection(format!("Redis connect timed out: {addr}")))?
+    }
+
+    /// TCP (or TLS), `AUTH` and `SELECT`.
+    async fn handshake(&self, host: String, addr: &str, db: u32) -> Result<Driven> {
+        let tcp = TcpStream::connect(addr)
+            .await
+            .map_err(|e| MantaError::Connection(format!("Redis connect failed ({addr}): {e}")))?;
+        let _ = tcp.set_nodelay(true);
+
+        let stream: Pin<Box<dyn AsyncStream + Send>> = if self.cfg.tls.enabled {
+            let key = self.secrets.tls_client_key_pem.as_deref();
+            let tls_cfg = build_rustls_config(&self.cfg.tls, key)?;
+            let connector = TlsConnector::from(Arc::new(tls_cfg));
+            let server_name = ServerName::try_from(host.clone())
+                .map_err(|_| MantaError::Connection(format!("invalid TLS host '{host}'")))?;
+            let tls = connector
+                .connect(server_name, tcp)
+                .await
+                .map_err(|e| MantaError::Connection(format!("Redis TLS handshake failed: {e}")))?;
+            Box::pin(tls)
+        } else {
+            Box::pin(tcp)
+        };
+
+        // Without `CLIENT SETINFO`: old servers refuse it, and some proxies hang up on it.
+        let mut info = RedisConnectionInfo::default().set_db(0).set_skip_set_lib_name();
+        if let Some(pass) = self.secrets.password.as_deref().filter(|p| !p.is_empty()) {
+            info = info.set_password(pass);
+            let username = self.cfg.username.as_deref().map(str::trim);
+            if let Some(user) = username.filter(|u| !u.is_empty()) {
+                info = info.set_username(user);
+            }
+        }
+        let config = AsyncConnectionConfig::new().set_response_timeout(Some(RESPONSE_TIMEOUT));
+        let (mut conn, driver) = MultiplexedConnection::new_with_config(&info, stream, config)
+            .await
+            .map_err(redis_error)?;
+        let driver = tokio::spawn(driver).abort_handle();
+        {
+            let mut drivers = lock(&self.drivers);
+            drivers.retain(|d| !d.is_finished());
+            drivers.push(driver.clone());
+        }
+        if db != 0 {
+            let mut select = ::redis::cmd("SELECT");
+            select.arg(db).exec_async(&mut conn).await.map_err(redis_error)?;
+        }
+        Ok(Driven { conn, driver })
+    }
+}
+
+/// One shared connection per database, opened on first use.
+pub(super) struct Pool {
+    connector: Connector,
+    shared: Mutex<HashMap<u32, Driven>>,
+}
+
+impl Pool {
+    pub fn new(connector: Connector) -> Self {
+        Self {
+            connector,
+            shared: Mutex::default(),
+        }
+    }
+
+    /// Runs a command that changes nothing. It is sent once more if the connection drops.
+    pub async fn read(&self, db: u32, cmd: &Cmd) -> Result<Value> {
+        self.read_with(db, |conn| run(conn, cmd)).await
+    }
+
+    /// Runs a command that may change data. It is never sent twice.
+    pub async fn write(&self, db: u32, cmd: &Cmd) -> Result<Value> {
+        self.attempt(db, |conn| run(conn, cmd)).await?.map_err(write_error)
+    }
+
+    /// Like [`Self::read`], for a pipeline.
+    pub async fn read_pipe(&self, db: u32, pipe: &Pipeline) -> Result<Vec<Value>> {
+        self.read_with(db, |mut conn| async move { pipe.query_async(&mut conn).await }).await
+    }
+
+    /// A new connection that nothing else uses. It closes when dropped.
+    pub async fn dedicated(&self, db: u32) -> Result<MultiplexedConnection> {
+        self.connector.dial(db).await
+    }
+
+    pub fn close(&self) {
+        lock(&self.shared).clear();
+        for driver in lock(&self.connector.drivers).drain(..) {
+            driver.abort();
+        }
+    }
+
+    async fn read_with<T, F>(
+        &self,
+        db: u32,
+        send: impl Fn(MultiplexedConnection) -> F,
+    ) -> Result<T>
+    where
+        F: Future<Output = RedisResult<T>>,
+    {
+        let mut result = self.attempt(db, &send).await?;
+        if matches!(&result, Err(e) if e.is_io_error() && !e.is_timeout()) {
+            result = self.attempt(db, &send).await?;
+        }
+        result.map_err(redis_error)
+    }
+
+    /// Calls `send` with the connection of `db`, and forgets that connection if it fails. The
+    /// outer error means that nothing was sent.
+    async fn attempt<T, F>(
+        &self,
+        db: u32,
+        send: impl Fn(MultiplexedConnection) -> F,
+    ) -> Result<RedisResult<T>>
+    where
+        F: Future<Output = RedisResult<T>>,
+    {
+        let live = lock(&self.shared).get(&db).filter(|c| !c.driver.is_finished()).cloned();
+        let used = match live {
+            Some(live) => live,
+            // Two first users may both dial. The map keeps the last connection, and the other
+            // one closes after its command.
+            None => {
+                let opened = self.connector.open(db).await?;
+                lock(&self.shared).insert(db, opened.clone());
+                opened
+            }
+        };
+        let result = send(used.conn).await;
+        if result.as_ref().is_err_and(connection_failed) {
+            let mut shared = lock(&self.shared);
+            if shared.get(&db).is_some_and(|c| c.driver.id() == used.driver.id()) {
+                shared.remove(&db);
+            }
+        }
+        Ok(result)
+    }
+}
+
+/// Unlike `Cmd::query_async`, keeps errors inside an array reply in their places.
+async fn run(mut conn: MultiplexedConnection, cmd: &Cmd) -> RedisResult<Value> {
+    match conn.send_packed_command(cmd).await? {
+        Value::ServerError(e) => Err(e.into()),
+        reply => Ok(reply),
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn redis_host(cfg: &ConnectionConfig) -> String {
+    cfg.host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .unwrap_or("127.0.0.1")
+        .to_string()
+}
+
+pub(super) fn command(args: &[KvBytes]) -> Cmd {
+    let mut cmd = Cmd::new();
+    for arg in args {
+        cmd.arg(&arg.0);
+    }
+    cmd
+}
+
+/// The connection dropped, timed out, or sent something that is not a reply.
+fn connection_failed(e: &RedisError) -> bool {
+    e.is_io_error() || e.is_unrecoverable_error()
+}
+
+/// The server's own words. The library prints `ERR` as a type name.
+pub(super) fn server_message(code: &str, detail: Option<&str>) -> String {
+    match detail {
+        Some(detail) => format!("{code} {detail}"),
+        None => code.to_string(),
+    }
+}
+
+pub(super) fn redis_error(e: RedisError) -> MantaError {
+    let from_server = |e: &ServerError| server_message(e.code(), e.details());
+    let message = match e.clone().into_server_errors() {
+        Some(errors) => errors.first().map(|(_, e)| from_server(e)),
+        None => e.code().map(|code| server_message(code, e.detail())),
+    };
+    match message {
+        Some(m)
+            if e.kind() == ErrorKind::AuthenticationFailed
+                || ["NOAUTH", "WRONGPASS", "NOPERM"].iter().any(|code| m.starts_with(code)) =>
+        {
+            MantaError::Auth(m)
+        }
+        Some(m) => MantaError::Driver(m),
+        None if connection_failed(&e) => {
+            MantaError::Connection(format!("Redis connection failed: {e}"))
+        }
+        None => MantaError::Driver(e.to_string()),
+    }
+}
+
+/// [`redis_error`] for a command that may have run although its reply never came.
+pub(super) fn write_error(e: RedisError) -> MantaError {
+    if connection_failed(&e) {
+        return MantaError::Connection(format!(
+            "Redis connection failed: {e}. The result is unknown: the change may have been \
+             saved. Refresh to check before you try again"
+        ));
+    }
+    redis_error(e)
+}

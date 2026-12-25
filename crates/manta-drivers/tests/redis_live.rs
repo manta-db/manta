@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use manta_core::connection::{ConnectionConfig, EngineKind, EnvTag, ResolvedSecrets};
-use manta_core::driver::{CellEdit, DriverAdapter, RowInsert, RowMutation, Value};
+use manta_core::driver::{
+    CellEdit, DriverAdapter, PageRequest, RowDelete, RowInsert, RowMutation, Value,
+};
 use manta_drivers::redis::RedisDriver;
 use manta_drivers::ssh::SshTunnelManager;
 
@@ -100,4 +102,65 @@ async fn live_edits_do_not_lose_data() {
     assert_eq!(one(&drv, &format!("EXISTS {missing}")).await, Value::Int(0));
 
     run(&drv, &format!("DEL {text} {hash} {list} {binary} {missing}")).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a live Redis"]
+async fn live_replies_are_tables_without_secrets() {
+    let drv = connect().await;
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let prefix = format!("manta-live-{nanos}");
+    let [stream, zset] = ["stream", "zset"].map(|k| format!("{prefix}:{k}"));
+    run(&drv, &format!("XADD {stream} 1-0 a x b y")).await;
+    run(&drv, &format!("ZADD {zset} 1 one 2.5 two")).await;
+    // A key whose name is not valid UTF-8.
+    run(&drv, &format!(r#"SET "{prefix}:\xff" old"#)).await;
+
+    let read = async |command: &str| {
+        let result = drv.execute_read(DB, command, None).await;
+        let result = result.unwrap_or_else(|e| panic!("{command}: {e}"));
+        let names: Vec<String> = result.columns.iter().map(|c| c.name.clone()).collect();
+        (names.join("|"), result.rows)
+    };
+    let text = |s: &str| Value::Text(s.into());
+
+    let (columns, rows) = read(&format!("XRANGE {stream} - +")).await;
+    assert_eq!(columns, "id|fields");
+    assert_eq!(rows[0][0], text("1-0"));
+    assert_eq!(rows[0][1].to_string(), r#"{"a":"x","b":"y"}"#);
+    let (columns, rows) = read(&format!("ZRANGE {zset} 0 -1 WITHSCORES")).await;
+    assert_eq!(columns, "member|score");
+    assert_eq!(rows, [[text("one"), text("1")], [text("two"), text("2.5")]]);
+
+    for command in ["INFO", "INFO keyspace"] {
+        let (columns, rows) = read(command).await;
+        assert_eq!(columns, "section|name|value");
+        assert!(rows.iter().any(|r| r[0] == text("Keyspace") && r[1] == text(DB)), "{command}");
+    }
+    let (_, config) = read("CONFIG GET *").await;
+    let position = config.iter().position(|r| r[1] == text("requirepass")).expect("requirepass");
+    assert_eq!(config[position + 1][1], text("<redacted>"));
+    let (_, acl) = read("ACL LIST").await;
+    assert!(acl[0][1].to_string().starts_with("user "), "{acl:?}");
+    assert!(!drv.kv_capabilities().await.unwrap().server_version.is_empty());
+
+    let page = PageRequest {
+        object: format!("{prefix}:*"),
+        limit: 10,
+        ..Default::default()
+    };
+    let rows = drv.fetch_page(DB, page).await.unwrap().rows;
+    let binary_key = Value::Bytes([prefix.as_bytes(), b":\xff"].concat());
+    let row = rows.iter().find(|r| r[0] == binary_key).expect("the binary key");
+    assert_eq!(row[3], text("old"));
+    let delete = |key: Value| {
+        RowMutation::Delete(RowDelete {
+            primary_key: vec![("key".into(), key)],
+            limit_one: false,
+        })
+    };
+    let all = [binary_key, text(&stream), text(&zset)].map(delete);
+    drv.apply_mutations(DB, "*", &all).await.unwrap();
+    let (_, left) = read(&format!("KEYS {prefix}*")).await;
+    assert!(left.is_empty(), "{left:?}");
 }

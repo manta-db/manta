@@ -68,7 +68,7 @@ Every agent statement is classified before it reaches a driver. The connection's
 
 ### Policy (`check_execution`)
 
-- `SessionSwitch` is always an error: each run uses an arbitrary pooled connection.
+- `SessionSwitch` is always an error: each run uses an arbitrary pooled connection. The advice in the message depends on the engine's `ClassifierKind`.
 - `Read` intent (`manta query`, previews, schema-free reads):
   - A read-only statement gives `Allow`.
   - Anything else gives `QueryRejected` ("use `manta mutate`").
