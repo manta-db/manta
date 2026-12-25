@@ -250,7 +250,7 @@ Type mapping to `Value`:
     cargo test -p manta-drivers --test mongodb_live -- --ignored
     ```
   - The same PG/MySQL env vars run the `manta-app` live tests (`data_rewind`, `server_dashboard`): `cargo test -p manta-app -- --ignored live_`.
-- No live test targets MSSQL or Redis; their coverage is the inline unit tests.
+- No live test targets MSSQL; its coverage is the inline unit tests. `tests/redis_live.rs` (`MANTA_TEST_REDIS_URL`) covers Redis value edits.
 
 ## Common changes
 - **Add a trait method:** add it to `DriverAdapter` with a default body that returns `Unsupported` or empty, so the other drivers still compile. Override it per engine. Add a `Mock` test in `driver.rs` for the default.

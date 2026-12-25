@@ -17,6 +17,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use manta_core::classifier::redis::session_block_reason;
 use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::driver::{
     CellEdit, ColumnInfo, DataModel, DriverAdapter, DriverCapabilities, ObjectSchema, PageRequest,
@@ -166,6 +167,82 @@ impl RedisConn {
         self.selected_db = db;
         Ok(())
     }
+
+    /// Sends `commands` in one `MULTI`/`EXEC`.
+    async fn transaction(&mut self, commands: &[Vec<String>]) -> Result<()> {
+        if commands.is_empty() {
+            return Ok(());
+        }
+        self.send_cmd(&["MULTI"]).await?;
+        for command in commands {
+            let refs: Vec<&str> = command.iter().map(String::as_str).collect();
+            if let Err(e) = self.send_cmd(&refs).await {
+                // Still inside `MULTI` if this fails, so the connection cannot be reused.
+                if self.send_cmd(&["DISCARD"]).await.is_err() {
+                    self.interrupted = true;
+                }
+                return Err(e);
+            }
+        }
+        let reply = self.send_cmd(&["EXEC"]).await;
+        if reply.is_err() {
+            self.interrupted = true;
+        }
+        let RespValue::Array(Some(replies)) = reply? else {
+            return Err(MantaError::Driver("Redis transaction was aborted".into()));
+        };
+        match replies.into_iter().find_map(|r| match r {
+            RespValue::Error(msg) => Some(msg),
+            _ => None,
+        }) {
+            Some(msg) => Err(MantaError::Driver(msg)),
+            None => Ok(()),
+        }
+    }
+
+    /// Refuses a value rewrite of `key` that would lose data.
+    async fn check_rewritable(&mut self, key: &str, current_type: &str) -> Result<()> {
+        let (length, read): (Option<&str>, &[&str]) = match current_type {
+            "string" => return Ok(()),
+            // Hashes are loaded whole, so they have no length limit.
+            "hash" => (None, &["HGETALL", key]),
+            "list" => (Some("LLEN"), &["LRANGE", key, "0", "-1"]),
+            "set" => (Some("SCARD"), &["SMEMBERS", key]),
+            "zset" => (Some("ZCARD"), &["ZRANGE", key, "0", "-1"]),
+            other => return Err(unwritable_type(key, other)),
+        };
+        if let Some(command) = length {
+            let count = self.send_cmd(&[command, key]).await?.as_i64().unwrap_or(0);
+            if count > COLLECTION_ITEM_CAP as i64 {
+                return Err(MantaError::QueryRejected(format!(
+                    "'{key}' holds {count} items and only {COLLECTION_ITEM_CAP} are loaded; \
+                     saving would drop the rest"
+                )));
+            }
+        }
+        if let RespValue::Array(Some(items)) = self.send_cmd(read).await?
+            && items.iter().any(|item| {
+                matches!(item, RespValue::Bulk(Some(b)) if std::str::from_utf8(b).is_err())
+            })
+        {
+            return Err(MantaError::QueryRejected(format!(
+                "'{key}' holds binary data that the grid cannot show; saving would corrupt it"
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn unwritable_type(key: &str, key_type: &str) -> MantaError {
+    MantaError::QueryRejected(format!(
+        "cannot write '{key}' as type '{key_type}'; only string, hash, list, set and zset can be edited"
+    ))
+}
+
+fn missing_key(key: &str) -> MantaError {
+    MantaError::QueryRejected(format!(
+        "key '{key}' does not exist: it expired, or its name is not valid UTF-8"
+    ))
 }
 
 fn read_resp<'a>(
@@ -497,135 +574,140 @@ impl RedisDriver {
         };
         Ok((key_type, ttl, value))
     }
+}
 
-    async fn write_typed_value(
-        conn: &mut RedisConn,
-        key: &str,
-        key_type: &str,
-        value: &Value,
-    ) -> Result<()> {
-        let text = match value {
-            Value::Null => String::new(),
-            Value::Text(s) => s.clone(),
-            Value::Json(j) => j.to_string(),
-            other => other.to_string(),
-        };
-        match key_type {
-            "hash" => {
-                let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
-                    MantaError::QueryRejected(format!("hash value must be a JSON object: {e}"))
-                })?;
-                let obj = parsed.as_object().ok_or_else(|| {
-                    MantaError::QueryRejected("hash value must be a JSON object".into())
-                })?;
-                let _ = conn.send_cmd(&["DEL", key]).await?;
-                if !obj.is_empty() {
-                    let mut args = vec!["HSET".to_string(), key.to_string()];
-                    for (f, v) in obj {
-                        args.push(f.clone());
-                        args.push(match v {
-                            serde_json::Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        });
-                    }
-                    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                    conn.send_cmd(&refs).await?;
+/// The commands that replace the value of `key`. Sends nothing.
+fn write_commands(key: &str, key_type: &str, value: &Value) -> Result<Vec<Vec<String>>> {
+    let text = match value {
+        Value::Null => String::new(),
+        Value::Text(s) => s.clone(),
+        Value::Json(j) => j.to_string(),
+        other => other.to_string(),
+    };
+    let del = vec!["DEL".to_string(), key.to_string()];
+    let mut commands = Vec::new();
+    match key_type {
+        "hash" => {
+            let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+                MantaError::QueryRejected(format!("hash value must be a JSON object: {e}"))
+            })?;
+            let obj = parsed.as_object().ok_or_else(|| {
+                MantaError::QueryRejected("hash value must be a JSON object".into())
+            })?;
+            commands.push(del);
+            if !obj.is_empty() {
+                let mut args = vec!["HSET".to_string(), key.to_string()];
+                for (f, v) in obj {
+                    args.push(f.clone());
+                    args.push(match v {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    });
                 }
-            }
-            "list" => {
-                let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
-                    MantaError::QueryRejected(format!("list value must be a JSON array: {e}"))
-                })?;
-                let arr = parsed.as_array().ok_or_else(|| {
-                    MantaError::QueryRejected("list value must be a JSON array".into())
-                })?;
-                let _ = conn.send_cmd(&["DEL", key]).await?;
-                if !arr.is_empty() {
-                    let mut args = vec!["RPUSH".to_string(), key.to_string()];
-                    for item in arr {
-                        args.push(match item {
-                            serde_json::Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        });
-                    }
-                    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                    conn.send_cmd(&refs).await?;
-                }
-            }
-            "set" => {
-                let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
-                    MantaError::QueryRejected(format!("set value must be a JSON array: {e}"))
-                })?;
-                let arr = parsed.as_array().ok_or_else(|| {
-                    MantaError::QueryRejected("set value must be a JSON array".into())
-                })?;
-                let _ = conn.send_cmd(&["DEL", key]).await?;
-                if !arr.is_empty() {
-                    let mut args = vec!["SADD".to_string(), key.to_string()];
-                    for item in arr {
-                        args.push(match item {
-                            serde_json::Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        });
-                    }
-                    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                    conn.send_cmd(&refs).await?;
-                }
-            }
-            "zset" => {
-                let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
-                    MantaError::QueryRejected(format!(
-                        "zset value must be a JSON array of {{\"member\",\"score\"}}: {e}"
-                    ))
-                })?;
-                let arr = parsed.as_array().ok_or_else(|| {
-                    MantaError::QueryRejected("zset value must be a JSON array".into())
-                })?;
-                let _ = conn.send_cmd(&["DEL", key]).await?;
-                if !arr.is_empty() {
-                    let mut args = vec!["ZADD".to_string(), key.to_string()];
-                    for item in arr {
-                        let member = item
-                            .get("member")
-                            .and_then(|v| v.as_str())
-                            .ok_or_else(|| {
-                                MantaError::QueryRejected("zset entry missing 'member'".into())
-                            })?;
-                        let score = item
-                            .get("score")
-                            .map(|v| match v {
-                                serde_json::Value::String(s) => s.clone(),
-                                other => other.to_string(),
-                            })
-                            .unwrap_or_else(|| "0".into());
-                        args.push(score);
-                        args.push(member.to_string());
-                    }
-                    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                    conn.send_cmd(&refs).await?;
-                }
-            }
-            _ => {
-                conn.send_cmd(&["SET", key, &text]).await?;
+                commands.push(args);
             }
         }
-        Ok(())
+        "list" => {
+            let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+                MantaError::QueryRejected(format!("list value must be a JSON array: {e}"))
+            })?;
+            let arr = parsed.as_array().ok_or_else(|| {
+                MantaError::QueryRejected("list value must be a JSON array".into())
+            })?;
+            commands.push(del);
+            if !arr.is_empty() {
+                let mut args = vec!["RPUSH".to_string(), key.to_string()];
+                for item in arr {
+                    args.push(match item {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    });
+                }
+                commands.push(args);
+            }
+        }
+        "set" => {
+            let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+                MantaError::QueryRejected(format!("set value must be a JSON array: {e}"))
+            })?;
+            let arr = parsed.as_array().ok_or_else(|| {
+                MantaError::QueryRejected("set value must be a JSON array".into())
+            })?;
+            commands.push(del);
+            if !arr.is_empty() {
+                let mut args = vec!["SADD".to_string(), key.to_string()];
+                for item in arr {
+                    args.push(match item {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    });
+                }
+                commands.push(args);
+            }
+        }
+        "zset" => {
+            let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+                MantaError::QueryRejected(format!(
+                    "zset value must be a JSON array of {{\"member\",\"score\"}}: {e}"
+                ))
+            })?;
+            let arr = parsed.as_array().ok_or_else(|| {
+                MantaError::QueryRejected("zset value must be a JSON array".into())
+            })?;
+            commands.push(del);
+            if !arr.is_empty() {
+                let mut args = vec!["ZADD".to_string(), key.to_string()];
+                for item in arr {
+                    let member = item
+                        .get("member")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| {
+                            MantaError::QueryRejected("zset entry missing 'member'".into())
+                        })?;
+                    let score = item
+                        .get("score")
+                        .map(|v| match v {
+                            serde_json::Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        })
+                        .unwrap_or_else(|| "0".into());
+                    // Redis refuses a bad score only at `EXEC`, after the `DEL` has run.
+                    let score = score
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|n| {
+                            !n.is_nan()
+                                && (n.is_finite() || score.to_ascii_lowercase().contains("inf"))
+                        })
+                        .ok_or_else(|| {
+                            MantaError::QueryRejected(format!(
+                                "zset score '{score}' is not a number"
+                            ))
+                        })?
+                        .to_string();
+                    args.push(score);
+                    args.push(member.to_string());
+                }
+                commands.push(args);
+            }
+        }
+        "string" => commands.push(vec!["SET".to_string(), key.to_string(), text]),
+        other => return Err(unwritable_type(key, other)),
     }
+    Ok(commands)
+}
 
-    async fn apply_ttl(conn: &mut RedisConn, key: &str, ttl: &Value) -> Result<()> {
-        let secs = match ttl {
-            Value::Null => -1,
-            Value::Int(i) => *i,
-            Value::Text(s) => s.trim().parse::<i64>().unwrap_or(-1),
-            _ => -1,
-        };
-        if secs < 0 {
-            conn.send_cmd(&["PERSIST", key]).await?;
-        } else {
-            let s = secs.to_string();
-            conn.send_cmd(&["EXPIRE", key, &s]).await?;
-        }
-        Ok(())
+fn ttl_command(key: &str, ttl: &Value) -> Vec<String> {
+    let secs = match ttl {
+        Value::Null => -1,
+        Value::Int(i) => *i,
+        Value::Text(s) => s.trim().parse::<i64>().unwrap_or(-1),
+        _ => -1,
+    };
+    if secs < 0 {
+        vec!["PERSIST".to_string(), key.to_string()]
+    } else {
+        vec!["EXPIRE".to_string(), key.to_string(), secs.to_string()]
     }
 }
 
@@ -947,6 +1029,9 @@ impl DriverAdapter for RedisDriver {
         if tokens.is_empty() {
             return Err(MantaError::QueryRejected("empty Redis command".into()));
         }
+        if let Some(reason) = session_block_reason(&tokens) {
+            return Err(MantaError::SessionSwitchBlocked(reason));
+        }
         let mut conn = self.session(database).await?;
 
         let start = Instant::now();
@@ -975,6 +1060,10 @@ impl DriverAdapter for RedisDriver {
     ) -> Result<u64> {
         let mut conn = self.session(database).await?;
 
+        // Pass 1 only reads: every change is checked and turned into commands before any write.
+        let mut commands = Vec::new();
+        // Whether a key exists after the earlier changes of this batch.
+        let mut exists: HashMap<String, bool> = HashMap::new();
         let mut applied = 0u64;
         for m in mutations {
             match m {
@@ -992,20 +1081,37 @@ impl DriverAdapter for RedisDriver {
                     for (c, v) in &edit.extra_sets {
                         updates.insert(c.as_str(), v);
                     }
+                    let current = conn
+                        .send_cmd(&["TYPE", &key])
+                        .await?
+                        .as_text()
+                        .unwrap_or_else(|| "none".into());
+                    if current == "none" || exists.get(&key) == Some(&false) {
+                        return Err(missing_key(&key));
+                    }
                     if let Some(new_val) = updates.get("value") {
-                        let cur_type = conn
-                            .send_cmd(&["TYPE", &key])
-                            .await?
-                            .as_text()
-                            .unwrap_or_else(|| "string".into());
+                        conn.check_rewritable(&key, &current).await?;
                         let target_type = updates
                             .get("type")
-                            .map(|v| v.to_string())
-                            .unwrap_or(cur_type);
-                        Self::write_typed_value(&mut conn, &key, &target_type, new_val).await?;
+                            .map(|v| v.to_string().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(current);
+                        commands.extend(write_commands(&key, &target_type, new_val)?);
+                        if !updates.contains_key("ttl") {
+                            match conn.send_cmd(&["PTTL", &key]).await?.as_i64() {
+                                Some(-2) => return Err(missing_key(&key)),
+                                // `PEXPIRE key 0` deletes the key.
+                                Some(ms) if ms >= 0 => commands.push(vec![
+                                    "PEXPIRE".to_string(),
+                                    key.clone(),
+                                    ms.max(1).to_string(),
+                                ]),
+                                _ => {}
+                            }
+                        }
                     }
                     if let Some(new_ttl) = updates.get("ttl") {
-                        Self::apply_ttl(&mut conn, &key, new_ttl).await?;
+                        commands.push(ttl_command(&key, new_ttl));
                     }
                     applied += 1;
                 }
@@ -1026,10 +1132,20 @@ impl DriverAdapter for RedisDriver {
                         .unwrap_or_else(|| "string".into());
                     let empty_val = Value::Text(String::new());
                     let val = map.get("value").copied().unwrap_or(&empty_val);
-                    Self::write_typed_value(&mut conn, &key, &key_type, val).await?;
-                    if let Some(ttl) = map.get("ttl") {
-                        Self::apply_ttl(&mut conn, &key, ttl).await?;
+                    let taken = match exists.get(&key) {
+                        Some(&known) => known,
+                        None => conn.send_cmd(&["EXISTS", &key]).await?.as_i64() != Some(0),
+                    };
+                    if taken {
+                        return Err(MantaError::QueryRejected(format!(
+                            "key '{key}' already exists"
+                        )));
                     }
+                    commands.extend(write_commands(&key, &key_type, val)?);
+                    if let Some(ttl) = map.get("ttl") {
+                        commands.push(ttl_command(&key, ttl));
+                    }
+                    exists.insert(key, true);
                     applied += 1;
                 }
                 RowMutation::Delete(del) => {
@@ -1041,11 +1157,13 @@ impl DriverAdapter for RedisDriver {
                         .ok_or_else(|| {
                             MantaError::QueryRejected("Redis delete requires 'key' primary key".into())
                         })?;
-                    conn.send_cmd(&["DEL", &key]).await?;
+                    commands.push(vec!["DEL".to_string(), key.clone()]);
+                    exists.insert(key, false);
                     applied += 1;
                 }
             }
         }
+        conn.transaction(&commands).await?;
         Ok(applied)
     }
 
@@ -1063,13 +1181,17 @@ mod tests {
 
     type MockRedisStore = Arc<std::sync::Mutex<BTreeMap<String, (String, i64, String)>>>;
 
+    type CommandLog = Arc<std::sync::Mutex<Vec<(u32, Vec<String>)>>>;
+
     #[derive(Clone, Default)]
     struct Mock {
         store: MockRedisStore,
         /// Every command received, with the database its connection had selected.
-        log: Arc<std::sync::Mutex<Vec<(u32, Vec<String>)>>>,
+        log: CommandLog,
         /// A command line whose next reply is held back.
         delayed: Arc<std::sync::Mutex<Option<String>>>,
+        /// `HSET` is refused, as real Redis does while queueing when it is out of memory.
+        out_of_memory: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl Mock {
@@ -1079,6 +1201,109 @@ mod tests {
 
         fn log(&self) -> Vec<(u32, Vec<String>)> {
             self.log.lock().unwrap().clone()
+        }
+
+        fn commands(&self) -> Vec<Vec<String>> {
+            self.log().into_iter().map(|(_, c)| c).collect()
+        }
+
+        fn value(&self, key: &str) -> String {
+            self.store.lock().unwrap()[key].2.clone()
+        }
+
+        fn kind(&self, key: &str) -> String {
+            self.store.lock().unwrap()[key].0.clone()
+        }
+
+        fn ttl(&self, key: &str) -> i64 {
+            self.store.lock().unwrap()[key].1
+        }
+    }
+
+    fn bulk_array(items: &[&[u8]]) -> Vec<u8> {
+        let mut out = format!("*{}\r\n", items.len()).into_bytes();
+        for item in items {
+            out.extend(format!("${}\r\n", item.len()).into_bytes());
+            out.extend_from_slice(item);
+            out.extend_from_slice(b"\r\n");
+        }
+        out
+    }
+
+    fn mock_reply(
+        store: &mut BTreeMap<String, (String, i64, String)>,
+        toks: &[String],
+    ) -> Vec<u8> {
+        let cmd = toks.first().map(|s| s.to_ascii_uppercase()).unwrap_or_default();
+        let k = toks.get(1).cloned().unwrap_or_default();
+        let arg = |i: usize| toks.get(i).cloned().unwrap_or_default();
+        let number = |i: usize| toks.get(i).and_then(|s| s.parse::<i64>().ok()).unwrap_or(-1);
+        match cmd.as_str() {
+            "PING" => b"+PONG\r\n".to_vec(),
+            "SELECT" | "AUTH" => b"+OK\r\n".to_vec(),
+            "CONFIG" => b"*2\r\n$9\r\ndatabases\r\n$1\r\n4\r\n".to_vec(),
+            "SCAN" => {
+                let pat = toks.get(3).map(String::as_str).unwrap_or("*");
+                let prefix = pat.trim_end_matches('*');
+                let matched: Vec<String> = store
+                    .keys()
+                    .filter(|k| pat == "*" || k.starts_with(prefix))
+                    .cloned()
+                    .collect();
+                let mut out = format!("*2\r\n$1\r\n0\r\n*{}\r\n", matched.len());
+                for k in matched {
+                    out.push_str(&format!("${}\r\n{k}\r\n", k.len()));
+                }
+                out.into_bytes()
+            }
+            "TYPE" => {
+                let ty = store.get(&k).map(|e| e.0.as_str()).unwrap_or("none");
+                format!("+{ty}\r\n").into_bytes()
+            }
+            "EXISTS" => format!(":{}\r\n", i64::from(store.contains_key(&k))).into_bytes(),
+            "TTL" => format!(":{}\r\n", store.get(&k).map(|e| e.1).unwrap_or(-2)).into_bytes(),
+            "PTTL" => {
+                let ms = match store.get(&k) {
+                    Some(e) if e.1 >= 0 => e.1 * 1000,
+                    Some(_) => -1,
+                    None => -2,
+                };
+                format!(":{ms}\r\n").into_bytes()
+            }
+            "GET" => match store.get(&k) {
+                Some((_, _, v)) => format!("${}\r\n{v}\r\n", v.len()).into_bytes(),
+                None => b"$-1\r\n".to_vec(),
+            },
+            "HGETALL" if k == "cfg" => bulk_array(&[b"a", &[0xff, 0x00]]),
+            "HGETALL" => bulk_array(&[b"name", b"bob"]),
+            "LRANGE" | "SMEMBERS" | "ZRANGE" => bulk_array(&[b"a", b"b"]),
+            "LLEN" => format!(":{}\r\n", if k == "big" { 201 } else { 2 }).into_bytes(),
+            "SCARD" | "ZCARD" | "HLEN" => b":2\r\n".to_vec(),
+            "SET" => {
+                store.insert(k, ("string".into(), -1, arg(2)));
+                b"+OK\r\n".to_vec()
+            }
+            "HSET" | "RPUSH" => {
+                let ty = if cmd == "HSET" { "hash" } else { "list" };
+                let entry = store.entry(k).or_insert((ty.into(), -1, String::new()));
+                entry.2 = toks[2..].join(",");
+                b":1\r\n".to_vec()
+            }
+            "EXPIRE" | "PEXPIRE" => {
+                let ttl = if cmd == "EXPIRE" { number(2) } else { (number(2) + 999) / 1000 };
+                if let Some(e) = store.get_mut(&k) {
+                    e.1 = ttl;
+                }
+                b":1\r\n".to_vec()
+            }
+            "PERSIST" => {
+                if let Some(e) = store.get_mut(&k) {
+                    e.1 = -1;
+                }
+                b":1\r\n".to_vec()
+            }
+            "DEL" => format!(":{}\r\n", i64::from(store.remove(&k).is_some())).into_bytes(),
+            _ => b"-ERR unknown command\r\n".to_vec(),
         }
     }
 
@@ -1106,14 +1331,19 @@ mod tests {
             m.insert("user:1".into(), ("string".into(), 120, "alice".into()));
             m.insert("user:2".into(), ("hash".into(), -1, "name=bob".into()));
             m.insert("session:abc".into(), ("list".into(), 60, "a,b".into()));
+            m.insert("big".into(), ("list".into(), -1, "a".into()));
+            m.insert("board".into(), ("zset".into(), -1, "a".into()));
+            m.insert("cfg".into(), ("hash".into(), -1, "a".into()));
+            m.insert("events".into(), ("stream".into(), -1, "e".into()));
         }
         let server = mock.clone();
         let handle = tokio::spawn(async move {
             while let Ok((sock, _)) = listener.accept().await {
                 let server = server.clone();
                 tokio::spawn(async move {
-                    let store = server.store.clone();
                     let mut db = 0;
+                    // `MULTI` queue, and whether a command was refused while queueing.
+                    let mut queue: Option<(Vec<Vec<String>>, bool)> = None;
                     let mut reader = BufReader::new(RedisStream::Tcp(sock));
                     while let Ok(RespValue::Array(Some(args))) = read_resp(&mut reader).await {
                         let toks: Vec<String> =
@@ -1126,86 +1356,39 @@ mod tests {
                         if cmd == "SELECT" {
                             db = toks.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
                         }
-                        let reply: Vec<u8> = match cmd.as_str() {
-                            "PING" => b"+PONG\r\n".to_vec(),
-                            "SELECT" | "AUTH" => b"+OK\r\n".to_vec(),
-                            "CONFIG" => b"*2\r\n$9\r\ndatabases\r\n$1\r\n4\r\n".to_vec(),
-                            "SCAN" => {
-                                let pat = toks.get(3).map(String::as_str).unwrap_or("*");
-                                let prefix = pat.trim_end_matches('*');
-                                let guard = store.lock().unwrap();
-                                let matched: Vec<String> = guard
-                                    .keys()
-                                    .filter(|k| pat == "*" || k.starts_with(prefix))
-                                    .cloned()
-                                    .collect();
-                                let mut out = format!("*2\r\n$1\r\n0\r\n*{}\r\n", matched.len());
-                                for k in matched {
-                                    out.push_str(&format!("${}\r\n{k}\r\n", k.len()));
-                                }
-                                out.into_bytes()
-                            }
-                            "TYPE" => {
-                                let k = toks.get(1).cloned().unwrap_or_default();
-                                let guard = store.lock().unwrap();
-                                let ty = guard
-                                    .get(&k)
-                                    .map(|e| e.0.as_str())
-                                    .unwrap_or("none");
-                                format!("+{ty}\r\n").into_bytes()
-                            }
-                            "TTL" => {
-                                let k = toks.get(1).cloned().unwrap_or_default();
-                                let guard = store.lock().unwrap();
-                                let ttl = guard.get(&k).map(|e| e.1).unwrap_or(-2);
-                                format!(":{ttl}\r\n").into_bytes()
-                            }
-                            "GET" => {
-                                let k = toks.get(1).cloned().unwrap_or_default();
-                                let guard = store.lock().unwrap();
-                                match guard.get(&k) {
-                                    Some((_, _, v)) => format!("${}\r\n{v}\r\n", v.len()).into_bytes(),
-                                    None => b"$-1\r\n".to_vec(),
-                                }
-                            }
-                            "HGETALL" => {
-                                b"*2\r\n$4\r\nname\r\n$3\r\nbob\r\n".to_vec()
-                            }
-                            "LRANGE" => {
-                                b"*2\r\n$1\r\na\r\n$1\r\nb\r\n".to_vec()
-                            }
-                            "SET" => {
-                                let k = toks.get(1).cloned().unwrap_or_default();
-                                let v = toks.get(2).cloned().unwrap_or_default();
-                                let mut guard = store.lock().unwrap();
-                                let ttl = guard.get(&k).map(|e| e.1).unwrap_or(-1);
-                                guard.insert(k, ("string".into(), ttl, v));
+                        let reply: Vec<u8> = match (cmd.as_str(), queue.as_mut()) {
+                            ("MULTI", _) => {
+                                queue = Some((Vec::new(), false));
                                 b"+OK\r\n".to_vec()
                             }
-                            "EXPIRE" => {
-                                let k = toks.get(1).cloned().unwrap_or_default();
-                                let ttl = toks.get(2).and_then(|s| s.parse().ok()).unwrap_or(-1);
-                                let mut guard = store.lock().unwrap();
-                                if let Some(e) = guard.get_mut(&k) {
-                                    e.1 = ttl;
+                            ("DISCARD", _) => {
+                                queue = None;
+                                b"+OK\r\n".to_vec()
+                            }
+                            ("EXEC", _) => match queue.take() {
+                                Some((commands, false)) => {
+                                    let mut store = server.store.lock().unwrap();
+                                    let mut out = format!("*{}\r\n", commands.len()).into_bytes();
+                                    for c in &commands {
+                                        out.extend(mock_reply(&mut store, c));
+                                    }
+                                    out
                                 }
-                                b":1\r\n".to_vec()
+                                _ => b"-EXECABORT Transaction discarded\r\n".to_vec(),
+                            },
+                            ("HSET", Some((_, aborted)))
+                                if server
+                                    .out_of_memory
+                                    .load(std::sync::atomic::Ordering::SeqCst) =>
+                            {
+                                *aborted = true;
+                                b"-OOM command not allowed\r\n".to_vec()
                             }
-                            "PERSIST" => {
-                                let k = toks.get(1).cloned().unwrap_or_default();
-                                let mut guard = store.lock().unwrap();
-                                if let Some(e) = guard.get_mut(&k) {
-                                    e.1 = -1;
-                                }
-                                b":1\r\n".to_vec()
+                            (_, Some((commands, _))) => {
+                                commands.push(toks.clone());
+                                b"+QUEUED\r\n".to_vec()
                             }
-                            "DEL" => {
-                                let k = toks.get(1).cloned().unwrap_or_default();
-                                let mut guard = store.lock().unwrap();
-                                let removed = i64::from(guard.remove(&k).is_some());
-                                format!(":{removed}\r\n").into_bytes()
-                            }
-                            _ => b"-ERR unknown command\r\n".to_vec(),
+                            _ => mock_reply(&mut server.store.lock().unwrap(), &toks),
                         };
                         let line = toks.join(" ");
                         let held = server.delayed.lock().unwrap().take_if(|d| *d == line);
@@ -1333,6 +1516,173 @@ mod tests {
             .map(|(db, c)| (db, c.join(" ")))
             .collect();
         assert_eq!(writes, vec![(0, "SET b 2".to_string())]);
+    }
+
+    fn key_of(key: &str) -> Vec<(String, Value)> {
+        vec![("key".into(), Value::Text(key.into()))]
+    }
+
+    fn update(key: &str, column: &str, value: &str) -> RowMutation {
+        RowMutation::Update(CellEdit {
+            primary_key: key_of(key),
+            column: column.into(),
+            new_value: Value::Text(value.into()),
+            extra_sets: Vec::new(),
+            limit_one: false,
+            unset_columns: Vec::new(),
+        })
+    }
+
+    fn insert(key: &str, key_type: &str, value: &str) -> RowMutation {
+        RowMutation::Insert(RowInsert {
+            values: vec![
+                ("key".into(), Value::Text(key.into())),
+                ("type".into(), Value::Text(key_type.into())),
+                ("value".into(), Value::Text(value.into())),
+            ],
+        })
+    }
+
+    fn delete(key: &str) -> RowMutation {
+        RowMutation::Delete(RowDelete {
+            primary_key: key_of(key),
+            limit_one: false,
+        })
+    }
+
+    async fn update_value(drv: &RedisDriver, key: &str, value: &str) -> Result<u64> {
+        drv.apply_mutations("db0", "*", &[update(key, "value", value)]).await
+    }
+
+    async fn insert_row(drv: &RedisDriver, key: &str, key_type: &str, value: &str) -> Result<u64> {
+        drv.apply_mutations("db0", "*", &[insert(key, key_type, value)]).await
+    }
+
+    fn sent(mock: &Mock, command: &str) -> bool {
+        mock.commands().iter().any(|c| c[0] == command)
+    }
+
+    #[tokio::test]
+    async fn refuses_to_save_a_partly_loaded_collection() {
+        let (drv, mock, _server) = connect_mock().await;
+        let err = update_value(&drv, "big", r#"["a"]"#).await.unwrap_err();
+        assert!(matches!(err, MantaError::QueryRejected(_)));
+        assert!(!sent(&mock, "DEL"));
+    }
+
+    #[tokio::test]
+    async fn refuses_to_replace_a_stream_with_a_string() {
+        let (drv, mock, _server) = connect_mock().await;
+        assert!(update_value(&drv, "events", "x").await.is_err());
+        assert!(!sent(&mock, "SET"));
+    }
+
+    #[tokio::test]
+    async fn refuses_to_rewrite_a_collection_with_binary_items() {
+        let (drv, mock, _server) = connect_mock().await;
+        assert!(update_value(&drv, "cfg", r#"{"a":"b"}"#).await.is_err());
+        assert!(!sent(&mock, "DEL"));
+    }
+
+    #[tokio::test]
+    async fn editing_a_missing_key_does_not_create_it() {
+        let (drv, mock, _server) = connect_mock().await;
+        assert!(update_value(&drv, "gone", "x").await.is_err());
+        assert!(drv.apply_mutations("db0", "*", &[update("gone", "ttl", "5")]).await.is_err());
+        let batch = [delete("user:1"), update("user:1", "value", "x")];
+        assert!(drv.apply_mutations("db0", "*", &batch).await.is_err());
+        assert!(!sent(&mock, "SET"));
+        assert!(!sent(&mock, "DEL"));
+    }
+
+    #[tokio::test]
+    async fn adding_a_row_does_not_overwrite_an_existing_key() {
+        let (drv, mock, _server) = connect_mock().await;
+        assert!(insert_row(&drv, "user:1", "string", "x").await.is_err());
+        let twice = [insert("new", "string", "1"), insert("new", "string", "2")];
+        assert!(drv.apply_mutations("db0", "*", &twice).await.is_err());
+        assert_eq!(mock.value("user:1"), "alice");
+        assert!(!sent(&mock, "SET"));
+    }
+
+    #[tokio::test]
+    async fn saving_a_value_keeps_the_ttl() {
+        let (drv, mock, _server) = connect_mock().await;
+        update_value(&drv, "user:1", "bob").await.unwrap();
+        assert_eq!(mock.value("user:1"), "bob");
+        assert!(mock.ttl("user:1") > 0);
+    }
+
+    #[tokio::test]
+    async fn a_bad_zset_entry_does_not_delete_the_key() {
+        let (drv, mock, _server) = connect_mock().await;
+        for value in [
+            r#"[{"score":1}]"#,
+            r#"[{"member":"a","score":"abc"}]"#,
+            r#"[{"member":"a","score":"NaN"}]"#,
+            r#"[{"member":"a","score":"1e400"}]"#,
+        ] {
+            let err = update_value(&drv, "board", value).await.unwrap_err();
+            assert!(matches!(err, MantaError::QueryRejected(_)), "{value}: {err}");
+        }
+        assert!(!sent(&mock, "DEL"));
+    }
+
+    #[tokio::test]
+    async fn one_refused_change_saves_nothing() {
+        let (drv, mock, _server) = connect_mock().await;
+        let batch = [update("user:1", "value", "bob"), update("big", "value", r#"["a"]"#)];
+        assert!(drv.apply_mutations("db0", "*", &batch).await.is_err());
+        assert_eq!(mock.value("user:1"), "alice");
+    }
+
+    #[tokio::test]
+    async fn a_batch_can_delete_a_key_and_add_it_again() {
+        let (drv, mock, _server) = connect_mock().await;
+        let batch = [delete("user:1"), insert("user:1", "string", "again")];
+        assert_eq!(drv.apply_mutations("db0", "*", &batch).await.unwrap(), 2);
+        assert_eq!(mock.value("user:1"), "again");
+    }
+
+    #[tokio::test]
+    async fn a_failed_rewrite_keeps_the_old_value() {
+        let (drv, mock, _server) = connect_mock().await;
+        mock.out_of_memory
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = update_value(&drv, "user:2", r#"{"name":"x"}"#).await.unwrap_err();
+        assert!(err.to_string().contains("OOM"), "{err}");
+        assert!(sent(&mock, "DISCARD"));
+        assert_eq!(mock.kind("user:2"), "hash");
+        assert_eq!(mock.value("user:2"), "name=bob");
+        // The connection left the transaction.
+        let got = drv.execute_read("db0", "GET user:1", None).await.unwrap();
+        assert_eq!(got.rows[0][0], Value::Text("alice".into()));
+    }
+
+    #[tokio::test]
+    async fn an_edit_can_change_value_and_ttl_together() {
+        let (drv, mock, _server) = connect_mock().await;
+        let RowMutation::Update(mut edit) = update("user:1", "value", "bob") else {
+            unreachable!()
+        };
+        edit.extra_sets.push(("ttl".into(), Value::Int(300)));
+        drv.apply_edits("db0", "*", &[edit]).await.unwrap();
+        assert_eq!(mock.value("user:1"), "bob");
+        assert_eq!(mock.ttl("user:1"), 300);
+    }
+
+    #[tokio::test]
+    async fn execute_write_rejects_session_commands() {
+        let (drv, _mock, _server) = connect_mock().await;
+        for cmd in ["SELECT 3", "MULTI", "WATCH a", "SUBSCRIBE c", "BLPOP q 0"] {
+            assert!(
+                matches!(
+                    drv.execute_write("db0", cmd).await,
+                    Err(MantaError::SessionSwitchBlocked(_))
+                ),
+                "{cmd}"
+            );
+        }
     }
 
     #[test]

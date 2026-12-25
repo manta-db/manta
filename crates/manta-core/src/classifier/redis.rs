@@ -283,6 +283,31 @@ pub fn is_read_only_redis_tokens(tokens: &[String]) -> bool {
     classify_tokens(tokens).kind.is_read_only()
 }
 
+/// Why `tokens` cannot run on the shared connection: it changes the session, or it blocks.
+pub fn session_block_reason(tokens: &[String]) -> Option<String> {
+    let cmd = tokens.first()?.to_ascii_uppercase();
+    let is = |t: &String, word: &str| t.eq_ignore_ascii_case(word);
+    let blocked = classify_tokens(tokens).kind == StatementKind::SessionSwitch
+        || match cmd.as_str() {
+            "MULTI" | "EXEC" | "DISCARD" | "WATCH" | "UNWATCH" | "BLPOP" | "BRPOP"
+            | "BRPOPLPUSH" | "BLMOVE" | "BLMPOP" | "BZPOPMIN" | "BZPOPMAX" | "BZMPOP" | "WAIT"
+            | "WAITAOF" => true,
+            "CLIENT" => tokens.get(1).is_some_and(|t| is(t, "REPLY")),
+            // `XREADGROUP GROUP <group> <consumer>`: the names may spell `BLOCK` or `STREAMS`.
+            "XREAD" | "XREADGROUP" => tokens
+                .iter()
+                .skip(if cmd == "XREAD" { 1 } else { 4 })
+                .take_while(|t| !is(t, "STREAMS"))
+                .any(|t| is(t, "BLOCK")),
+            _ => false,
+        };
+    blocked.then(|| {
+        format!(
+            "`{cmd}` changes the connection session or blocks it. Run it in redis-cli instead."
+        )
+    })
+}
+
 /// Classifies a Redis CLI command string.
 pub fn classify_redis(input: &str) -> Classification {
     let trimmed = input.trim();
@@ -432,5 +457,56 @@ fn unknown(reason: &str) -> Classification {
         kind: StatementKind::Unknown,
         statement_count: 0,
         reason: reason.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn blocked(input: &str) -> bool {
+        session_block_reason(&parse_cli_tokens(input).unwrap()).is_some()
+    }
+
+    #[test]
+    fn session_block_reason_covers_session_and_blocking_commands() {
+        for cmd in [
+            "select 3",
+            "AUTH p",
+            "MULTI",
+            "exec",
+            "DISCARD",
+            "WATCH a",
+            "UNWATCH",
+            "SUBSCRIBE c",
+            "CLIENT SETNAME x",
+            "client reply off",
+            "BLPOP q 0",
+            "BRPOP q 0",
+            "BRPOPLPUSH a b 0",
+            "BLMOVE a b LEFT RIGHT 0",
+            "BLMPOP 0 1 q LEFT",
+            "BZPOPMIN z 0",
+            "BZPOPMAX z 0",
+            "BZMPOP 0 1 z MIN",
+            "XREAD block 0 STREAMS s $",
+            "XREADGROUP GROUP streams c COUNT 1 BLOCK 0 STREAMS s >",
+            "WAIT 1 0",
+            "WAITAOF 1 0 0",
+        ] {
+            assert!(blocked(cmd), "{cmd}");
+        }
+        for cmd in [
+            "GET a",
+            "SET a 1",
+            "LPOP q",
+            "CLIENT LIST",
+            "XREAD COUNT 1 STREAMS s 0",
+            "XREAD STREAMS block 0",
+            "XREADGROUP GROUP block c STREAMS s >",
+        ] {
+            assert!(!blocked(cmd), "{cmd}");
+        }
+        assert!(session_block_reason(&[]).is_none());
     }
 }

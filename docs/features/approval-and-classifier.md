@@ -64,6 +64,7 @@ Every agent statement is classified before it reaches a driver. The connection's
    - The first token is looked up in `READ_ONLY_COMMANDS`, `SESSION_SWITCH_COMMANDS` (`SELECT`, `AUTH`, `HELLO`, `SUBSCRIBE`, `MONITOR`, `QUIT`, `RESET`, ...), `WRITE_COMMANDS` and `DDL_ADMIN_COMMANDS`.
    - Subcommand-aware handling applies to `CONFIG`, `MEMORY`, `OBJECT`, `CLIENT`, `SLOWLOG`, `COMMAND`, `ACL`, `PUBSUB`, `FUNCTION` and `SCRIPT`.
    - Anything else -> `Unknown`.
+   - `session_block_reason` names the commands that change the session or block (`MULTI`, `WATCH`, `BLPOP`, `XREAD BLOCK`, ...). `execute_write` and the Query editor refuse them, whatever their class.
 
 ### Policy (`check_execution`)
 
