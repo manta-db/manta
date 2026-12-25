@@ -38,6 +38,7 @@ const DEFAULT_REDIS_PORT: u16 = 6379;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const SCAN_LIMIT: usize = 2_000;
 const COLLECTION_ITEM_CAP: usize = 200;
+const MAX_TTL_SECS: i64 = 9_000_000_000_000_000;
 
 /// RESP2 wire value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -697,18 +698,31 @@ fn write_commands(key: &str, key_type: &str, value: &Value) -> Result<Vec<Vec<St
     Ok(commands)
 }
 
-fn ttl_command(key: &str, ttl: &Value) -> Vec<String> {
-    let secs = match ttl {
-        Value::Null => -1,
-        Value::Int(i) => *i,
-        Value::Text(s) => s.trim().parse::<i64>().unwrap_or(-1),
-        _ => -1,
+/// The command that sets the TTL of `key`. Null, empty text and negative numbers mean no expiry.
+fn ttl_command(key: &str, ttl: &Value) -> Result<Vec<String>> {
+    let text = match ttl {
+        Value::Null => String::new(),
+        other => other.to_string(),
     };
-    if secs < 0 {
+    let secs = match text.trim() {
+        "" => -1,
+        t => t
+            .parse::<i64>()
+            .ok()
+            // `EXPIRE key 0` deletes the key, and Redis refuses a huge value only at `EXEC`.
+            .filter(|&s| s != 0 && s <= MAX_TTL_SECS)
+            .ok_or_else(|| {
+                MantaError::QueryRejected(format!(
+                    "TTL '{t}' must be a whole number of seconds from 1 to {MAX_TTL_SECS}, \
+                     or empty for no expiry"
+                ))
+            })?,
+    };
+    Ok(if secs < 0 {
         vec!["PERSIST".to_string(), key.to_string()]
     } else {
         vec!["EXPIRE".to_string(), key.to_string(), secs.to_string()]
-    }
+    })
 }
 
 fn kv_columns() -> Vec<ColumnInfo> {
@@ -1111,7 +1125,7 @@ impl DriverAdapter for RedisDriver {
                         }
                     }
                     if let Some(new_ttl) = updates.get("ttl") {
-                        commands.push(ttl_command(&key, new_ttl));
+                        commands.push(ttl_command(&key, new_ttl)?);
                     }
                     applied += 1;
                 }
@@ -1143,7 +1157,7 @@ impl DriverAdapter for RedisDriver {
                     }
                     commands.extend(write_commands(&key, &key_type, val)?);
                     if let Some(ttl) = map.get("ttl") {
-                        commands.push(ttl_command(&key, ttl));
+                        commands.push(ttl_command(&key, ttl)?);
                     }
                     exists.insert(key, true);
                     applied += 1;
@@ -1669,6 +1683,28 @@ mod tests {
         drv.apply_edits("db0", "*", &[edit]).await.unwrap();
         assert_eq!(mock.value("user:1"), "bob");
         assert_eq!(mock.ttl("user:1"), 300);
+    }
+
+    #[tokio::test]
+    async fn a_bad_ttl_changes_nothing() {
+        let (drv, mock, _server) = connect_mock().await;
+        for ttl in ["0", "12o", "9223372036854775807"] {
+            let RowMutation::Update(mut edit) = update("user:1", "value", "bob") else {
+                unreachable!()
+            };
+            edit.extra_sets.push(("ttl".into(), Value::Text(ttl.into())));
+            let RowMutation::Insert(mut row) = insert("new", "string", "x") else {
+                unreachable!()
+            };
+            row.values.push(("ttl".into(), Value::Text(ttl.into())));
+            for change in [RowMutation::Update(edit), RowMutation::Insert(row)] {
+                let res = drv.apply_mutations("db0", "*", &[change]).await;
+                assert!(matches!(res, Err(MantaError::QueryRejected(_))), "{ttl}: {res:?}");
+            }
+        }
+        assert_eq!(mock.value("user:1"), "alice");
+        assert_eq!(mock.ttl("user:1"), 120);
+        assert!(!sent(&mock, "MULTI"));
     }
 
     #[tokio::test]
