@@ -165,7 +165,20 @@ impl RedisDriver {
     }
 }
 
-/// The glob for a keyspace and the grid's filter. A filter without wildcards matches anywhere.
+/// `text` as a glob that matches only itself.
+fn glob_escape(text: &str) -> String {
+    let mut glob = String::new();
+    for c in text.chars() {
+        if matches!(c, '*' | '?' | '[' | ']' | '\\') {
+            glob.push('\\');
+        }
+        glob.push(c);
+    }
+    glob
+}
+
+/// The glob for a keyspace, whose name is one, or for the grid's filter. A filter without wildcards
+/// matches anywhere.
 fn key_pattern(object: &str, filter: Option<&str>) -> String {
     match filter.map(str::trim).filter(|f| !f.is_empty()) {
         Some(f) => {
@@ -176,11 +189,10 @@ fn key_pattern(object: &str, filter: Option<&str>) -> String {
             }
         }
         None => {
-            let obj = object.trim();
-            if obj.is_empty() {
+            if object.trim().is_empty() {
                 "*".to_string()
             } else {
-                obj.to_string()
+                object.to_string()
             }
         }
     }
@@ -429,7 +441,7 @@ impl DriverAdapter for RedisDriver {
                 && let Ok(prefix) = std::str::from_utf8(&key.0[..end])
                 && !prefix.is_empty()
             {
-                *prefixes.entry(format!("{prefix}:*")).or_default() += 1;
+                *prefixes.entry(format!("{}:*", glob_escape(prefix))).or_default() += 1;
             }
         }
 
@@ -487,7 +499,7 @@ impl DriverAdapter for RedisDriver {
         let total = keys.len() as u64;
 
         let page = keys.into_iter().skip(req.offset as usize).take(req.limit.max(1)).collect();
-        let (page, _) = self.describe(db_idx, page).await?;
+        let (page, _) = self.describe(db_idx, page, false).await?;
         let mut rows = Vec::new();
         for keys in page.chunks(VALUE_BATCH) {
             rows.extend(self.load_rows(db_idx, keys, false).await?);

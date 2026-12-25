@@ -402,3 +402,54 @@ async fn live_scan_and_read_every_type() {
     run(&drv, &format!("DEL {}", keys.join(" "))).await;
     assert!(scan(None).await.is_empty());
 }
+
+#[tokio::test]
+#[ignore = "needs a live Redis"]
+async fn live_listed_prefixes_match_their_own_keys() {
+    let drv = connect().await;
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let prefix = format!("manta-live-{nanos}");
+    let names = ["[ab]", "a", "*", "?", r"\*", r"\", "^]"].map(|s| format!("{prefix}{s}:1"));
+    let keys: Vec<String> = names.iter().map(|k| KvBytes(k.clone().into()).to_token()).collect();
+    for key in &keys {
+        run(&drv, &format!("SET {key} x")).await;
+    }
+    let schema = drv.get_schema(DB, None).await.unwrap();
+    let listed: Vec<String> = schema
+        .objects
+        .into_iter()
+        .map(|o| o.name)
+        .filter(|name| name.starts_with(&prefix))
+        .collect();
+    let mut found = Vec::new();
+    for object in &listed {
+        let page = PageRequest {
+            object: object.clone(),
+            limit: 10,
+            ..Default::default()
+        };
+        let rows = drv.fetch_page(DB, page).await.unwrap().rows;
+        assert_eq!(rows.len(), 1, "{object}: {rows:?}");
+        let (tx, _rx) = tokio::sync::mpsc::channel(10);
+        let source = ReadSource::Object {
+            object: object.clone(),
+            filter: None,
+            sort: Vec::new(),
+        };
+        assert_eq!(drv.stream_read(DB, source, 10, tx).await.unwrap(), 1, "{object}");
+        let scan = KvScanRequest {
+            pattern: KvBytes(object.clone().into()),
+            type_filter: None,
+            cursor: None,
+            target: 500,
+        };
+        let page = drv.kv_scan(DB, scan).await.unwrap();
+        assert_eq!(page.keys.len(), 1, "{object}");
+        found.push(rows[0][0].to_string());
+    }
+    run(&drv, &format!("DEL {}", keys.join(" "))).await;
+    found.sort();
+    let mut names = names.to_vec();
+    names.sort();
+    assert_eq!(found, names);
+}

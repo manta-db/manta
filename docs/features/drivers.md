@@ -164,7 +164,10 @@ Type mapping to `Value`:
 - Redis: `to_query_result` replaces the passwords in `CONFIG GET` and the hashes in `ACL LIST` / `ACL GETUSER` with `<redacted>`. Every reply to a user or agent command must go through it.
 - Redis: `kv_scan` and `kv_read` stop after about 1 s and return a cursor. A page may be empty and still have a `next_cursor`. Two pages may hold the same key, field or member: only one page is free of duplicates.
 - Redis: `fetch_page` loads at most `COLLECTION_ITEM_CAP` (200) items per collection, and `check_rewritable` refuses to save a longer one. A shorter one must therefore be complete. `HSCAN` and `SSCAN` can return a few items of a small collection and a cursor for the rest, so `load_rows` follows the cursor and has no time limit.
-- Redis: a key that the ACL user may not read is listed with the type `unknown`. In `fetch_page`, a forbidden value is a `<NOPERM …>` cell; in `stream_read` it is an error.
+- Redis: an expired key looks like an empty collection, so an `HSCAN` or `LRANGE` that follows the expiry looks like the end of the value. Every part is therefore sent with a `PTTL` after it. If the key is gone, `kv_read` returns "no longer exists", and `fetch_page` and `stream_read` leave the row out.
+- Redis: `kv_scan` and `fetch_page` list a key that the ACL user may not read with the type `unknown`. In `fetch_page`, a forbidden value or one whose type just changed is a `<NOPERM …>` or `<WRONGTYPE …>` cell. In `stream_read` all of these are errors.
+- Redis: the prefixes from `get_schema` are glob patterns. Special characters in the key names are escaped (`t4\[ab\]:*`), so pass a listed name on unchanged.
+- Redis: `kv_read` opens JSON documents up to 10 MiB of text, checked after the read. `MEMORY USAGE` says little about the length of the text, so it only refuses documents above 100 MiB of memory before they are loaded.
 - Redis: `stream_read` sends rows in scan order and ignores `sort`. A key can come twice when the server shrinks its key table during the scan.
 - MongoDB: the driver default database is `admin`, but `EngineKind::implicit_default_database` returns `test`.
 - `build_edit_sql_in` rejects an empty `primary_key` with `QueryRejected`, because the statement would otherwise update every row. Keep that check.
