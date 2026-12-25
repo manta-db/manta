@@ -56,5 +56,7 @@ git commit -am "release: v$V"
 git tag -a "v$V" -m "v$V"
 
 echo
-echo "Release v$V committed and tagged. Push with:"
-echo "  git push origin main v$V"
+echo "Release v$V committed and tagged. Push main first:"
+echo "  git push origin main"
+echo "Then, once CI is green on main (the release then skips its own CI run):"
+echo "  git push origin v$V"

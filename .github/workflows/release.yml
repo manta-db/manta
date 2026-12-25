@@ -30,8 +30,12 @@ jobs:
   meta:
     name: resolve version
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
       version: ${{ steps.ver.outputs.version }}
+      tested: ${{ steps.tested.outputs.tested }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: license guard
@@ -80,6 +84,18 @@ jobs:
             version="$(grep '^version' crates/manta-app/Cargo.toml | head -n1 | sed 's/.*"\(.*\)".*/\1/')"
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      # A commit that already passed CI on main is not tested again. Any doubt means it is.
+      - id: tested
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&branch=main&event=push&status=success" --jq .total_count || echo 0)"
+          if [[ "$passed" =~ ^[1-9][0-9]*$ ]]; then tested=true; else tested=false; fi
+          echo "CI already passed on main for $GITHUB_SHA: $tested"
+          echo "tested=$tested" >> "$GITHUB_OUTPUT"
 
   build-linux:
     name: build (linux ${{ matrix.arch }})
@@ -213,6 +229,8 @@ jobs:
   build-macos:
     name: build (macos ${{ matrix.arch }})
     needs: meta
+    # macOS runners are scarce: pushes to main skip this, tags and manual runs do not.
+    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v')
     runs-on: macos-26
     timeout-minutes: 75
     strategy:
@@ -447,15 +465,22 @@ jobs:
             dist/manta-*-portable.zip
           if-no-files-found: error
 
-  # Tests on the tagged commit; publish waits for them.
+  # Tests on the tagged commit, unless main already ran them; publish waits for them.
   ci:
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: meta
+    if: startsWith(github.ref, 'refs/tags/v') && needs.meta.outputs.tested != 'true'
     uses: ./.github/workflows/ci.yml
 
   publish:
     name: publish release
-    needs: [ci, build-linux, build-macos, build-windows]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [meta, ci, build-linux, build-macos, build-windows]
+    # `ci` may be skipped, which would skip this job too, so every result is checked here.
+    if: >-
+      ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v')
+      && (needs.ci.result == 'success' || (needs.ci.result == 'skipped' && needs.meta.outputs.tested == 'true'))
+      && needs.build-linux.result == 'success'
+      && needs.build-macos.result == 'success'
+      && needs.build-windows.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
