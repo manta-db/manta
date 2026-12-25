@@ -1,5 +1,8 @@
 //! Redis / Valkey CLI command tokenizer and read/write/session classifier.
 
+use std::str::Chars;
+
+use crate::keyvalue::KvBytes;
 use crate::{MantaError, Result};
 
 use super::{Classification, StatementKind};
@@ -82,6 +85,17 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "ROLE",
     "LASTSAVE",
     "LOLWUT",
+    "XREAD",
+    "GEOSEARCH",
+    "SORT_RO",
+    "BITFIELD_RO",
+    "LCS",
+    "HTTL",
+    "HPTTL",
+    "JSON.GET",
+    "JSON.TYPE",
+    "JSON.OBJKEYS",
+    "JSON.ARRLEN",
 ];
 
 const SESSION_SWITCH_COMMANDS: &[&str] = &[
@@ -183,6 +197,20 @@ const WRITE_COMMANDS: &[&str] = &[
     "EVAL",
     "EVALSHA",
     "FCALL",
+    "XREADGROUP",
+    "SORT",
+    "BITFIELD",
+    "BITOP",
+    "GEOSEARCHSTORE",
+    "LMPOP",
+    "ZMPOP",
+    "HEXPIRE",
+    "HPEXPIRE",
+    "HEXPIREAT",
+    "HPEXPIREAT",
+    "HPERSIST",
+    "JSON.SET",
+    "JSON.DEL",
 ];
 
 const DDL_ADMIN_COMMANDS: &[&str] = &[
@@ -200,24 +228,61 @@ const DDL_ADMIN_COMMANDS: &[&str] = &[
     "MODULE",
 ];
 
+/// [`parse_cli_args`] as text, for classification and display only. An argument that is not valid
+/// UTF-8 comes back in its [`KvBytes::display`] form, so never send these to the server.
+pub fn parse_cli_tokens(input: &str) -> Result<Vec<String>> {
+    Ok(parse_cli_args(input)?
+        .into_iter()
+        .map(|arg| {
+            String::from_utf8(arg.0).unwrap_or_else(|e| KvBytes(e.into_bytes()).display())
+        })
+        .collect())
+}
+
+/// Appends what `\` followed by `ch` stands for. `\a`, `\b` and `\xHH` exist only in double quotes.
+pub(crate) fn push_escape(out: &mut Vec<u8>, ch: char, rest: &mut Chars<'_>, in_double: bool) {
+    match ch {
+        'n' => out.push(b'\n'),
+        'r' => out.push(b'\r'),
+        't' => out.push(b'\t'),
+        'a' if in_double => out.push(0x07),
+        'b' if in_double => out.push(0x08),
+        'x' if in_double => {
+            let byte = rest
+                .as_str()
+                .get(..2)
+                .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+            match byte {
+                Some(byte) => {
+                    out.push(byte);
+                    rest.nth(1);
+                }
+                None => out.push(b'x'),
+            }
+        }
+        other => push_char(out, other),
+    }
+}
+
+fn push_char(out: &mut Vec<u8>, ch: char) {
+    out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+}
+
 /// Tokenizes a single Redis CLI command line respecting `'...'`, `"..."`, and backslash escapes.
 /// Rejects unquoted newlines (`\r` / `\n`) to prevent multi-command batch smuggling.
-pub fn parse_cli_tokens(input: &str) -> Result<Vec<String>> {
+pub fn parse_cli_args(input: &str) -> Result<Vec<KvBytes>> {
     let mut tokens = Vec::new();
-    let mut cur = String::new();
+    let mut cur = Vec::new();
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
     let mut has_token = false;
 
-    for ch in input.chars() {
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
         if escaped {
-            match ch {
-                'n' => cur.push('\n'),
-                'r' => cur.push('\r'),
-                't' => cur.push('\t'),
-                other => cur.push(other),
-            }
+            push_escape(&mut cur, ch, &mut chars, in_double);
             escaped = false;
             has_token = true;
             continue;
@@ -226,7 +291,7 @@ pub fn parse_cli_tokens(input: &str) -> Result<Vec<String>> {
             if ch == '\'' {
                 in_single = false;
             } else {
-                cur.push(ch);
+                push_char(&mut cur, ch);
             }
             continue;
         }
@@ -236,7 +301,7 @@ pub fn parse_cli_tokens(input: &str) -> Result<Vec<String>> {
             } else if ch == '"' {
                 in_double = false;
             } else {
-                cur.push(ch);
+                push_char(&mut cur, ch);
             }
             continue;
         }
@@ -260,12 +325,12 @@ pub fn parse_cli_tokens(input: &str) -> Result<Vec<String>> {
             }
             c if c.is_whitespace() => {
                 if has_token {
-                    tokens.push(std::mem::take(&mut cur));
+                    tokens.push(KvBytes(std::mem::take(&mut cur)));
                     has_token = false;
                 }
             }
             c => {
-                cur.push(c);
+                push_char(&mut cur, c);
                 has_token = true;
             }
         }
@@ -276,7 +341,7 @@ pub fn parse_cli_tokens(input: &str) -> Result<Vec<String>> {
         ));
     }
     if has_token {
-        tokens.push(cur);
+        tokens.push(KvBytes(cur));
     }
     Ok(tokens)
 }
@@ -286,35 +351,40 @@ pub fn is_read_only_redis_tokens(tokens: &[String]) -> bool {
     classify_tokens(tokens).kind.is_read_only()
 }
 
+/// Commands that block, or that change the session and are not in `SESSION_SWITCH_COMMANDS`.
+fn blocks_or_holds_session(tokens: &[String]) -> bool {
+    let is = |t: &String, word: &str| t.eq_ignore_ascii_case(word);
+    let Some(cmd) = tokens.first().map(|t| t.to_ascii_uppercase()) else {
+        return false;
+    };
+    match cmd.as_str() {
+        "MULTI" | "EXEC" | "DISCARD" | "WATCH" | "UNWATCH" | "BLPOP" | "BRPOP" | "BRPOPLPUSH"
+        | "BLMOVE" | "BLMPOP" | "BZPOPMIN" | "BZPOPMAX" | "BZMPOP" | "WAIT" | "WAITAOF" => true,
+        "CLIENT" => tokens.get(1).is_some_and(|t| is(t, "REPLY")),
+        "SCRIPT" => tokens.get(1).is_some_and(|t| is(t, "DEBUG")),
+        "XREAD" | "XREADGROUP" => {
+            // Options come in any order and end at `STREAMS`.
+            let mut options = tokens.iter().skip(1);
+            loop {
+                match options.next() {
+                    Some(t) if is(t, "BLOCK") => break true,
+                    // `GROUP <group> <consumer>`: the names may spell `BLOCK` or `STREAMS`.
+                    Some(t) if is(t, "GROUP") => {
+                        options.nth(1);
+                    }
+                    Some(t) if !is(t, "STREAMS") => {}
+                    _ => break false,
+                }
+            }
+        }
+        _ => false,
+    }
+}
+
 /// Why `tokens` cannot run on the shared connection: it changes the session, or it blocks.
 pub fn session_block_reason(tokens: &[String]) -> Option<String> {
     let cmd = tokens.first()?.to_ascii_uppercase();
-    let is = |t: &String, word: &str| t.eq_ignore_ascii_case(word);
-    let blocked = classify_tokens(tokens).kind == StatementKind::SessionSwitch
-        || match cmd.as_str() {
-            "MULTI" | "EXEC" | "DISCARD" | "WATCH" | "UNWATCH" | "BLPOP" | "BRPOP"
-            | "BRPOPLPUSH" | "BLMOVE" | "BLMPOP" | "BZPOPMIN" | "BZPOPMAX" | "BZMPOP" | "WAIT"
-            | "WAITAOF" => true,
-            "CLIENT" => tokens.get(1).is_some_and(|t| is(t, "REPLY")),
-            "SCRIPT" => tokens.get(1).is_some_and(|t| is(t, "DEBUG")),
-            "XREAD" | "XREADGROUP" => {
-                // Options come in any order and end at `STREAMS`.
-                let mut options = tokens.iter().skip(1);
-                loop {
-                    match options.next() {
-                        Some(t) if is(t, "BLOCK") => break true,
-                        // `GROUP <group> <consumer>`: the names may spell `BLOCK` or `STREAMS`.
-                        Some(t) if is(t, "GROUP") => {
-                            options.nth(1);
-                        }
-                        Some(t) if !is(t, "STREAMS") => {}
-                        _ => break false,
-                    }
-                }
-            }
-            _ => false,
-        };
-    blocked.then(|| {
+    (classify_tokens(tokens).kind == StatementKind::SessionSwitch).then(|| {
         format!(
             "`{cmd}` changes the connection session or blocks it. Run it in redis-cli instead."
         )
@@ -363,6 +433,9 @@ fn classify_tokens(tokens: &[String]) -> Classification {
     let sub = tokens.get(1).map(|s| s.to_ascii_uppercase());
 
     match cmd.as_str() {
+        _ if blocks_or_holds_session(tokens) => {
+            session("Redis command blocks the connection or holds session state")
+        }
         "CONFIG" => match sub.as_deref() {
             Some("GET") => read("read-only Redis `CONFIG GET`"),
             Some("SET" | "RESETSTAT" | "REWRITE") => {
@@ -374,7 +447,12 @@ fn classify_tokens(tokens: &[String]) -> Classification {
             Some("USAGE" | "STATS" | "DOCTOR" | "MALLOC-STATS") => {
                 read("read-only Redis `MEMORY` inspection")
             }
+            Some("PURGE") => ddl("Redis `MEMORY PURGE` frees allocator memory"),
             _ => unknown("unclassified Redis `MEMORY` subcommand"),
+        },
+        "LATENCY" => match sub.as_deref() {
+            Some("LATEST" | "HISTORY") => read("read-only Redis `LATENCY` inspection"),
+            _ => unknown("unclassified Redis `LATENCY` subcommand"),
         },
         "OBJECT" => match sub.as_deref() {
             Some("ENCODING" | "FREQ" | "IDLETIME" | "REFCOUNT" | "HELP") => {
@@ -384,6 +462,7 @@ fn classify_tokens(tokens: &[String]) -> Classification {
         },
         "CLIENT" => match sub.as_deref() {
             Some("LIST" | "ID" | "INFO" | "GETNAME") => read("read-only Redis `CLIENT` inspection"),
+            Some("KILL") => ddl("Redis `CLIENT KILL` drops other connections"),
             Some("SETNAME" | "TRACKING" | "CACHING" | "PAUSE" | "UNPAUSE" | "NO-EVICT" | "NO-TOUCH") => {
                 session("Redis `CLIENT` subcommand mutates connection session state")
             }
@@ -529,5 +608,91 @@ mod tests {
             assert!(!blocked(cmd), "{cmd}");
         }
         assert!(session_block_reason(&[]).is_none());
+    }
+
+    #[test]
+    fn redis_command_classes_cover_spec_additions() {
+        let cases: [(StatementKind, &[&str]); 4] = [
+            (
+                StatementKind::Read,
+                &[
+                    "XREAD STREAMS s 0",
+                    "GEOSEARCH g FROMMEMBER m BYRADIUS 1 km",
+                    "SORT_RO k",
+                    "BITFIELD_RO k GET u8 0",
+                    "LCS a b",
+                    "HTTL h FIELDS 1 f",
+                    "HPTTL h FIELDS 1 f",
+                    "JSON.GET k",
+                    "JSON.TYPE k",
+                    "JSON.OBJKEYS k",
+                    "json.arrlen k",
+                    "LATENCY LATEST",
+                    "LATENCY HISTORY command",
+                ],
+            ),
+            (
+                StatementKind::Write,
+                &[
+                    "XREADGROUP GROUP g c STREAMS s >",
+                    "SORT k",
+                    "SORT k STORE d",
+                    "BITFIELD k SET u8 0 1",
+                    "BITOP AND d a b",
+                    "GEOSEARCHSTORE d s FROMMEMBER m BYRADIUS 1 km",
+                    "LMPOP 1 q LEFT",
+                    "ZMPOP 1 z MIN",
+                    "HEXPIRE h 1 FIELDS 1 f",
+                    "HPEXPIRE h 1 FIELDS 1 f",
+                    "HEXPIREAT h 1 FIELDS 1 f",
+                    "HPEXPIREAT h 1 FIELDS 1 f",
+                    "HPERSIST h FIELDS 1 f",
+                    "JSON.SET k $ 1",
+                    "JSON.DEL k",
+                ],
+            ),
+            (StatementKind::Ddl, &["CLIENT KILL ID 1", "MEMORY PURGE"]),
+            (StatementKind::SessionSwitch, &["XREAD BLOCK 0 STREAMS s 0"]),
+        ];
+        for (kind, commands) in cases {
+            for cmd in commands {
+                assert_eq!(classify_redis(cmd).kind, kind, "{cmd}");
+            }
+        }
+        assert_eq!(classify_redis("LATENCY RESET").kind, StatementKind::Unknown);
+    }
+
+    #[test]
+    fn blocked_commands_classify_as_session_switch() {
+        for cmd in [
+            "MULTI",
+            "EXEC",
+            "DISCARD",
+            "WATCH a",
+            "UNWATCH",
+            "BLPOP q 0",
+            "BRPOP q 0",
+            "BRPOPLPUSH a b 0",
+            "BLMOVE a b LEFT RIGHT 0",
+            "BLMPOP 0 1 q LEFT",
+            "BZPOPMIN z 0",
+            "BZPOPMAX z 0",
+            "BZMPOP 0 1 z MIN",
+            "WAIT 1 0",
+            "WAITAOF 1 0 0",
+            "CLIENT REPLY OFF",
+            "SCRIPT DEBUG YES",
+            "XREADGROUP GROUP g c BLOCK 0 STREAMS s >",
+            "SELECT 1",
+        ] {
+            assert!(blocked(cmd), "{cmd}");
+            assert_eq!(classify_redis(cmd).kind, StatementKind::SessionSwitch, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn tokens_keep_valid_text_unchanged() {
+        assert_eq!(parse_cli_tokens(r#"SET k "a\nb""#).unwrap()[2], "a\nb");
+        assert_eq!(parse_cli_tokens(r#"SET k '"hi"'"#).unwrap()[2], r#""hi""#);
     }
 }

@@ -6,7 +6,7 @@ Every agent statement is classified before it reaches a driver. The connection's
 
 - `crates/manta-core/src/classifier/mod.rs` — `StatementKind`, `Classification`, `QueryClassifier::classify`, the sqlparser AST visitor, `function_effect`, the ClickHouse `INTO OUTFILE` scan and DuckDB `SUMMARIZE`.
 - `crates/manta-core/src/classifier/mongo.rs` — `classify_mongo` for shell-style MQL.
-- `crates/manta-core/src/classifier/redis.rs` — `parse_cli_tokens`, `classify_redis`, `is_read_only_redis_tokens`, command tables.
+- `crates/manta-core/src/classifier/redis.rs` — `parse_cli_args`, `parse_cli_tokens`, `classify_redis`, `is_read_only_redis_tokens`, command tables.
 - `crates/manta-core/src/policy.rs` — `ExecutionIntent`, `PolicyDecision`, `check_execution`.
 - `crates/manta-core/src/connection.rs` — `AccessMode`, `EnvTag`, `WorktreeKey`, `ConnectionConfig::requires_prod_auto_approve_warning`.
 - `crates/manta-core/src/approval.rs` — `ApprovalRequest`, `ApprovalPreview`, `ApprovalDecision`, `ApprovalState`, `ApprovalRecord`, `ApprovalEvent`, `ApprovalManager`.
@@ -60,11 +60,11 @@ Every agent statement is classified before it reaches a driver. The connection's
    - `aggregate` with `$out` or `$merge` -> `Write`.
    - `runCommand` is checked against `READ_ONLY_RUN_COMMANDS`, `adminCommand` against `READ_ONLY_ADMIN_COMMANDS`. The first key in document order is the command; duplicate top-level keys -> `Unknown`.
 4. **Redis** (`classify_redis`):
-   - `parse_cli_tokens` handles quotes and escapes, and rejects unquoted `\r`/`\n` (no multi-command batches).
+   - `parse_cli_args` handles quotes and escapes (`\a`, `\b` and `\xHH` only in double quotes), returns the exact bytes, and rejects unquoted `\r`/`\n` (no multi-command batches). The driver sends these bytes. `parse_cli_tokens` is the same as text, for classification and display only.
    - The first token is looked up in `READ_ONLY_COMMANDS`, `SESSION_SWITCH_COMMANDS` (`SELECT`, `AUTH`, `HELLO`, `SUBSCRIBE`, `MONITOR`, `QUIT`, `RESET`, ...), `WRITE_COMMANDS` and `DDL_ADMIN_COMMANDS`.
-   - Subcommand-aware handling applies to `CONFIG`, `MEMORY`, `OBJECT`, `CLIENT`, `SLOWLOG`, `COMMAND`, `ACL`, `PUBSUB`, `FUNCTION` and `SCRIPT`.
+   - Subcommand-aware handling applies to `CONFIG`, `MEMORY`, `OBJECT`, `CLIENT`, `LATENCY`, `SLOWLOG`, `COMMAND`, `ACL`, `PUBSUB`, `FUNCTION` and `SCRIPT`.
    - Anything else -> `Unknown`.
-   - `session_block_reason` names the commands that change the session or block (`MULTI`, `WATCH`, `BLPOP`, `XREAD BLOCK`, ...). `execute_write` and the Query editor refuse them, whatever their class.
+   - Commands that change the session or block (`MULTI`, `WATCH`, `BLPOP`, `XREAD BLOCK`, ...) are `SessionSwitch`. `session_block_reason` refuses exactly the `SessionSwitch` commands, so agents, scripts, `execute_write` and the Query editor share one list.
 
 ### Policy (`check_execution`)
 

@@ -17,7 +17,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use manta_core::classifier::redis::session_block_reason;
+use manta_core::classifier::redis::{parse_cli_args, session_block_reason};
 use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::driver::{
     CellEdit, ColumnInfo, DataModel, DriverAdapter, DriverCapabilities, ObjectSchema, PageRequest,
@@ -124,7 +124,7 @@ struct RedisConn {
 }
 
 impl RedisConn {
-    async fn send_cmd(&mut self, args: &[&str]) -> Result<RespValue> {
+    async fn send_cmd<A: AsRef<[u8]>>(&mut self, args: &[A]) -> Result<RespValue> {
         if self.interrupted {
             return Err(MantaError::Connection("Redis connection was interrupted".into()));
         }
@@ -132,8 +132,9 @@ impl RedisConn {
         let mut wire = Vec::with_capacity(64);
         wire.extend_from_slice(format!("*{}\r\n", args.len()).as_bytes());
         for a in args {
+            let a = a.as_ref();
             wire.extend_from_slice(format!("${}\r\n", a.len()).as_bytes());
-            wire.extend_from_slice(a.as_bytes());
+            wire.extend_from_slice(a);
             wire.extend_from_slice(b"\r\n");
         }
         self.reader
@@ -1034,8 +1035,7 @@ impl DriverAdapter for RedisDriver {
         let mut conn = self.session(database).await?;
 
         let start = Instant::now();
-        let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
-        let resp = conn.send_cmd(&refs).await?;
+        let resp = conn.send_cmd(&parse_cli_args(query.trim())?).await?;
         Ok(resp_to_query_result(
             &tokens[0],
             resp,
@@ -1055,8 +1055,7 @@ impl DriverAdapter for RedisDriver {
         let mut conn = self.session(database).await?;
 
         let start = Instant::now();
-        let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
-        let resp = conn.send_cmd(&refs).await?;
+        let resp = conn.send_cmd(&parse_cli_args(statement.trim())?).await?;
         let mut qr = resp_to_query_result(
             &tokens[0],
             resp,
@@ -1208,6 +1207,8 @@ mod tests {
         store: MockRedisStore,
         /// Every command received, with the database its connection had selected.
         log: CommandLog,
+        /// The same commands as the bytes on the wire.
+        raw: Arc<std::sync::Mutex<Vec<Vec<Vec<u8>>>>>,
         /// A command line whose next reply is held back.
         delayed: Arc<std::sync::Mutex<Option<String>>>,
         /// `HSET` is refused, as real Redis does while queueing when it is out of memory.
@@ -1372,6 +1373,14 @@ mod tests {
                     let mut queue: Option<(Vec<Vec<String>>, bool)> = None;
                     let mut reader = BufReader::new(RedisStream::Tcp(sock));
                     while let Ok(RespValue::Array(Some(args))) = read_resp(&mut reader).await {
+                        server.raw.lock().unwrap().push(
+                            args.iter()
+                                .filter_map(|v| match v {
+                                    RespValue::Bulk(b) => b.clone(),
+                                    _ => None,
+                                })
+                                .collect(),
+                        );
                         let toks: Vec<String> =
                             args.into_iter().filter_map(|v| v.as_text()).collect();
                         let cmd = toks
@@ -1768,6 +1777,22 @@ mod tests {
                 "{cmd}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn execute_write_sends_exact_bytes() {
+        let (drv, mock, _server) = connect_mock().await;
+        drv.execute_write("db0", r#"SET bin "\xff\x00""#).await.unwrap();
+        drv.execute_write("db0", r#"SET nl "a\nb""#).await.unwrap();
+        let values: Vec<Vec<u8>> = mock
+            .raw
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c[0] == b"SET")
+            .map(|c| c[2].clone())
+            .collect();
+        assert_eq!(values, [b"\xff\x00".to_vec(), b"a\nb".to_vec()]);
     }
 
     #[test]

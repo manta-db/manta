@@ -1,0 +1,740 @@
+//! Byte-exact key-value types shared by the drivers and the UI.
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::classifier::redis::push_escape;
+use crate::{MantaError, Result};
+
+/// A key, field, member or value exactly as the server holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct KvBytes(pub Vec<u8>);
+
+impl KvBytes {
+    /// Plain text when that is unambiguous, otherwise a quoted form with `\xHH` escapes.
+    pub fn display(&self) -> String {
+        match self.as_utf8() {
+            Some(s) if !s.starts_with('"') && !s.chars().any(char::is_control) => s.to_string(),
+            _ => self.quoted(),
+        }
+    }
+
+    /// Reads [`Self::display`] output back to the same bytes.
+    pub fn parse_display(s: &str) -> Result<Self> {
+        let Some(body) = s.strip_prefix('"') else {
+            return Ok(Self(s.as_bytes().to_vec()));
+        };
+        let mut chars = body.chars();
+        let mut out = Vec::new();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => {
+                    let Some(next) = chars.next() else { break };
+                    push_escape(&mut out, next, &mut chars, true);
+                }
+                '"' if chars.as_str().is_empty() => return Ok(Self(out)),
+                '"' => break,
+                c => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+            }
+        }
+        Err(MantaError::QueryRejected(
+            "a value that starts with a quote must be one complete quoted string".into(),
+        ))
+    }
+
+    pub fn as_utf8(&self) -> Option<&str> {
+        std::str::from_utf8(&self.0).ok()
+    }
+
+    /// The value as one command line argument.
+    pub fn to_token(&self) -> String {
+        match self.as_utf8() {
+            Some(s)
+                if !s.is_empty()
+                    && !s.chars().any(|c| {
+                        c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '\\')
+                    }) =>
+            {
+                s.to_string()
+            }
+            _ => self.quoted(),
+        }
+    }
+
+    fn quoted(&self) -> String {
+        let hex = |out: &mut String, bytes: &[u8]| {
+            out.extend(bytes.iter().map(|b| format!("\\x{b:02x}")));
+        };
+        let mut out = String::from('"');
+        for chunk in self.0.utf8_chunks() {
+            for c in chunk.valid().chars() {
+                match c {
+                    '"' | '\\' => out.extend(['\\', c]),
+                    c if c.is_control() => hex(&mut out, c.encode_utf8(&mut [0; 4]).as_bytes()),
+                    c => out.push(c),
+                }
+            }
+            hex(&mut out, chunk.invalid());
+        }
+        out.push('"');
+        out
+    }
+}
+
+impl AsRef<[u8]> for KvBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Serialize for KvBytes {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.display())
+    }
+}
+
+impl<'de> Deserialize<'de> for KvBytes {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Self::parse_display(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum KvType {
+    String,
+    Hash,
+    List,
+    Set,
+    ZSet,
+    Stream,
+    Json,
+    Other(String),
+}
+
+impl KvType {
+    /// Reads a `TYPE` reply. `none` means the key does not exist.
+    pub fn from_reply(s: &str) -> Option<Self> {
+        Some(match s {
+            "none" => return None,
+            "string" => Self::String,
+            "hash" => Self::Hash,
+            "list" => Self::List,
+            "set" => Self::Set,
+            "zset" => Self::ZSet,
+            "stream" => Self::Stream,
+            "ReJSON-RL" => Self::Json,
+            other => Self::Other(other.to_string()),
+        })
+    }
+
+    pub fn as_redis(&self) -> &str {
+        match self {
+            Self::String => "string",
+            Self::Hash => "hash",
+            Self::List => "list",
+            Self::Set => "set",
+            Self::ZSet => "zset",
+            Self::Stream => "stream",
+            Self::Json => "ReJSON-RL",
+            Self::Other(name) => name,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct KvScanRequest {
+    pub pattern: KvBytes,
+    pub type_filter: Option<KvType>,
+    pub cursor: Option<String>,
+    pub target: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct KvKeyInfo {
+    pub key: KvBytes,
+    pub kv_type: KvType,
+    pub ttl_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct KvScanPage {
+    pub keys: Vec<KvKeyInfo>,
+    pub next_cursor: Option<String>,
+    pub examined: u64,
+    pub total_keys: u64,
+    pub restart: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct KvReadRequest {
+    pub key: KvBytes,
+    pub cursor: Option<String>,
+    pub filter: Option<String>,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct KvHashField {
+    pub field: KvBytes,
+    pub value: KvBytes,
+    pub ttl_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct KvStreamEntry {
+    pub id: String,
+    pub fields: Vec<(KvBytes, KvBytes)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct KvStreamGroup {
+    pub name: KvBytes,
+    pub consumers: u64,
+    pub pending: u64,
+    pub last_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum KvItems {
+    String(KvBytes),
+    Hash(Vec<KvHashField>),
+    List {
+        start: u64,
+        items: Vec<KvBytes>,
+    },
+    Set(Vec<KvBytes>),
+    ZSet(Vec<(KvBytes, String)>),
+    Stream {
+        entries: Vec<KvStreamEntry>,
+        groups: Vec<KvStreamGroup>,
+    },
+    Json(String),
+    Unsupported,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct KvValuePage {
+    pub kv_type: KvType,
+    pub ttl_ms: Option<u64>,
+    pub total_len: u64,
+    pub encoding: Option<String>,
+    pub memory_bytes: Option<u64>,
+    pub items: KvItems,
+    pub next_cursor: Option<String>,
+}
+
+/// One staged change to a key. `old` is what the user loaded.
+#[derive(Debug, Clone, PartialEq)]
+pub enum KvOp {
+    SetString {
+        old: Option<KvBytes>,
+        new: KvBytes,
+    },
+    HashSet {
+        field: KvBytes,
+        old: Option<KvBytes>,
+        new: KvBytes,
+    },
+    HashDel {
+        field: KvBytes,
+        old: KvBytes,
+    },
+    ListSet {
+        index: u64,
+        old: KvBytes,
+        new: KvBytes,
+    },
+    ListDel {
+        index: u64,
+        old: KvBytes,
+    },
+    ListPush {
+        value: KvBytes,
+        front: bool,
+    },
+    SetAdd {
+        member: KvBytes,
+    },
+    SetDel {
+        member: KvBytes,
+    },
+    ZSetAdd {
+        member: KvBytes,
+        old_score: Option<String>,
+        score: String,
+    },
+    ZSetDel {
+        member: KvBytes,
+        old_score: String,
+    },
+    StreamAdd {
+        id: Option<String>,
+        fields: Vec<(KvBytes, KvBytes)>,
+    },
+    StreamDel {
+        id: String,
+    },
+    SetJson {
+        old: Option<String>,
+        new: String,
+    },
+    SetTtl {
+        ttl_ms: Option<u64>,
+    },
+    Rename {
+        to: KvBytes,
+    },
+    DeleteKey,
+}
+
+/// `expected: None` creates the key and conflicts if it exists.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KvKeyChange {
+    pub key: KvBytes,
+    pub expected: Option<KvType>,
+    pub ops: Vec<KvOp>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum KvApplyOutcome {
+    Applied,
+    Conflict { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct KvDumpEntry {
+    pub key: KvBytes,
+    pub expire_at_ms: Option<u64>,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct KvRestoreOutcome {
+    pub restored: u64,
+    pub skipped: u64,
+    pub failed: Vec<(KvBytes, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KvTopology {
+    #[default]
+    Standalone,
+    Cluster,
+    Sentinel,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct KvCapabilities {
+    pub topology: KvTopology,
+    pub server_version: String,
+    pub acl: bool,
+    pub hash_field_ttl: bool,
+    pub json: bool,
+    pub memory_usage: bool,
+}
+
+/// Stands for a list item between `LSET` and the `LREM` that removes it, in previews.
+pub const LIST_DELETE_MARKER: &str = "__manta_deleted__";
+
+impl KvKeyChange {
+    /// The data commands of this change: edits, deletes, adds, TTL, then rename. `marker` is
+    /// written over deleted list items, which `LREM` then removes.
+    pub fn commands(&self, marker: &KvBytes) -> Vec<Vec<KvBytes>> {
+        self.render(marker, KvBytes::clone, KvBytes::clone)
+    }
+
+    /// The commands as shown before a commit.
+    pub fn preview_lines(&self) -> Vec<String> {
+        self.lines(KvBytes::to_token)
+    }
+
+    /// [`Self::preview_lines`] without values or members, for the run history.
+    pub fn summary_lines(&self) -> Vec<String> {
+        self.lines(|v| format!("<{} bytes>", v.0.len()))
+    }
+
+    fn lines(&self, data: impl Fn(&KvBytes) -> String) -> Vec<String> {
+        let marker = KvBytes(LIST_DELETE_MARKER.into());
+        let commands = self.render(&marker, KvBytes::to_token, data);
+        commands.into_iter().map(|c| c.join(" ")).collect()
+    }
+
+    /// `name` renders command words, keys and positions; `data` renders values and members.
+    fn render<T>(
+        &self,
+        marker: &KvBytes,
+        name: impl Fn(&KvBytes) -> T,
+        data: impl Fn(&KvBytes) -> T,
+    ) -> Vec<Vec<T>> {
+        let word = |s: &str| name(&KvBytes(s.into()));
+        let line = |cmd: &str, args: Vec<T>| {
+            let mut out = vec![word(cmd), name(&self.key)];
+            out.extend(args);
+            out
+        };
+        if self.ops.contains(&KvOp::DeleteKey) {
+            return vec![line("UNLINK", vec![])];
+        }
+        let (mut edits, mut deletes, mut adds) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut ttl, mut rename) = (Vec::new(), Vec::new());
+        let mut list_deleted = false;
+        for op in &self.ops {
+            match op {
+                KvOp::SetString { new, .. } => edits.push(line("SET", vec![data(new)])),
+                KvOp::HashSet { field, old, new } => {
+                    let phase = if old.is_some() { &mut edits } else { &mut adds };
+                    phase.push(line("HSET", vec![name(field), data(new)]));
+                }
+                KvOp::HashDel { field, .. } => deletes.push(line("HDEL", vec![name(field)])),
+                KvOp::ListSet { index, new, .. } => {
+                    edits.push(line("LSET", vec![word(&index.to_string()), data(new)]));
+                }
+                KvOp::ListDel { index, .. } => {
+                    list_deleted = true;
+                    deletes.push(line("LSET", vec![word(&index.to_string()), name(marker)]));
+                }
+                KvOp::ListPush { value, front } => {
+                    let cmd = if *front { "LPUSH" } else { "RPUSH" };
+                    adds.push(line(cmd, vec![data(value)]));
+                }
+                KvOp::SetAdd { member } => adds.push(line("SADD", vec![data(member)])),
+                KvOp::SetDel { member } => deletes.push(line("SREM", vec![data(member)])),
+                KvOp::ZSetAdd {
+                    member,
+                    old_score,
+                    score,
+                } => {
+                    let phase = if old_score.is_some() {
+                        &mut edits
+                    } else {
+                        &mut adds
+                    };
+                    phase.push(line("ZADD", vec![word(score), data(member)]));
+                }
+                KvOp::ZSetDel { member, .. } => deletes.push(line("ZREM", vec![data(member)])),
+                KvOp::StreamAdd { id, fields } => {
+                    let mut args = vec![word(id.as_deref().unwrap_or("*"))];
+                    for (field, v) in fields {
+                        args.extend([name(field), data(v)]);
+                    }
+                    adds.push(line("XADD", args));
+                }
+                KvOp::StreamDel { id } => deletes.push(line("XDEL", vec![word(id)])),
+                KvOp::SetJson { new, .. } => {
+                    edits.push(line(
+                        "JSON.SET",
+                        vec![word("$"), data(&KvBytes(new.as_str().into()))],
+                    ));
+                }
+                KvOp::SetTtl { ttl_ms } => ttl.push(match ttl_ms {
+                    Some(ms) => line("PEXPIRE", vec![word(&ms.to_string())]),
+                    None => line("PERSIST", vec![]),
+                }),
+                KvOp::Rename { to } => rename.push(line("RENAMENX", vec![name(to)])),
+                // Returned above.
+                KvOp::DeleteKey => {}
+            }
+        }
+        if list_deleted {
+            deletes.push(line("LREM", vec![word("0"), name(marker)]));
+        }
+        [edits, deletes, adds, ttl, rename]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+    use crate::classifier::redis::parse_cli_args;
+
+    fn bytes(s: &str) -> KvBytes {
+        KvBytes(s.as_bytes().to_vec())
+    }
+
+    fn change(key: &str, ops: Vec<KvOp>) -> KvKeyChange {
+        KvKeyChange {
+            key: bytes(key),
+            expected: None,
+            ops,
+        }
+    }
+
+    #[test]
+    fn display_round_trips_and_never_collides() {
+        let cases: [&[u8]; 6] = [
+            b"user:1",
+            b"\xff",
+            br#""\xff""#,
+            b"a b",
+            b"\x07\x08\n",
+            "tên".as_bytes(),
+        ];
+        let shown: Vec<String> = cases
+            .iter()
+            .map(|c| KvBytes(c.to_vec()).display())
+            .collect();
+        for (c, s) in cases.iter().zip(&shown) {
+            assert_eq!(KvBytes::parse_display(s).unwrap().0, c.to_vec());
+            let cmd = format!("GET {}", KvBytes(c.to_vec()).to_token());
+            assert_eq!(parse_cli_args(&cmd).unwrap()[1].0, c.to_vec());
+        }
+        assert_eq!(shown.iter().collect::<HashSet<_>>().len(), cases.len());
+        assert_eq!(shown[1], r#""\xff""#);
+        assert_eq!(shown[4], r#""\x07\x08\x0a""#);
+        assert_eq!(bytes("tên\n").display(), r#""tên\x0a""#);
+    }
+
+    #[test]
+    fn every_byte_round_trips() {
+        let all: Vec<u8> = (0..=255).collect();
+        for case in [
+            all,
+            b"".to_vec(),
+            b"\\".to_vec(),
+            b"a\\".to_vec(),
+            b"ok\xc3(\xe2\x80".to_vec(),
+        ] {
+            let value = KvBytes(case);
+            assert_eq!(KvBytes::parse_display(&value.display()).unwrap(), value);
+            let cmd = format!("GET {}", value.to_token());
+            assert_eq!(parse_cli_args(&cmd).unwrap()[1..], [value]);
+        }
+    }
+
+    #[test]
+    fn parse_display_refuses_a_broken_quoted_form() {
+        for text in [
+            r#"""#,
+            r#""a"#,
+            r#""a\""#,
+            r#""a\"#,
+            r#""a"b"#,
+            r#""a" "#,
+            r#""a" "b""#,
+        ] {
+            assert!(KvBytes::parse_display(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn tokenizer_reads_redis_cli_escapes() {
+        assert_eq!(
+            parse_cli_args(r#"SET k "\x00\a\b\n""#).unwrap()[2].0,
+            vec![0, 7, 8, 10]
+        );
+        // Unfinished `\x` and escapes outside double quotes behave as before.
+        assert_eq!(
+            parse_cli_args(r#""\x4" "\xg1" "\x+f" \x41 \a '\x41'"#).unwrap(),
+            [
+                bytes("x4"),
+                bytes("xg1"),
+                bytes("x+f"),
+                bytes("x41"),
+                bytes("a"),
+                bytes(r"\x41"),
+            ]
+        );
+    }
+
+    #[test]
+    fn to_token_quotes_what_the_tokenizer_would_split() {
+        for text in ["", r"a\b", "it's", "a\u{a0}b", "tên 1", "a\u{2028}b"] {
+            let cmd = format!("GET {}", bytes(text).to_token());
+            assert_eq!(
+                parse_cli_args(&cmd).unwrap()[1..],
+                [bytes(text)],
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn serde_uses_the_display_form() {
+        let value = KvBytes(vec![0xff]);
+        let json = serde_json::to_string(&value).unwrap();
+        assert_eq!(json, r#""\"\\xff\"""#);
+        assert_eq!(serde_json::from_str::<KvBytes>(&json).unwrap(), value);
+    }
+
+    #[test]
+    fn kv_type_reads_type_replies() {
+        for name in [
+            "string",
+            "hash",
+            "list",
+            "set",
+            "zset",
+            "stream",
+            "ReJSON-RL",
+            "other",
+        ] {
+            assert_eq!(KvType::from_reply(name).unwrap().as_redis(), name);
+        }
+        assert_eq!(KvType::from_reply("ReJSON-RL"), Some(KvType::Json));
+        assert_eq!(KvType::from_reply("none"), None);
+    }
+
+    #[test]
+    fn commands_run_edits_then_deletes_then_adds_then_rename() {
+        let change = change(
+            "q",
+            vec![
+                KvOp::Rename { to: bytes("q2") },
+                KvOp::ListPush {
+                    value: bytes("z"),
+                    front: false,
+                },
+                KvOp::ListDel {
+                    index: 1,
+                    old: bytes("b"),
+                },
+                KvOp::ListSet {
+                    index: 0,
+                    old: bytes("a"),
+                    new: bytes("A"),
+                },
+            ],
+        );
+        assert_eq!(
+            change.preview_lines(),
+            [
+                "LSET q 0 A",
+                "LSET q 1 __manta_deleted__",
+                "LREM q 0 __manta_deleted__",
+                "RPUSH q z",
+                "RENAMENX q q2",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_field_or_member_replaced_in_one_change_is_removed_before_it_is_added() {
+        let change = change(
+            "k",
+            vec![
+                KvOp::HashSet {
+                    field: bytes("f"),
+                    old: None,
+                    new: bytes("2"),
+                },
+                KvOp::SetAdd { member: bytes("m") },
+                KvOp::HashDel {
+                    field: bytes("f"),
+                    old: bytes("1"),
+                },
+                KvOp::SetDel { member: bytes("m") },
+                KvOp::SetTtl { ttl_ms: Some(5) },
+            ],
+        );
+        assert_eq!(
+            change.preview_lines(),
+            [
+                "HDEL k f",
+                "SREM k m",
+                "HSET k f 2",
+                "SADD k m",
+                "PEXPIRE k 5",
+            ]
+        );
+    }
+
+    #[test]
+    fn delete_key_stands_alone() {
+        let change = change(
+            "k",
+            vec![
+                KvOp::SetString {
+                    old: None,
+                    new: bytes("v"),
+                },
+                KvOp::DeleteKey,
+            ],
+        );
+        assert_eq!(change.preview_lines(), ["UNLINK k"]);
+    }
+
+    #[test]
+    fn summary_hides_values() {
+        let change = change(
+            "user:42",
+            vec![KvOp::HashSet {
+                field: bytes("email"),
+                old: Some(bytes("a")),
+                new: bytes("a@x.com"),
+            }],
+        );
+        assert_eq!(change.summary_lines(), ["HSET user:42 email <7 bytes>"]);
+    }
+
+    #[test]
+    fn summary_hides_list_set_and_stream_values() {
+        let secret = || bytes("secret");
+        let change = change(
+            "my key",
+            vec![
+                KvOp::ListPush {
+                    value: secret(),
+                    front: true,
+                },
+                KvOp::ListSet {
+                    index: 3,
+                    old: secret(),
+                    new: secret(),
+                },
+                KvOp::ListDel {
+                    index: 4,
+                    old: secret(),
+                },
+                KvOp::SetAdd { member: secret() },
+                KvOp::SetDel { member: secret() },
+                KvOp::ZSetAdd {
+                    member: secret(),
+                    old_score: None,
+                    score: "1.5".into(),
+                },
+                KvOp::ZSetDel {
+                    member: secret(),
+                    old_score: "2".into(),
+                },
+                KvOp::StreamAdd {
+                    id: None,
+                    fields: vec![(bytes("user"), secret())],
+                },
+                KvOp::StreamDel { id: "1-0".into() },
+                KvOp::SetJson {
+                    old: Some("secret".into()),
+                    new: r#""secret""#.into(),
+                },
+                KvOp::SetString {
+                    old: Some(secret()),
+                    new: secret(),
+                },
+                KvOp::SetTtl { ttl_ms: None },
+            ],
+        );
+        assert_eq!(
+            change.summary_lines(),
+            [
+                r#"LSET "my key" 3 <6 bytes>"#,
+                r#"JSON.SET "my key" $ <8 bytes>"#,
+                r#"SET "my key" <6 bytes>"#,
+                r#"LSET "my key" 4 __manta_deleted__"#,
+                r#"SREM "my key" <6 bytes>"#,
+                r#"ZREM "my key" <6 bytes>"#,
+                r#"XDEL "my key" 1-0"#,
+                r#"LREM "my key" 0 __manta_deleted__"#,
+                r#"LPUSH "my key" <6 bytes>"#,
+                r#"SADD "my key" <6 bytes>"#,
+                r#"ZADD "my key" 1.5 <6 bytes>"#,
+                r#"XADD "my key" * user <6 bytes>"#,
+                r#"PERSIST "my key""#,
+            ]
+        );
+    }
+}

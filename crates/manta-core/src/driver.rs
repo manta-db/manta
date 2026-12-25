@@ -10,6 +10,10 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
+use crate::keyvalue::{
+    KvApplyOutcome, KvBytes, KvCapabilities, KvDumpEntry, KvKeyChange, KvReadRequest,
+    KvRestoreOutcome, KvScanPage, KvScanRequest, KvValuePage,
+};
 use crate::{MantaError, Result};
 
 /// High-level data model exposed by a database engine.
@@ -588,6 +592,52 @@ pub trait DriverAdapter: Send + Sync {
     ) -> Result<Option<String>> {
         let _ = (database, schema, name);
         Err(MantaError::Unsupported("view definitions".into()))
+    }
+
+    /// Returns one `SCAN` page of keys with their type and TTL.
+    async fn kv_scan(&self, database: &str, req: KvScanRequest) -> Result<KvScanPage> {
+        let _ = (database, req);
+        Err(MantaError::Unsupported("key-value access".into()))
+    }
+
+    /// Reads one page of a key's value.
+    async fn kv_read(&self, database: &str, req: KvReadRequest) -> Result<KvValuePage> {
+        let _ = (database, req);
+        Err(MantaError::Unsupported("key-value access".into()))
+    }
+
+    /// Applies all changes to one key atomically.
+    async fn kv_apply(&self, database: &str, change: KvKeyChange) -> Result<KvApplyOutcome> {
+        let _ = (database, change);
+        Err(MantaError::Unsupported("key-value access".into()))
+    }
+
+    /// Deletes `keys` and returns how many existed.
+    async fn kv_delete(&self, database: &str, keys: &[KvBytes]) -> Result<u64> {
+        let _ = (database, keys);
+        Err(MantaError::Unsupported("key-value access".into()))
+    }
+
+    /// Serializes `keys` for backup.
+    async fn kv_dump(&self, database: &str, keys: &[KvBytes]) -> Result<Vec<KvDumpEntry>> {
+        let _ = (database, keys);
+        Err(MantaError::Unsupported("key-value access".into()))
+    }
+
+    /// Restores dumped keys, replacing existing ones only when `replace` is set.
+    async fn kv_restore(
+        &self,
+        database: &str,
+        entries: &[KvDumpEntry],
+        replace: bool,
+    ) -> Result<KvRestoreOutcome> {
+        let _ = (database, entries, replace);
+        Err(MantaError::Unsupported("key-value access".into()))
+    }
+
+    /// Topology and optional server features.
+    async fn kv_capabilities(&self) -> Result<KvCapabilities> {
+        Err(MantaError::Unsupported("key-value access".into()))
     }
 
     /// Fetches a paginated slice of rows/items from an object.
