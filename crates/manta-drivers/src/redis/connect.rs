@@ -187,6 +187,12 @@ impl Pool {
         self.read_with(db, |mut conn| async move { pipe.query_async(&mut conn).await }).await
     }
 
+    /// Like [`Self::write`], for a pipeline.
+    pub async fn write_pipe(&self, db: u32, pipe: &Pipeline) -> Result<Vec<Value>> {
+        let send = |mut conn| async move { pipe.query_async(&mut conn).await };
+        self.attempt(db, false, send).await?.map_err(write_error)
+    }
+
     /// A new connection that nothing else uses. It closes when dropped.
     pub async fn dedicated(&self, db: u32) -> Result<MultiplexedConnection> {
         self.connector.dial(db).await
@@ -250,7 +256,7 @@ impl Pool {
 }
 
 /// Unlike `Cmd::query_async`, keeps errors inside an array reply in their places.
-async fn run(mut conn: MultiplexedConnection, cmd: &Cmd) -> RedisResult<Value> {
+pub(super) async fn run(mut conn: MultiplexedConnection, cmd: &Cmd) -> RedisResult<Value> {
     match conn.send_packed_command(cmd).await? {
         Value::ServerError(e) => Err(e.into()),
         reply => Ok(reply),

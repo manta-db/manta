@@ -28,7 +28,7 @@ const MAX_JSON_TEXT: u64 = 10 * 1024 * 1024;
 /// several times larger or smaller than this number.
 const MAX_JSON_MEMORY: u64 = 100 * 1024 * 1024;
 /// The reply to `PTTL` for a key that does not exist.
-const GONE: i64 = -2;
+pub(super) const GONE: i64 = -2;
 /// How many values one pipeline reads.
 pub(super) const VALUE_BATCH: usize = 100;
 /// Items per command when a whole collection is read.
@@ -262,10 +262,23 @@ impl<'a> Loader<'a> {
     }
 }
 
-fn parse<T: FromRedisValue>(reply: Reply) -> Result<T> {
+pub(super) fn parse<T: FromRedisValue>(reply: Reply) -> Result<T> {
     match reply {
         Reply::ServerError(e) => Err(redis_error(e.into())),
         reply => from_redis_value(reply).map_err(|e| redis_error(e.into())),
+    }
+}
+
+/// The command that counts the items of a key.
+pub(super) fn length_command(kv_type: &KvType) -> Option<&'static str> {
+    match kv_type {
+        KvType::String => Some("STRLEN"),
+        KvType::Hash => Some("HLEN"),
+        KvType::List => Some("LLEN"),
+        KvType::Set => Some("SCARD"),
+        KvType::ZSet => Some("ZCARD"),
+        KvType::Stream => Some("XLEN"),
+        KvType::Json | KvType::Other(_) => None,
     }
 }
 
@@ -413,15 +426,7 @@ impl RedisDriver {
             Loader::new(key, &kv_type, req.cursor.as_deref(), req.filter.as_deref(), req.count)?;
         let target = loader.cursor.count;
         let page = loader.command();
-        let length = match kv_type {
-            KvType::String => Some("STRLEN"),
-            KvType::Hash => Some("HLEN"),
-            KvType::List => Some("LLEN"),
-            KvType::Set => Some("SCARD"),
-            KvType::ZSet => Some("ZCARD"),
-            KvType::Stream => Some("XLEN"),
-            KvType::Json | KvType::Other(_) => None,
-        };
+        let length = length_command(&kv_type);
         let mut pipe = pipe();
         pipe.ignore_errors().cmd("OBJECT").arg("ENCODING").arg(&key.0);
         if has_memory {
@@ -525,8 +530,8 @@ impl RedisDriver {
     /// size are complete, and a value that cannot be read is an error. Otherwise collections are cut
     /// after [`COLLECTION_ITEM_CAP`] items, and such an error is shown in its cell.
     ///
-    /// There is no time limit: `check_rewritable` relies on collections up to the cap being
-    /// complete, and `HSCAN` can return a few fields of a small hash and a cursor for the rest.
+    /// There is no time limit: a collection up to the cap must be complete, and `HSCAN` can return a
+    /// few fields of a small hash and a cursor for the rest.
     pub(super) async fn load_rows(
         &self,
         db: u32,

@@ -9,16 +9,16 @@
 //! - `kv_scan` / `kv_read`: pages of keys and of one value. `stream_read`: all keys, whole values.
 //! - `execute_read` / `execute_write`: Redis CLI command execution with strict read-only
 //!   allowlist on `execute_read`.
-//! - `apply_edits` / `apply_mutations`: inline value & TTL editing (`EXPIRE`/`PERSIST`),
-//!   key creation, and `DEL`.
+//! - `kv_apply`: checked changes to single items of one key. `kv_delete`, `kv_dump`, `kv_restore`:
+//!   whole keys.
+//! - `apply_edits` / `apply_mutations`: string values, TTLs, new keys and deleted keys from the grid.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use ::redis::aio::MultiplexedConnection;
-use ::redis::{Pipeline, ServerError, Value as Reply, cmd, from_redis_value_ref};
+use ::redis::{ServerError, Value as Reply, cmd, from_redis_value_ref};
 use async_trait::async_trait;
 use manta_core::classifier::redis::{parse_cli_args, session_block_reason};
 use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
@@ -27,7 +27,8 @@ use manta_core::driver::{
     QueryResult, ReadBatch, ReadSource, RowMutation, SchemaSummary, SortDirection, Value,
 };
 use manta_core::keyvalue::{
-    KvBytes, KvCapabilities, KvReadRequest, KvScanPage, KvScanRequest, KvTopology, KvValuePage,
+    KvApplyOutcome, KvBytes, KvCapabilities, KvDumpEntry, KvKeyChange, KvReadRequest,
+    KvRestoreOutcome, KvScanPage, KvScanRequest, KvTopology, KvValuePage,
 };
 use manta_core::{MantaError, Result};
 use tokio::sync::OnceCell;
@@ -35,74 +36,23 @@ use tokio::sync::mpsc::Sender;
 
 use crate::ssh::SshTunnelManager;
 
+mod apply;
 mod connect;
 #[cfg(test)]
 mod mock;
 mod reply;
 mod scan;
 
-use connect::{Connector, Pool, command, hide_password, redis_error, write_error};
+use connect::{Connector, Pool, command, hide_password, redis_error};
 use reply::{info_rows, to_query_result};
 use scan::VALUE_BATCH;
 
 const SCAN_LIMIT: usize = 2_000;
 const SCHEMA_KEYS: usize = 5_000;
 const COLLECTION_ITEM_CAP: usize = 200;
-const MAX_TTL_SECS: i64 = 9_000_000_000_000_000;
-
-/// Refuses a value rewrite of `key` that would lose data.
-async fn check_rewritable(
-    conn: &mut MultiplexedConnection,
-    key: &KvBytes,
-    current_type: &str,
-) -> Result<()> {
-    let (length, mut read) = match current_type {
-        "string" => return Ok(()),
-        "hash" => ("HLEN", cmd("HGETALL")),
-        "list" => ("LLEN", cmd("LRANGE")),
-        "set" => ("SCARD", cmd("SMEMBERS")),
-        "zset" => ("ZCARD", cmd("ZRANGE")),
-        other => return Err(unwritable_type(key, other)),
-    };
-    read.arg(&key.0);
-    if matches!(current_type, "list" | "zset") {
-        read.arg(0).arg(-1);
-    }
-    let count: i64 = cmd(length).arg(&key.0).query_async(conn).await.map_err(redis_error)?;
-    if count > COLLECTION_ITEM_CAP as i64 {
-        return Err(MantaError::QueryRejected(format!(
-            "'{}' holds {count} items and only {COLLECTION_ITEM_CAP} are loaded; \
-             saving would drop the rest",
-            key.display()
-        )));
-    }
-    let items: Vec<Vec<u8>> = read.query_async(conn).await.map_err(redis_error)?;
-    if items.iter().any(|item| std::str::from_utf8(item).is_err()) {
-        return Err(MantaError::QueryRejected(format!(
-            "'{}' holds binary data that the grid cannot show; saving would corrupt it",
-            key.display()
-        )));
-    }
-    Ok(())
-}
-
-fn unwritable_type(key: &KvBytes, key_type: &str) -> MantaError {
-    MantaError::QueryRejected(format!(
-        "cannot write '{}' as type '{key_type}'; only string, hash, list, set and zset can be edited",
-        key.display()
-    ))
-}
 
 fn missing_key(key: &KvBytes) -> MantaError {
     MantaError::QueryRejected(format!("key '{}' no longer exists: it may have expired", key.display()))
-}
-
-/// The exact bytes of a key cell.
-fn key_bytes(cell: &Value) -> KvBytes {
-    match cell {
-        Value::Bytes(b) => KvBytes(b.clone()),
-        other => KvBytes(other.to_string().into_bytes()),
-    }
 }
 
 /// Parses a Redis database label (`"db0"`, `"0"`, `""`) into its numeric DB index.
@@ -196,157 +146,6 @@ fn key_pattern(object: &str, filter: Option<&str>) -> String {
             }
         }
     }
-}
-
-/// Adds the commands that replace the value of `key`.
-fn write_commands(pipe: &mut Pipeline, key: &KvBytes, key_type: &str, value: &Value) -> Result<()> {
-    let text = match value {
-        Value::Null => String::new(),
-        Value::Text(s) => s.clone(),
-        Value::Json(j) => j.to_string(),
-        // Its text form is a `<N bytes>` placeholder, not the bytes.
-        Value::Bytes(_) => {
-            return Err(MantaError::QueryRejected(format!(
-                "'{}' holds binary data that the grid cannot write",
-                key.display()
-            )));
-        }
-        other => other.to_string(),
-    };
-    match key_type {
-        "hash" => {
-            let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
-                MantaError::QueryRejected(format!("hash value must be a JSON object: {e}"))
-            })?;
-            let obj = parsed.as_object().ok_or_else(|| {
-                MantaError::QueryRejected("hash value must be a JSON object".into())
-            })?;
-            pipe.cmd("DEL").arg(&key.0);
-            if !obj.is_empty() {
-                pipe.cmd("HSET").arg(&key.0);
-                for (f, v) in obj {
-                    pipe.arg(f).arg(match v {
-                        serde_json::Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    });
-                }
-            }
-        }
-        "list" => {
-            let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
-                MantaError::QueryRejected(format!("list value must be a JSON array: {e}"))
-            })?;
-            let arr = parsed.as_array().ok_or_else(|| {
-                MantaError::QueryRejected("list value must be a JSON array".into())
-            })?;
-            pipe.cmd("DEL").arg(&key.0);
-            if !arr.is_empty() {
-                pipe.cmd("RPUSH").arg(&key.0);
-                for item in arr {
-                    pipe.arg(match item {
-                        serde_json::Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    });
-                }
-            }
-        }
-        "set" => {
-            let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
-                MantaError::QueryRejected(format!("set value must be a JSON array: {e}"))
-            })?;
-            let arr = parsed.as_array().ok_or_else(|| {
-                MantaError::QueryRejected("set value must be a JSON array".into())
-            })?;
-            pipe.cmd("DEL").arg(&key.0);
-            if !arr.is_empty() {
-                pipe.cmd("SADD").arg(&key.0);
-                for item in arr {
-                    pipe.arg(match item {
-                        serde_json::Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    });
-                }
-            }
-        }
-        "zset" => {
-            let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
-                MantaError::QueryRejected(format!(
-                    "zset value must be a JSON array of {{\"member\",\"score\"}}: {e}"
-                ))
-            })?;
-            let arr = parsed.as_array().ok_or_else(|| {
-                MantaError::QueryRejected("zset value must be a JSON array".into())
-            })?;
-            pipe.cmd("DEL").arg(&key.0);
-            if !arr.is_empty() {
-                pipe.cmd("ZADD").arg(&key.0);
-                for item in arr {
-                    let member = item
-                        .get("member")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| {
-                            MantaError::QueryRejected("zset entry missing 'member'".into())
-                        })?;
-                    let score = item
-                        .get("score")
-                        .map(|v| match v {
-                            serde_json::Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        })
-                        .unwrap_or_else(|| "0".into());
-                    // Redis refuses a bad score only at `EXEC`, after the `DEL` has run.
-                    let score = score
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|n| {
-                            !n.is_nan()
-                                && (n.is_finite() || score.to_ascii_lowercase().contains("inf"))
-                        })
-                        .ok_or_else(|| {
-                            MantaError::QueryRejected(format!(
-                                "zset score '{score}' is not a number"
-                            ))
-                        })?
-                        .to_string();
-                    pipe.arg(score).arg(member);
-                }
-            }
-        }
-        "string" => {
-            pipe.cmd("SET").arg(&key.0).arg(text);
-        }
-        other => return Err(unwritable_type(key, other)),
-    }
-    Ok(())
-}
-
-/// Adds the command that sets the TTL of `key`. Null, empty text and negative numbers mean no
-/// expiry.
-fn ttl_command(pipe: &mut Pipeline, key: &KvBytes, ttl: &Value) -> Result<()> {
-    let text = match ttl {
-        Value::Null => String::new(),
-        other => other.to_string(),
-    };
-    let secs = match text.trim() {
-        "" => -1,
-        t => t
-            .parse::<i64>()
-            .ok()
-            // `EXPIRE key 0` deletes the key, and Redis refuses a huge value only at `EXEC`.
-            .filter(|&s| s != 0 && s <= MAX_TTL_SECS)
-            .ok_or_else(|| {
-                MantaError::QueryRejected(format!(
-                    "TTL '{t}' must be a whole number of seconds from 1 to {MAX_TTL_SECS}, \
-                     or empty for no expiry"
-                ))
-            })?,
-    };
-    if secs < 0 {
-        pipe.cmd("PERSIST").arg(&key.0);
-    } else {
-        pipe.cmd("EXPIRE").arg(&key.0).arg(secs);
-    }
-    Ok(())
 }
 
 fn kv_columns() -> Vec<ColumnInfo> {
@@ -628,126 +427,7 @@ impl DriverAdapter for RedisDriver {
         _table: &str,
         mutations: &[RowMutation],
     ) -> Result<u64> {
-        let mut conn = self.pool.dedicated(self.db_index(database)).await?;
-
-        // Pass 1 only reads: every change is checked and turned into commands before any write.
-        let mut pipe = ::redis::pipe();
-        pipe.atomic();
-        // Whether a key exists after the earlier changes of this batch.
-        let mut exists: HashMap<KvBytes, bool> = HashMap::new();
-        let mut applied = 0u64;
-        for m in mutations {
-            match m {
-                RowMutation::Update(edit) => {
-                    let key = edit
-                        .primary_key
-                        .iter()
-                        .find(|(c, _)| c == "key")
-                        .map(|(_, v)| key_bytes(v))
-                        .ok_or_else(|| {
-                            MantaError::QueryRejected("Redis edit requires 'key' primary key".into())
-                        })?;
-                    let mut updates: HashMap<&str, &Value> = HashMap::new();
-                    updates.insert(edit.column.as_str(), &edit.new_value);
-                    for (c, v) in &edit.extra_sets {
-                        updates.insert(c.as_str(), v);
-                    }
-                    let current: String =
-                        cmd("TYPE").arg(&key.0).query_async(&mut conn).await.map_err(redis_error)?;
-                    if current == "none" || exists.get(&key) == Some(&false) {
-                        return Err(missing_key(&key));
-                    }
-                    if let Some(new_val) = updates.get("value") {
-                        check_rewritable(&mut conn, &key, &current).await?;
-                        let target_type = updates
-                            .get("type")
-                            .map(|v| v.to_string().to_ascii_lowercase())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(current);
-                        write_commands(&mut pipe, &key, &target_type, new_val)?;
-                        if !updates.contains_key("ttl") {
-                            let mut pttl = cmd("PTTL");
-                            pttl.arg(&key.0);
-                            match pttl.query_async::<i64>(&mut conn).await.map_err(redis_error)? {
-                                -2 => return Err(missing_key(&key)),
-                                // `PEXPIRE key 0` deletes the key.
-                                ms if ms >= 0 => {
-                                    pipe.cmd("PEXPIRE").arg(&key.0).arg(ms.max(1));
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    if let Some(new_ttl) = updates.get("ttl") {
-                        ttl_command(&mut pipe, &key, new_ttl)?;
-                    }
-                    applied += 1;
-                }
-                RowMutation::Insert(ins) => {
-                    let map: HashMap<&str, &Value> =
-                        ins.values.iter().map(|(c, v)| (c.as_str(), v)).collect();
-                    let key = map
-                        .get("key")
-                        .map(|v| key_bytes(v))
-                        .filter(|k| !k.0.is_empty())
-                        .ok_or_else(|| {
-                            MantaError::QueryRejected("Redis insert requires a non-empty 'key'".into())
-                        })?;
-                    let key_type = map
-                        .get("type")
-                        .map(|v| v.to_string().to_ascii_lowercase())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "string".into());
-                    let empty_val = Value::Text(String::new());
-                    let val = map.get("value").copied().unwrap_or(&empty_val);
-                    let taken = match exists.get(&key) {
-                        Some(&known) => known,
-                        None => {
-                            let mut found = cmd("EXISTS");
-                            found.arg(&key.0);
-                            found.query_async(&mut conn).await.map_err(redis_error)?
-                        }
-                    };
-                    if taken {
-                        return Err(MantaError::QueryRejected(format!(
-                            "key '{}' already exists",
-                            key.display()
-                        )));
-                    }
-                    write_commands(&mut pipe, &key, &key_type, val)?;
-                    if let Some(ttl) = map.get("ttl") {
-                        ttl_command(&mut pipe, &key, ttl)?;
-                    }
-                    exists.insert(key, true);
-                    applied += 1;
-                }
-                RowMutation::Delete(del) => {
-                    let key = del
-                        .primary_key
-                        .iter()
-                        .find(|(c, _)| c == "key")
-                        .map(|(_, v)| key_bytes(v))
-                        .ok_or_else(|| {
-                            MantaError::QueryRejected("Redis delete requires 'key' primary key".into())
-                        })?;
-                    pipe.cmd("DEL").arg(&key.0);
-                    exists.insert(key, false);
-                    applied += 1;
-                }
-            }
-        }
-        if pipe.is_empty() {
-            return Ok(applied);
-        }
-        // The transaction is sent in one piece, so if only `MULTI` were refused, the writes would
-        // still run, one by one. Find that out first.
-        let mut multi = ::redis::pipe();
-        multi.cmd("MULTI").cmd("DISCARD");
-        multi.exec_async(&mut conn).await.map_err(redis_error)?;
-        match pipe.query_async(&mut conn).await.map_err(write_error)? {
-            Reply::Nil => Err(MantaError::Driver("Redis transaction was aborted".into())),
-            _ => Ok(applied),
-        }
+        self.apply_rows(self.db_index(database), mutations).await
     }
 
     async fn kv_capabilities(&self) -> Result<KvCapabilities> {
@@ -799,6 +479,27 @@ impl DriverAdapter for RedisDriver {
 
     async fn kv_read(&self, database: &str, req: KvReadRequest) -> Result<KvValuePage> {
         self.read_page(self.db_index(database), &req).await
+    }
+
+    async fn kv_apply(&self, database: &str, change: KvKeyChange) -> Result<KvApplyOutcome> {
+        self.apply_change(self.db_index(database), change).await
+    }
+
+    async fn kv_delete(&self, database: &str, keys: &[KvBytes]) -> Result<u64> {
+        self.delete_keys(self.db_index(database), keys).await
+    }
+
+    async fn kv_dump(&self, database: &str, keys: &[KvBytes]) -> Result<Vec<KvDumpEntry>> {
+        self.dump_keys(self.db_index(database), keys).await
+    }
+
+    async fn kv_restore(
+        &self,
+        database: &str,
+        entries: &[KvDumpEntry],
+        replace: bool,
+    ) -> Result<KvRestoreOutcome> {
+        self.restore_keys(self.db_index(database), entries, replace).await
     }
 
     async fn close(&self) -> Result<()> {
@@ -999,30 +700,116 @@ mod tests {
         mock.commands().iter().any(|c| c[0] == command)
     }
 
-    #[tokio::test]
-    async fn refuses_to_save_a_partly_loaded_collection() {
-        let (drv, mock, _server) = connect_mock().await;
-        let err = update_value(&drv, "big", r#"["a"]"#).await.unwrap_err();
-        assert!(matches!(err, MantaError::QueryRejected(_)));
-        assert!(!sent(&mock, "DEL"));
-    }
-
-    #[tokio::test]
-    async fn refuses_to_save_a_partly_loaded_set_or_zset() {
-        let (drv, mock, _server) = connect_mock().await;
-        for (key, value) in [("big_set", r#"["a"]"#), ("big_zset", r#"[{"member":"a"}]"#)] {
-            let err = update_value(&drv, key, value).await.unwrap_err();
-            assert!(err.to_string().contains("201 items"), "{key}: {err}");
+    /// The mock never saw the start of a transaction.
+    fn assert_nothing_sent(mock: &Mock) {
+        for command in ["MULTI", "SET", "HSET", "RPUSH", "DEL", "UNLINK"] {
+            assert!(!sent(mock, command), "{command}");
         }
-        assert!(!sent(&mock, "DEL"));
     }
 
     #[tokio::test]
-    async fn refuses_to_save_a_partly_loaded_hash() {
+    async fn a_collection_value_is_never_rewritten() {
         let (drv, mock, _server) = connect_mock().await;
-        let err = update_value(&drv, "big_hash", r#"{"a":"1"}"#).await.unwrap_err();
-        assert!(matches!(&err, MantaError::QueryRejected(m) if m.contains("201 items")), "{err}");
-        assert!(!sent(&mock, "DEL"));
+        for (key, value, command) in [
+            ("user:2", r#"{"name":"x"}"#, "HSET"),
+            ("cfg", r#"{"a":"b"}"#, "HSET"),
+            ("big_hash", r#"{"a":"1"}"#, "HSET"),
+            ("session:abc", r#"["a"]"#, "LSET"),
+            ("big", r#"["a"]"#, "LSET"),
+            ("big_set", r#"["a"]"#, "SADD"),
+            ("board", r#"[{"member":"a","score":1}]"#, "ZADD"),
+            ("big_zset", r#"[{"member":"a"}]"#, "ZADD"),
+        ] {
+            let err = update_value(&drv, key, value).await.unwrap_err();
+            assert!(
+                matches!(&err, MantaError::QueryRejected(m) if m.contains(command)),
+                "{key}: {err}"
+            );
+        }
+        // Nor does an edit turn a value into another type.
+        for (key, key_type, command) in [("user:1", "hash", "HSET"), ("user:2", "string", "HSET")] {
+            let RowMutation::Update(mut edit) = update(key, "value", r#"{"a":"1"}"#) else {
+                unreachable!()
+            };
+            edit.extra_sets.push(("type".into(), Value::Text(key_type.into())));
+            let err = drv.apply_edits("db0", "*", &[edit]).await.unwrap_err();
+            assert!(
+                matches!(&err, MantaError::QueryRejected(m) if m.contains(command)),
+                "{key}: {err}"
+            );
+        }
+        assert_nothing_sent(&mock);
+    }
+
+    #[tokio::test]
+    async fn a_binary_string_is_not_overwritten_from_the_grid() {
+        let (drv, mock, _server) = connect_mock().await;
+        mock.insert("bin", "string", "");
+        let err = update_value(&drv, "bin", "<1 bytes>").await.unwrap_err();
+        assert!(matches!(&err, MantaError::QueryRejected(m) if m.contains("binary")), "{err}");
+        assert_nothing_sent(&mock);
+    }
+
+    #[tokio::test]
+    async fn a_row_that_changes_nothing_is_not_counted() {
+        let (drv, mock, _server) = connect_mock().await;
+        let row = |key_type: &str, value: &str| {
+            let RowMutation::Insert(mut row) = insert("new", key_type, value) else {
+                unreachable!()
+            };
+            row.values.push(("ttl".into(), Value::Int(5)));
+            RowMutation::Insert(row)
+        };
+        let batch = [
+            update("user:1", "type", "hash"),
+            delete("gone"),
+            row("hash", "{}"),
+            row("list", "[]"),
+            row("set", "[]"),
+            row("zset", "[]"),
+        ];
+        assert_eq!(drv.apply_mutations("db0", "*", &batch).await.unwrap(), 0);
+        assert_eq!(drv.apply_mutations("db0", "*", &[]).await.unwrap(), 0);
+        assert_nothing_sent(&mock);
+
+        let batch = [delete("gone"), delete("user:2"), delete("user:2")];
+        assert_eq!(drv.apply_mutations("db0", "*", &batch).await.unwrap(), 1);
+        assert_eq!(mock.times("UNLINK user:2"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_second_update_does_not_bring_back_the_old_ttl() {
+        for (ttl, expected) in [("300", 300), ("", -1)] {
+            let value = |v: &str| update("user:1", "value", v);
+            let set_ttl = || update("user:1", "ttl", ttl);
+            for batch in [
+                vec![set_ttl(), value("bob")],
+                vec![value("x"), set_ttl(), value("bob")],
+                vec![value("bob"), set_ttl()],
+            ] {
+                let (drv, mock, _server) = connect_mock().await;
+                let count = drv.apply_mutations("db0", "*", &batch).await.unwrap();
+                assert_eq!(count, batch.len() as u64);
+                assert_eq!((mock.value("user:1").as_str(), mock.ttl("user:1")), ("bob", expected));
+            }
+        }
+        // The new key does not get the TTL of the one that was deleted.
+        let (drv, mock, _server) = connect_mock().await;
+        let batch =
+            [delete("user:1"), insert("user:1", "string", "a"), update("user:1", "value", "b")];
+        assert_eq!(drv.apply_mutations("db0", "*", &batch).await.unwrap(), 3);
+        assert_eq!((mock.value("user:1").as_str(), mock.ttl("user:1")), ("b", -1));
+    }
+
+    #[tokio::test]
+    async fn a_batch_watches_every_key_before_it_reads() {
+        let (drv, mock, _server) = connect_mock().await;
+        let batch = [update("user:1", "value", "bob"), delete("user:2")];
+        drv.apply_mutations("db0", "*", &batch).await.unwrap();
+        let commands = mock.sessions().pop().unwrap();
+        assert_eq!(commands[0], "WATCH user:1 user:2");
+        assert_eq!(mock.times("MULTI"), 1);
+        assert_eq!(mock.times("EXEC"), 1);
     }
 
     #[tokio::test]
@@ -1060,21 +847,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_to_rewrite_a_collection_with_binary_items() {
-        let (drv, mock, _server) = connect_mock().await;
-        assert!(update_value(&drv, "cfg", r#"{"a":"b"}"#).await.is_err());
-        assert!(!sent(&mock, "DEL"));
-    }
-
-    #[tokio::test]
     async fn editing_a_missing_key_does_not_create_it() {
         let (drv, mock, _server) = connect_mock().await;
         assert!(update_value(&drv, "gone", "x").await.is_err());
         assert!(drv.apply_mutations("db0", "*", &[update("gone", "ttl", "5")]).await.is_err());
         let batch = [delete("user:1"), update("user:1", "value", "x")];
         assert!(drv.apply_mutations("db0", "*", &batch).await.is_err());
-        assert!(!sent(&mock, "SET"));
-        assert!(!sent(&mock, "DEL"));
+        assert_nothing_sent(&mock);
     }
 
     #[tokio::test]
@@ -1096,7 +875,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_bad_zset_entry_does_not_delete_the_key() {
+    async fn a_bad_zset_entry_adds_nothing() {
         let (drv, mock, _server) = connect_mock().await;
         for value in [
             r#"[{"score":1}]"#,
@@ -1104,10 +883,10 @@ mod tests {
             r#"[{"member":"a","score":"NaN"}]"#,
             r#"[{"member":"a","score":"1e400"}]"#,
         ] {
-            let err = update_value(&drv, "board", value).await.unwrap_err();
+            let err = insert_row(&drv, "new", "zset", value).await.unwrap_err();
             assert!(matches!(err, MantaError::QueryRejected(_)), "{value}: {err}");
         }
-        assert!(!sent(&mock, "DEL"));
+        assert_nothing_sent(&mock);
     }
 
     #[tokio::test]
@@ -1127,15 +906,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_rewrite_keeps_the_old_value() {
+    async fn a_command_refused_in_the_queue_saves_nothing() {
         let (drv, mock, _server) = connect_mock().await;
         mock.run_out_of_memory();
-        let err = update_value(&drv, "user:2", r#"{"name":"x"}"#).await.unwrap_err();
+        let batch = [update("user:1", "value", "bob"), insert("new", "hash", r#"{"name":"x"}"#)];
+        let err = drv.apply_mutations("db0", "*", &batch).await.unwrap_err();
         assert!(err.to_string().contains("OOM"), "{err}");
-        // The server refused the whole transaction.
-        assert!(sent(&mock, "EXEC"));
-        assert_eq!(mock.kind("user:2"), "hash");
-        assert_eq!(mock.value("user:2"), "name=bob");
+        // The server drops the queue with the connection.
+        assert!(!sent(&mock, "EXEC"));
         // Later commands are outside the transaction.
         let got = drv.execute_read("db0", "GET user:1", None).await.unwrap();
         assert_eq!(got.rows[0][0], Value::Text("alice".into()));
@@ -1549,6 +1327,7 @@ mod tests {
     async fn a_failed_transaction_is_an_error() {
         for (reply, expected) in [
             ("*-1", "aborted"),
+            ("*-1", "Nothing was saved"),
             ("*1\r\n-WRONGTYPE wrong kind of value", "WRONGTYPE wrong kind of value"),
         ] {
             let (drv, mock, _server) = connect_mock().await;

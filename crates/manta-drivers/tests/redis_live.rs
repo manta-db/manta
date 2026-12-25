@@ -2,35 +2,173 @@
 //! `MANTA_TEST_REDIS_URL=redis://127.0.0.1:6379 cargo test -p manta-drivers --test redis_live -- --ignored`
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use manta_core::MantaError;
 use manta_core::connection::{ConnectionConfig, EngineKind, EnvTag, ResolvedSecrets};
 use manta_core::driver::{
     CellEdit, DriverAdapter, PageRequest, ReadBatch, ReadSource, RowDelete, RowInsert, RowMutation,
     Value,
 };
-use manta_core::keyvalue::{KvBytes, KvItems, KvReadRequest, KvScanRequest, KvType, KvValuePage};
+use manta_core::keyvalue::{
+    KvApplyOutcome, KvBytes, KvDumpEntry, KvItems, KvKeyChange, KvOp, KvReadRequest, KvScanRequest,
+    KvType, KvValuePage,
+};
 use manta_drivers::redis::RedisDriver;
 use manta_drivers::ssh::SshTunnelManager;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 
 const DB: &str = "db1";
 
-async fn connect() -> RedisDriver {
+fn address() -> (String, u16) {
     let url = std::env::var("MANTA_TEST_REDIS_URL").expect("MANTA_TEST_REDIS_URL is not set");
     let (host, port) = url
         .strip_prefix("redis://")
         .and_then(|rest| rest.trim_end_matches('/').rsplit_once(':'))
         .expect("MANTA_TEST_REDIS_URL must be redis://host:port");
+    (host.into(), port.parse().expect("port"))
+}
+
+async fn connect() -> RedisDriver {
+    connect_to(address(), None).await
+}
+
+/// `user` is the name of an ACL user that needs no password.
+async fn connect_to((host, port): (String, u16), user: Option<&str>) -> RedisDriver {
     let mut cfg = ConnectionConfig::new("redis-live", EngineKind::Redis, EnvTag::Local);
-    cfg.host = Some(host.into());
-    cfg.port = Some(port.parse().expect("port"));
+    cfg.host = Some(host);
+    cfg.port = Some(port);
+    cfg.username = user.map(String::from);
+    let secrets = ResolvedSecrets {
+        password: user.map(|_| "any".into()),
+        ..Default::default()
+    };
     let ssh = Arc::new(SshTunnelManager::new(
         Vec::new(),
         std::env::temp_dir().join("manta-redis-live-kh"),
     ));
-    RedisDriver::connect(&cfg, &ResolvedSecrets::default(), ssh)
-        .await
-        .expect("connect")
+    RedisDriver::connect(&cfg, &secrets, ssh).await.expect("connect")
+}
+
+/// What happens on the server while a save is under way.
+#[derive(Clone)]
+enum Meanwhile {
+    /// Another client runs this command.
+    Run(String),
+    Wait(Duration),
+}
+
+/// A driver whose connections let `meanwhile` happen right before they send the command `before`.
+async fn connect_with_rival(before: &str, meanwhile: Meanwhile) -> RedisDriver {
+    let rival = Arc::new(connect().await);
+    let before = format!("${}\r\n{before}\r\n", before.len()).into_bytes();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let server = TcpStream::connect(address()).await.unwrap();
+            let (mut from_client, mut to_client) = client.into_split();
+            let (mut from_server, mut to_server) = server.into_split();
+            tokio::spawn(async move { tokio::io::copy(&mut from_server, &mut to_client).await });
+            let (rival, before, meanwhile) = (rival.clone(), before.clone(), meanwhile.clone());
+            tokio::spawn(async move {
+                let mut buffer = vec![0; 65536];
+                while let Ok(n) = from_client.read(&mut buffer).await
+                    && n > 0
+                {
+                    let sent = &buffer[..n];
+                    if sent.windows(before.len()).any(|part| part == before) {
+                        match &meanwhile {
+                            Meanwhile::Run(command) => drop(run(&rival, command).await),
+                            Meanwhile::Wait(time) => tokio::time::sleep(*time).await,
+                        }
+                    }
+                    if to_server.write_all(sent).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    connect_to(("127.0.0.1".into(), port), None).await
+}
+
+/// The start of key names that no other test uses.
+fn unique_prefix() -> String {
+    format!("manta-live-{}", uuid::Uuid::new_v4())
+}
+
+fn bytes(s: &str) -> KvBytes {
+    KvBytes(s.into())
+}
+
+fn text(s: &str) -> Value {
+    Value::Text(s.into())
+}
+
+async fn apply(
+    drv: &RedisDriver,
+    key: &str,
+    expected: Option<KvType>,
+    ops: Vec<KvOp>,
+) -> manta_core::Result<KvApplyOutcome> {
+    let change = KvKeyChange {
+        key: bytes(key),
+        expected,
+        ops,
+    };
+    drv.kv_apply(DB, change).await
+}
+
+fn assert_conflict(outcome: manta_core::Result<KvApplyOutcome>, about: &str) {
+    match outcome {
+        Ok(KvApplyOutcome::Conflict { reason }) => assert!(reason.contains(about), "{reason}"),
+        other => panic!("expected a conflict about '{about}': {other:?}"),
+    }
+}
+
+fn set_field(field: &str, old: Option<&str>, new: &str) -> KvOp {
+    KvOp::HashSet {
+        field: bytes(field),
+        old: old.map(bytes),
+        new: bytes(new),
+    }
+}
+
+fn delete_field(field: &str, old: &str) -> KvOp {
+    KvOp::HashDel {
+        field: bytes(field),
+        old: bytes(old),
+    }
+}
+
+fn set_string(old: Option<&str>, new: &str) -> KvOp {
+    KvOp::SetString {
+        old: old.map(bytes),
+        new: bytes(new),
+    }
+}
+
+fn rename(to: &str) -> KvOp {
+    KvOp::Rename { to: bytes(to) }
+}
+
+async fn pttl(drv: &RedisDriver, key: &str) -> i64 {
+    match one(drv, &format!("PTTL {key}")).await {
+        Value::Int(ms) => ms,
+        other => panic!("PTTL {key}: {other:?}"),
+    }
+}
+
+async fn assert_ttl_kept(drv: &RedisDriver, key: &str) {
+    let ms = pttl(drv, key).await;
+    assert!((500_000..=600_000).contains(&ms), "{key}: {ms}");
+}
+
+/// The column with the cells of every reply line.
+async fn column(drv: &RedisDriver, command: &str, index: usize) -> Vec<String> {
+    run(drv, command).await.iter().map(|row| row[index].to_string()).collect()
 }
 
 async fn run(drv: &RedisDriver, command: &str) -> Vec<Vec<Value>> {
@@ -51,16 +189,19 @@ async fn fill_hash(drv: &RedisDriver, key: &str, from: usize, to: usize) {
     run(drv, &format!("EVAL \"{script}\" 1 {key} {from} {to}")).await;
 }
 
-async fn set_value(drv: &RedisDriver, key: &str, value: &str) -> manta_core::Result<u64> {
-    let edit = CellEdit {
+fn update(key: &str, column: &str, value: &str) -> RowMutation {
+    RowMutation::Update(CellEdit {
         primary_key: vec![("key".into(), Value::Text(key.into()))],
-        column: "value".into(),
+        column: column.into(),
         new_value: Value::Text(value.into()),
         extra_sets: Vec::new(),
         limit_one: false,
         unset_columns: Vec::new(),
-    };
-    drv.apply_edits(DB, "*", &[edit]).await
+    })
+}
+
+async fn set_value(drv: &RedisDriver, key: &str, value: &str) -> manta_core::Result<u64> {
+    drv.apply_mutations(DB, "*", &[update(key, "value", value)]).await
 }
 
 #[tokio::test]
@@ -86,8 +227,9 @@ async fn live_edits_do_not_lose_data() {
 
     set_value(&drv, &text, "new").await.unwrap();
     assert_eq!(one(&drv, &format!("GET {text}")).await, Value::Text("new".into()));
-    set_value(&drv, &hash, r#"{"b":"2"}"#).await.unwrap();
-    assert_eq!(one(&drv, &format!("HGET {hash} b")).await, Value::Text("2".into()));
+    let err = set_value(&drv, &hash, r#"{"b":"2"}"#).await.unwrap_err();
+    assert!(err.to_string().contains("HSET"), "{err}");
+    assert_eq!(one(&drv, &format!("HGET {hash} a")).await, Value::Text("1".into()));
     for key in [&text, &hash] {
         let ttl = one(&drv, &format!("TTL {key}")).await;
         assert!(matches!(ttl, Value::Int(1..=600)), "{key}: {ttl:?}");
@@ -452,4 +594,597 @@ async fn live_listed_prefixes_match_their_own_keys() {
     let mut names = names.to_vec();
     names.sort();
     assert_eq!(found, names);
+}
+
+#[tokio::test]
+#[ignore = "needs a live Redis"]
+async fn live_list_edit_touches_one_item() {
+    let drv = connect().await;
+    let key = format!("{}:list", unique_prefix());
+    let script = "for i = 0, 9999 do redis.call('RPUSH', KEYS[1], 'item' .. i) end";
+    run(&drv, &format!("EVAL \"{script}\" 1 {key}")).await;
+    run(&drv, &format!("PEXPIRE {key} 600000")).await;
+    let expires = one(&drv, &format!("PEXPIRETIME {key}")).await;
+
+    let edit = KvOp::ListSet {
+        index: 5000,
+        old: bytes("item5000"),
+        new: bytes("changed"),
+    };
+    let outcome = apply(&drv, &key, Some(KvType::List), vec![edit]).await;
+    assert_eq!(outcome.unwrap(), KvApplyOutcome::Applied);
+
+    let items = column(&drv, &format!("LRANGE {key} 0 -1"), 1).await;
+    let mut expected: Vec<String> = (0..10_000).map(|i| format!("item{i}")).collect();
+    expected[5000] = "changed".into();
+    assert_eq!(items, expected);
+    // Not even a millisecond longer.
+    assert_eq!(one(&drv, &format!("PEXPIRETIME {key}")).await, expires);
+    run(&drv, &format!("DEL {key}")).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a live Redis"]
+async fn live_concurrent_change_is_a_conflict() {
+    let (drv, other) = (connect().await, connect().await);
+    let key = format!("{}:hash", unique_prefix());
+    run(&drv, &format!("HSET {key} name old other 1")).await;
+    run(&other, &format!("HSET {key} name theirs")).await;
+    let edits = vec![set_field("name", Some("old"), "mine"), set_field("new", None, "x")];
+    assert_conflict(apply(&drv, &key, Some(KvType::Hash), edits).await, "field 'name'");
+    assert_eq!(
+        column(&drv, &format!("HGETALL {key}"), 1).await,
+        ["theirs", "1"]
+    );
+
+    // A change to a field that this save does not touch is no conflict, and it stays.
+    run(&other, &format!("HSET {key} other 2")).await;
+    let edit = vec![set_field("name", Some("theirs"), "mine")];
+    let outcome = apply(&drv, &key, Some(KvType::Hash), edit).await;
+    assert_eq!(outcome.unwrap(), KvApplyOutcome::Applied);
+    assert_eq!(column(&drv, &format!("HGETALL {key}"), 1).await, ["mine", "2"]);
+    run(&drv, &format!("DEL {key}")).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a live Redis"]
+async fn live_a_change_during_the_save_is_a_conflict() {
+    let drv = connect().await;
+    let prefix = unique_prefix();
+    let [key, target] = ["hash", "target"].map(|name| format!("{prefix}:{name}"));
+    let all = format!("HGETALL {key}");
+    // Before the check, before the transaction, inside it, and before it runs.
+    for before in ["WATCH", "MULTI", "HSET", "EXEC"] {
+        for (command, left) in [
+            (format!("HSET {key} f theirs"), vec!["f", "theirs", "g", "1"]),
+            (format!("HDEL {key} f"), vec!["g", "1"]),
+            (format!("DEL {key}"), vec![]),
+            (format!("SET {key} text"), vec!["text"]),
+        ] {
+            run(&drv, &format!("DEL {key}")).await;
+            run(&drv, &format!("HSET {key} f old g 1")).await;
+            let rival = connect_with_rival(before, Meanwhile::Run(command.clone())).await;
+            let edit = vec![set_field("f", Some("old"), "mine")];
+            assert_conflict(apply(&rival, &key, Some(KvType::Hash), edit).await, "");
+            let found = if left == ["text"] {
+                vec![one(&drv, &format!("GET {key}")).await.to_string()]
+            } else {
+                run(&drv, &all).await.concat().iter().map(Value::to_string).collect()
+            };
+            assert_eq!(found, left, "{command} before {before}");
+        }
+    }
+    for before in ["MULTI", "EXEC"] {
+        // A new TTL from the other client must not be replaced with the one read before.
+        run(&drv, &format!("DEL {key} {target}")).await;
+        run(&drv, &format!("SET {key} old PX 600000")).await;
+        let longer = Meanwhile::Run(format!("PEXPIRE {key} 9000000"));
+        let rival = connect_with_rival(before, longer).await;
+        let edit = vec![set_string(Some("old"), "mine")];
+        assert_conflict(apply(&rival, &key, Some(KvType::String), edit).await, "");
+        assert!(pttl(&drv, &key).await > 8_000_000);
+
+        // The new name is taken after the check.
+        let taken = Meanwhile::Run(format!("SET {target} theirs"));
+        let rival = connect_with_rival(before, taken).await;
+        let ops = vec![set_string(Some("old"), "mine"), rename(&target)];
+        assert_conflict(apply(&rival, &key, Some(KvType::String), ops).await, "");
+        assert_eq!(one(&drv, &format!("GET {key}")).await, text("old"));
+        assert_eq!(one(&drv, &format!("GET {target}")).await, text("theirs"));
+
+        // The key that this save creates appears after the check.
+        run(&drv, &format!("DEL {key}")).await;
+        let created = Meanwhile::Run(format!("SET {key} theirs"));
+        let rival = connect_with_rival(before, created).await;
+        assert_conflict(apply(&rival, &key, None, vec![set_string(None, "mine")]).await, "");
+        assert_eq!(one(&drv, &format!("GET {key}")).await, text("theirs"));
+
+        // One of several rows changes: none is saved.
+        run(&drv, &format!("MSET {key} 1 {target} 2")).await;
+        let changed = Meanwhile::Run(format!("SET {target} theirs"));
+        let rival = connect_with_rival(before, changed).await;
+        let rows = [&key, &target].map(|key| update(key, "value", "mine"));
+        let err = rival.apply_mutations(DB, "*", &rows).await.unwrap_err();
+        assert!(err.to_string().contains("Nothing was saved"), "{err}");
+        assert_eq!(one(&drv, &format!("GET {key}")).await, text("1"));
+        assert_eq!(one(&drv, &format!("GET {target}")).await, text("theirs"));
+    }
+    run(&drv, &format!("DEL {key} {target}")).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a live Redis"]
+async fn live_a_key_that_expires_during_the_save_stays_gone() {
+    let drv = connect().await;
+    let key = format!("{}:short", unique_prefix());
+    let pause = Duration::from_millis(400);
+    for before in ["WATCH", "MULTI", "EXEC"] {
+        run(&drv, &format!("SET {key} old PX 300")).await;
+        let rival = connect_with_rival(before, Meanwhile::Wait(pause)).await;
+        let edit = vec![set_string(Some("old"), "mine")];
+        assert_conflict(apply(&rival, &key, Some(KvType::String), edit).await, "");
+        assert_eq!(one(&drv, &format!("EXISTS {key}")).await, Value::Int(0), "{before}");
+    }
+    if drv.kv_capabilities().await.unwrap().hash_field_ttl {
+        for before in ["WATCH", "MULTI", "EXEC"] {
+            run(&drv, &format!("HSET {key} f old g 1")).await;
+            run(&drv, &format!("HPEXPIRE {key} 300 FIELDS 1 f")).await;
+            let rival = connect_with_rival(before, Meanwhile::Wait(pause)).await;
+            let edit = vec![set_field("f", Some("old"), "mine")];
+            // The server may notice the expiry only after the save. Then the field keeps the few
+            // milliseconds it had.
+            apply(&rival, &key, Some(KvType::Hash), edit).await.unwrap();
+            tokio::time::sleep(pause).await;
+            assert_eq!(column(&drv, &format!("HGETALL {key}"), 0).await, ["g"], "{before}");
+        }
+    }
+    run(&drv, &format!("DEL {key}")).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a live Redis"]
+async fn live_replacing_every_field_keeps_the_ttl() {
+    let drv = connect().await;
+    let key = format!("{}:hash", unique_prefix());
+    for replacement in [set_field("b", None, "2"), set_field("a", None, "2")] {
+        run(&drv, &format!("DEL {key}")).await;
+        run(&drv, &format!("HSET {key} a 1")).await;
+        run(&drv, &format!("PEXPIRE {key} 600000")).await;
+        let ops = vec![replacement, delete_field("a", "1")];
+        let outcome = apply(&drv, &key, Some(KvType::Hash), ops).await;
+        assert_eq!(outcome.unwrap(), KvApplyOutcome::Applied);
+        assert_eq!(column(&drv, &format!("HGETALL {key}"), 1).await, ["2"]);
+        assert_ttl_kept(&drv, &key).await;
+    }
+    run(&drv, &format!("DEL {key}")).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a live Redis"]
+async fn live_replacing_the_only_element_keeps_the_ttl() {
+    let drv = connect().await;
+    let prefix = unique_prefix();
+    let [list, set, zset] = ["list", "set", "zset"].map(|name| format!("{prefix}:{name}"));
+    let zset_add = |member: &str| KvOp::ZSetAdd {
+        member: bytes(member),
+        old_score: None,
+        score: "2".into(),
+    };
+    for (key, kv_type, create, read, ops) in [
+        (
+            &list,
+            KvType::List,
+            "RPUSH",
+            "LRANGE",
+            vec![
+                KvOp::ListDel { index: 0, old: bytes("1") },
+                KvOp::ListPush { value: bytes("new"), front: true },
+            ],
+        ),
+        (
+            &set,
+            KvType::Set,
+            "SADD",
+            "SRANDMEMBER",
+            vec![KvOp::SetDel { member: bytes("1") }, KvOp::SetAdd { member: bytes("new") }],
+        ),
+        (
+            &zset,
+            KvType::ZSet,
+            "ZADD",
+            "ZRANGE",
+            vec![
+                KvOp::ZSetDel { member: bytes("1"), old_score: "1".into() },
+                zset_add("new"),
+            ],
+        ),
+    ] {
+        let score = if create == "ZADD" { "1 " } else { "" };
+        run(&drv, &format!("{create} {key} {score}1")).await;
+        run(&drv, &format!("PEXPIRE {key} 600000")).await;
+        let outcome = apply(&drv, key, Some(kv_type), ops).await;
+        assert_eq!(outcome.unwrap(), KvApplyOutcome::Applied);
+        let range = if read == "SRANDMEMBER" { "10" } else { "0 -1" };
+        assert_eq!(column(&drv, &format!("{read} {key} {range}"), 1).await, ["new"]);
+        assert_ttl_kept(&drv, key).await;
+    }
+    run(&drv, &format!("DEL {list} {set} {zset}")).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a live Redis"]
+async fn live_expired_key_is_not_recreated() {
+    let drv = connect().await;
+    let key = format!("{}:gone", unique_prefix());
+    let edit = || vec![set_field("a", Some("1"), "2")];
+    assert_conflict(apply(&drv, &key, Some(KvType::Hash), edit()).await, "no longer exists");
+    assert_conflict(
+        apply(&drv, &key, Some(KvType::Hash), vec![set_field("a", None, "2")]).await,
+        "no longer exists",
+    );
+    assert_eq!(one(&drv, &format!("EXISTS {key}")).await, Value::Int(0));
+}
+
+#[tokio::test]
+#[ignore = "needs a live Redis"]
+async fn live_create_refuses_existing_key() {
+    let drv = connect().await;
+    let key = format!("{}:taken", unique_prefix());
+    run(&drv, &format!("SET {key} theirs")).await;
+    let create = || vec![set_string(None, "mine")];
+    assert_conflict(apply(&drv, &key, None, create()).await, "already exists");
+    assert_eq!(one(&drv, &format!("GET {key}")).await, text("theirs"));
+
+    run(&drv, &format!("DEL {key}")).await;
+    let mut ops = create();
+    ops.push(KvOp::SetTtl { ttl_ms: Some(600_000) });
+    assert_eq!(apply(&drv, &key, None, ops).await.unwrap(), KvApplyOutcome::Applied);
+    assert_eq!(one(&drv, &format!("GET {key}")).await, text("mine"));
+    assert_ttl_kept(&drv, &key).await;
+    run(&drv, &format!("DEL {key}")).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a live Redis"]
+async fn live_rename_onto_an_existing_key_changes_nothing() {
+    let drv = connect().await;
+    let prefix = unique_prefix();
+    let [key, taken, free] = ["key", "taken", "free"].map(|name| format!("{prefix}:{name}"));
+    run(&drv, &format!("SET {key} old PX 600000")).await;
+    run(&drv, &format!("SET {taken} theirs")).await;
+    let ops = |to: &str| vec![set_string(Some("old"), "new"), rename(to)];
+    let outcome = apply(&drv, &key, Some(KvType::String), ops(&taken)).await;
+    assert_conflict(outcome, "already exists");
+    assert_eq!(one(&drv, &format!("GET {key}")).await, text("old"));
+    assert_eq!(one(&drv, &format!("GET {taken}")).await, text("theirs"));
+    assert_ttl_kept(&drv, &key).await;
+    assert_eq!(pttl(&drv, &taken).await, -1);
+
+    // The TTL moves with the key.
+    let outcome = apply(&drv, &key, Some(KvType::String), ops(&free)).await;
+    assert_eq!(outcome.unwrap(), KvApplyOutcome::Applied);
+    assert_eq!(one(&drv, &format!("GET {free}")).await, text("new"));
+    assert_eq!(one(&drv, &format!("EXISTS {key}")).await, Value::Int(0));
+    assert_ttl_kept(&drv, &free).await;
+    run(&drv, &format!("DEL {taken} {free}")).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a live Redis"]
+async fn live_ttl_of_zero_is_refused() {
+    let drv = connect().await;
+    let key = format!("{}:ttl", unique_prefix());
+    run(&drv, &format!("SET {key} old PX 600000")).await;
+    let ops = |ttl_ms| vec![set_string(Some("old"), "new"), KvOp::SetTtl { ttl_ms }];
+    let limit = 9_000_000_000_000_000_000;
+    for ttl in [0, limit + 1, u64::MAX] {
+        let res = apply(&drv, &key, Some(KvType::String), ops(Some(ttl))).await;
+        assert!(matches!(res, Err(MantaError::QueryRejected(_))), "{ttl}: {res:?}");
+    }
+    assert_eq!(one(&drv, &format!("GET {key}")).await, text("old"));
+    assert_ttl_kept(&drv, &key).await;
+
+    // The server accepts the limit itself.
+    let outcome = apply(&drv, &key, Some(KvType::String), ops(Some(limit))).await;
+    assert_eq!(outcome.unwrap(), KvApplyOutcome::Applied);
+    let persist = vec![set_string(Some("new"), "newer"), KvOp::SetTtl { ttl_ms: None }];
+    let outcome = apply(&drv, &key, Some(KvType::String), persist).await;
+    assert_eq!(outcome.unwrap(), KvApplyOutcome::Applied);
+    assert_eq!(pttl(&drv, &key).await, -1);
+    run(&drv, &format!("DEL {key}")).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a live Redis"]
+async fn live_hash_field_ttl_survives_edit() {
+    let drv = connect().await;
+    if !drv.kv_capabilities().await.unwrap().hash_field_ttl {
+        return;
+    }
+    let key = format!("{}:fields", unique_prefix());
+    run(&drv, &format!("HSET {key} a 1 b 2 c 3")).await;
+    run(&drv, &format!("HPEXPIRE {key} 600000 FIELDS 2 a c")).await;
+    let ops = vec![set_field("a", Some("1"), "10"), set_field("b", Some("2"), "20")];
+    let outcome = apply(&drv, &key, Some(KvType::Hash), ops).await;
+    assert_eq!(outcome.unwrap(), KvApplyOutcome::Applied);
+    let ttls = column(&drv, &format!("HPTTL {key} FIELDS 3 a b c"), 1).await;
+    let ttls: Vec<i64> = ttls.iter().map(|ms| ms.parse().unwrap()).collect();
+    let kept = 500_000..=600_000;
+    assert!(kept.contains(&ttls[0]) && ttls[1] == -1 && kept.contains(&ttls[2]), "{ttls:?}");
+    assert_eq!(column(&drv, &format!("HMGET {key} a b c"), 1).await, ["10", "20", "3"]);
+    run(&drv, &format!("DEL {key}")).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a live Redis"]
+async fn live_duplicate_list_values_delete_by_index() {
+    let drv = connect().await;
+    let key = format!("{}:same", unique_prefix());
+    run(&drv, &format!("RPUSH {key} x x x")).await;
+    let delete = |index, old: &str| KvOp::ListDel { index, old: bytes(old) };
+    let outcome = apply(&drv, &key, Some(KvType::List), vec![delete(1, "x")]).await;
+    assert_eq!(outcome.unwrap(), KvApplyOutcome::Applied);
+    assert_eq!(column(&drv, &format!("LRANGE {key} 0 -1"), 1).await, ["x", "x"]);
+
+    // Every index is the one from before the save.
+    run(&drv, &format!("DEL {key}")).await;
+    run(&drv, &format!("RPUSH {key} a b c d")).await;
+    let set = KvOp::ListSet { index: 3, old: bytes("d"), new: bytes("D") };
+    let push = |value: &str, front| KvOp::ListPush { value: bytes(value), front };
+    let ops = vec![push("first", true), delete(0, "a"), set, delete(2, "c"), push("last", false)];
+    let outcome = apply(&drv, &key, Some(KvType::List), ops).await;
+    assert_eq!(outcome.unwrap(), KvApplyOutcome::Applied);
+    let items = || async { column(&drv, &format!("LRANGE {key} 0 -1"), 1).await };
+    assert_eq!(items().await, ["first", "b", "D", "last"]);
+
+    // The list moved on, or is shorter now.
+    for op in [delete(1, "a"), delete(4, "x"), delete(99, "x")] {
+        assert_conflict(apply(&drv, &key, Some(KvType::List), vec![op]).await, "item");
+    }
+    let same = vec![delete(1, "b"), KvOp::ListSet { index: 1, old: bytes("b"), new: bytes("B") }];
+    let res = apply(&drv, &key, Some(KvType::List), same).await;
+    assert!(matches!(res, Err(MantaError::QueryRejected(_))), "{res:?}");
+    assert_eq!(items().await, ["first", "b", "D", "last"]);
+    run(&drv, &format!("DEL {key}")).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a live Redis"]
+async fn live_binary_dump_restore() {
+    let drv = connect().await;
+    let prefix = unique_prefix();
+    let binary = KvBytes([prefix.as_bytes(), b":\xff\x00"].concat());
+    let [plain, missing] = ["plain", "missing"].map(|name| bytes(&format!("{prefix}:{name}")));
+    let token = binary.to_token();
+    run(&drv, &format!(r#"SET {token} "\xfe\x00\x01" PX 600000"#)).await;
+    run(&drv, &format!("RPUSH {} a b", plain.to_token())).await;
+
+    let keys = [binary.clone(), missing, plain.clone()];
+    let dump = drv.kv_dump(DB, &keys).await.unwrap();
+    let dumped: Vec<_> = dump.iter().map(|e| (&e.key, e.expire_at_ms.is_some())).collect();
+    assert_eq!(dumped, [(&binary, true), (&plain, false)]);
+    let expires = one(&drv, &format!("PEXPIRETIME {token}")).await;
+
+    assert_eq!(drv.kv_delete(DB, &keys).await.unwrap(), 2);
+    assert_eq!(one(&drv, &format!("EXISTS {token} {}", plain.to_token())).await, Value::Int(0));
+
+    let restored = drv.kv_restore(DB, &dump, false).await.unwrap();
+    assert_eq!((restored.restored, restored.skipped, restored.failed.len()), (2, 0, 0));
+    let value = Value::Bytes(vec![0xfe, 0, 1]);
+    assert_eq!(one(&drv, &format!("GET {token}")).await, value);
+    let (Value::Int(before), Value::Int(after)) =
+        (expires, one(&drv, &format!("PEXPIRETIME {token}")).await)
+    else {
+        panic!("no expiry");
+    };
+    assert!((before - after).abs() < 1000, "{before} {after}");
+    assert_eq!(pttl(&drv, &plain.to_token()).await, -1);
+
+    let again = drv.kv_restore(DB, &dump[..1], false).await.unwrap();
+    assert_eq!((again.restored, again.skipped, again.failed.len()), (0, 1, 0));
+
+    // An entry that expired since the dump does not touch the key that is there now.
+    let expired = KvDumpEntry { expire_at_ms: Some(1), ..dump[0].clone() };
+    let damaged = KvDumpEntry { payload: b"junk".to_vec(), ..dump[1].clone() };
+    let mixed = [expired, damaged, dump[0].clone()];
+    let outcome = drv.kv_restore(DB, &mixed, true).await.unwrap();
+    assert_eq!((outcome.restored, outcome.skipped), (1, 1));
+    assert_eq!(outcome.failed.len(), 1);
+    assert_eq!(outcome.failed[0].0, plain);
+    assert_eq!(one(&drv, &format!("GET {token}")).await, value);
+    assert_eq!(column(&drv, &format!("LRANGE {} 0 -1", plain.to_token()), 1).await, ["a", "b"]);
+    assert_eq!(drv.kv_delete(DB, &keys).await.unwrap(), 2);
+}
+
+/// Runs `test` as a new ACL user with `rules`, then deletes the user.
+async fn as_user<T>(admin: &RedisDriver, rules: &str, test: impl AsyncFnOnce(RedisDriver) -> T) -> T {
+    let user = unique_prefix();
+    run(admin, &format!("ACL SETUSER {user} on nopass ~* &* +@all {rules}")).await;
+    let result = test(connect_to(address(), Some(&user)).await).await;
+    run(admin, &format!("ACL DELUSER {user}")).await;
+    result
+}
+
+#[tokio::test]
+#[ignore = "needs a live Redis"]
+async fn live_no_multi_permission_writes_nothing() {
+    let admin = connect().await;
+    let key = format!("{}:hash", unique_prefix());
+    run(&admin, &format!("HSET {key} a 1")).await;
+    // Without `MULTI` the server would run each command by itself.
+    for forbidden in ["multi", "exec", "watch", "hset", "hpttl"] {
+        if forbidden == "hpttl" && !admin.kv_capabilities().await.unwrap().hash_field_ttl {
+            continue;
+        }
+        let res = as_user(&admin, &format!("-{forbidden}"), async |drv: RedisDriver| {
+            let ops = vec![set_field("a", Some("1"), "2"), set_field("b", None, "3")];
+            apply(&drv, &key, Some(KvType::Hash), ops).await
+        })
+        .await;
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("NOPERM") && err.contains(&format!("'{forbidden}'")), "{err}");
+        assert_eq!(run(&admin, &format!("HGETALL {key}")).await, [[text("a"), text("1")]]);
+    }
+    run(&admin, &format!("DEL {key}")).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a live Redis"]
+async fn live_delete_goes_on_after_a_refused_key() {
+    let admin = connect().await;
+    let prefix = unique_prefix();
+    let [a, b, c] = ["a", "b", "c"].map(|name| format!("{prefix}:{name}"));
+    run(&admin, &format!("MSET {a} 1 {b} 2 {c} 3")).await;
+    let rules = format!("resetkeys ~{a} ~{c}");
+    let (deleted, dumped) = as_user(&admin, &rules, async |drv: RedisDriver| {
+        let keys = [&a, &b, &c].map(|key| bytes(key));
+        let dumped = drv.kv_dump(DB, &keys).await;
+        (drv.kv_delete(DB, &keys).await, dumped)
+    })
+    .await;
+    let err = deleted.unwrap_err().to_string();
+    assert!(err.contains("2 of 3") && err.contains(&b) && err.contains("NOPERM"), "{err}");
+    // A dump that leaves a key out must not look complete.
+    let err = dumped.unwrap_err().to_string();
+    assert!(err.contains(&b) && err.contains("NOPERM"), "{err}");
+    assert_eq!(column(&admin, &format!("KEYS {prefix}*"), 1).await, [b.as_str()]);
+    run(&admin, &format!("DEL {b}")).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a live Redis"]
+async fn live_every_other_change_is_checked_and_saved() {
+    let drv = connect().await;
+    let prefix = unique_prefix();
+    let [set, zset, stream, json] =
+        ["set", "zset", "stream", "json"].map(|name| format!("{prefix}:{name}"));
+    let applied = async |key: &str, kv_type: KvType, ops: Vec<KvOp>| {
+        let outcome = apply(&drv, key, Some(kv_type), ops).await;
+        assert_eq!(outcome.unwrap(), KvApplyOutcome::Applied);
+    };
+
+    run(&drv, &format!("SADD {set} a b")).await;
+    let add = |member: &str| KvOp::SetAdd { member: bytes(member) };
+    let remove = |member: &str| KvOp::SetDel { member: bytes(member) };
+    applied(&set, KvType::Set, vec![add("a"), add("c"), remove("b")]).await;
+    let mut members = column(&drv, &format!("SMEMBERS {set}"), 1).await;
+    members.sort();
+    assert_eq!(members, ["a", "c"]);
+    let gone = apply(&drv, &set, Some(KvType::Set), vec![add("d"), remove("b")]).await;
+    assert_conflict(gone, "no longer in the set");
+    assert_conflict(
+        apply(&drv, &set, Some(KvType::Hash), vec![set_field("a", None, "1")]).await,
+        "set",
+    );
+    assert_eq!(one(&drv, &format!("SCARD {set}")).await, Value::Int(2));
+
+    run(&drv, &format!("ZADD {zset} 1e30 a 0.1 b inf c")).await;
+    let score = |member: &str, old: Option<&str>, score: &str| KvOp::ZSetAdd {
+        member: bytes(member),
+        old_score: old.map(String::from),
+        score: score.into(),
+    };
+    // Every way to write a score that the driver lets through.
+    let ops = vec![
+        score("a", Some("1000000000000000000000000000000"), "+.5e1"),
+        score("b", Some("1e-1"), "-inf"),
+        KvOp::ZSetDel { member: bytes("c"), old_score: "+Infinity".into() },
+        score("d", None, "5e-324"),
+        score("e", None, "1."),
+        score("f", None, "0e-999"),
+    ];
+    applied(&zset, KvType::ZSet, ops).await;
+    let members = column(&drv, &format!("ZRANGE {zset} 0 -1 WITHSCORES"), 0).await;
+    assert_eq!(members, ["b", "f", "d", "e", "a"]);
+    for op in [score("a", Some("6"), "1"), score("a", None, "1"), score("x", Some("1"), "1")] {
+        assert_conflict(apply(&drv, &zset, Some(KvType::ZSet), vec![op]).await, "member");
+    }
+
+    run(&drv, &format!("XADD {stream} 5-1 f 1")).await;
+    run(&drv, &format!("XADD {stream} 5-3 f 3")).await;
+    run(&drv, &format!("XADD {stream} 9-0 f 9")).await;
+    run(&drv, &format!("XDEL {stream} 9-0")).await;
+    let entry = |id: Option<&str>| KvOp::StreamAdd {
+        id: id.map(String::from),
+        fields: vec![(bytes("f"), bytes("new"))],
+    };
+    let delete = |id: &str| KvOp::StreamDel { id: id.into() };
+    let is_rejected = async |op: KvOp| {
+        let res = apply(&drv, &stream, Some(KvType::Stream), vec![op, delete("5-1")]).await;
+        assert!(matches!(res, Err(MantaError::QueryRejected(_))), "{res:?}");
+    };
+    // The ID of a deleted entry is used up.
+    is_rejected(entry(Some("9-0"))).await;
+    is_rejected(entry(Some("5-2"))).await;
+    for id in ["5", "5-2", "7-0"] {
+        // `XRANGE 5 5` finds `5-1`, but `XDEL 5` deletes only `5-0`.
+        let res = apply(&drv, &stream, Some(KvType::Stream), vec![delete(id)]).await;
+        assert_conflict(res, "no longer exists");
+    }
+    applied(&stream, KvType::Stream, vec![delete("5-1"), entry(Some("9-1")), entry(None)]).await;
+    let ids = column(&drv, &format!("XRANGE {stream} - +"), 0).await;
+    assert_eq!((ids.len(), &ids[..2]), (3, &["5-3".to_string(), "9-1".to_string()][..]));
+
+    if drv.kv_capabilities().await.unwrap().json {
+        run(&drv, &format!(r#"JSON.SET {json} $ '{{"a":1.0,"b":[1,2]}}'"#)).await;
+        run(&drv, &format!("PEXPIRE {json} 600000")).await;
+        let document = |old: &str, new: &str| {
+            vec![KvOp::SetJson { old: Some(old.into()), new: new.into() }]
+        };
+        // Only the layout differs from the text of the server.
+        let old = r#"{ "b": [1, 2], "a": 1.0 }"#;
+        applied(&json, KvType::Json, document(old, r#"{"a":2}"#)).await;
+        assert_eq!(one(&drv, &format!("JSON.GET {json}")).await, text(r#"{"a":2}"#));
+        assert_ttl_kept(&drv, &json).await;
+        let outcome = apply(&drv, &json, Some(KvType::Json), document(old, "1")).await;
+        assert_conflict(outcome, "document");
+    }
+    let delete = apply(&drv, &set, Some(KvType::Set), vec![KvOp::DeleteKey]).await;
+    assert_eq!(delete.unwrap(), KvApplyOutcome::Applied);
+    assert_eq!(one(&drv, &format!("EXISTS {set}")).await, Value::Int(0));
+    run(&drv, &format!("DEL {zset} {stream} {json}")).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a live Redis"]
+async fn live_a_key_that_loses_everything_is_not_renamed() {
+    let drv = connect().await;
+    let prefix = unique_prefix();
+    let [key, target] = ["key", "target"].map(|name| format!("{prefix}:{name}"));
+    run(&drv, &format!("HSET {key} a 1 b 2")).await;
+    let all = || vec![delete_field("a", "1"), delete_field("b", "2")];
+    let ops = [all(), vec![rename(&target)]].concat();
+    let res = apply(&drv, &key, Some(KvType::Hash), ops).await;
+    assert!(matches!(res, Err(MantaError::QueryRejected(_))), "{res:?}");
+    assert_eq!(one(&drv, &format!("HLEN {key}")).await, Value::Int(2));
+
+    let ops = [all(), vec![set_field("c", None, "3"), rename(&target)]].concat();
+    let outcome = apply(&drv, &key, Some(KvType::Hash), ops).await;
+    assert_eq!(outcome.unwrap(), KvApplyOutcome::Applied);
+    assert_eq!(column(&drv, &format!("HGETALL {target}"), 0).await, ["c"]);
+    let outcome = apply(&drv, &target, Some(KvType::Hash), vec![delete_field("c", "3")]).await;
+    assert_eq!(outcome.unwrap(), KvApplyOutcome::Applied);
+    assert_eq!(one(&drv, &format!("EXISTS {key} {target}")).await, Value::Int(0));
+}
+
+#[tokio::test]
+#[ignore = "needs a live Redis"]
+async fn live_a_refused_transaction_does_not_reach_the_key() {
+    let drv = connect().await;
+    let prefix = unique_prefix();
+    let key = format!("{prefix}:key");
+    // Each of these fails only when it runs, after the commands before it.
+    run(&drv, &format!("ZADD {key} 1 a")).await;
+    let add = |score: &str| KvOp::ZSetAdd {
+        member: bytes("b"),
+        old_score: None,
+        score: score.into(),
+    };
+    for score in ["", "abc", "nan", "1e400", "1e-400", " 1", "1 ", "1_0"] {
+        let ops = vec![KvOp::ZSetDel { member: bytes("a"), old_score: "1".into() }, add(score)];
+        let res = apply(&drv, &key, Some(KvType::ZSet), ops).await;
+        assert!(matches!(res, Err(MantaError::QueryRejected(_))), "{score}: {res:?}");
+    }
+    assert_eq!(column(&drv, &format!("ZRANGE {key} 0 -1"), 1).await, ["a"]);
+    run(&drv, &format!("DEL {key}")).await;
 }

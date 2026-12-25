@@ -23,6 +23,8 @@ pub(super) struct Mock {
     store: Arc<Mutex<Store>>,
     /// Every command received, with the database its connection had selected.
     log: CommandLog,
+    /// The number of the connection that sent each of these commands.
+    senders: Arc<Mutex<Vec<usize>>>,
     /// The same commands as the bytes on the wire.
     raw: Arc<Mutex<Vec<Vec<Vec<u8>>>>>,
     /// A command line whose next reply is held back.
@@ -106,6 +108,16 @@ impl Mock {
         self.log().into_iter().map(|(_, c)| c).collect()
     }
 
+    /// The command lines of each connection, in the order the connections were opened.
+    pub fn sessions(&self) -> Vec<Vec<String>> {
+        let commands = self.commands();
+        let mut sessions = vec![Vec::new(); self.connections()];
+        for (sender, command) in self.senders.lock().unwrap().iter().zip(commands) {
+            sessions[*sender].push(command.join(" "));
+        }
+        sessions
+    }
+
     /// How often the exact command line was received.
     pub fn times(&self, line: &str) -> usize {
         self.commands().iter().filter(|c| c.join(" ") == line).count()
@@ -113,10 +125,6 @@ impl Mock {
 
     pub fn value(&self, key: &str) -> String {
         self.store.lock().unwrap()[key].2.clone()
-    }
-
-    pub fn kind(&self, key: &str) -> String {
-        self.store.lock().unwrap()[key].0.clone()
     }
 
     pub fn ttl(&self, key: &str) -> i64 {
@@ -156,7 +164,7 @@ fn mock_reply(store: &mut Store, db: u32, toks: &[String]) -> Vec<u8> {
         "AUTH" if toks.last().is_some_and(|p| p == "wrong") => {
             b"-WRONGPASS invalid username-password pair or user is disabled.\r\n".to_vec()
         }
-        "SELECT" | "AUTH" => b"+OK\r\n".to_vec(),
+        "SELECT" | "AUTH" | "WATCH" => b"+OK\r\n".to_vec(),
         "CONFIG" if arg(2) == "*" => bulk_array(&[
             b"requirepass",
             b"p1",
@@ -283,7 +291,14 @@ fn mock_reply(store: &mut Store, db: u32, toks: &[String]) -> Vec<u8> {
             }
             b":1\r\n".to_vec()
         }
-        "DEL" => format!(":{}\r\n", i64::from(store.remove(&k).is_some())).into_bytes(),
+        "HPEXPIRE" => b"*1\r\n:1\r\n".to_vec(),
+        "TIME" => bulk_array(&[b"1000", b"500000"]),
+        "RENAMENX" => {
+            let entry = store.remove(&k).expect("the key exists");
+            store.insert(arg(2), entry);
+            b":1\r\n".to_vec()
+        }
+        "DEL" | "UNLINK" => format!(":{}\r\n", i64::from(store.remove(&k).is_some())).into_bytes(),
         _ => b"-ERR unknown command\r\n".to_vec(),
     }
 }
@@ -329,11 +344,11 @@ pub(super) async fn spawn_mock_redis() -> (u16, Mock, tokio::task::JoinHandle<()
     let server = mock.clone();
     let handle = tokio::spawn(async move {
         while let Ok((sock, _)) = listener.accept().await {
-            server.connections.fetch_add(1, Ordering::SeqCst);
+            let number = server.connections.fetch_add(1, Ordering::SeqCst);
             server.open_connections.fetch_add(1, Ordering::SeqCst);
             let server = server.clone();
             tokio::spawn(async move {
-                serve(server.clone(), sock).await;
+                serve(server.clone(), sock, number).await;
                 server.open_connections.fetch_sub(1, Ordering::SeqCst);
             });
         }
@@ -347,7 +362,7 @@ fn take_line<T>(plans: &Mutex<Vec<(String, T)>>, line: &str) -> Option<T> {
     plans.iter().position(|(c, _)| c == line).map(|i| plans.remove(i).1)
 }
 
-async fn serve(server: Mock, sock: TcpStream) {
+async fn serve(server: Mock, sock: TcpStream, number: usize) {
     let mut db = 0;
     // `MULTI` queue, and whether a command was refused while queueing.
     let mut queue: Option<(Vec<Vec<String>>, bool)> = None;
@@ -359,7 +374,11 @@ async fn serve(server: Mock, sock: TcpStream) {
             args.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
         server.raw.lock().unwrap().push(args);
         let cmd = toks.first().map(|s| s.to_ascii_uppercase()).unwrap_or_default();
-        server.log.lock().unwrap().push((db, toks.clone()));
+        {
+            let mut log = server.log.lock().unwrap();
+            log.push((db, toks.clone()));
+            server.senders.lock().unwrap().push(number);
+        }
         if cmd == "SELECT" {
             db = toks.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
         }

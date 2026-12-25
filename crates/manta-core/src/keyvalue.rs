@@ -645,6 +645,29 @@ mod tests {
     }
 
     #[test]
+    fn the_ttl_is_set_before_the_rename() {
+        let ops = vec![KvOp::Rename { to: bytes("k2") }, KvOp::SetTtl { ttl_ms: Some(5) }];
+        assert_eq!(change("k", ops).preview_lines(), ["PEXPIRE k 5", "RENAMENX k k2"]);
+    }
+
+    #[test]
+    fn a_changed_score_is_an_edit() {
+        let add = |member: &str, old_score: Option<&str>| KvOp::ZSetAdd {
+            member: bytes(member),
+            old_score: old_score.map(String::from),
+            score: "2".into(),
+        };
+        let delete = KvOp::ZSetDel {
+            member: bytes("gone"),
+            old_score: "1".into(),
+        };
+        assert_eq!(
+            change("z", vec![add("new", None), delete, add("old", Some("1"))]).preview_lines(),
+            ["ZADD z 2 old", "ZREM z gone", "ZADD z 2 new"]
+        );
+    }
+
+    #[test]
     fn delete_key_stands_alone() {
         let change = change(
             "k",
