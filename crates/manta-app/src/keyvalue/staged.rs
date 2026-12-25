@@ -380,9 +380,12 @@ mod tests {
         let gone = KvOp::DeleteKey;
         assert_eq!(
             staged(&[set(None, "a"), s_add(), gone.clone()]),
-            [gone.clone()]
+            std::slice::from_ref(&gone)
         );
-        assert_eq!(staged(&[gone.clone(), gone.clone()]), std::slice::from_ref(&gone));
+        assert_eq!(
+            staged(&[gone.clone(), gone.clone()]),
+            std::slice::from_ref(&gone)
+        );
         assert_eq!(staged(&[gone.clone(), set(None, "a")]), [set(None, "a")]);
         let push = KvOp::ListPush {
             value: bytes("v"),
