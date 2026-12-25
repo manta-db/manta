@@ -1,0 +1,70 @@
+name: Rerun when no runner
+
+# GitHub cancels a job that gets no runner for about 15 minutes, which happens with macOS.
+# This reruns such jobs. A run with a job that failed or was cancelled for another reason is left alone.
+on:
+  workflow_run:
+    workflows: [CI, Release]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+concurrency:
+  group: rerun-${{ github.event.workflow_run.id }}
+
+jobs:
+  rerun:
+    # Only pushes to this repository (main and tags), never pull requests.
+    if: github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion != 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      MAX_ATTEMPTS: "10"
+    steps:
+      # It waits for each rerun itself: a run restarted with GITHUB_TOKEN may not start this workflow again.
+      - name: Rerun jobs that got no runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          while true; do
+            run="$(gh run view "$RUN_ID" --json status,conclusion,attempt,jobs)"
+            if [[ "$(jq -r .status <<<"$run")" != completed ]]; then
+              sleep 60
+              continue
+            fi
+            if [[ "$(jq -r .conclusion <<<"$run")" == success ]]; then
+              echo "run passed"
+              exit 0
+            fi
+            # skipped jobs only follow from the others
+            other="$(jq -r '[.jobs[] | select(.conclusion | IN("success", "skipped", "cancelled") | not) | .name] | join(", ")' <<<"$run")"
+            if [[ -n "$other" ]]; then
+              echo "not rerunning, these jobs failed: $other"
+              exit 0
+            fi
+            cancelled="$(jq -r '.jobs[] | select(.conclusion == "cancelled") | .databaseId' <<<"$run")"
+            if [[ -z "$cancelled" ]]; then
+              echo "not rerunning, no job was cancelled"
+              exit 0
+            fi
+            for job in $cancelled; do
+              notes="$(gh api "repos/$GH_REPO/check-runs/$job/annotations" --jq '.[].message')"
+              if [[ "$notes" != *"not acquired by Runner"* ]]; then
+                echo "not rerunning, job $job was cancelled for another reason"
+                exit 0
+              fi
+            done
+            attempt="$(jq -r .attempt <<<"$run")"
+            if (( attempt >= MAX_ATTEMPTS )); then
+              echo "::error::still no runner after $attempt attempts"
+              exit 1
+            fi
+            echo "attempt $attempt got no runner, rerunning"
+            gh run rerun "$RUN_ID" --failed
+            sleep 60
+          done

@@ -227,20 +227,12 @@ jobs:
           if-no-files-found: error
 
   build-macos:
-    name: build (macos ${{ matrix.arch }})
+    name: build (macos)
     needs: meta
-    # macOS runners are scarce: pushes to main skip this, tags and manual runs do not.
+    # macOS runners are scarce: one job builds both architectures, and pushes to main skip it.
     if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v')
     runs-on: macos-26
-    timeout-minutes: 75
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-          - arch: x86_64
-            target: x86_64-apple-darwin
+    timeout-minutes: 120
     env:
       VERSION: ${{ needs.meta.outputs.version }}
     steps:
@@ -250,21 +242,24 @@ jobs:
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: release-${{ matrix.target }}
+          key: release-macos
+          # other refs cannot read a cache saved on a tag
+          save-if: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
       - name: Build release binaries
-        run: cargo build --release --locked --target ${{ matrix.target }} -p manta-app -p manta-cli
+        run: cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin -p manta-app -p manta-cli
 
       # The x86_64 build is cross-compiled on an Apple Silicon runner.
       - name: Check binary architecture
         run: |
           for b in manta-app manta; do
-            lipo "target/${{ matrix.target }}/release/$b" -verify_arch ${{ matrix.arch }}
+            lipo "target/aarch64-apple-darwin/release/$b" -verify_arch arm64
+            lipo "target/x86_64-apple-darwin/release/$b" -verify_arch x86_64
           done
 
       # Tag builds sign with the Developer ID certificate when MACOS_CERT_P12 is set; every other
@@ -299,7 +294,7 @@ jobs:
           fi
           echo "SIGN_ID=$id" >> "$GITHUB_ENV"
 
-      - name: Package Manta.app and .dmg
+      - name: Package Manta.app and .dmg for each architecture
         run: |
           set -euo pipefail
           mkdir -p build/Manta.iconset dist
@@ -316,42 +311,45 @@ jobs:
             --out build/Manta.iconset/icon_512x512@2x.png >/dev/null
           iconutil -c icns build/Manta.iconset -o build/Manta.icns
 
-          app="build/Manta.app"
-          rm -rf "$app" build/dmg-root
-          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-          sed "s/__VERSION__/${VERSION}/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
-          cp "target/${{ matrix.target }}/release/manta-app" "$app/Contents/MacOS/"
-          cp "target/${{ matrix.target }}/release/manta" "$app/Contents/MacOS/"
-          cp build/Manta.icns "$app/Contents/Resources/Manta.icns"
-          cp LICENSE TRADEMARKS.md "$app/Contents/Resources/"
-          if [[ -n "${SIGN_ID:-}" ]]; then
-            # nested binary first, then the bundle (its main executable); hardened runtime for notarization
-            codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$app/Contents/MacOS/manta"
-            codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$app"
-            codesign --verify --strict --verbose=2 "$app"
-          else
-            codesign --force --deep --sign - "$app"
-          fi
+          for arch in arm64 x86_64; do
+            app="build/Manta.app"
+            target="${arch/arm64/aarch64}-apple-darwin"
+            rm -rf "$app" build/dmg-root
+            mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+            sed "s/__VERSION__/${VERSION}/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
+            cp "target/$target/release/manta-app" "$app/Contents/MacOS/"
+            cp "target/$target/release/manta" "$app/Contents/MacOS/"
+            cp build/Manta.icns "$app/Contents/Resources/Manta.icns"
+            cp LICENSE TRADEMARKS.md "$app/Contents/Resources/"
+            if [[ -n "${SIGN_ID:-}" ]]; then
+              # nested binary first, then the bundle (its main executable); hardened runtime for notarization
+              codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$app/Contents/MacOS/manta"
+              codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$app"
+              codesign --verify --strict --verbose=2 "$app"
+            else
+              codesign --force --deep --sign - "$app"
+            fi
 
-          mkdir -p build/dmg-root
-          cp -R "$app" build/dmg-root/Manta.app
-          ln -s /Applications build/dmg-root/Applications
-          # hdiutil fails now and then on hosted runners ("Resource busy"); try three times
-          for try in 1 2 3; do
-            hdiutil create \
-              -volname "Manta" \
-              -srcfolder build/dmg-root \
-              -ov -format UDZO \
-              "dist/Manta-${VERSION}-macos-${{ matrix.arch }}.dmg" && break
-            if [[ $try == 3 ]]; then exit 1; fi
-            echo "::warning::hdiutil create failed (try $try of 3), retrying in 10s"
-            sleep 10
+            mkdir -p build/dmg-root
+            cp -R "$app" build/dmg-root/Manta.app
+            ln -s /Applications build/dmg-root/Applications
+            # hdiutil fails now and then on hosted runners ("Resource busy"); try three times
+            for try in 1 2 3; do
+              hdiutil create \
+                -volname "Manta" \
+                -srcfolder build/dmg-root \
+                -ov -format UDZO \
+                "dist/Manta-${VERSION}-macos-${arch}.dmg" && break
+              if [[ $try == 3 ]]; then exit 1; fi
+              echo "::warning::hdiutil create failed (try $try of 3), retrying in 10s"
+              sleep 10
+            done
+            if [[ -n "${SIGN_ID:-}" ]]; then
+              codesign --force --timestamp --sign "$SIGN_ID" "dist/Manta-${VERSION}-macos-${arch}.dmg"
+            fi
           done
-          if [[ -n "${SIGN_ID:-}" ]]; then
-            codesign --force --timestamp --sign "$SIGN_ID" "dist/Manta-${VERSION}-macos-${{ matrix.arch }}.dmg"
-          fi
 
-      - name: Notarize and staple .dmg
+      - name: Notarize and staple each .dmg
         if: env.SIGN_ID != ''
         env:
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
@@ -363,29 +361,31 @@ jobs:
             echo "::error::MACOS_CERT_P12 is set but APPLE_API_KEY_P8, APPLE_API_KEY_ID or APPLE_API_ISSUER_ID is missing"
             exit 1
           fi
-          dmg="dist/Manta-${VERSION}-macos-${{ matrix.arch }}.dmg"
           key="$RUNNER_TEMP/AuthKey.p8"
           printf '%s\n' "$APPLE_API_KEY_P8" > "$key"
           auth=(--key "$key" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID")
-          out="$(xcrun notarytool submit "$dmg" "${auth[@]}" --wait --timeout 30m --output-format json)"
-          echo "$out"
-          status="$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status", ""))')"
-          if [[ "$status" != "Accepted" ]]; then
-            subid="$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id", ""))')"
-            [[ -n "$subid" ]] && xcrun notarytool log "$subid" "${auth[@]}" || true
-            rm -f "$key"
-            echo "::error::notarization ended with status '$status'"
-            exit 1
-          fi
+          for arch in arm64 x86_64; do
+            dmg="dist/Manta-${VERSION}-macos-${arch}.dmg"
+            out="$(xcrun notarytool submit "$dmg" "${auth[@]}" --wait --timeout 30m --output-format json)"
+            echo "$out"
+            status="$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status", ""))')"
+            if [[ "$status" != "Accepted" ]]; then
+              subid="$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id", ""))')"
+              [[ -n "$subid" ]] && xcrun notarytool log "$subid" "${auth[@]}" || true
+              rm -f "$key"
+              echo "::error::notarization ended with status '$status'"
+              exit 1
+            fi
+            xcrun stapler staple "$dmg"
+            xcrun stapler validate "$dmg"
+            spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
+          done
           rm -f "$key"
-          xcrun stapler staple "$dmg"
-          xcrun stapler validate "$dmg"
-          spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
 
       - name: Upload macOS DMG
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: macos-${{ matrix.arch }}
+          name: macos
           path: dist/Manta-*.dmg
           if-no-files-found: error
 
