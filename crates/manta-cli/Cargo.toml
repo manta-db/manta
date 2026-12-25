@@ -1,6 +1,6 @@
 [package]
 name = "manta-cli"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Agent CLI and stdio MCP server for Manta database workspaces"
 authors.workspace = true

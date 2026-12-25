@@ -1,6 +1,6 @@
 # Manta changelog
 
-## [0.2.0] - Unreleased
+## [0.2.0] - 2026-12-25
 
 Twelve analytics engines, and a full workspace for MongoDB. Manta now connects to 21 database engines.
 

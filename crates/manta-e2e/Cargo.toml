@@ -1,6 +1,6 @@
 [package]
 name = "manta-e2e"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "End-to-end agent bridge and CLI integration tests for Manta"
 authors.workspace = true

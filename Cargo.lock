@@ -5423,7 +5423,7 @@ dependencies = [
 
 [[package]]
 name = "manta-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes 0.8.4",
  "base64 0.22.1",
@@ -5460,7 +5460,7 @@ dependencies = [
 
 [[package]]
 name = "manta-bridge"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "manta-core",
@@ -5473,7 +5473,7 @@ dependencies = [
 
 [[package]]
 name = "manta-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "manta-bridge",
@@ -5486,7 +5486,7 @@ dependencies = [
 
 [[package]]
 name = "manta-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "serde",
@@ -5500,7 +5500,7 @@ dependencies = [
 
 [[package]]
 name = "manta-drivers"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5539,7 +5539,7 @@ dependencies = [
 
 [[package]]
 name = "manta-e2e"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "manta-bridge",
  "manta-cli",
@@ -5553,7 +5553,7 @@ dependencies = [
 
 [[package]]
 name = "manta-terminal"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "alacritty_terminal",
  "gpui-kit",

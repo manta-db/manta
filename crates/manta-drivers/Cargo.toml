@@ -1,6 +1,6 @@
 [package]
 name = "manta-drivers"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Database drivers, connection manager, SSH/SOCKS5 tunnels, TLS, and OS keyring storage for Manta"
 authors.workspace = true

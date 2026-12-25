@@ -1,6 +1,6 @@
 [package]
 name = "manta-bridge"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Local IPC security boundary authenticating and routing agent CLI and MCP requests for Manta"
 authors.workspace = true
