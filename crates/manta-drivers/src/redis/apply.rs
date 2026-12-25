@@ -36,6 +36,13 @@ fn refusal(reply: &Reply) -> Option<String> {
     }
 }
 
+/// Whether the command does not fit the type of the key. RedisJSON has its own words for that.
+fn is_wrong_type(reply: &Reply) -> bool {
+    refusal(reply).is_some_and(|why| {
+        why.starts_with("WRONGTYPE") || why.starts_with("Existing key has wrong Redis type")
+    })
+}
+
 /// Gives `key` the time back that it had left. Zero would delete it.
 fn expire_in(key: &KvBytes, ms: u64) -> Vec<KvBytes> {
     vec![word("PEXPIRE"), key.clone(), word(&ms.max(1).to_string())]
@@ -133,7 +140,8 @@ fn stream_id(id: &str) -> Result<(u64, u64)> {
     })
 }
 
-/// Refuses IDs that are not larger than the `last` one of the stream.
+/// Refuses IDs that are not larger than the `last` one of the stream, and an entry with an
+/// automatic ID if there is no larger one.
 fn check_new_ids(change: &KvKeyChange, mut last: (u64, u64)) -> Result<()> {
     let mut automatic = false;
     for op in &change.ops {
@@ -142,6 +150,15 @@ fn check_new_ids(change: &KvKeyChange, mut last: (u64, u64)) -> Result<()> {
         };
         let Some(id) = id.as_deref().filter(|id| *id != "*") else {
             automatic = true;
+            // The smallest ID that the server can choose.
+            last = match last {
+                (u64::MAX, u64::MAX) => {
+                    let why = "the stream is full: its last entry has the largest possible ID";
+                    return Err(rejected(why.into()));
+                }
+                (ms, u64::MAX) => (ms + 1, 0),
+                (ms, seq) => (ms, seq + 1),
+            };
             continue;
         };
         let new = stream_id(id)?;
@@ -165,6 +182,9 @@ fn check_new_ids(change: &KvKeyChange, mut last: (u64, u64)) -> Result<()> {
 /// commands before it. Also refuses two changes to one item.
 fn validate(change: &KvKeyChange) -> Result<()> {
     let key = change.key.display();
+    if change.ops.len() > 1 && change.ops.contains(&KvOp::DeleteKey) {
+        return Err(rejected(format!("'{key}' cannot be deleted and changed in one save")));
+    }
     let mut kv_type = change.expected.clone();
     let mut targets = HashSet::new();
     for op in &change.ops {
@@ -355,8 +375,8 @@ async fn check(
     };
     let deletes = ops.iter().filter(is_delete).count();
     let length = expected.as_ref().and_then(length_command).filter(|_| deletes > 0);
-    let has_new_ids = expected.is_some()
-        && ops.iter().any(|op| matches!(op, KvOp::StreamAdd { id: Some(id), .. } if id != "*"));
+    let adds_entries =
+        expected.is_some() && ops.iter().any(|op| matches!(op, KvOp::StreamAdd { .. }));
 
     // The reads go out together. The server runs them after `WATCH`, so a later change by another
     // client aborts the transaction.
@@ -386,13 +406,14 @@ async fn check(
     if let Some(to) = new_name {
         reads.cmd("EXISTS").arg(&to.0);
     }
-    if has_new_ids {
+    if adds_entries {
         reads.cmd("XINFO").arg("STREAM").arg(&key.0);
     }
     // Last, so that a key that is still there was there for every read.
     reads.add_command(on_key("PTTL"));
 
     let replies: Vec<Reply> = reads.query_async(conn).await.map_err(redis_error)?;
+    let type_changed = replies.iter().any(is_wrong_type);
     let mut replies = replies.into_iter();
     let ttl = replies.next_back().unwrap_or(Reply::Nil);
     let mut next = || replies.next().unwrap_or(Reply::Nil);
@@ -411,6 +432,9 @@ async fn check(
         }
         (None, Some(_)) => return Ok(Err("a key with this name already exists".into())),
         (None, None) => {}
+    }
+    if type_changed {
+        return Ok(Err("another client has just changed the type of the key".into()));
     }
     for (loaded, reason) in checks {
         if !loaded.is(next())? {
@@ -451,7 +475,7 @@ async fn check(
             )));
         }
     }
-    if has_new_ids {
+    if adds_entries {
         let mut info: HashMap<String, Reply> = parse(next())?;
         let last: String = parse(info.remove("last-generated-id").unwrap_or(Reply::Nil))?;
         check_new_ids(change, stream_id(&last)?)?;
@@ -727,13 +751,10 @@ impl RedisDriver {
     pub(super) async fn apply_change(
         &self,
         db: u32,
-        mut change: KvKeyChange,
+        change: KvKeyChange,
     ) -> Result<KvApplyOutcome> {
         if change.ops.is_empty() {
             return Ok(KvApplyOutcome::Applied);
-        }
-        if change.ops.contains(&KvOp::DeleteKey) {
-            change.ops = vec![KvOp::DeleteKey];
         }
         validate(&change)?;
         let mut conn = self.pool.dedicated(db).await?;
@@ -847,6 +868,8 @@ impl RedisDriver {
         pipe.ignore_errors();
         for key in keys {
             // The clock is read for each key, because large values take their time.
+            // shortcut: a key that another client replaces between `DUMP` and `PTTL` gets its old
+            // value with its new TTL, use `MULTI` for each key when a dump must be exact.
             pipe.cmd("DUMP").arg(&key.0).cmd("PTTL").arg(&key.0).cmd("TIME");
         }
         let mut replies = self.pool.read_pipe(db, &pipe).await?.into_iter();
@@ -1070,6 +1093,7 @@ mod tests {
             (Some(Stream), vec![entry(Some("0-0"), 1)]),
             (Some(Stream), vec![entry(Some("2-0"), 1), entry(Some("1-0"), 1)]),
             (Some(Stream), vec![entry(None, 1), entry(Some("1-0"), 1)]),
+            (Some(Stream), vec![entry(Some(&format!("{0}-{0}", u64::MAX)), 1), entry(None, 1)]),
             (Some(Stream), vec![KvOp::StreamDel { id: "-".into() }]),
             (Some(Json), vec![json("{")]),
             (Some(Json), vec![json("")]),
@@ -1091,6 +1115,9 @@ mod tests {
             (None, vec![ttl(5)]),
             (None, vec![rename()]),
             (None, vec![KvOp::DeleteKey]),
+            // A delete next to changes that it would drop.
+            (Some(Text), vec![set_string("alice", "bob"), KvOp::DeleteKey]),
+            (Some(Text), vec![KvOp::DeleteKey, ttl(5)]),
         ];
         for text in ["", "abc", "NaN", "1e400", "-1e400", "1e-400", " 1", "1 ", "0x10"] {
             cases.push((Some(ZSet), vec![score(None, text)]));
@@ -1112,6 +1139,54 @@ mod tests {
             panic!("the value was not compared");
         };
         assert!(!reason.contains("secret") && !reason.contains("alice"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn a_type_change_during_the_check_is_a_conflict() {
+        let wrong_type = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+        let field = || vec![set_field(Some("old"))];
+        let delete_field = vec![KvOp::HashDel { field: bytes("f"), old: bytes("old") }];
+        let delete_item = vec![KvOp::ListDel { index: 0, old: bytes("a") }];
+        let entry = KvOp::StreamAdd { id: None, fields: vec![(bytes("f"), bytes("v"))] };
+        let document = vec![KvOp::SetJson { old: Some(r#"{"a":1}"#.into()), new: "1".into() }];
+        for (refused, reply, key, kv_type, ops) in [
+            ("HGET", wrong_type, "user:2", Some(KvType::Hash), field()),
+            ("HPTTL", wrong_type, "user:2", Some(KvType::Hash), field()),
+            ("HLEN", wrong_type, "user:2", Some(KvType::Hash), delete_field),
+            ("LINDEX", wrong_type, "session:abc", Some(KvType::List), delete_item),
+            ("XINFO", wrong_type, "events", Some(KvType::Stream), vec![entry]),
+            // Another client creates the key after `TYPE`.
+            ("HGET", wrong_type, "new", None, vec![set_field(None)]),
+            // RedisJSON has its own words.
+            (
+                "JSON.GET",
+                "-Existing key has wrong Redis type\r\n",
+                "doc",
+                Some(KvType::Json),
+                document,
+            ),
+        ] {
+            let (drv, mock, _server) = connect_mock().await;
+            mock.script(move |command| {
+                let reply = match command[0].as_str() {
+                    name if name == refused => reply,
+                    "HGET" => "$3\r\nold\r\n",
+                    _ => return None,
+                };
+                Some((reply.into(), NO_DELAY))
+            });
+            let outcome = apply(&drv, key, kv_type, ops).await;
+            assert!(
+                matches!(&outcome, Ok(KvApplyOutcome::Conflict { reason }) if reason.contains("type")),
+                "{refused}: {outcome:?}"
+            );
+            assert!(!mock.commands().iter().any(|c| c[0] == "MULTI"));
+        }
+        // Any other refusal is still an error.
+        let (drv, mock, _server) = connect_mock().await;
+        mock.answer_once("HGET user:2 f", "-NOPERM No permissions to access a key");
+        let err = apply(&drv, "user:2", Some(KvType::Hash), field()).await.unwrap_err();
+        assert!(err.to_string().contains("NOPERM"), "{err}");
     }
 
     #[tokio::test]

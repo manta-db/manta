@@ -1,8 +1,11 @@
 //! Live Redis test. Run with:
 //! `MANTA_TEST_REDIS_URL=redis://127.0.0.1:6379 cargo test -p manta-drivers --test redis_live -- --ignored`
 
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::pin::pin;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::task::Poll;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use manta_core::MantaError;
 use manta_core::connection::{ConnectionConfig, EngineKind, EnvTag, ResolvedSecrets};
@@ -159,6 +162,27 @@ async fn pttl(drv: &RedisDriver, key: &str) -> i64 {
         Value::Int(ms) => ms,
         other => panic!("PTTL {key}: {other:?}"),
     }
+}
+
+/// The TTL, with the times right before and after the server read it.
+async fn timed_pttl(drv: &RedisDriver, key: &str) -> (Instant, i64, Instant) {
+    let sent = Instant::now();
+    let ms = pttl(drv, key).await;
+    (sent, ms, Instant::now())
+}
+
+/// Checks that the key still expires when it did `before`, within 50 ms and the time of the two
+/// requests. `PEXPIRETIME` is simpler, but needs Redis 7.
+async fn assert_same_expiry(drv: &RedisDriver, key: &str, before: (Instant, i64, Instant)) {
+    let after = timed_pttl(drv, key).await;
+    let ms = |from: Instant, to: Instant| (to - from).as_millis() as i64;
+    let earliest = before.1 - ms(before.0, after.2) - 50;
+    let latest = before.1 - ms(before.2, after.0) + 50;
+    assert!(
+        before.1 > 0 && (earliest..=latest).contains(&after.1),
+        "{key}: {} is not in {earliest}..={latest}",
+        after.1
+    );
 }
 
 async fn assert_ttl_kept(drv: &RedisDriver, key: &str) {
@@ -604,7 +628,7 @@ async fn live_list_edit_touches_one_item() {
     let script = "for i = 0, 9999 do redis.call('RPUSH', KEYS[1], 'item' .. i) end";
     run(&drv, &format!("EVAL \"{script}\" 1 {key}")).await;
     run(&drv, &format!("PEXPIRE {key} 600000")).await;
-    let expires = one(&drv, &format!("PEXPIRETIME {key}")).await;
+    let ttl = timed_pttl(&drv, &key).await;
 
     let edit = KvOp::ListSet {
         index: 5000,
@@ -618,8 +642,7 @@ async fn live_list_edit_touches_one_item() {
     let mut expected: Vec<String> = (0..10_000).map(|i| format!("item{i}")).collect();
     expected[5000] = "changed".into();
     assert_eq!(items, expected);
-    // Not even a millisecond longer.
-    assert_eq!(one(&drv, &format!("PEXPIRETIME {key}")).await, expires);
+    assert_same_expiry(&drv, &key, ttl).await;
     run(&drv, &format!("DEL {key}")).await;
 }
 
@@ -963,7 +986,7 @@ async fn live_binary_dump_restore() {
     let dump = drv.kv_dump(DB, &keys).await.unwrap();
     let dumped: Vec<_> = dump.iter().map(|e| (&e.key, e.expire_at_ms.is_some())).collect();
     assert_eq!(dumped, [(&binary, true), (&plain, false)]);
-    let expires = one(&drv, &format!("PEXPIRETIME {token}")).await;
+    let ttl = timed_pttl(&drv, &token).await;
 
     assert_eq!(drv.kv_delete(DB, &keys).await.unwrap(), 2);
     assert_eq!(one(&drv, &format!("EXISTS {token} {}", plain.to_token())).await, Value::Int(0));
@@ -972,12 +995,7 @@ async fn live_binary_dump_restore() {
     assert_eq!((restored.restored, restored.skipped, restored.failed.len()), (2, 0, 0));
     let value = Value::Bytes(vec![0xfe, 0, 1]);
     assert_eq!(one(&drv, &format!("GET {token}")).await, value);
-    let (Value::Int(before), Value::Int(after)) =
-        (expires, one(&drv, &format!("PEXPIRETIME {token}")).await)
-    else {
-        panic!("no expiry");
-    };
-    assert!((before - after).abs() < 1000, "{before} {after}");
+    assert_same_expiry(&drv, &token, ttl).await;
     assert_eq!(pttl(&drv, &plain.to_token()).await, -1);
 
     let again = drv.kv_restore(DB, &dump[..1], false).await.unwrap();
@@ -996,12 +1014,21 @@ async fn live_binary_dump_restore() {
     assert_eq!(drv.kv_delete(DB, &keys).await.unwrap(), 2);
 }
 
-/// Runs `test` as a new ACL user with `rules`, then deletes the user.
+/// Runs `test` as a new ACL user with `rules`, then deletes the user, also after a panic.
 async fn as_user<T>(admin: &RedisDriver, rules: &str, test: impl AsyncFnOnce(RedisDriver) -> T) -> T {
     let user = unique_prefix();
     run(admin, &format!("ACL SETUSER {user} on nopass ~* &* +@all {rules}")).await;
-    let result = test(connect_to(address(), Some(&user)).await).await;
-    run(admin, &format!("ACL DELUSER {user}")).await;
+    let mut run_test = pin!(async { test(connect_to(address(), Some(&user)).await).await });
+    let result = std::future::poll_fn(|cx| {
+        match catch_unwind(AssertUnwindSafe(|| run_test.as_mut().poll(cx))) {
+            Ok(poll) => poll.map(Ok),
+            Err(panic) => Poll::Ready(Err(panic)),
+        }
+    })
+    .await;
+    let deleted = admin.execute_write(DB, &format!("ACL DELUSER {user}")).await;
+    let result = result.unwrap_or_else(|panic| resume_unwind(panic));
+    deleted.expect("ACL DELUSER");
     result
 }
 
@@ -1124,6 +1151,19 @@ async fn live_every_other_change_is_checked_and_saved() {
     applied(&stream, KvType::Stream, vec![delete("5-1"), entry(Some("9-1")), entry(None)]).await;
     let ids = column(&drv, &format!("XRANGE {stream} - +"), 0).await;
     assert_eq!((ids.len(), &ids[..2]), (3, &["5-3".to_string(), "9-1".to_string()][..]));
+
+    // After the largest ID the stream is full. One ID is left here.
+    let max = u64::MAX;
+    run(&drv, &format!("XADD {stream} {max}-{} f x", max - 1)).await;
+    let full = async |ops: Vec<KvOp>| {
+        let res = apply(&drv, &stream, Some(KvType::Stream), ops).await;
+        assert!(matches!(res, Err(MantaError::QueryRejected(_))), "{res:?}");
+        assert_eq!(one(&drv, &format!("XRANGE {stream} 5-3 5-3")).await, text("5-3"));
+    };
+    full(vec![delete("5-3"), entry(None), entry(None)]).await;
+    applied(&stream, KvType::Stream, vec![entry(None)]).await;
+    full(vec![delete("5-3"), entry(None)]).await;
+    full(vec![delete("5-3"), entry(Some("*"))]).await;
 
     if drv.kv_capabilities().await.unwrap().json {
         run(&drv, &format!(r#"JSON.SET {json} $ '{{"a":1.0,"b":[1,2]}}'"#)).await;
