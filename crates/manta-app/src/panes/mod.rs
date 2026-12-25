@@ -1747,15 +1747,19 @@ impl Shell {
         let Some(agent) = self.agents.get(session_id) else {
             return false;
         };
+        self.tab_drawn(&agent.worktree, agent.tab)
+    }
+
+    fn tab_drawn(&self, worktree: &WorktreeKey, tab: TabId) -> bool {
         workspace_pane::shown_worktree(self).is_some_and(|(key, wt)| {
             let layouts = wt.layouts();
-            key == &agent.worktree
+            key == worktree
                 && !layouts.shown_tabs().is_empty()
                 && layouts.active().is_some_and(|id| {
-                    layouts.layout_of(agent.tab) == Some(id)
+                    layouts.layout_of(tab) == Some(id)
                         && layouts
                             .get(id)
-                            .is_some_and(|l| l.zoomed.is_none_or(|z| z == agent.tab))
+                            .is_some_and(|l| l.zoomed.is_none_or(|z| z == tab))
                 })
         })
     }
@@ -2196,13 +2200,10 @@ impl Shell {
             let ready = result.as_ref().ok().cloned();
             shell.databases.insert(id.clone(), result.into());
             shell.sync_mcp_dialog_view(cx); // refresh connected dots
+            // Also after a failure: the tab then says why it has no keys.
+            shell.keyvalues_reconnected(&id, cx);
             if let Some(dbs) = ready {
                 shell.load_key_counts(&id, cx);
-                for ((key, _), (view, _)) in &shell.keyvalues {
-                    if key.connection_id == id {
-                        view.update(cx, |view, cx| view.reconnected(cx));
-                    }
-                }
                 shell.maybe_activate_initial_worktree(&id, &dbs, cx);
                 let trees: Vec<WorktreeKey> = shell
                     .objects
@@ -3433,6 +3434,22 @@ impl Shell {
             );
         }
         self.sync_inspector_flags(cx);
+    }
+
+    fn keyvalues_reconnected(&self, id: &str, cx: &mut Context<Self>) {
+        for ((key, _), (view, _)) in &self.keyvalues {
+            if key.connection_id == id {
+                view.update(cx, |view, cx| view.reconnected(cx));
+            }
+        }
+    }
+
+    /// Tells every key browser whether a pane shows it: a hidden one does not scan.
+    fn sync_shown_keyvalues(&self, cx: &mut Context<Self>) {
+        for ((key, tab), (view, _)) in &self.keyvalues {
+            let shown = self.tab_drawn(key, *tab);
+            view.update(cx, |view, cx| view.set_shown(shown, cx));
+        }
     }
 
     /// Creates the views of the active worktree's KeyValue tabs that have none yet.
@@ -8978,6 +8995,7 @@ impl Shell {
         if steps.is_empty() {
             return;
         }
+        let new_driver = steps.contains(&ApplyStep::RetireDriver);
         let reload = steps.contains(&ApplyStep::ReloadTrees) && self.databases.contains_key(&id);
         let bridge = self.services.bridge.as_ref().ok().map(|b| b.handle.clone());
         let approvals = self.services.approvals.clone();
@@ -9010,7 +9028,14 @@ impl Shell {
         if reload {
             self.reconnect_after(id, apply, cx);
         } else {
-            self.services.runtime.spawn(apply);
+            let job = self.services.runtime.spawn(async move {
+                apply.await;
+                Ok::<_, LoadError>(())
+            });
+            // A restored tab can be open while its connection's databases were never loaded.
+            if new_driver {
+                Self::on_done(cx, job, move |shell, _, cx| shell.keyvalues_reconnected(&id, cx));
+            }
         }
     }
 
@@ -11396,6 +11421,7 @@ impl Render for Shell {
         self.ensure_table_views(window, cx);
         self.ensure_document_views(window, cx);
         self.ensure_keyvalue_views(window, cx);
+        self.sync_shown_keyvalues(cx);
         self.ensure_new_table_views(window, cx);
         self.ensure_er_views(window, cx);
         self.ensure_routine_views(cx);

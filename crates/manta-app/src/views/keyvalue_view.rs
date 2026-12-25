@@ -10,7 +10,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_kit::*;
 use manta_app::connection_edit::classify_change;
-use manta_app::keyvalue::keys::{KeyList, KeyRow, KeyTtl, RowId};
+use manta_app::keyvalue::keys::{KeyRow, KeyTtl, RowId};
+use manta_app::keyvalue::scan::{KeyScan, Loaded, Press};
 use manta_app::keyvalue::{format_ttl, search_pattern, type_filters};
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use manta_app::ui::chrome::{TypeStyleExt as _, segmented_switch, ui_rem};
@@ -22,7 +23,7 @@ use manta_app::ui::theme_runtime::{mono_font, mono_font_size, palette, ui_scale_
 use manta_app::ui::tokens::{Palette, TypeRole};
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
 use manta_core::driver::DriverProvider as _;
-use manta_core::keyvalue::{KvBytes, KvScanPage, KvScanRequest, KvType};
+use manta_core::keyvalue::{KvBytes, KvScanPage, KvType};
 use manta_drivers::manager::ConnectionManager;
 use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
@@ -31,8 +32,6 @@ use crate::Services;
 use crate::run_history::RunHistory;
 use crate::views::keyvalue_list::type_badge;
 
-/// New keys that a scan looks for before it pauses.
-const SCAN_KEYS: usize = 500;
 const SEARCH_DELAY: Duration = Duration::from_millis(300);
 /// The separator of the sidebar's keyspaces.
 const SEPARATOR: &str = ":";
@@ -61,23 +60,15 @@ pub struct KeyValueView {
     search: Entity<InputState>,
     /// Waits for the end of the typing.
     search_task: Option<Task<()>>,
-    pub(super) pattern: String,
-    pub(super) type_filter: Option<KvType>,
     has_json: bool,
 
-    pub(super) list: KeyList,
-    generation: u64,
-    /// Where the next page starts; `None` for the start of the keyspace.
-    next_cursor: Option<String>,
-    /// How many loaded keys end the running scan.
-    goal: usize,
-    pub(super) scan_abort: Option<AbortHandle>,
+    pub(super) scan: KeyScan,
+    scan_abort: Option<AbortHandle>,
     /// Receives the page of `scan_abort`. Dropped with it, so a stopped scan adds nothing.
     scan_task: Option<Task<()>>,
-    pub(super) error: Option<String>,
 
     pub(super) tree: bool,
-    /// `list.rows(tree)`, taken again only when the list changes.
+    /// `scan.list.rows(tree)`, taken again only when the list changes.
     pub(super) rows: Arc<Vec<KeyRow>>,
     pub(super) row_height: Pixels,
     pub(super) scroll: UniformListScrollHandle,
@@ -97,7 +88,7 @@ impl EventEmitter<KeyValueViewEvent> for KeyValueView {}
 
 impl Drop for KeyValueView {
     fn drop(&mut self) {
-        self.stop_scan();
+        self.stop_job();
     }
 }
 
@@ -113,10 +104,16 @@ impl KeyValueView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // An empty box searches `*`, and typing into it does not add to the `*`.
+        let text = if pattern == "*" {
+            String::new()
+        } else {
+            pattern
+        };
         let search = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Search keys, e.g. user:*")
-                .default_value(pattern)
+                .placeholder("Type text or a pattern, e.g. user:*")
+                .default_value(text)
         });
         let search_events = cx.subscribe(&search, |this, _, event: &InputEvent, cx| match event {
             InputEvent::Change => {
@@ -136,16 +133,10 @@ impl KeyValueView {
             manager: services.manager.clone(),
             search,
             search_task: None,
-            pattern: String::new(),
-            type_filter: None,
             has_json: true,
-            list: KeyList::new(SEPARATOR.into()),
-            generation: 0,
-            next_cursor: None,
-            goal: 0,
+            scan: KeyScan::new(SEPARATOR.into()),
             scan_abort: None,
             scan_task: None,
-            error: None,
             tree: true,
             rows: Arc::default(),
             row_height: px(0.),
@@ -158,26 +149,39 @@ impl KeyValueView {
             tick: None,
             _search_events: search_events,
         };
-        view.load_capabilities(cx);
+        // It waits until `set_shown`.
         view.start_scan(cx);
         view
     }
 
+    /// Whether a pane shows the tab. A hidden tab does not scan.
+    pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        let was_running = self.scan.running();
+        if self.scan.show(shown, Instant::now()) {
+            self.load_capabilities(cx);
+        }
+        if self.scan.running() != was_running {
+            self.run(cx);
+        }
+    }
+
     pub fn set_connection(&mut self, conn: &ConnectionConfig, cx: &mut Context<Self>) {
-        self.stop_scan();
         // Another server: its keys must not mix with the loaded ones.
         if classify_change(&self.connection, conn, false).details {
-            self.clear_list();
+            self.search_task = None;
+            self.stop_job();
+            self.scan.clear();
+            self.update_rows();
         }
         self.connection = conn.clone();
         cx.notify();
     }
 
     /// The connection has a new driver. A list without keys, because the settings changed or the
-    /// server was away, loads now.
+    /// server was away, loads now, or when the tab is shown.
     pub fn reconnected(&mut self, cx: &mut Context<Self>) {
         self.load_capabilities(cx);
-        if self.list.status().loaded == 0 {
+        if self.scan.list.status().loaded == 0 {
             self.start_scan(cx);
         }
     }
@@ -203,50 +207,55 @@ impl KeyValueView {
     // Scanning
     // -------------------------------------------------------------------------
 
-    pub(super) fn stop_scan(&mut self) {
+    fn stop_job(&mut self) {
         if let Some(job) = self.scan_abort.take() {
             job.abort();
         }
         self.scan_task = None;
     }
 
-    fn clear_list(&mut self) {
-        self.generation = self.list.begin(&self.pattern);
-        self.next_cursor = None;
-        self.error = None;
-        self.update_rows();
-    }
-
     /// Scans from the start for what the search box and the type filter say.
     fn start_scan(&mut self, cx: &mut Context<Self>) {
+        self.search(self.scan.type_filter.clone(), cx);
+    }
+
+    fn search(&mut self, kv_type: Option<KvType>, cx: &mut Context<Self>) {
         self.search_task = None;
         let pattern = search_pattern(&self.search.read(cx).value());
-        if pattern != self.pattern {
-            self.pattern = pattern;
+        if self.scan.start(pattern, kv_type) {
             self.scroll_to_top();
+            self.update_rows();
         }
-        self.clear_list();
-        self.load_more(SCAN_KEYS, cx);
+        self.run(cx);
+    }
+
+    fn press_scan(&mut self, cx: &mut Context<Self>) {
+        match self.scan.press(Instant::now()) {
+            Press::Start => self.start_scan(cx),
+            Press::Stop => {
+                self.scan.stop(Instant::now());
+                self.run(cx);
+            }
+            Press::Nothing => {}
+        }
     }
 
     pub(super) fn load_more(&mut self, keys: usize, cx: &mut Context<Self>) {
-        self.goal = self.list.status().loaded + keys;
-        self.load_page(cx);
+        self.scan.load_more(keys);
+        self.run(cx);
     }
 
-    /// Loads the next page, unless the scan is at its goal. After an error it is the same page.
-    pub(super) fn load_page(&mut self, cx: &mut Context<Self>) {
-        self.stop_scan();
-        self.error = None;
+    pub(super) fn retry(&mut self, cx: &mut Context<Self>) {
+        self.scan.retry();
+        self.run(cx);
+    }
+
+    /// Ends the current job and starts the one that `scan` asks for, if any.
+    fn run(&mut self, cx: &mut Context<Self>) {
+        self.stop_job();
         cx.notify();
-        let Some(target) = self.list.status().next_target(self.goal) else {
+        let Some((ticket, request)) = self.scan.request() else {
             return;
-        };
-        let request = KvScanRequest {
-            pattern: KvBytes(self.pattern.clone().into_bytes()),
-            type_filter: self.type_filter.clone(),
-            cursor: self.next_cursor.clone(),
-            target,
         };
         let manager = self.manager.clone();
         let (id, database) = (self.key.connection_id.clone(), self.key.database.clone());
@@ -255,41 +264,34 @@ impl KeyValueView {
             driver.kv_scan(&database, request).await
         });
         self.scan_abort = Some(job.abort_handle());
-        let generation = self.generation;
         self.scan_task = Some(cx.spawn(async move |this, cx| {
             let page = match job.await {
                 Ok(page) => page.map_err(|e| e.to_string()),
                 Err(e) => Err(format!("Background scan failed: {e}")),
             };
-            this.update(cx, |this, cx| this.finish_page(generation, page, cx))
+            this.update(cx, |this, cx| this.finish_page(ticket, page, cx))
                 .ok();
         }));
     }
 
     fn finish_page(
         &mut self,
-        generation: u64,
+        ticket: u64,
         page: Result<KvScanPage, String>,
         cx: &mut Context<Self>,
     ) {
-        self.scan_abort = None;
+        let names = page.iter().flat_map(|page| &page.keys);
+        let names = names.map(|info| info.key.clone()).collect();
+        let loaded = self.scan.finish(ticket, page, Instant::now());
         cx.notify();
-        let page = match page {
-            Ok(page) => page,
-            Err(error) => {
-                self.error = Some(error);
-                return;
-            }
-        };
-        let names = page.keys.iter().map(|info| info.key.clone()).collect();
-        let next_cursor = page.next_cursor.clone();
-        if !self.list.push(generation, page, Instant::now()) {
-            return;
+        match loaded {
+            Loaded::Nothing => return,
+            Loaded::Added => {}
+            Loaded::Replaced => self.scroll_to_top(),
         }
-        self.next_cursor = next_cursor;
         self.update_rows();
         cx.emit(KeyValueViewEvent::KeysLoaded(names));
-        self.load_page(cx);
+        self.run(cx);
     }
 
     // -------------------------------------------------------------------------
@@ -306,9 +308,7 @@ impl KeyValueView {
     }
 
     fn set_type_filter(&mut self, kv_type: Option<KvType>, cx: &mut Context<Self>) {
-        self.type_filter = kv_type;
-        self.scroll_to_top();
-        self.start_scan(cx);
+        self.search(kv_type, cx);
     }
 
     /// The TTL as text. One that counts down is painted again in a second: a hidden tab does not
@@ -338,8 +338,8 @@ impl KeyValueView {
     // -------------------------------------------------------------------------
 
     fn render_toolbar(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let scanning = self.scan_abort.is_some();
-        let filter = self.type_filter.clone();
+        let scanning = self.scan.running();
+        let filter = self.scan.type_filter.clone();
         let filter_label = type_filters(true)
             .find(|(_, kv_type)| Some(kv_type) == filter.as_ref())
             .map_or("All types", |(label, _)| label);
@@ -401,14 +401,7 @@ impl KeyValueView {
                     ),
             )
             .child(type_menu)
-            .child(scan.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                if this.scan_abort.is_some() {
-                    this.stop_scan();
-                    cx.notify();
-                } else {
-                    this.start_scan(cx);
-                }
-            })))
+            .child(scan.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.press_scan(cx))))
             .child(
                 icon_button("kv-refresh", IconName::RefreshCw, "Refresh")
                     .size(ButtonSize::IconSm)
@@ -422,7 +415,7 @@ impl KeyValueView {
         let Some(key) = self.selected.clone() else {
             return empty_view(IconName::Key, "Select a key", cx).into_any_element();
         };
-        let kv_type = self.list.get(&key).map(|info| info.kv_type.clone());
+        let kv_type = self.scan.list.get(&key).map(|info| info.kv_type.clone());
         let facts = div()
             .flex()
             .items_center()
@@ -432,14 +425,14 @@ impl KeyValueView {
             .text_color(rgb(p.muted));
         let facts = match kv_type {
             Some(kv_type) => {
-                let ttl = match self.list.ttl_at(&key, Instant::now()) {
+                let ttl = match self.scan.list.ttl_at(&key, Instant::now()) {
                     KeyTtl::Persistent => "No expiry".into(),
                     KeyTtl::Expired => "Expired".into(),
                     left => format!("TTL {}", self.ttl_text(left, cx)),
                 };
                 facts.child(type_badge(&kv_type, p)).child(ttl)
             }
-            None if self.scan_abort.is_some() => facts,
+            None if self.scan.running() => facts,
             None => facts.child("Not in the loaded keys"),
         };
         div()

@@ -711,7 +711,10 @@ mod tests {
             ),
             (status(1, 500, 0, false), "1 key · 500 scanned"),
             // `SCAN` may return a few more keys than it was asked to look at.
-            (status(501, 500, 9_000, false), "501 keys · 501/9.0k scanned"),
+            (
+                status(501, 500, 9_000, false),
+                "501 keys · 501/9.0k scanned",
+            ),
             // The counts of `SCAN` are estimates: a complete scan saw every key.
             (
                 status(2_000, 990_000, 1_000_000, true),
@@ -848,11 +851,17 @@ mod tests {
             let pushed = start.elapsed();
             let rows = list.rows(true).len();
             let both = start.elapsed();
-            list.toggle("app");
-            list.toggle("app");
-            let start = Instant::now();
-            list.rows(true);
-            let build = start.elapsed();
+            // The fastest of five: a busy machine only makes a run slower.
+            let build = (0..5)
+                .map(|_| {
+                    list.toggle("app");
+                    list.toggle("app");
+                    let start = Instant::now();
+                    list.rows(true);
+                    start.elapsed()
+                })
+                .min()
+                .unwrap();
             println!(
                 "{shape}: {rows} rows, push {pushed:?}, push + rows {both:?}, build {build:?}"
             );

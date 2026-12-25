@@ -6,6 +6,7 @@ use manta_core::driver::{QueryResult, Value};
 use manta_core::keyvalue::KvType;
 
 pub mod keys;
+pub mod scan;
 pub mod staged;
 
 /// The `SCAN` pattern for what the user typed. Text without a glob matches anywhere in a name.

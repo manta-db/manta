@@ -71,7 +71,7 @@ impl KeyValueView {
         let first = (top > 0)
             .then(|| self.rows.get(top).map(KeyRow::id))
             .flatten();
-        self.rows = self.list.rows(self.tree);
+        self.rows = self.scan.list.rows(self.tree);
         let place = |id: &RowId| self.rows.iter().position(|row| row.is(id));
         self.cursor_ix = self.cursor.as_ref().and_then(place);
         if let Some(now) = first.as_ref().and_then(place) {
@@ -96,7 +96,7 @@ impl KeyValueView {
     }
 
     fn toggle_folder(&mut self, path: &str, cx: &mut Context<Self>) {
-        self.list.toggle(path);
+        self.scan.list.toggle(path);
         self.update_rows();
         cx.notify();
     }
@@ -146,7 +146,11 @@ impl KeyValueView {
             _ => return,
         };
         cx.stop_propagation();
-        match self.list.navigate(&self.rows, self.cursor.as_ref(), key) {
+        match self
+            .scan
+            .list
+            .navigate(&self.rows, self.cursor.as_ref(), key)
+        {
             RowNav::Select(ix) => self.go_to_row(ix, cx),
             RowNav::Toggle(path) => self.toggle_folder(&path, cx),
             RowNav::Stay => {}
@@ -159,20 +163,20 @@ impl KeyValueView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let status = self.list.status();
-        let scanning = self.scan_abort.is_some();
+        let status = self.scan.list.status();
+        let scanning = self.scan.running();
         let metrics = current_ui_prefs(cx)
             .grid_density
             .metrics(mono_font_size(cx), ui_scale_factor(cx));
         self.row_height = px(metrics.row_height);
         let retry = |cx: &mut Context<Self>, error: String| {
-            let retry = cx.listener(|this, _: &ClickEvent, _, cx| this.load_page(cx));
+            let retry = cx.listener(|this, _: &ClickEvent, _, cx| this.retry(cx));
             error_state(error, "kv-retry", retry, cx)
         };
 
         let body = if !self.rows.is_empty() {
             self.render_rows(metrics, cx).into_any_element()
-        } else if let Some(error) = self.error.clone() {
+        } else if let Some(error) = self.scan.error.clone() {
             retry(cx, error).into_any_element()
         } else if scanning {
             div().into_any_element()
@@ -182,7 +186,7 @@ impl KeyValueView {
                     0 => "No keys loaded".into(),
                     _ => "No matching keys so far".into(),
                 }
-            } else if self.pattern == "*" && self.type_filter.is_none() {
+            } else if self.scan.pattern == "*" && self.scan.type_filter.is_none() {
                 format!("{} has no keys", self.key.database)
             } else {
                 "No matching keys".into()
@@ -212,7 +216,7 @@ impl KeyValueView {
                     .when(ring, |d| d.child(focus_ring(p))),
             )
             .when_some(
-                self.error.clone().filter(|_| !self.rows.is_empty()),
+                self.scan.error.clone().filter(|_| !self.rows.is_empty()),
                 |d, error| d.child(strip().child(retry(cx, error))),
             )
             .when(status.at_cap && !status.complete, |d| {
@@ -350,7 +354,7 @@ impl KeyValueView {
             }
             KeyRow::Key { info, label, .. } => {
                 let selected = self.selected.as_ref() == Some(&info.key);
-                let ttl = self.list.ttl_at(&info.key, Instant::now());
+                let ttl = self.scan.list.ttl_at(&info.key, Instant::now());
                 // What the row has left for the name, against the name in the fixed-width font.
                 let lanes = INDENT * depth + CHEVRON_WIDTH + TYPE_WIDTH + TTL_WIDTH + 4. * 6. + 28.;
                 let width = self
