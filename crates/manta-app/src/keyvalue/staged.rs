@@ -350,6 +350,12 @@ mod tests {
     }
 
     #[test]
+    fn a_second_delete_keeps_the_first_old_value() {
+        assert_eq!(staged(&[del("a"), del("b")]), [del("a")]);
+        assert_eq!(staged(&[z_del("1"), z_del("2")]), [z_del("1")]);
+    }
+
+    #[test]
     fn pushes_and_stream_entries_never_merge() {
         let push = KvOp::ListPush {
             value: bytes("v"),
@@ -452,43 +458,84 @@ mod tests {
         }
     }
 
-    /// A hash, set or zset: field or member to value or score. Set members have no value.
-    type Model = BTreeMap<u8, u8>;
+    /// Field, member or list index to value or score. Set members have no value. A string or a
+    /// JSON document is element 0.
+    type Items = BTreeMap<u8, u8>;
+
+    /// What the user sees of one key.
+    #[derive(Debug, Clone, PartialEq)]
+    struct Model {
+        items: Items,
+        pushed: Vec<(u8, bool)>,
+        ttl: Option<Option<u64>>,
+        name: u8,
+        deleted: bool,
+    }
 
     /// What the server would hold after the save. Also checks what `kv_apply` checks: `old` is
-    /// what was loaded, and no element has two ops.
-    fn saved(kv_type: &KvType, loaded: &Model, ops: &[KvOp]) -> Model {
-        let id = |b: &KvBytes| b.0[0];
-        let val = |b: &KvBytes| b.0[0];
-        let score = |s: &str| s.parse::<u8>().unwrap();
+    /// what was loaded, no element has two ops, and `DeleteKey` is alone.
+    fn saved(loaded: &Model, ops: &[KvOp]) -> Model {
+        let byte = |b: &KvBytes| b.0[0];
+        let number = |s: &str| s.parse::<u8>().unwrap();
         let mut out = loaded.clone();
         let mut seen = HashSet::new();
         for op in ops {
             let (element, old, new) = match op {
                 KvOp::HashSet { field, old, new } => {
-                    (id(field), old.as_ref().map(val), Some(val(new)))
+                    (byte(field), old.as_ref().map(byte), Some(byte(new)))
                 }
-                KvOp::HashDel { field, old } => (id(field), Some(val(old)), None),
-                KvOp::SetAdd { member } => (id(member), None, Some(0)),
-                KvOp::SetDel { member } => (id(member), Some(0), None),
+                KvOp::HashDel { field, old } => (byte(field), Some(byte(old)), None),
+                KvOp::SetAdd { member } => (byte(member), None, Some(0)),
+                KvOp::SetDel { member } => (byte(member), Some(0), None),
                 KvOp::ZSetAdd {
                     member,
                     old_score,
-                    score: new,
+                    score,
                 } => (
-                    id(member),
-                    old_score.as_deref().map(score),
-                    Some(score(new)),
+                    byte(member),
+                    old_score.as_deref().map(number),
+                    Some(number(score)),
                 ),
-                KvOp::ZSetDel { member, old_score } => (id(member), Some(score(old_score)), None),
-                other => panic!("{other:?} in a {kv_type:?}"),
+                KvOp::ZSetDel { member, old_score } => {
+                    (byte(member), Some(number(old_score)), None)
+                }
+                KvOp::ListSet { index, old, new } => {
+                    (*index as u8, Some(byte(old)), Some(byte(new)))
+                }
+                KvOp::ListDel { index, old } => (*index as u8, Some(byte(old)), None),
+                KvOp::SetString { old, new } => (0, old.as_ref().map(byte), Some(byte(new))),
+                KvOp::SetJson { old, new } => (0, old.as_deref().map(number), Some(number(new))),
+                KvOp::ListPush { value, front } => {
+                    out.pushed.push((byte(value), *front));
+                    continue;
+                }
+                KvOp::SetTtl { ttl_ms } => {
+                    assert!(out.ttl.replace(*ttl_ms).is_none(), "two TTLs: {ops:?}");
+                    continue;
+                }
+                KvOp::Rename { to } => {
+                    assert_eq!(out.name, loaded.name, "two names: {ops:?}");
+                    assert_ne!(byte(to), loaded.name, "renamed to itself: {ops:?}");
+                    out.name = byte(to);
+                    continue;
+                }
+                KvOp::DeleteKey => {
+                    assert_eq!(ops.len(), 1, "{ops:?}");
+                    out.deleted = true;
+                    continue;
+                }
+                other => panic!("{other:?}"),
             };
             assert!(seen.insert(element), "two ops on {element}: {ops:?}");
-            assert_eq!(loaded.get(&element).copied(), old, "stale old: {ops:?}");
+            assert_eq!(
+                loaded.items.get(&element).copied(),
+                old,
+                "stale old: {ops:?}"
+            );
             assert_ne!(old, new, "an op that changes nothing: {ops:?}");
             match new {
-                Some(new) => out.insert(element, new),
-                None => out.remove(&element),
+                Some(new) => out.items.insert(element, new),
+                None => out.items.remove(&element),
             };
         }
         out
@@ -503,63 +550,136 @@ mod tests {
             seed ^= seed << 17;
             seed % below
         };
-        for kv_type in [KvType::Hash, KvType::Set, KvType::ZSet] {
+        let types = [
+            KvType::Hash,
+            KvType::Set,
+            KvType::ZSet,
+            KvType::List,
+            KvType::String,
+            KvType::Json,
+        ];
+        for kv_type in types {
             let values = if kv_type == KvType::Set { 1 } else { 3 };
-            for _ in 0..500 {
-                let mut loaded = Model::new();
-                for element in 0..4 {
-                    if random(2) == 0 {
-                        loaded.insert(element, random(values) as u8);
+            let single = matches!(kv_type, KvType::String | KvType::Json);
+            for _ in 0..300 {
+                let mut loaded = Model {
+                    items: Items::new(),
+                    pushed: Vec::new(),
+                    ttl: None,
+                    name: b'k',
+                    deleted: false,
+                };
+                for element in 0..if single { 1 } else { 4 } {
+                    // A list has no holes, and a string always has a value.
+                    if single || kv_type == KvType::List || random(2) == 0 {
+                        loaded.items.insert(element, random(values) as u8);
                     }
                 }
                 let mut key = StagedKey::new(bytes("k"), kv_type.clone());
                 let mut seen = loaded.clone();
                 let mut history = Vec::new();
-                for _ in 0..40 {
-                    if random(4) == 0 {
+                for _ in 0..30 {
+                    if random(5) == 0 {
                         assert_eq!(key.undo(), !history.is_empty());
                         seen = history.pop().unwrap_or(seen);
                     } else {
-                        let element = random(4) as u8;
-                        let old = seen.get(&element).copied();
+                        let before = seen.clone();
+                        // A staged delete of the key is dropped by the next edit.
+                        if seen.deleted {
+                            seen = loaded.clone();
+                        }
+                        let element = if single { 0 } else { random(4) as u8 };
+                        let old = seen.items.get(&element).copied();
                         let new = random(values) as u8;
-                        let name = KvBytes(vec![element]);
-                        let delete = old.is_some() && random(3) == 0;
-                        // The screen offers no add for a member that it already shows.
-                        if kv_type == KvType::Set && old.is_some() && !delete {
-                            continue;
-                        }
-                        let op = match (&kv_type, delete) {
-                            (KvType::Hash, false) => KvOp::HashSet {
-                                field: name,
-                                old: old.map(|v| KvBytes(vec![v])),
-                                new: KvBytes(vec![new]),
-                            },
-                            (KvType::Hash, true) => KvOp::HashDel {
-                                field: name,
-                                old: KvBytes(vec![old.unwrap()]),
-                            },
-                            (KvType::Set, false) => KvOp::SetAdd { member: name },
-                            (KvType::Set, true) => KvOp::SetDel { member: name },
-                            (_, false) => KvOp::ZSetAdd {
-                                member: name,
-                                old_score: old.map(|v| v.to_string()),
-                                score: new.to_string(),
-                            },
-                            (_, true) => KvOp::ZSetDel {
-                                member: name,
-                                old_score: old.unwrap().to_string(),
-                            },
+                        let one = |v: u8| KvBytes(vec![v]);
+                        let delete = !single && old.is_some() && random(3) == 0;
+                        let op = match random(10) {
+                            0 => {
+                                let ttl_ms = (random(2) == 0).then(|| random(9) + 1);
+                                seen.ttl = Some(ttl_ms);
+                                KvOp::SetTtl { ttl_ms }
+                            }
+                            1 => {
+                                seen.name = b"kxy"[random(3) as usize];
+                                KvOp::Rename { to: one(seen.name) }
+                            }
+                            2 => {
+                                seen = loaded.clone();
+                                seen.deleted = true;
+                                KvOp::DeleteKey
+                            }
+                            3 | 4 if kv_type == KvType::List => {
+                                let front = random(2) == 0;
+                                seen.pushed.push((new, front));
+                                KvOp::ListPush {
+                                    value: one(new),
+                                    front,
+                                }
+                            }
+                            // The screen offers no add for a member that it already shows.
+                            _ if kv_type == KvType::Set && old.is_some() && !delete => {
+                                seen = before;
+                                continue;
+                            }
+                            _ => {
+                                if delete {
+                                    seen.items.remove(&element);
+                                } else {
+                                    seen.items.insert(element, new);
+                                }
+                                let index = u64::from(element);
+                                // A deleted list item still has the value that was loaded.
+                                let item = old.or(loaded.items.get(&element).copied());
+                                match (&kv_type, delete) {
+                                    (KvType::Hash, false) => KvOp::HashSet {
+                                        field: one(element),
+                                        old: old.map(one),
+                                        new: one(new),
+                                    },
+                                    (KvType::Hash, true) => KvOp::HashDel {
+                                        field: one(element),
+                                        old: one(old.unwrap()),
+                                    },
+                                    (KvType::Set, false) => KvOp::SetAdd {
+                                        member: one(element),
+                                    },
+                                    (KvType::Set, true) => KvOp::SetDel {
+                                        member: one(element),
+                                    },
+                                    (KvType::ZSet, false) => KvOp::ZSetAdd {
+                                        member: one(element),
+                                        old_score: old.map(|v| v.to_string()),
+                                        score: new.to_string(),
+                                    },
+                                    (KvType::ZSet, true) => KvOp::ZSetDel {
+                                        member: one(element),
+                                        old_score: old.unwrap().to_string(),
+                                    },
+                                    (KvType::List, false) => KvOp::ListSet {
+                                        index,
+                                        old: one(item.unwrap()),
+                                        new: one(new),
+                                    },
+                                    (KvType::List, true) => KvOp::ListDel {
+                                        index,
+                                        old: one(item.unwrap()),
+                                    },
+                                    (KvType::String, _) => KvOp::SetString {
+                                        old: old.map(one),
+                                        new: one(new),
+                                    },
+                                    (KvType::Json, _) => KvOp::SetJson {
+                                        old: old.map(|v| v.to_string()),
+                                        new: new.to_string(),
+                                    },
+                                    other => panic!("{other:?}"),
+                                }
+                            }
                         };
-                        history.push(seen.clone());
+                        history.push(before);
                         key.stage(op);
-                        if delete {
-                            seen.remove(&element);
-                        } else {
-                            seen.insert(element, new);
-                        }
                     }
-                    assert_eq!(saved(&kv_type, &loaded, &key.change().ops), seen);
+                    assert_eq!(saved(&loaded, &key.change().ops), seen, "{kv_type:?}");
                 }
             }
         }

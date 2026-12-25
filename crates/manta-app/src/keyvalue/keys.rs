@@ -7,6 +7,8 @@ use std::time::Instant;
 use manta_core::keyvalue::{KvBytes, KvKeyInfo, KvScanPage};
 
 pub const MAX_LOADED_KEYS: usize = 100_000;
+/// Building and dropping the tree recurse once per level, and a stack overflow aborts the app.
+const MAX_DEPTH: usize = 32;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum KeyRow {
@@ -132,7 +134,10 @@ impl KeyList {
                 Some(name) if tree && !self.separator.is_empty() => {
                     let mut node = &mut root;
                     let mut rest = name;
-                    while let Some((folder, after)) = rest.split_once(&self.separator) {
+                    for _ in 0..MAX_DEPTH {
+                        let Some((folder, after)) = rest.split_once(&self.separator) else {
+                            break;
+                        };
                         node = node.folders.entry(folder).or_default();
                         node.count += 1;
                         rest = after;
@@ -214,7 +219,7 @@ impl KeyList {
             },
             total: self.total,
             complete: self.last_page && !self.cut,
-            at_cap: self.keys.len() >= MAX_LOADED_KEYS,
+            at_cap: self.cut || self.keys.len() >= MAX_LOADED_KEYS,
         }
     }
 }
@@ -382,6 +387,46 @@ mod tests {
     }
 
     #[test]
+    fn the_tree_stops_splitting_at_the_depth_limit() {
+        let at = format!("{}leaf", "a:".repeat(MAX_DEPTH));
+        let past = format!("{}b:leaf", "a:".repeat(MAX_DEPTH));
+        let rows = loaded("a*", &[&at, &past]).rows(true);
+        assert_eq!(rows.len(), MAX_DEPTH + 2);
+        let labels: Vec<(&str, usize)> = rows[MAX_DEPTH..]
+            .iter()
+            .map(|row| match row {
+                KeyRow::Key { label, depth, .. } => (label.as_str(), *depth),
+                KeyRow::Folder { path, .. } => panic!("folder {path}"),
+            })
+            .collect();
+        assert_eq!(labels, [("b:leaf", MAX_DEPTH), ("leaf", MAX_DEPTH)]);
+    }
+
+    #[test]
+    fn a_key_with_very_many_separators_does_not_overflow_the_stack() {
+        let deep = "a:".repeat(100_000);
+        let names = [deep.as_str(), "a:b", "c"];
+        assert_eq!(shown(&mut loaded("*", &names), true), ["+a 2", "c"]);
+        let rows = loaded("a*", &names).rows(true);
+        // The folders, the three keys.
+        assert_eq!(rows.len(), MAX_DEPTH + 3);
+    }
+
+    #[test]
+    fn a_repeated_key_takes_the_newer_ttl() {
+        let mut list = KeyList::new(":".into());
+        let generation = list.begin("*");
+        let now = Instant::now();
+        for (ttl, at) in [(5_000, now), (9_000, now + Duration::from_millis(1_000))] {
+            let mut repeated = page(&[], Some("1"));
+            repeated.keys.push(info(bytes("k"), Some(ttl)));
+            list.push(generation, repeated, at);
+        }
+        let later = now + Duration::from_millis(2_000);
+        assert_eq!(list.ttl_at(&bytes("k"), later), KeyTtl::Remaining(8_000));
+    }
+
+    #[test]
     fn binary_keys_get_a_flat_row() {
         let binary = KvBytes(b"user:\xff".to_vec());
         let mut list = loaded("user*", &["user:1", "z\n:1"]);
@@ -410,6 +455,13 @@ mod tests {
         // A later last page does not bring back what was cut.
         list.push(generation, page(&["k1"], None), Instant::now());
         assert!(!list.status().complete);
+        // Keys are still missing after one is removed.
+        list.remove(&bytes("k1"));
+        assert!(list.status().at_cap && !list.status().complete);
+        let generation = list.begin("*");
+        assert_eq!(list.status(), ScanStatus::default());
+        list.push(generation, page(&["a"], None), Instant::now());
+        assert!(list.status().complete && !list.status().at_cap);
     }
 
     #[test]
