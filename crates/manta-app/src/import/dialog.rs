@@ -3,13 +3,13 @@
 use std::collections::BTreeMap;
 
 use manta_core::connection::{EngineKind, EnvTag};
-use manta_core::driver::{ColumnInfo, ObjectSchema, RowErrorPolicy};
+use manta_core::driver::{ColumnInfo, DataModel, ObjectSchema, RowErrorPolicy};
 
 use crate::grid::{object_ref, split_object_ref};
 
 use super::infer::{build_create_table_sql, infer_columns, sanitize_table_name};
 use super::run::{DataImportRequest, SqlImportRequest};
-use super::{CsvImportOptions, FileProbe, InferredColumn, SampledData};
+use super::{CsvImportOptions, DataFormat, FileProbe, ImportFileKind, InferredColumn, SampledData};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetMode {
@@ -167,6 +167,14 @@ impl ImportDataModel {
         };
 
         let inferred_cols = infer_columns(engine, &sample);
+        // Standalone Document databases do not support multi-document transactions;
+        // default to non-transactional StopKeep so imports work out of the box.
+        let single_transaction = spec.data_model != DataModel::Document;
+        let on_error = if single_transaction {
+            RowErrorPolicy::Rollback
+        } else {
+            RowErrorPolicy::StopKeep
+        };
         let mut model = Self {
             engine,
             env_tag,
@@ -181,12 +189,31 @@ impl ImportDataModel {
             new_table_name,
             mappings: Vec::new(),
             inferred_cols,
-            single_transaction: true,
-            on_error: RowErrorPolicy::Rollback,
+            single_transaction,
+            on_error,
             prod_confirm: String::new(),
         };
         model.rebuild_mappings();
         model
+    }
+
+    pub fn is_document_engine(&self) -> bool {
+        self.engine.spec().data_model == DataModel::Document
+    }
+
+    /// True when importing JSON or NDJSON into a `DataModel::Document` engine:
+    /// bypasses SQL DDL & column mapping and streams raw JSON objects directly.
+    pub fn is_document_raw_mode(&self) -> bool {
+        self.is_document_engine()
+            && matches!(
+                self.probe.kind,
+                ImportFileKind::Data(DataFormat::JsonArray | DataFormat::JsonLines)
+            )
+    }
+
+    /// True when importing tabular data (CSV/TSV/XLSX) into a `DataModel::Document` engine.
+    pub fn is_document_tabular_mode(&self) -> bool {
+        self.is_document_engine() && !self.is_document_raw_mode()
     }
 
     pub fn available_schemas(&self) -> Vec<String> {
@@ -236,7 +263,7 @@ impl ImportDataModel {
 
     /// Stable key for remembering column mappings per `(database, target_table)`.
     pub fn mapping_key(&self) -> Option<String> {
-        if self.target_mode != TargetMode::Existing {
+        if self.is_document_engine() || self.target_mode != TargetMode::Existing {
             return None;
         }
         let tbl = self.existing_table.as_deref()?;
@@ -324,6 +351,16 @@ impl ImportDataModel {
     }
 
     pub fn mapped_count(&self) -> usize {
+        if self.is_document_raw_mode() {
+            return 1;
+        }
+        if self.is_document_tabular_mode() {
+            return self
+                .inferred_cols
+                .iter()
+                .filter(|c| !c.name.trim().is_empty())
+                .count();
+        }
         match self.target_mode {
             TargetMode::Existing => self
                 .mappings
@@ -339,7 +376,7 @@ impl ImportDataModel {
     }
 
     pub fn unmapped_not_null_warnings(&self) -> Vec<String> {
-        if self.target_mode != TargetMode::Existing {
+        if self.is_document_engine() || self.target_mode != TargetMode::Existing {
             return Vec::new();
         }
         let Some(schema) = self.selected_table_schema() else {
@@ -396,55 +433,82 @@ impl ImportDataModel {
         )
     }
 
+    fn validate_inferred_cols(&self) -> Option<String> {
+        if self.inferred_cols.is_empty() {
+            return Some("At least one column is required".into());
+        }
+        let mut seen: Vec<&str> = Vec::new();
+        for c in &self.inferred_cols {
+            let cn = c.name.trim();
+            if cn.is_empty() {
+                return Some("Column names cannot be empty".into());
+            }
+            if c.data_type.trim().is_empty() {
+                return Some(format!("Column \"{cn}\" needs a type"));
+            }
+            if seen.iter().any(|s| s.eq_ignore_ascii_case(cn)) {
+                return Some(format!("Duplicate column name \"{cn}\""));
+            }
+            seen.push(cn);
+        }
+        None
+    }
+
     pub fn validation_error(&self) -> Option<String> {
+        let noun = if self.is_document_engine() {
+            "collection"
+        } else {
+            "table"
+        };
+        let noun_cap = if self.is_document_engine() {
+            "Collection"
+        } else {
+            "Table"
+        };
         match self.target_mode {
             TargetMode::Existing => {
                 if self.selected_table_schema().is_none() {
-                    return Some("Select a target table".into());
+                    return Some(format!("Select a target {noun}"));
                 }
-                if self.mapped_count() == 0 {
-                    return Some("Map at least one source column".into());
-                }
-                let mut seen: Vec<&str> = Vec::new();
-                for m in &self.mappings {
-                    if let Some(target) = m.target_column.as_deref() {
-                        if seen.iter().any(|s| s.eq_ignore_ascii_case(target)) {
-                            return Some(format!(
-                                "Column \"{target}\" is mapped more than once"
-                            ));
+                if self.is_document_raw_mode() {
+                    // Raw JSON/NDJSON documents require no column mapping.
+                } else if self.is_document_tabular_mode() {
+                    if let Some(err) = self.validate_inferred_cols() {
+                        return Some(err);
+                    }
+                } else {
+                    if self.mapped_count() == 0 {
+                        return Some("Map at least one source column".into());
+                    }
+                    let mut seen: Vec<&str> = Vec::new();
+                    for m in &self.mappings {
+                        if let Some(target) = m.target_column.as_deref() {
+                            if seen.iter().any(|s| s.eq_ignore_ascii_case(target)) {
+                                return Some(format!(
+                                    "Column \"{target}\" is mapped more than once"
+                                ));
+                            }
+                            seen.push(target);
                         }
-                        seen.push(target);
                     }
                 }
             }
             TargetMode::New => {
                 let name = self.new_table_name.trim();
                 if name.is_empty() {
-                    return Some("Enter a table name".into());
+                    return Some(format!("Enter a {noun} name"));
                 }
                 let target_ref = object_ref(self.engine, self.new_schema.as_deref(), name);
                 if self.tables.iter().any(|t| {
                     object_ref(self.engine, t.schema.as_deref(), &t.name)
                         .eq_ignore_ascii_case(&target_ref)
                 }) {
-                    return Some(format!("Table \"{target_ref}\" already exists"));
+                    return Some(format!("{noun_cap} \"{target_ref}\" already exists"));
                 }
-                if self.inferred_cols.is_empty() {
-                    return Some("At least one column is required".into());
-                }
-                let mut seen: Vec<&str> = Vec::new();
-                for c in &self.inferred_cols {
-                    let cn = c.name.trim();
-                    if cn.is_empty() {
-                        return Some("Column names cannot be empty".into());
-                    }
-                    if c.data_type.trim().is_empty() {
-                        return Some(format!("Column \"{cn}\" needs a type"));
-                    }
-                    if seen.iter().any(|s| s.eq_ignore_ascii_case(cn)) {
-                        return Some(format!("Duplicate column name \"{cn}\""));
-                    }
-                    seen.push(cn);
+                if !self.is_document_raw_mode()
+                    && let Some(err) = self.validate_inferred_cols()
+                {
+                    return Some(err);
                 }
             }
         }
@@ -466,11 +530,104 @@ impl ImportDataModel {
             return Err(err);
         }
         let format = match self.probe.kind {
-            super::ImportFileKind::Data(fmt) => fmt,
-            super::ImportFileKind::Sql { .. } => {
+            ImportFileKind::Data(fmt) => fmt,
+            ImportFileKind::Sql { .. } => {
                 return Err("File is a SQL script, not a data file".into());
             }
         };
+
+        if self.is_document_raw_mode() {
+            let target_table = match self.target_mode {
+                TargetMode::Existing => {
+                    let schema = self
+                        .selected_table_schema()
+                        .ok_or_else(|| "Select a target collection".to_string())?;
+                    object_ref(self.engine, schema.schema.as_deref(), &schema.name)
+                }
+                TargetMode::New => object_ref(
+                    self.engine,
+                    self.new_schema.as_deref(),
+                    self.new_table_name.trim(),
+                ),
+            };
+            let doc_col = ColumnInfo {
+                name: "document".into(),
+                data_type: "json".into(),
+                nullable: false,
+                is_primary_key: false,
+                default_value: None,
+                is_auto_generated: false,
+                origin: None,
+                is_generated: false,
+                on_update_expr: None,
+                enum_values: Vec::new(),
+            };
+            return Ok(DataImportRequest {
+                path: self.probe.path.clone(),
+                file_name: self.probe.file_name.clone(),
+                format,
+                csv_opts: self.csv_opts,
+                source_columns: vec!["document".into()],
+                create_table_sql: None,
+                target_table,
+                mapped_columns: vec![(0, doc_col)],
+                document_raw_mode: true,
+                single_transaction: self.single_transaction,
+                on_error: self.on_error,
+            });
+        }
+
+        if self.is_document_tabular_mode() {
+            let target_table = match self.target_mode {
+                TargetMode::Existing => {
+                    let schema = self
+                        .selected_table_schema()
+                        .ok_or_else(|| "Select a target collection".to_string())?;
+                    object_ref(self.engine, schema.schema.as_deref(), &schema.name)
+                }
+                TargetMode::New => object_ref(
+                    self.engine,
+                    self.new_schema.as_deref(),
+                    self.new_table_name.trim(),
+                ),
+            };
+            let mapped_columns: Vec<(usize, ColumnInfo)> = self
+                .inferred_cols
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    (
+                        i,
+                        ColumnInfo {
+                            name: c.name.trim().to_string(),
+                            data_type: c.data_type.trim().to_string(),
+                            nullable: c.nullable,
+                            is_primary_key: false,
+                            default_value: None,
+                            is_auto_generated: false,
+                            origin: None,
+                            is_generated: false,
+                            on_update_expr: None,
+                            enum_values: Vec::new(),
+                        },
+                    )
+                })
+                .collect();
+            return Ok(DataImportRequest {
+                path: self.probe.path.clone(),
+                file_name: self.probe.file_name.clone(),
+                format,
+                csv_opts: self.csv_opts,
+                source_columns: self.sample.columns.clone(),
+                create_table_sql: None,
+                target_table,
+                mapped_columns,
+                document_raw_mode: false,
+                single_transaction: self.single_transaction,
+                on_error: self.on_error,
+            });
+        }
+
         let (create_table_sql, target_table, mapped_columns) = match self.target_mode {
             TargetMode::Existing => {
                 let schema = self
@@ -526,6 +683,7 @@ impl ImportDataModel {
             create_table_sql,
             target_table,
             mapped_columns,
+            document_raw_mode: false,
             single_transaction: self.single_transaction,
             on_error: self.on_error,
         })
@@ -750,5 +908,84 @@ mod tests {
         assert_eq!(model.new_schema.as_deref(), Some("sales"));
         assert_eq!(model.available_schemas(), vec!["dbo", "sales"]);
         assert_eq!(model.target_display_name(), "sales.new_orders");
+    }
+
+    fn mock_import_model(engine: EngineKind, fmt: DataFormat) -> ImportDataModel {
+        let coll = ObjectSchema {
+            name: "users".into(),
+            schema: None,
+            kind: "collection".into(),
+            columns: vec![
+                col("_id", "bson", false, None, false),
+                col("document", "json", false, None, false),
+            ],
+            indexes: vec![],
+            foreign_keys: vec![],
+        };
+        let ext = match fmt {
+            DataFormat::JsonLines => "ndjson",
+            DataFormat::JsonArray => "json",
+            DataFormat::Csv => "csv",
+            DataFormat::Tsv => "tsv",
+            DataFormat::Xlsx => "xlsx",
+        };
+        let probe = FileProbe {
+            path: PathBuf::from(format!("/tmp/users.{ext}")),
+            file_name: format!("users.{ext}"),
+            file_size: 128,
+            kind: ImportFileKind::Data(fmt),
+            detected_delimiter: Delimiter::Comma,
+        };
+        let sample = SampledData {
+            columns: vec!["name".into(), "age".into()],
+            rows: vec![vec![
+                RawCell::Text("Alice".into()),
+                RawCell::Text("30".into()),
+            ]],
+            malformed_in_sample: vec![],
+        };
+        ImportDataModel::new(
+            engine,
+            EnvTag::Local,
+            "app".into(),
+            probe,
+            CsvImportOptions::default(),
+            sample,
+            vec![coll],
+            Some("users".into()),
+        )
+    }
+
+    #[test]
+    fn import_model_supports_raw_json_and_tabular_csv_for_document_engines() {
+        let json_model = mock_import_model(EngineKind::MongoDb, DataFormat::JsonLines);
+        assert!(json_model.is_document_raw_mode());
+        assert!(json_model.can_submit());
+        let json_req = json_model.build_request().unwrap();
+        assert!(json_req.create_table_sql.is_none());
+        assert!(json_req.document_raw_mode);
+        assert_eq!(json_req.mapped_columns.len(), 1);
+        assert_eq!(json_req.mapped_columns[0].1.name, "document");
+
+        let csv_model = mock_import_model(EngineKind::MongoDb, DataFormat::Csv);
+        assert!(!csv_model.is_document_raw_mode());
+        assert!(csv_model.can_submit());
+        let csv_req = csv_model.build_request().unwrap();
+        assert!(csv_req.create_table_sql.is_none());
+        assert!(!csv_req.document_raw_mode);
+        assert_eq!(csv_req.mapped_columns.len(), 2);
+        assert_eq!(csv_req.mapped_columns[0].1.name, "name");
+        assert_eq!(csv_req.mapped_columns[0].1.data_type, "String");
+        assert_eq!(csv_req.mapped_columns[1].1.name, "age");
+        assert_eq!(csv_req.mapped_columns[1].1.data_type, "Int");
+
+        // New collection mode on Document engine also skips SQL DDL.
+        let mut new_csv = mock_import_model(EngineKind::MongoDb, DataFormat::Csv);
+        new_csv.target_mode = TargetMode::New;
+        new_csv.new_table_name = "imported_users".into();
+        assert!(new_csv.can_submit());
+        let new_req = new_csv.build_request().unwrap();
+        assert!(new_req.create_table_sql.is_none());
+        assert_eq!(new_req.target_table, "imported_users");
     }
 }

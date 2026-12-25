@@ -157,7 +157,10 @@ impl DashboardDialect for MySqlDashboard {
             | MaintenanceOp::VacuumAnalyze
             | MaintenanceOp::Reindex
             | MaintenanceOp::IntegrityCheck
-            | MaintenanceOp::Checkpoint => OpScopeKind::DatabaseOnly,
+            | MaintenanceOp::Checkpoint
+            | MaintenanceOp::MongoValidate
+            | MaintenanceOp::MongoCollStats
+            | MaintenanceOp::MongoCompact => OpScopeKind::DatabaseOnly,
         }
     }
 
@@ -182,7 +185,10 @@ impl DashboardDialect for MySqlDashboard {
             | MaintenanceOp::VacuumAnalyze
             | MaintenanceOp::Reindex
             | MaintenanceOp::IntegrityCheck
-            | MaintenanceOp::Checkpoint => {
+            | MaintenanceOp::Checkpoint
+            | MaintenanceOp::MongoValidate
+            | MaintenanceOp::MongoCollStats
+            | MaintenanceOp::MongoCompact => {
                 Err(format!("{} is not supported on this engine.", op.label()))
             }
         }

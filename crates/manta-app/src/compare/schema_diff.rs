@@ -1530,6 +1530,7 @@ mod tests {
             is_primary: false,
             constraint_name: None,
             is_immutable: false,
+            ..Default::default()
         });
         src_orders.foreign_keys.push(ForeignKeyInfo {
             name: Some("orders_ibfk_1".to_string()),
@@ -1549,6 +1550,7 @@ mod tests {
             is_primary: false,
             constraint_name: None,
             is_immutable: false,
+            ..Default::default()
         });
         tgt_orders.foreign_keys.push(ForeignKeyInfo {
             name: Some("fk_orders_user".to_string()),
@@ -1625,6 +1627,7 @@ mod tests {
             is_primary: false,
             constraint_name: None,
             is_immutable: false,
+            ..Default::default()
         });
         src_mod.indexes.push(IndexInfo {
             name: "idx_same".to_string(),
@@ -1633,6 +1636,7 @@ mod tests {
             is_primary: false,
             constraint_name: None,
             is_immutable: false,
+            ..Default::default()
         });
         src_mod.foreign_keys.push(ForeignKeyInfo {
             name: Some("fk_new".to_string()),
@@ -1652,6 +1656,7 @@ mod tests {
             is_primary: false,
             constraint_name: None,
             is_immutable: false,
+            ..Default::default()
         });
         tgt_mod.indexes.push(IndexInfo {
             name: "idx_same".to_string(),
@@ -1660,6 +1665,7 @@ mod tests {
             is_primary: false,
             constraint_name: None,
             is_immutable: false,
+            ..Default::default()
         });
         tgt_mod.foreign_keys.push(ForeignKeyInfo {
             name: Some("fk_old".to_string()),
@@ -1780,6 +1786,7 @@ mod tests {
             is_primary: false,
             constraint_name: None,
             is_immutable: true,
+            ..Default::default()
         });
         let imm_idx_tgt = table("existing", vec![pk_tgt, auto_tgt, gen_tgt, onupd_tgt]);
 

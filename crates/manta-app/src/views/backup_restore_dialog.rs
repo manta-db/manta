@@ -36,8 +36,8 @@ use manta_app::ui::theme_runtime::{
 };
 use manta_app::ui::tokens::TypeRole;
 use manta_core::connection::{AccessMode, ConnectionConfig, EnvTag, WorktreeKey};
+use manta_core::driver::{DataModel, DriverProvider as _};
 use manta_core::engine_spec::ConnectionFormKind;
-use manta_core::driver::DriverProvider as _;
 use manta_drivers::manager::ConnectionManager;
 use manta_drivers::ssh::SshTunnelManager;
 use manta_drivers::store::ConnectionStore;
@@ -162,14 +162,15 @@ impl BackupRestoreDialog {
                 .default_value(default_file_str)
         });
         let input_file = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("/path/to/backup-file (.sql, .sql.gz, .dump, .db, .duckdb)")
+            InputState::new(window, cx).placeholder(
+                "/path/to/backup-file (.sql, .sql.gz, .dump, .db, .duckdb, .archive, .archive.gz)",
+            )
         });
         let prod_confirm = cx.new(|cx| {
             InputState::new(window, cx).placeholder(format!("Type {} to confirm", worktree.database))
         });
         let custom_tool_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("/path/to/pg_dump or mysqldump (optional)")
+            InputState::new(window, cx).placeholder("/path/to/cli-binary (optional)")
         });
 
         let sub_input = cx.subscribe_in(&input_file, window, |this, _, event, window, cx| {
@@ -508,6 +509,7 @@ impl BackupRestoreDialog {
         let current_gen = self.probe_gen;
         if raw.is_empty() {
             self.restore_probe = None;
+            self.restore_opts.source_database = None;
             self.sync_custom_tool_for_kind(window, cx);
             self.refresh_tool_detection(cx);
             cx.notify();
@@ -527,6 +529,14 @@ impl BackupRestoreDialog {
                 if dialog.probe_gen != current_gen || dialog.running {
                     return;
                 }
+                dialog.restore_opts.source_database = match &probe {
+                    Ok(p) if p.source_databases.len() == 1 => Some(p.source_databases[0].clone()),
+                    Ok(p) if p.source_databases.len() > 1 => p
+                        .source_databases
+                        .contains(&dialog.worktree.database)
+                        .then(|| dialog.worktree.database.clone()),
+                    _ => None,
+                };
                 dialog.restore_probe = Some(probe);
                 dialog.status_error = None;
                 dialog.sync_custom_tool_for_kind(window, cx);
@@ -553,7 +563,10 @@ impl BackupRestoreDialog {
             let mut tables: Vec<String> = schema
                 .objects
                 .into_iter()
-                .filter(|o| o.kind.eq_ignore_ascii_case("table"))
+                .filter(|o| {
+                    o.kind.eq_ignore_ascii_case("table")
+                        || o.kind.eq_ignore_ascii_case("collection")
+                })
                 .map(|t| object_ref(engine, t.schema.as_deref(), &t.name))
                 .collect();
             tables.sort();
@@ -621,21 +634,35 @@ impl BackupRestoreDialog {
             && self.table_scope == TableScope::Selected
             && self.selected_tables.is_empty()
         {
-            self.status_error = Some("Select at least one table to back up.".into());
+            let noun = if self.conn.engine.spec().data_model == DataModel::Document {
+                "collection"
+            } else {
+                "table"
+            };
+            self.status_error = Some(format!("Select at least one {noun} to back up."));
             cx.notify();
             return;
         }
 
         let mut opts = self.backup_opts.clone();
-        opts.tables = if !self.backup_opts.format.is_single_file_snapshot()
+        if !self.backup_opts.format.is_single_file_snapshot()
             && self.table_scope == TableScope::Selected
         {
             let mut list: Vec<String> = self.selected_tables.iter().cloned().collect();
             list.sort();
-            list
+            let mut excluded: Vec<String> = self
+                .available_tables
+                .iter()
+                .filter(|t| !self.selected_tables.contains(*t))
+                .cloned()
+                .collect();
+            excluded.sort();
+            opts.tables = list;
+            opts.exclude_tables = excluded;
         } else {
-            Vec::new()
-        };
+            opts.tables = Vec::new();
+            opts.exclude_tables = Vec::new();
+        }
         let custom_tool = self.custom_tool_input.read(cx).value().trim().to_string();
         opts.custom_tool_path = (!custom_tool.is_empty()).then(|| PathBuf::from(custom_tool));
 
@@ -698,11 +725,17 @@ impl BackupRestoreDialog {
         if self.running || self.conn.access_mode == AccessMode::ReadOnly {
             return;
         }
-        let Some(Ok(_)) = &self.restore_probe else {
+        let Some(Ok(probe)) = &self.restore_probe else {
             self.status_error = Some("Select a valid backup file to restore.".into());
             cx.notify();
             return;
         };
+        if probe.source_databases.len() > 1 && self.restore_opts.source_database.is_none() {
+            self.status_error =
+                Some("Select a source database from the archive before restoring.".into());
+            cx.notify();
+            return;
+        }
         if self.conn.env_tag == EnvTag::Prod
             && self.prod_confirm.read(cx).value().trim() != self.worktree.database
         {
@@ -810,7 +843,10 @@ impl BackupRestoreDialog {
         if matches!(self.tool_status, ToolStatus::Missing { .. } | ToolStatus::Checking) {
             return false;
         }
-        if !matches!(self.restore_probe, Some(Ok(_))) {
+        let Some(Ok(probe)) = &self.restore_probe else {
+            return false;
+        };
+        if probe.source_databases.len() > 1 && self.restore_opts.source_database.is_none() {
             return false;
         }
         if self.conn.env_tag == EnvTag::Prod
@@ -1048,9 +1084,13 @@ impl Render for BackupRestoreDialog {
                 BackupRestoreTab::Backup => {
                     let formats = BackupFormat::formats_for(self.conn.engine);
                     let is_single_file_snapshot = self.backup_opts.format.is_single_file_snapshot();
+                    let show_sql_opts = dialect.is_none_or(|d| d.supports_sql_dump_options());
                     let show_single_tx =
                         dialect.is_some_and(|d| d.supports_backup_single_transaction());
                     let show_routines = dialect.is_some_and(|d| d.supports_backup_routines());
+                    let is_document = self.conn.engine.spec().data_model == DataModel::Document;
+                    let obj_plural_cap = if is_document { "Collections" } else { "Tables" };
+                    let obj_plural_low = if is_document { "collections" } else { "tables" };
                     let scope = self.table_scope;
                     let selected_count = self.selected_tables.len();
                     let total_tables = self.available_tables.len();
@@ -1130,70 +1170,77 @@ impl Render for BackupRestoreDialog {
                         )
                         // SQL / archive options (hidden for single-file binary database snapshots)
                         .when(!is_single_file_snapshot, |d| {
-                            d.child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap_3()
-                                    .child(
-                                        MantaSwitch::new("bk-schema")
-                                            .checked(self.backup_opts.include_schema)
-                                            .label("Include schema (DDL)")
-                                            .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                                this.backup_opts.include_schema = *v;
-                                                if !*v {
-                                                    this.backup_opts.add_drop = false;
-                                                }
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        MantaSwitch::new("bk-data")
-                                            .checked(self.backup_opts.include_data)
-                                            .label("Include data")
-                                            .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                                this.backup_opts.include_data = *v;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        MantaSwitch::new("bk-drop")
-                                            .checked(self.backup_opts.add_drop)
-                                            .disabled(!self.backup_opts.include_schema)
-                                            .label("Add DROP statements")
-                                            .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                                this.backup_opts.add_drop = *v;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .when(show_single_tx, |d| {
-                                        d.child(
-                                            MantaSwitch::new("bk-single-tx")
-                                                .checked(self.backup_opts.single_transaction)
-                                                .label("Single transaction")
+                            d.when(show_sql_opts, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_3()
+                                        .child(
+                                            MantaSwitch::new("bk-schema")
+                                                .checked(self.backup_opts.include_schema)
+                                                .label("Include schema (DDL)")
                                                 .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                                    this.backup_opts.single_transaction = *v;
+                                                    this.backup_opts.include_schema = *v;
+                                                    if !*v {
+                                                        this.backup_opts.add_drop = false;
+                                                    }
                                                     cx.notify();
                                                 })),
                                         )
-                                    })
-                                    .when(show_routines, |d| {
-                                        d.child(
-                                            MantaSwitch::new("bk-routines")
-                                                .checked(self.backup_opts.include_routines)
-                                                .disabled(
-                                                    !self.backup_opts.include_schema
-                                                        || scope == TableScope::Selected,
-                                                )
-                                                .label("Include routines")
+                                        .child(
+                                            MantaSwitch::new("bk-data")
+                                                .checked(self.backup_opts.include_data)
+                                                .label("Include data")
                                                 .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                                    this.backup_opts.include_routines = *v;
+                                                    this.backup_opts.include_data = *v;
                                                     cx.notify();
                                                 })),
                                         )
-                                    }),
-                            )
-                            // Table scope selector
+                                        .child(
+                                            MantaSwitch::new("bk-drop")
+                                                .checked(self.backup_opts.add_drop)
+                                                .disabled(!self.backup_opts.include_schema)
+                                                .label("Add DROP statements")
+                                                .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                                    this.backup_opts.add_drop = *v;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .when(show_single_tx, |d| {
+                                            d.child(
+                                                MantaSwitch::new("bk-single-tx")
+                                                    .checked(self.backup_opts.single_transaction)
+                                                    .label("Single transaction")
+                                                    .on_click(cx.listener(
+                                                        |this, v: &bool, _, cx| {
+                                                            this.backup_opts.single_transaction =
+                                                                *v;
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                        .when(show_routines, |d| {
+                                            d.child(
+                                                MantaSwitch::new("bk-routines")
+                                                    .checked(self.backup_opts.include_routines)
+                                                    .disabled(
+                                                        !self.backup_opts.include_schema
+                                                            || scope == TableScope::Selected,
+                                                    )
+                                                    .label("Include routines")
+                                                    .on_click(cx.listener(
+                                                        |this, v: &bool, _, cx| {
+                                                            this.backup_opts.include_routines = *v;
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                        }),
+                                )
+                            })
+                            // Table / collection scope selector
                             .child(
                                 div()
                                     .flex()
@@ -1208,11 +1255,11 @@ impl Render for BackupRestoreDialog {
                                                 div()
                                                     .type_role(TypeRole::Body)
                                                     .font_weight(FontWeight::MEDIUM)
-                                                    .child("Tables"),
+                                                    .child(obj_plural_cap),
                                             )
                                             .child(
                                                 MantaButton::new("scope-all-tables")
-                                                    .label("All tables")
+                                                    .label(format!("All {obj_plural_low}"))
                                                     .ghost()
                                                     .selected(scope == TableScope::All)
                                                     .on_click(cx.listener(
@@ -1229,7 +1276,7 @@ impl Render for BackupRestoreDialog {
                                                             "Selected ({selected_count}/{total_tables})"
                                                         )
                                                     } else {
-                                                        "Selected tables".to_string()
+                                                        format!("Selected {obj_plural_low}")
                                                     })
                                                     .ghost()
                                                     .selected(scope == TableScope::Selected)
@@ -1263,7 +1310,9 @@ impl Render for BackupRestoreDialog {
                                                         div()
                                                             .type_role(TypeRole::Secondary)
                                                             .text_color(rgb(p.muted))
-                                                            .child("Loading tables…"),
+                                                            .child(format!(
+                                                                "Loading {obj_plural_low}…"
+                                                            )),
                                                     )
                                                 })
                                                 .when(
@@ -1279,12 +1328,16 @@ impl Render for BackupRestoreDialog {
                                                                     div()
                                                                         .type_role(TypeRole::Secondary)
                                                                         .text_color(rgb(p.muted))
-                                                                        .child("No tables loaded."),
+                                                                        .child(format!(
+                                                                            "No {obj_plural_low} loaded."
+                                                                        )),
                                                                 )
                                                                 .child(
                                                                     ghost_button(
                                                                         "reload-bk-tables",
-                                                                        "Load tables",
+                                                                        format!(
+                                                                            "Load {obj_plural_low}"
+                                                                        ),
                                                                         Some(IconName::RefreshCw),
                                                                     )
                                                                     .on_click(cx.listener(
@@ -1451,16 +1504,120 @@ impl Render for BackupRestoreDialog {
                                         ),
                                 )
                                 .when_some(self.restore_probe.clone(), |d, res| match res {
-                                    Ok(probe) => d.child(
-                                        div()
-                                            .type_role(TypeRole::Secondary)
-                                            .text_color(rgb(p.success))
-                                            .child(format!(
-                                                "Detected: {} · {}",
-                                                probe.format.label(),
-                                                format_bytes(probe.file_size)
-                                            )),
-                                    ),
+                                    Ok(probe) => {
+                                        let target_db = self.worktree.database.clone();
+                                        let selected_src =
+                                            self.restore_opts.source_database.clone();
+                                        let multi_db = probe.source_databases.len() > 1;
+                                        let single_src = (probe.source_databases.len() == 1)
+                                            .then(|| probe.source_databases[0].clone());
+                                        let active_src = selected_src.or(single_src);
+                                        let remap_banner = active_src.as_deref().and_then(|src| {
+                                            (src != target_db).then(|| {
+                                                format!("Remapping {src}.* → {target_db}.*")
+                                            })
+                                        });
+                                        let src_dbs = probe.source_databases.clone();
+                                        d.child(
+                                            div()
+                                                .type_role(TypeRole::Secondary)
+                                                .text_color(rgb(p.success))
+                                                .child(format!(
+                                                    "Detected: {} · {}",
+                                                    probe.format.label(),
+                                                    format_bytes(probe.file_size)
+                                                )),
+                                        )
+                                        .when(multi_db, |d| {
+                                            d.child(
+                                                div()
+                                                    .mt_1()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .type_role(TypeRole::Secondary)
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(rgb(p.text))
+                                                            .child("Source database in archive"),
+                                                    )
+                                                    .child(
+                                                        div().flex().flex_wrap().gap_1p5().children(
+                                                            src_dbs.into_iter().enumerate().map(
+                                                                |(idx, db)| {
+                                                                    let active = self
+                                                                        .restore_opts
+                                                                        .source_database
+                                                                        .as_deref()
+                                                                        == Some(db.as_str());
+                                                                    let db_click = db.clone();
+                                                                    MantaButton::new(
+                                                                        SharedString::from(
+                                                                            format!(
+                                                                                "rs-src-db-{idx}"
+                                                                            ),
+                                                                        ),
+                                                                    )
+                                                                    .label(db)
+                                                                    .ghost()
+                                                                    .selected(active)
+                                                                    .disabled(read_only)
+                                                                    .on_click(cx.listener(
+                                                                        move |this,
+                                                                              _: &ClickEvent,
+                                                                              _,
+                                                                              cx| {
+                                                                            this.restore_opts
+                                                                                .source_database =
+                                                                                Some(
+                                                                                    db_click.clone(),
+                                                                                );
+                                                                            this.status_error =
+                                                                                None;
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                },
+                                                            ),
+                                                        ),
+                                                    )
+                                                    .when(
+                                                        self.restore_opts.source_database.is_none(),
+                                                        |d| {
+                                                            d.child(
+                                                                div()
+                                                                    .type_role(TypeRole::Secondary)
+                                                                    .text_color(rgb(p.warning))
+                                                                    .child(format!(
+                                                                        "Select which archive database to restore into '{target_db}'."
+                                                                    )),
+                                                            )
+                                                        },
+                                                    ),
+                                            )
+                                        })
+                                        .when_some(remap_banner, |d, banner| {
+                                            d.child(
+                                                div()
+                                                    .mt_1()
+                                                    .px_2p5()
+                                                    .py_1()
+                                                    .corner_sm()
+                                                    .border_1()
+                                                    .border_color(with_alpha(p.accent, 0.4))
+                                                    .bg(rgb(composite(
+                                                        p.accent,
+                                                        ACCESS_PILL_ALPHA,
+                                                        p.panel,
+                                                    )))
+                                                    .type_role(TypeRole::Secondary)
+                                                    .font_family(mono_font(cx))
+                                                    .text_color(rgb(p.accent))
+                                                    .child(banner),
+                                            )
+                                        })
+                                    }
                                     Err(err) => d.child(
                                         div()
                                             .type_role(TypeRole::Secondary)

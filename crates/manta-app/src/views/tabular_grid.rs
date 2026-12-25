@@ -923,6 +923,7 @@ impl TableView {
             sort: Vec::new(),
             filter: Some(target.filter),
             include_row_id: false,
+            ..Default::default()
         };
         let job = self.runtime.spawn(async move {
             let driver = manager.driver(&conn).await?;
@@ -989,6 +990,7 @@ impl TableView {
             sort: self.sort.clone(),
             filter: self.filter.clone(),
             include_row_id,
+            ..Default::default()
         };
         let manager = self.manager.clone();
         let (conn, db) = (self.key.connection_id.clone(), self.key.database.clone());

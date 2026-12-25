@@ -84,6 +84,15 @@ pub(super) fn render_header_menu(
                 IconName::TableProperties,
                 Box::new(move |this, window, cx| this.open_new_table(k_nt.clone(), None, window, cx)),
             ));
+        } else if !read_only && spec.data_model == DataModel::Document {
+            let k_nc = k();
+            menu = menu.item(item(
+                "New Collection…",
+                IconName::Plus,
+                Box::new(move |this, window, cx| {
+                    this.open_new_collection_modal(k_nc.clone(), window, cx)
+                }),
+            ));
         }
 
         let show_er = spec.data_model == DataModel::Tabular;

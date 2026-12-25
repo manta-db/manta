@@ -4053,6 +4053,7 @@ fn committed_object_schema(state: &SchemaEditorState) -> Option<ObjectSchema> {
             is_primary: i.is_primary,
             constraint_name: i.constraint_name.clone(),
             is_immutable: i.is_immutable,
+            ..Default::default()
         })
         .collect();
 
@@ -4308,6 +4309,7 @@ mod tests {
                 is_primary: false,
                 constraint_name: None,
                 is_immutable: false,
+                ..Default::default()
             }],
             foreign_keys: Vec::new(),
         };

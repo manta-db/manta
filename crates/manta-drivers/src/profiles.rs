@@ -282,6 +282,20 @@ where
                 expand_opt_str(catalog, lookup);
                 expand_opt_str(aws_profile, lookup);
             }
+            EngineOptions::MongoDb {
+                use_srv: _,
+                additional_hosts,
+                auth_source,
+                replica_set,
+                read_preference,
+            } => {
+                for host in additional_hosts.iter_mut() {
+                    *host = expand_env_vars(host, lookup);
+                }
+                expand_opt_str(auth_source, lookup);
+                expand_opt_str(replica_set, lookup);
+                expand_opt_str(read_preference, lookup);
+            }
         }
     }
 }

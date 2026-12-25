@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use manta_core::connection::{
     AccessMode, ConnectionConfig, EngineKind, EngineOptions, HttpAuthMode, ResolvedSecrets,
 };
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
 use super::dialect::{CliCommandContext, backup_dialect, interactive_cli_dialect};
 use super::temp_secrets::TempSecretDir;
@@ -33,6 +34,9 @@ pub enum ToolKind {
     SnowCli,
     BigQueryCli,
     DatabricksCli,
+    MongoDump,
+    MongoRestore,
+    Mongosh,
 }
 
 fn is_mariadb_flavor(engine: EngineKind) -> bool {
@@ -64,6 +68,9 @@ impl ToolKind {
             (Self::SnowCli, _) => "snow",
             (Self::BigQueryCli, _) => "bq",
             (Self::DatabricksCli, _) => "databricks",
+            (Self::MongoDump, _) => "mongodump",
+            (Self::MongoRestore, _) => "mongorestore",
+            (Self::Mongosh, _) => "mongosh",
         }
     }
 
@@ -106,6 +113,12 @@ impl ToolKind {
             (Self::DatabricksCli, _) => {
                 "Install the Databricks CLI (`brew install databricks/tap/databricks`) or set a custom binary path."
             }
+            (Self::MongoDump | Self::MongoRestore, _) => {
+                "Install MongoDB Database Tools (e.g. `brew install mongodb-database-tools` or download from mongodb.com/try/download/database-tools) or set a custom binary path."
+            }
+            (Self::Mongosh, _) => {
+                "Install MongoDB Shell (e.g. `brew install mongosh` or download from mongodb.com/try/download/shell) or set a custom binary path."
+            }
         }
     }
 
@@ -130,6 +143,9 @@ impl ToolKind {
             (Self::SnowCli, _) => &["snow"],
             (Self::BigQueryCli, _) => &["bq"],
             (Self::DatabricksCli, _) => &["databricks"],
+            (Self::MongoDump, _) => &["mongodump"],
+            (Self::MongoRestore, _) => &["mongorestore"],
+            (Self::Mongosh, _) => &["mongosh"],
         }
     }
 }
@@ -182,6 +198,7 @@ const AMBIENT_ENV_SCRUB: &[&str] = &[
     "SNOWFLAKE_TOKEN",
     "DATABRICKS_TOKEN",
     "DATABRICKS_HOST",
+    "MANTA_MONGO_URI",
 ];
 
 /// Pure, testable process specification built before spawning a database CLI.
@@ -483,8 +500,14 @@ pub fn build_pg_dump_command(
     match opts.format {
         BackupFormat::PgCustom => args.push("-Fc".to_string()),
         BackupFormat::SqlPlain | BackupFormat::SqlGzip => args.push("-Fp".to_string()),
-        BackupFormat::SqliteFile | BackupFormat::DuckDbFile => {
-            return Err("Single-file SQLite/DuckDB formats are not valid for PostgreSQL".into());
+        BackupFormat::SqliteFile
+        | BackupFormat::DuckDbFile
+        | BackupFormat::MongoArchive
+        | BackupFormat::MongoArchiveGzip => {
+            return Err(format!(
+                "{} format is not valid for PostgreSQL",
+                opts.format.label()
+            ));
         }
     }
 
@@ -562,8 +585,14 @@ pub fn build_pg_restore_command(
                 args.push("--file=-".to_string());
             }
         }
-        RestoreFormat::SqliteFile | RestoreFormat::DuckDbFile => {
-            return Err("SQLite/DuckDB database files cannot be restored into PostgreSQL".into());
+        RestoreFormat::SqliteFile
+        | RestoreFormat::DuckDbFile
+        | RestoreFormat::MongoArchive
+        | RestoreFormat::MongoArchiveGzip => {
+            return Err(format!(
+                "{} cannot be restored into PostgreSQL",
+                format.label()
+            ));
         }
     }
 
@@ -1459,6 +1488,397 @@ pub(super) fn append_mysql_connection(
         }
     }
     Ok(())
+}
+
+/// Builds a MongoDB connection URI (`mongodb://` or `mongodb+srv://`) honoring SSH tunnel,
+/// multi-host seedlist, credentials (percent-encoded), auth source, replica set, read preference,
+/// and TLS/mTLS settings.
+fn build_mongo_uri(
+    cfg: &ConnectionConfig,
+    secrets: &ResolvedSecrets,
+    database: &str,
+    include_db_in_path: bool,
+    tunnel_port: Option<u16>,
+    temp_dir: &mut TempSecretDir,
+) -> Result<String, String> {
+    let (use_srv, additional_hosts, auth_source, replica_set, read_preference) =
+        match &cfg.engine_options {
+            Some(EngineOptions::MongoDb {
+                use_srv,
+                additional_hosts,
+                auth_source,
+                replica_set,
+                read_preference,
+            }) => (
+                *use_srv,
+                additional_hosts.as_slice(),
+                auth_source.as_deref(),
+                replica_set.as_deref(),
+                read_preference.as_deref(),
+            ),
+            _ => (false, &[][..], None, None, None),
+        };
+
+    if use_srv && tunnel_port.is_some() {
+        return Err(
+            "Cannot use mongodb+srv:// through an SSH/SOCKS/command tunnel; use a direct seed host instead"
+                .into(),
+        );
+    }
+
+    let scheme = if use_srv { "mongodb+srv" } else { "mongodb" };
+    let mut uri = format!("{scheme}://");
+
+    let user = cfg
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty());
+    let password = secrets.password.as_deref().filter(|p| !p.is_empty());
+    if let Some(u) = user {
+        uri.push_str(&utf8_percent_encode(u, NON_ALPHANUMERIC).to_string());
+        if let Some(pw) = password {
+            uri.push(':');
+            uri.push_str(&utf8_percent_encode(pw, NON_ALPHANUMERIC).to_string());
+        }
+        uri.push('@');
+    }
+
+    let spec = cfg.engine.spec();
+    if let Some(lp) = tunnel_port {
+        uri.push_str(&format!("127.0.0.1:{lp}"));
+    } else {
+        let raw_host = cfg
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .or(spec.default_host)
+            .unwrap_or("127.0.0.1");
+        let host = validate_cli_value("Host", raw_host)?;
+        if host
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '@' | '?' | '#'))
+        {
+            return Err("Host contains disallowed whitespace or URL delimiter characters".into());
+        }
+        if use_srv {
+            uri.push_str(host);
+        } else {
+            let port = cfg
+                .port
+                .or_else(|| default_port(cfg.engine))
+                .unwrap_or(27017);
+            let host_fmt = if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]")
+            } else {
+                host.to_string()
+            };
+            uri.push_str(&format!("{host_fmt}:{port}"));
+            for extra in additional_hosts {
+                let extra = extra.trim();
+                if !extra.is_empty() {
+                    let extra = validate_cli_value("Additional host", extra)?;
+                    if extra
+                        .chars()
+                        .any(|c| c.is_whitespace() || matches!(c, '/' | '@' | '?' | '#' | ','))
+                    {
+                        return Err(
+                            "Additional host contains disallowed whitespace or URL delimiter characters"
+                                .into(),
+                        );
+                    }
+                    uri.push(',');
+                    uri.push_str(extra);
+                }
+            }
+        }
+    }
+
+    uri.push('/');
+    let mut appended_db: Option<&str> = None;
+    if include_db_in_path {
+        let resolved_db = if !database.trim().is_empty() {
+            database.trim()
+        } else {
+            cfg.default_database
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .or(spec.implicit_default_database)
+                .unwrap_or("")
+        };
+        if !resolved_db.is_empty() {
+            uri.push_str(&utf8_percent_encode(resolved_db, NON_ALPHANUMERIC).to_string());
+            appended_db = Some(resolved_db);
+        }
+    }
+
+    let mut params: Vec<(&str, String)> = Vec::new();
+    if let Some(auth_src) = auth_source.map(str::trim).filter(|s| !s.is_empty()) {
+        params.push((
+            "authSource",
+            utf8_percent_encode(auth_src, NON_ALPHANUMERIC).to_string(),
+        ));
+    } else if user.is_some() && !use_srv && appended_db.is_some_and(|db| db != "admin") {
+        params.push(("authSource", "admin".to_string()));
+    }
+    if tunnel_port.is_some() {
+        params.push(("directConnection", "true".to_string()));
+    } else if let Some(rs) = replica_set.map(str::trim).filter(|s| !s.is_empty()) {
+        params.push((
+            "replicaSet",
+            utf8_percent_encode(rs, NON_ALPHANUMERIC).to_string(),
+        ));
+    }
+    if let Some(rp) = read_preference.map(str::trim).filter(|s| !s.is_empty()) {
+        params.push((
+            "readPreference",
+            utf8_percent_encode(rp, NON_ALPHANUMERIC).to_string(),
+        ));
+    }
+    if cfg.tls.enabled {
+        params.push(("tls", "true".to_string()));
+        if cfg.tls.danger_accept_invalid_certs {
+            params.push(("tlsAllowInvalidCertificates", "true".to_string()));
+            params.push(("tlsAllowInvalidHostnames", "true".to_string()));
+        } else if tunnel_port.is_some() {
+            params.push(("tlsAllowInvalidHostnames", "true".to_string()));
+        }
+        if let Some(ca) = &cfg.tls.ca_cert_path {
+            params.push((
+                "tlsCAFile",
+                utf8_percent_encode(&ca.display().to_string(), NON_ALPHANUMERIC).to_string(),
+            ));
+        }
+        match (&cfg.tls.client_cert_path, &secrets.tls_client_key_pem) {
+            (Some(cert_path), Some(key_pem)) => {
+                let cert_pem = std::fs::read_to_string(cert_path).map_err(|e| {
+                    format!("Cannot read TLS client certificate {}: {e}", cert_path.display())
+                })?;
+                let combined = format!("{}\n{}\n", cert_pem.trim_end(), key_pem.trim_end());
+                let pem_path = temp_dir.write_secret_file(
+                    &format!("mongo-client-{}.pem", uuid::Uuid::new_v4()),
+                    combined.as_bytes(),
+                )?;
+                params.push((
+                    "tlsCertificateKeyFile",
+                    utf8_percent_encode(&pem_path.display().to_string(), NON_ALPHANUMERIC)
+                        .to_string(),
+                ));
+            }
+            (Some(_), None) => {
+                return Err(
+                    "TLS client certificate is configured, but no client key is stored".into(),
+                );
+            }
+            (None, Some(_)) => {
+                return Err(
+                    "TLS client key is stored, but no client certificate path is configured".into(),
+                );
+            }
+            (None, None) => {}
+        }
+    } else if use_srv {
+        params.push(("tls", "false".to_string()));
+    }
+
+    if !params.is_empty() {
+        uri.push('?');
+        for (i, (k, v)) in params.iter().enumerate() {
+            if i > 0 {
+                uri.push('&');
+            }
+            uri.push_str(k);
+            uri.push('=');
+            uri.push_str(v);
+        }
+    }
+
+    Ok(uri)
+}
+
+/// Writes a private `0600` `mongo-tools-*.yml` file inside `temp_dir` with a strictly
+/// YAML/JSON-escaped double-quoted `uri: "..."` entry so credentials never appear in `argv`.
+fn write_mongo_tools_config(uri: &str, temp_dir: &mut TempSecretDir) -> Result<PathBuf, String> {
+    let quoted_uri =
+        serde_json::to_string(uri).map_err(|e| format!("Failed to encode MongoDB URI: {e}"))?;
+    let yml = format!("uri: {quoted_uri}\n");
+    temp_dir.write_secret_file(
+        &format!("mongo-tools-{}.yml", uuid::Uuid::new_v4()),
+        yml.as_bytes(),
+    )
+}
+
+/// Builds the [`CommandSpec`] for a MongoDB `mongodump` backup streaming an archive to stdout.
+pub(super) fn build_mongo_dump_command(
+    tool: &ToolInfo,
+    cfg: &ConnectionConfig,
+    secrets: &ResolvedSecrets,
+    database: &str,
+    tunnel_port: Option<u16>,
+    opts: &BackupOptions,
+    temp_dir: &mut TempSecretDir,
+) -> Result<CommandSpec, String> {
+    if !matches!(
+        opts.format,
+        BackupFormat::MongoArchive | BackupFormat::MongoArchiveGzip
+    ) {
+        return Err(format!(
+            "{} format is not supported for MongoDB",
+            opts.format.label()
+        ));
+    }
+    let db = validate_cli_value("Database", database)?;
+    if db.is_empty() {
+        return Err("Target database name is required".into());
+    }
+
+    let uri = build_mongo_uri(cfg, secrets, db, false, tunnel_port, temp_dir)?;
+    let cfg_path = write_mongo_tools_config(&uri, temp_dir)?;
+
+    let mut args = vec![
+        format!("--config={}", cfg_path.display()),
+        format!("--db={db}"),
+        "--archive".to_string(),
+    ];
+    if opts.format == BackupFormat::MongoArchiveGzip {
+        args.push("--gzip".to_string());
+    }
+
+    let selected: Vec<&str> = opts
+        .tables
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if selected.len() == 1 {
+        let coll = validate_cli_value("Collection", selected[0])?;
+        args.push(format!("--collection={coll}"));
+    } else if selected.len() > 1 {
+        for excl in &opts.exclude_tables {
+            let trimmed = excl.trim();
+            if !trimmed.is_empty() {
+                let excl_coll = validate_cli_value("Excluded collection", trimmed)?;
+                args.push(format!("--excludeCollection={excl_coll}"));
+            }
+        }
+    }
+
+    Ok(CommandSpec {
+        program: tool.path.clone(),
+        args,
+        env_additions: Vec::new(),
+        env_removals: default_env_removals(),
+    })
+}
+
+/// Builds the [`CommandSpec`] for a MongoDB `mongorestore` reading an archive from stdin,
+/// with automatic cross-DB namespace remapping (`--nsInclude` / `--nsFrom` / `--nsTo`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_mongo_restore_command(
+    tool: &ToolInfo,
+    cfg: &ConnectionConfig,
+    secrets: &ResolvedSecrets,
+    database: &str,
+    tunnel_port: Option<u16>,
+    format: RestoreFormat,
+    opts: &RestoreOptions,
+    source_databases: &[String],
+    temp_dir: &mut TempSecretDir,
+) -> Result<CommandSpec, String> {
+    if !matches!(
+        format,
+        RestoreFormat::MongoArchive | RestoreFormat::MongoArchiveGzip
+    ) {
+        return Err(format!(
+            "{} cannot be restored into MongoDB",
+            format.label()
+        ));
+    }
+    let target_db = validate_cli_value("Database", database)?;
+    if target_db.is_empty() {
+        return Err("Target database name is required".into());
+    }
+
+    let explicit_src = opts
+        .source_database
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if source_databases.len() > 1 && explicit_src.is_none() {
+        return Err(
+            "Archive contains multiple databases; select a source database to restore".into(),
+        );
+    }
+    let effective_src = explicit_src.or_else(|| {
+        (source_databases.len() == 1).then(|| source_databases[0].as_str())
+    });
+
+    let uri = build_mongo_uri(cfg, secrets, target_db, false, tunnel_port, temp_dir)?;
+    let cfg_path = write_mongo_tools_config(&uri, temp_dir)?;
+
+    let mut args = vec![
+        format!("--config={}", cfg_path.display()),
+        "--archive".to_string(),
+    ];
+    if format == RestoreFormat::MongoArchiveGzip {
+        args.push("--gzip".to_string());
+    }
+    if opts.clean_before_restore {
+        args.push("--drop".to_string());
+    }
+    if opts.stop_on_error {
+        args.push("--stopOnError".to_string());
+    }
+    if let Some(src) = effective_src {
+        let src = validate_cli_value("Source database", src)?;
+        args.push(format!("--nsInclude={src}.*"));
+        if src != target_db {
+            args.push(format!("--nsFrom={src}.*"));
+            args.push(format!("--nsTo={target_db}.*"));
+        }
+    }
+
+    Ok(CommandSpec {
+        program: tool.path.clone(),
+        args,
+        env_additions: Vec::new(),
+        env_removals: default_env_removals(),
+    })
+}
+
+/// Builds the [`CommandSpec`] for an interactive `mongosh` shell session with zero secrets in
+/// `argv` (delivers `MANTA_MONGO_URI` via environment + ephemeral `0600` bootstrap `connect.js`).
+pub(super) fn build_mongosh_command(
+    tool: &ToolInfo,
+    cfg: &ConnectionConfig,
+    secrets: &ResolvedSecrets,
+    database: &str,
+    tunnel_port: Option<u16>,
+    temp_dir: &mut TempSecretDir,
+) -> Result<CommandSpec, String> {
+    let uri = build_mongo_uri(cfg, secrets, database, true, tunnel_port, temp_dir)?;
+    let bootstrap_js = "\
+const __u = process.env.MANTA_MONGO_URI;\n\
+delete process.env.MANTA_MONGO_URI;\n\
+db = connect(__u);\n";
+    let js_path = temp_dir.write_secret_file(
+        &format!("connect-{}.js", uuid::Uuid::new_v4()),
+        bootstrap_js.as_bytes(),
+    )?;
+
+    Ok(CommandSpec {
+        program: tool.path.clone(),
+        args: vec![
+            "--nodb".to_string(),
+            "--shell".to_string(),
+            "--file".to_string(),
+            js_path.display().to_string(),
+        ],
+        env_additions: vec![("MANTA_MONGO_URI".to_string(), uri)],
+        env_removals: default_env_removals(),
+    })
 }
 
 #[cfg(test)]

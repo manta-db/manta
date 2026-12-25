@@ -1208,6 +1208,7 @@ mod tests {
                     new_value: Value::Text("alice-updated".into()),
                     extra_sets: vec![("ttl".into(), Value::Int(300))],
                     limit_one: false,
+                    unset_columns: Vec::new(),
                 }),
                 RowMutation::Insert(RowInsert {
                     values: vec![

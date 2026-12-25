@@ -532,6 +532,7 @@ fn object_schema(
             is_primary,
             constraint_name: None,
             is_immutable: false,
+            ..Default::default()
         });
     }
 

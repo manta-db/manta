@@ -58,6 +58,7 @@ fn wave1_olap_engines_are_registered_with_expected_sql_quoting() {
         sort: Vec::new(),
         filter: None,
         include_row_id: false,
+        ..Default::default()
     };
     let (rs_page, rs_count) = build_page_sql_in(EngineKind::Redshift, Some("public"), &req);
     assert_eq!(
@@ -217,6 +218,7 @@ async fn run_olap_mysql_smoke(engine: EngineKind, port_env: &str, pw_env: &str) 
                 sort: Vec::new(),
                 filter: None,
                 include_row_id: false,
+                ..Default::default()
             },
         )
         .await
@@ -342,6 +344,7 @@ async fn live_questdb_smoke() {
                 sort: Vec::new(),
                 filter: None,
                 include_row_id: false,
+                ..Default::default()
             },
         )
         .await

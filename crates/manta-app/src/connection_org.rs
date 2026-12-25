@@ -658,7 +658,8 @@ fn cloud_fingerprint_parts(cfg: &ConnectionConfig) -> (String, String, String) {
             | EngineOptions::Redshift { .. }
             | EngineOptions::TrinoPresto { .. }
             | EngineOptions::Druid { .. }
-            | EngineOptions::Pinot { .. },
+            | EngineOptions::Pinot { .. }
+            | EngineOptions::MongoDb { .. },
         )
         | None => (
             normalize_host(cfg.host.as_deref()),

@@ -1,0 +1,74 @@
+{
+  "explainVersion": "1",
+  "queryPlanner": {
+    "namespace": "app.users",
+    "indexFilterSet": false,
+    "parsedQuery": {
+      "status": {
+        "$eq": "active"
+      }
+    },
+    "winningPlan": {
+      "stage": "SORT",
+      "sortPattern": {
+        "createdAt": -1
+      },
+      "memLimit": 104857600,
+      "type": "simple",
+      "inputStage": {
+        "stage": "COLLSCAN",
+        "filter": {
+          "status": {
+            "$eq": "active"
+          }
+        },
+        "direction": "forward"
+      }
+    },
+    "rejectedPlans": []
+  },
+  "executionStats": {
+    "executionSuccess": true,
+    "nReturned": 120,
+    "executionTimeMillis": 18,
+    "totalKeysExamined": 0,
+    "totalDocsExamined": 1500,
+    "executionStages": {
+      "stage": "SORT",
+      "nReturned": 120,
+      "executionTimeMillisEstimate": 17,
+      "works": 1623,
+      "advanced": 120,
+      "needTime": 1502,
+      "needYield": 0,
+      "saveState": 1,
+      "restoreState": 1,
+      "isEOF": 1,
+      "sortPattern": {
+        "createdAt": -1
+      },
+      "memLimit": 104857600,
+      "usedDisk": false,
+      "inputStage": {
+        "stage": "COLLSCAN",
+        "filter": {
+          "status": {
+            "$eq": "active"
+          }
+        },
+        "nReturned": 120,
+        "executionTimeMillisEstimate": 11,
+        "works": 1502,
+        "advanced": 120,
+        "needTime": 1381,
+        "needYield": 0,
+        "saveState": 1,
+        "restoreState": 1,
+        "isEOF": 1,
+        "direction": "forward",
+        "docsExamined": 1500
+      }
+    }
+  },
+  "ok": 1
+}

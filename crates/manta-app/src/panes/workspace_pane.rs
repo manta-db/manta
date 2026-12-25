@@ -808,6 +808,7 @@ fn tab_icon(shell: &Shell, tab: &TabState) -> IconRef {
         },
         TabKind::Cli { .. } => IconName::Terminal,
         TabKind::Table { .. } => IconName::Table,
+        TabKind::Document { .. } => IconName::Braces,
         TabKind::Schema { .. } | TabKind::NewTable { .. } => IconName::TableProperties,
         TabKind::Query { .. } => IconName::SquareCode,
         TabKind::Result { .. } => IconName::Rows3,
@@ -2144,6 +2145,11 @@ fn pane_header(
             .connection(&key.connection_id)
             .map_or(key.connection_id.as_str(), |c| c.name.as_str());
         Some(format!("{conn}/{}", key.database))
+    } else if matches!(tab.kind, TabKind::Document { .. }) {
+        shell
+            .documents
+            .get(&(key.clone(), tab.id))
+            .and_then(|(view, _)| view.read(cx).header_subtitle())
     } else {
         table.as_ref().and_then(|view| view.read(cx).header_subtitle())
     };
@@ -2157,6 +2163,10 @@ fn pane_header(
             .cli_tabs
             .get(&(key.clone(), id))
             .map(|c| c.header_controls(cx).into_any_element()),
+        TabKind::Document { .. } => shell
+            .documents
+            .get(&(key.clone(), id))
+            .map(|(view, _)| view.update(cx, |v, cx| v.header_controls(cx))),
         TabKind::NewTable { .. } => shell
             .new_tables
             .get(&(key.clone(), id))
@@ -2415,6 +2425,10 @@ fn pane_card(
                 None => empty_state(&p, "Loading…").into_any_element(),
             }
         }
+        TabKind::Document { .. } => match shell.documents.get(&(key.clone(), id)) {
+            Some((view, _)) => view.clone().into_any_element(),
+            None => empty_state(&p, "Loading…").into_any_element(),
+        },
         TabKind::NewTable { .. } => match shell.new_tables.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
             None => empty_state(&p, "Loading…").into_any_element(),

@@ -207,10 +207,52 @@ fn strip_word<'a>(s: &'a str, word: &str) -> Option<&'a str> {
     .then_some(rest)
 }
 
+/// Strips a trailing MongoDB MQL `.explain(...)` chain call, returning `(base_statement, analyze)`.
+fn strip_mongo_explain(sql: &str) -> Option<(&str, bool)> {
+    let trimmed = sql
+        .trim()
+        .trim_end_matches(|c: char| c == ';' || c.is_whitespace());
+    if !trimmed.ends_with(')') {
+        return None;
+    }
+    // Locate the matching `(` for the trailing `)`.
+    let open = trimmed.rfind('(')?;
+    let arg_raw = trimmed[open + 1..trimmed.len() - 1].trim();
+    let analyze = if arg_raw.is_empty() {
+        false
+    } else if arg_raw == "true" {
+        true
+    } else if arg_raw == "false" {
+        false
+    } else {
+        let unquoted = arg_raw
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| arg_raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))?;
+        match unquoted {
+            "queryPlanner" => false,
+            "executionStats" | "allPlansExecution" => true,
+            _ => return None,
+        }
+    };
+    let before_open = trimmed[..open].trim_end();
+    let before_explain = before_open.strip_suffix("explain")?;
+    let before_dot = before_explain.trim_end().strip_suffix('.')?;
+    let base = before_dot.trim_end();
+    if base.is_empty() || !base.ends_with(')') {
+        return None;
+    }
+    Some((base, analyze))
+}
+
 /// When `sql` starts with an EXPLAIN prefix (`EXPLAIN QUERY PLAN`, `EXPLAIN ANALYZE`,
-/// `EXPLAIN (ANALYZE, FORMAT JSON)`, `EXPLAIN FORMAT=TREE`…): the statement after it and
-/// whether the prefix asked for ANALYZE.
+/// `EXPLAIN (ANALYZE, FORMAT JSON)`, `EXPLAIN FORMAT=TREE`…) or ends with a MongoDB MQL
+/// `.explain(...)` chain: the statement without it and whether ANALYZE / `executionStats`
+/// was requested.
 pub fn strip_explain(sql: &str) -> Option<(&str, bool)> {
+    if let Some(mql) = strip_mongo_explain(sql) {
+        return Some(mql);
+    }
     let mut rest = strip_word(sql.trim_start(), "explain")?;
     let mut analyze = false;
     loop {
@@ -403,6 +445,31 @@ mod tests {
         assert_eq!(s("EXPLAIN VERBOSE select 1"), Some(("select 1", false)));
         assert_eq!(s("explained_view"), None);
         assert_eq!(s("select 'explain'"), None);
+        // Trailing MQL .explain(...) forms
+        assert_eq!(
+            s(r#"db.users.find({}).explain()"#),
+            Some((r#"db.users.find({})"#, false))
+        );
+        assert_eq!(
+            s(r#"db.users.find({}).explain("queryPlanner")"#),
+            Some((r#"db.users.find({})"#, false))
+        );
+        assert_eq!(
+            s(r#"db.users.find({}).explain("executionStats");"#),
+            Some((r#"db.users.find({})"#, true))
+        );
+        assert_eq!(
+            s(r#"db.orders.aggregate([]).explain('allPlansExecution')"#),
+            Some((r#"db.orders.aggregate([])"#, true))
+        );
+        assert_eq!(
+            s(r#"db.users.find({}).explain(true)"#),
+            Some((r#"db.users.find({})"#, true))
+        );
+        assert_eq!(
+            s(r#"db.users.find({}).explain(false)"#),
+            Some((r#"db.users.find({})"#, false))
+        );
     }
 
     #[test]

@@ -15,6 +15,7 @@ use manta_app::export::Delimiter;
 use manta_app::export::dialog::size_label;
 use manta_app::grid::object_ref;
 use manta_app::import::dialog::{ImportDataModel, TargetMode};
+use manta_app::import::infer::DOCUMENT_FIELD_TYPES;
 use manta_app::import::run::DataImportRequest;
 use manta_app::import::tabular::sample_file;
 use manta_app::import::{CsvImportDefaults, ImportFileKind};
@@ -44,6 +45,7 @@ enum ActivePopover {
     ExistingTable,
     NewSchema,
     ColumnMap(usize),
+    DocumentFieldType(usize),
 }
 
 pub struct ImportDialog {
@@ -70,9 +72,15 @@ impl ImportDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let is_doc = model.is_document_engine();
+        let new_table_placeholder = if is_doc {
+            "collection_name"
+        } else {
+            "table_name"
+        };
         let new_table_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("table_name")
+                .placeholder(new_table_placeholder)
                 .default_value(model.new_table_name.clone())
         });
         let prod_placeholder = model.prod_confirm_target();
@@ -298,15 +306,18 @@ impl ImportDialog {
 
     fn render_target_row(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let mode = self.model.target_mode;
+        let is_doc = self.model.is_document_engine();
         let weak = cx.entity().downgrade();
 
         let target_control = match mode {
             TargetMode::Existing => {
-                let current = self
-                    .model
-                    .existing_table
-                    .clone()
-                    .unwrap_or_else(|| "Select table…".into());
+                let current = self.model.existing_table.clone().unwrap_or_else(|| {
+                    if is_doc {
+                        "Select collection…".into()
+                    } else {
+                        "Select table…".into()
+                    }
+                });
                 let open = self.active_popover == Some(ActivePopover::ExistingTable);
                 let tables: Vec<String> = self
                     .model
@@ -459,7 +470,11 @@ impl ImportDialog {
                     .overflow_hidden()
                     .child(
                         MantaButton::new("import-mode-existing")
-                            .label("Existing table")
+                            .label(if is_doc {
+                                "Existing collection"
+                            } else {
+                                "Existing table"
+                            })
                             .ghost()
                             .selected(mode == TargetMode::Existing)
                             .disabled(self.model.tables.is_empty())
@@ -473,7 +488,11 @@ impl ImportDialog {
                     )
                     .child(
                         MantaButton::new("import-mode-new")
-                            .label("New table")
+                            .label(if is_doc {
+                                "New collection"
+                            } else {
+                                "New table"
+                            })
                             .ghost()
                             .selected(mode == TargetMode::New)
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -896,21 +915,177 @@ impl ImportDialog {
             })
     }
 
+    fn render_document_raw_section(&self, p: &Palette) -> Div {
+        div()
+            .flex()
+            .items_start()
+            .gap_2()
+            .px_3()
+            .py_2p5()
+            .corner_md()
+            .border_1()
+            .border_color(rgb(p.border))
+            .bg(rgb(p.panel))
+            .type_role(TypeRole::Secondary)
+            .text_color(rgb(p.muted))
+            .child(format!(
+                "Raw document import ({} sampled documents): each JSON object is inserted directly without schema mapping or DDL. Extended JSON types ($oid, $date, $numberInt, $numberDecimal) are preserved.",
+                self.model.sample.rows.len()
+            ))
+    }
+
+    fn render_document_fields_section(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let rows = self
+            .model
+            .inferred_cols
+            .iter()
+            .enumerate()
+            .map(|(idx, col)| {
+                let name_in = &self.col_name_inputs[idx];
+                let weak = cx.entity().downgrade();
+                let open = self.active_popover == Some(ActivePopover::DocumentFieldType(idx));
+                let cur_type = col.data_type.clone();
+                let trigger = MantaButton::new(("imp-doc-type-btn", idx))
+                    .label(cur_type.clone())
+                    .outline()
+                    .icon(IconName::ChevronDown);
+
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2p5()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(rgb(p.grid_line))
+                    .type_role(TypeRole::Body)
+                    .child(
+                        div()
+                            .w(px(150.))
+                            .truncate()
+                            .font_family(mono_font(cx))
+                            .text_color(rgb(p.muted))
+                            .child(col.source_name.clone()),
+                    )
+                    .child(
+                        div()
+                            .w(px(180.))
+                            .child(Input::new(name_in).manta_input(InputSize::Regular)),
+                    )
+                    .child(
+                        Popover::new(("imp-doc-type-pop", idx))
+                            .anchor(Anchor::TopLeft)
+                            .open(open)
+                            .on_open_change(move |is_open, _, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.active_popover = (*is_open)
+                                        .then_some(ActivePopover::DocumentFieldType(idx));
+                                    cx.notify();
+                                });
+                            })
+                            .trigger(trigger)
+                            .map(|pop| popover_frame(pop, cx))
+                            .child(
+                                div()
+                                    .id(("imp-doc-type-list", idx))
+                                    .w(px(130.))
+                                    .flex()
+                                    .flex_col()
+                                    .children(DOCUMENT_FIELD_TYPES.into_iter().enumerate().map(
+                                        |(ti, ty)| {
+                                            let selected = cur_type.eq_ignore_ascii_case(ty);
+                                            div()
+                                                .id(("imp-doc-type-opt", idx * 16 + ti))
+                                                .px_2()
+                                                .py_1()
+                                                .corner_sm()
+                                                .font_family(mono_font(cx))
+                                                .type_role(TypeRole::Body)
+                                                .cursor_pointer()
+                                                .when(selected, |d| d.bg(rgb(p.selected)))
+                                                .hover(|d| d.bg(rgb(p.hover)))
+                                                .on_click(cx.listener(
+                                                    move |this, _: &ClickEvent, _, cx| {
+                                                        if let Some(c) =
+                                                            this.model.inferred_cols.get_mut(idx)
+                                                        {
+                                                            c.data_type = ty.to_string();
+                                                        }
+                                                        this.active_popover = None;
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                                .child(ty)
+                                        },
+                                    )),
+                            ),
+                    )
+            });
+
+        div()
+            .corner_md()
+            .border_1()
+            .border_color(rgb(p.border))
+            .bg(rgb(p.bg))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_2p5()
+                    .py_1()
+                    .bg(rgb(p.thead))
+                    .border_b_1()
+                    .border_color(rgb(p.border))
+                    .type_role(TypeRole::Secondary)
+                    .text_color(rgb(p.muted))
+                    .child(format!(
+                        "Document fields ({} sampled rows · each row inserted as a document)",
+                        self.model.sample.rows.len()
+                    )),
+            )
+            .child(
+                div()
+                    .id("import-doc-fields-scroll")
+                    .max_h(px(175.))
+                    .overflow_y_scroll()
+                    .children(rows),
+            )
+    }
+
     fn render_data_preview(&self, p: &Palette, cx: &Context<Self>) -> Div {
-        let cols: Vec<(usize, String)> = match self.model.target_mode {
-            TargetMode::Existing => self
-                .model
-                .mappings
+        let cols: Vec<(usize, String)> = if self.model.is_document_raw_mode() {
+            self.model
+                .sample
+                .columns
                 .iter()
-                .filter_map(|m| m.target_column.as_ref().map(|t| (m.source_index, t.clone())))
-                .collect(),
-            TargetMode::New => self
-                .model
+                .enumerate()
+                .map(|(i, c)| (i, c.clone()))
+                .collect()
+        } else if self.model.is_document_tabular_mode() {
+            self.model
                 .inferred_cols
                 .iter()
                 .enumerate()
                 .map(|(i, c)| (i, c.name.clone()))
-                .collect(),
+                .collect()
+        } else {
+            match self.model.target_mode {
+                TargetMode::Existing => self
+                    .model
+                    .mappings
+                    .iter()
+                    .filter_map(|m| m.target_column.as_ref().map(|t| (m.source_index, t.clone())))
+                    .collect(),
+                TargetMode::New => self
+                    .model
+                    .inferred_cols
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| (i, c.name.clone()))
+                    .collect(),
+            }
         };
         let null_empty = self.model.csv_opts.null_empty;
 
@@ -1092,6 +1267,11 @@ impl ImportDialog {
             return None;
         }
         let expected = self.model.prod_confirm_target();
+        let target_noun = if self.model.is_document_engine() {
+            "collection"
+        } else {
+            "table"
+        };
         Some(
             div()
                 .flex()
@@ -1105,7 +1285,7 @@ impl ImportDialog {
                 .bg(with_alpha(p.danger, 0.11))
                 .type_role(TypeRole::Secondary)
                 .child(format!(
-                    "Production connection: type \"{expected}\" below to confirm importing into this table."
+                    "Production connection: type \"{expected}\" below to confirm importing into this {target_noun}."
                 ))
                 .child(
                     div()
@@ -1120,9 +1300,16 @@ impl Render for ImportDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         let (size, policy, allow_esc) = modal_spec(ModalKind::ImportData, false, false);
+        let is_doc = self.model.is_document_engine();
         let title = match self.model.target_mode {
             TargetMode::Existing => format!("Import data into {}", self.model.target_display_name()),
-            TargetMode::New => "Import data into new table".to_string(),
+            TargetMode::New => {
+                if is_doc {
+                    "Import data into new collection".to_string()
+                } else {
+                    "Import data into new table".to_string()
+                }
+            }
         };
         let validation = self.resample_error.clone().or_else(|| self.model.validation_error());
         let can_submit = self.resample_error.is_none() && self.model.can_submit();
@@ -1188,9 +1375,15 @@ impl Render for ImportDialog {
             .child(self.render_file_row(&p, cx))
             .child(self.render_target_row(&p, cx))
             .children(self.render_csv_options(&p, cx))
-            .child(match self.model.target_mode {
-                TargetMode::Existing => self.render_mapping_section(&p, cx),
-                TargetMode::New => self.render_new_table_section(&p, cx),
+            .child(if self.model.is_document_raw_mode() {
+                self.render_document_raw_section(&p)
+            } else if self.model.is_document_tabular_mode() {
+                self.render_document_fields_section(&p, cx)
+            } else {
+                match self.model.target_mode {
+                    TargetMode::Existing => self.render_mapping_section(&p, cx),
+                    TargetMode::New => self.render_new_table_section(&p, cx),
+                }
             })
             .child(self.render_data_preview(&p, cx))
             .child(self.render_safety_row(&p, cx))

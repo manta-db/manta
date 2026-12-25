@@ -20,6 +20,7 @@ use manta_app::explorer::FilteredExplorer;
 use manta_app::grid::split_object_ref;
 use manta_app::state::SplitSide;
 use super::workspace_pane::DraggedObject;
+use manta_app::document::{DocumentSubTab, format_mql_collection_ref};
 use manta_app::table_ops::TableOpKind;
 use manta_core::connection::EngineKind;
 use manta_core::driver::DataModel;
@@ -545,10 +546,11 @@ pub(super) fn object_context_menu(
         let (shell_struct, key_struct, obj_struct) = (shell.clone(), key.clone(), object.clone());
         let (shell_query, key_query, obj_query) = (shell.clone(), key.clone(), object.clone());
         let engine = *engine;
+        let is_document = engine.spec().data_model == DataModel::Document;
 
         let mut menu = menu
             .item(
-                MenuItem::new("Open Data")
+                MenuItem::new(if is_document { "Open Documents" } else { "Open Data" })
                     .icon(*open_icon)
                     .on_click(move |_, window, cx| {
                         in_db(&shell_open, &key_open, cx, |this, cx| {
@@ -581,8 +583,38 @@ pub(super) fn object_context_menu(
                             );
                         });
                     }),
-            )
-            .item(
+            );
+        if is_document {
+            for (label, icon, sub_tab) in [
+                ("Manage Indexes", IconName::Key, DocumentSubTab::Indexes),
+                ("Analyze Schema", IconName::Search, DocumentSubTab::Schema),
+                ("New Aggregation", IconName::Braces, DocumentSubTab::Aggregations),
+            ] {
+                let (sh, wk, ob) = (shell.clone(), key.clone(), object.clone());
+                menu = menu.item(MenuItem::new(label).icon(icon).on_click(
+                    move |_, window, cx| {
+                        in_db(&sh, &wk, cx, |this, cx| {
+                            this.focus.focus(window, cx);
+                            this.open_document_sub_tab(wk.clone(), ob.clone(), sub_tab, window, cx);
+                        });
+                    },
+                ));
+            }
+            menu = menu.item(
+                MenuItem::new("New Query")
+                    .icon(IconName::SquareCode)
+                    .on_click(move |_, _, cx| {
+                        in_db(&shell_query, &key_query, cx, |this, cx| {
+                            let mql = format!(
+                                "{}.find({{}}).limit(100)\n",
+                                format_mql_collection_ref(&obj_query)
+                            );
+                            this.open_query_with(&key_query, mql, None, None, cx);
+                        });
+                    }),
+            );
+        } else {
+            menu = menu.item(
                 MenuItem::new("Open Structure")
                     .icon(IconName::TableProperties)
                     .on_click(move |_, window, cx| {
@@ -597,37 +629,37 @@ pub(super) fn object_context_menu(
                         });
                     }),
             );
-        if engine.spec().sql.is_some() {
-            menu = menu.item(
-                MenuItem::new("New Query")
-                    .icon(IconName::SquareCode)
-                    .on_click(move |_, _, cx| {
-                        in_db(&shell_query, &key_query, cx, |this, cx| {
-                            let (schema, name) = split_object_ref(engine, &obj_query);
-                            let qualified = quote_qualified(engine, schema, name);
-                            let sql = format!("SELECT * FROM {qualified} LIMIT 100;\n");
-                            this.open_query_with(&key_query, sql, None, None, cx);
-                        });
-                    }),
-            );
+            if engine.spec().sql.is_some() {
+                menu = menu.item(
+                    MenuItem::new("New Query")
+                        .icon(IconName::SquareCode)
+                        .on_click(move |_, _, cx| {
+                            in_db(&shell_query, &key_query, cx, |this, cx| {
+                                let (schema, name) = split_object_ref(engine, &obj_query);
+                                let qualified = quote_qualified(engine, schema, name);
+                                let sql = format!("SELECT * FROM {qualified} LIMIT 100;\n");
+                                this.open_query_with(&key_query, sql, None, None, cx);
+                            });
+                        }),
+                );
+            }
         }
         if *is_table {
             let features = engine.spec().features;
             let (shell_exp, key_exp, obj_exp) = (shell.clone(), key.clone(), object.clone());
             let (shell_imp, key_imp, obj_imp) = (shell.clone(), key.clone(), object.clone());
             menu = menu.separator().item(
-                MenuItem::new("Export Table…")
-                    .icon(IconName::Download)
-                    .on_click(move |_, window, cx| {
-                        in_db(&shell_exp, &key_exp, cx, |this, cx| {
-                            this.export_table(
-                                key_exp.clone(),
-                                obj_exp.clone(),
-                                window,
-                                cx,
-                            );
-                        });
-                    }),
+                MenuItem::new(if is_document {
+                    "Export Collection…"
+                } else {
+                    "Export Table…"
+                })
+                .icon(IconName::Download)
+                .on_click(move |_, window, cx| {
+                    in_db(&shell_exp, &key_exp, cx, |this, cx| {
+                        this.export_table(key_exp.clone(), obj_exp.clone(), window, cx);
+                    });
+                }),
             );
             if features.supports_sql_import {
                 menu = menu.item(
@@ -734,11 +766,20 @@ pub(super) fn object_context_menu(
                 );
             }
             menu = menu.separator();
-            for (label, icon, kind) in [
-                ("Rename table…", IconName::Pencil, TableOpKind::Rename),
-                ("Truncate table…", IconName::Eraser, TableOpKind::Truncate),
-                ("Drop table…", IconName::Trash, TableOpKind::Drop),
-            ] {
+            let lifecycle_items = if is_document {
+                [
+                    ("Rename collection…", IconName::Pencil, TableOpKind::Rename),
+                    ("Empty collection…", IconName::Eraser, TableOpKind::Truncate),
+                    ("Drop collection…", IconName::Trash, TableOpKind::Drop),
+                ]
+            } else {
+                [
+                    ("Rename table…", IconName::Pencil, TableOpKind::Rename),
+                    ("Truncate table…", IconName::Eraser, TableOpKind::Truncate),
+                    ("Drop table…", IconName::Trash, TableOpKind::Drop),
+                ]
+            };
+            for (label, icon, kind) in lifecycle_items {
                 let (shell_op, key_op, obj_op) = (shell.clone(), key.clone(), object.clone());
                 menu = menu.item(
                     MenuItem::new(label)

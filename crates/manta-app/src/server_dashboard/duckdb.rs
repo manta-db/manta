@@ -26,7 +26,10 @@ impl DashboardDialect for DuckDbDashboard {
             | MaintenanceOp::Reindex
             | MaintenanceOp::OptimizeTable
             | MaintenanceOp::CheckTable
-            | MaintenanceOp::IntegrityCheck => OpScopeKind::DatabaseOnly,
+            | MaintenanceOp::IntegrityCheck
+            | MaintenanceOp::MongoValidate
+            | MaintenanceOp::MongoCollStats
+            | MaintenanceOp::MongoCompact => OpScopeKind::DatabaseOnly,
         }
     }
 
@@ -51,7 +54,10 @@ impl DashboardDialect for DuckDbDashboard {
             | MaintenanceOp::Reindex
             | MaintenanceOp::OptimizeTable
             | MaintenanceOp::CheckTable
-            | MaintenanceOp::IntegrityCheck => {
+            | MaintenanceOp::IntegrityCheck
+            | MaintenanceOp::MongoValidate
+            | MaintenanceOp::MongoCollStats
+            | MaintenanceOp::MongoCompact => {
                 Err(format!("{} is not supported on this engine.", op.label()))
             }
         }

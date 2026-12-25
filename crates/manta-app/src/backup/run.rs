@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use manta_core::connection::{
     AccessMode, ConnectionConfig, ResolvedSecrets, WorktreeKey,
 };
@@ -60,6 +61,14 @@ fn secret_redactions(secrets: &ResolvedSecrets) -> Vec<String> {
     {
         if s.len() >= 6 {
             out.push(s.clone());
+        }
+    }
+    if let Some(pw) = &secrets.password
+        && pw.len() >= 6
+    {
+        let encoded = utf8_percent_encode(pw, NON_ALPHANUMERIC).to_string();
+        if encoded.len() >= 6 && encoded != *pw {
+            out.push(encoded);
         }
     }
     // Longest first so a shorter secret never partially redacts a longer one.
@@ -214,6 +223,7 @@ pub async fn run_backup(
             .map_err(BackupError::InvalidOptions)?;
 
         let redact = secret_redactions(&secrets);
+        // Only SqlGzip is compressed in-process; MongoArchiveGzip is already gzipped by `mongodump --gzip`.
         let gzip = opts.format == BackupFormat::SqlGzip;
         execute_backup_process(&spec, &output_path, gzip, &progress, &cancel, &redact, started)
     })
@@ -327,6 +337,7 @@ pub async fn run_restore(
             format,
             input_path: &input_path,
             opts: &opts,
+            source_databases: &probe.source_databases,
             temp_dir: &mut temp_dir,
         };
         let spec = dialect
@@ -334,7 +345,14 @@ pub async fn run_restore(
             .map_err(BackupError::InvalidOptions)?;
 
         let redact = secret_redactions(&secrets);
-        let stream_stdin = matches!(format, RestoreFormat::SqlPlain | RestoreFormat::SqlGzip);
+        let stream_stdin = matches!(
+            format,
+            RestoreFormat::SqlPlain
+                | RestoreFormat::SqlGzip
+                | RestoreFormat::MongoArchive
+                | RestoreFormat::MongoArchiveGzip
+        );
+        // MongoArchiveGzip is already gzipped and streamed raw into `mongorestore --archive --gzip`.
         let gzip = format == RestoreFormat::SqlGzip;
         execute_restore_process(
             &spec,
@@ -778,5 +796,109 @@ exec sleep 30
             .unwrap_err();
         assert_eq!(err3, BackupError::Cancelled);
         assert!(!cancelled_out.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mock_mongo_archive_gzip_streams_raw_without_double_gzipping() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_script = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        // Build a real single-gzipped synthetic MongoDB archive payload.
+        let mut raw_archive = Vec::new();
+        raw_archive.extend_from_slice(&0x6de2_9981u32.to_le_bytes());
+        let make_doc = |k: &str, v: &str| {
+            let mut body = vec![0x02];
+            body.extend_from_slice(k.as_bytes());
+            body.push(0x00);
+            body.extend_from_slice(&((v.len() + 1) as i32).to_le_bytes());
+            body.extend_from_slice(v.as_bytes());
+            body.push(0x00);
+            let total = (4 + body.len() + 1) as i32;
+            let mut d = Vec::with_capacity(total as usize);
+            d.extend_from_slice(&total.to_le_bytes());
+            d.extend_from_slice(&body);
+            d.push(0x00);
+            d
+        };
+        raw_archive.extend_from_slice(&make_doc("version", "0.1"));
+        raw_archive.extend_from_slice(&make_doc("db", "prod"));
+        raw_archive.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+
+        let fixture_gz = dir.path().join("fixture.archive.gz");
+        {
+            let mut enc = GzEncoder::new(File::create(&fixture_gz).unwrap(), Compression::default());
+            enc.write_all(&raw_archive).unwrap();
+            enc.finish().unwrap();
+        }
+        let expected_gz_bytes = std::fs::read(&fixture_gz).unwrap();
+
+        // Mock mongodump: emits already-gzipped bytes on stdout (just like `mongodump --archive --gzip`).
+        let mock_dump = make_script(
+            "mock_mongodump",
+            &format!(
+                "if [ \"$1\" = \"--version\" ]; then echo \"mongodump 100.9.4\"; exit 0; fi\ncat \"{}\"",
+                fixture_gz.display()
+            ),
+        );
+
+        let mut cfg = ConnectionConfig::new("mongo", EngineKind::MongoDb, EnvTag::Local);
+        cfg.host = Some("127.0.0.1".into());
+        cfg.tls.enabled = false;
+        let out_gz = dir.path().join("out.archive.gz");
+        let mut opts = BackupOptions::default_for(EngineKind::MongoDb);
+        opts.format = BackupFormat::MongoArchiveGzip;
+        opts.custom_tool_path = Some(mock_dump);
+
+        let ctx = test_ctx(dir.path(), cfg.clone(), ResolvedSecrets::default(), "prod");
+        let sum = run_backup(ctx, out_gz.clone(), opts).await.unwrap();
+        assert_eq!(sum.bytes_written as usize, expected_gz_bytes.len());
+        // Output must be byte-for-byte identical (single gzip, NOT double-gzipped).
+        assert_eq!(std::fs::read(&out_gz).unwrap(), expected_gz_bytes);
+
+        // Mock mongorestore: captures raw stdin to a file so we verify raw gzip bytes are piped directly.
+        let captured_stdin = dir.path().join("captured_stdin.bin");
+        let mock_restore = make_script(
+            "mock_mongorestore",
+            &format!(
+                "if [ \"$1\" = \"--version\" ]; then echo \"mongorestore 100.9.4\"; exit 0; fi\ncat > \"{}\"",
+                captured_stdin.display()
+            ),
+        );
+        let ctx2 = test_ctx(dir.path(), cfg, ResolvedSecrets::default(), "staging");
+        let restore_sum = run_restore(
+            ctx2,
+            out_gz,
+            RestoreOptions {
+                custom_tool_path: Some(mock_restore),
+                source_database: Some("prod".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(restore_sum.bytes_read as usize, expected_gz_bytes.len());
+        assert_eq!(std::fs::read(&captured_stdin).unwrap(), expected_gz_bytes);
+    }
+
+    #[test]
+    fn secret_redactions_include_percent_encoded_password() {
+        let secrets = ResolvedSecrets {
+            password: Some("p@ss:w#rd!".into()),
+            ..Default::default()
+        };
+        let redacted = secret_redactions(&secrets);
+        let encoded = utf8_percent_encode("p@ss:w#rd!", NON_ALPHANUMERIC).to_string();
+        assert!(redacted.contains(&"p@ss:w#rd!".to_string()));
+        assert!(redacted.contains(&encoded));
+        // Longest-first order so percent-encoded form precedes shorter raw form
+        assert_eq!(redacted[0], encoded);
     }
 }

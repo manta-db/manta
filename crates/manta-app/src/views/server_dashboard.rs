@@ -27,9 +27,9 @@ use manta_app::server_dashboard::{
     Privilege, ServerMetrics, ServerRole, ServerSession, SessionAction, available_ops,
     available_privileges, build_grant_sql, build_maintenance_sql, build_session_action_sql,
     check_grant_access, check_maintenance_access, check_session_action, default_sub_tab,
-    filter_sessions, format_duration, format_uptime, metrics_query, optional_status_query,
-    parse_metrics, parse_role_grants, parse_roles, parse_sessions, preview_sql,
-    prune_privileges_for_scope, role_grants_query, roles_query, sessions_query,
+    fallback_roles_query, filter_sessions, format_duration, format_uptime, metrics_query,
+    optional_status_query, parse_metrics, parse_role_grants, parse_roles, parse_sessions,
+    preview_sql, prune_privileges_for_scope, role_grants_query, roles_query, sessions_query,
 };
 use manta_app::ui::chrome::{
     TypeStyleExt, empty_state, partition_toolbar_actions, segmented_switch, sub_strip_frame,
@@ -182,6 +182,14 @@ impl ServerDashboardView {
             .and_then(|_| initial_tables.first().cloned());
         let needs_tables = initial_tables.is_empty();
 
+        let initial_grant_scope = if !available_privileges(engine, GrantScopeKind::Table).is_empty()
+        {
+            GrantScopeKind::Table
+        } else {
+            GrantScopeKind::Database
+        };
+        let initial_grant_privileges =
+            prune_privileges_for_scope(engine, initial_grant_scope, &[Privilege::Select]);
         let features = engine.spec().features;
         let has_sessions = features.supports_sessions;
         let mut view = Self {
@@ -225,10 +233,10 @@ impl ServerDashboardView {
             selected_role: None,
             role_grants: Loadable::Ready(Vec::new()),
             grant_action: GrantAction::Grant,
-            grant_scope: GrantScopeKind::Table,
+            grant_scope: initial_grant_scope,
             grant_table: initial_grant_table,
             grant_columns_input,
-            grant_privileges: vec![Privilege::Select],
+            grant_privileges: initial_grant_privileges,
             confirm_grant: false,
             grant_busy: false,
             grant_status: None,
@@ -456,6 +464,7 @@ impl ServerDashboardView {
                 .filter(|o| {
                     o.kind.eq_ignore_ascii_case("table")
                         || o.kind.eq_ignore_ascii_case("base table")
+                        || o.kind.eq_ignore_ascii_case("collection")
                 })
                 .map(|o| match o.schema {
                     Some(s) if !s.is_empty() => format!("{s}.{}", o.name),
@@ -738,9 +747,16 @@ impl ServerDashboardView {
             self.key.database.clone(),
             self.engine,
         );
+        let fallback_sql = fallback_roles_query(self.engine);
         let job = self.runtime.spawn(async move {
             let driver = manager.driver(&conn).await?;
-            let res = driver.execute_read(&db, sql, None).await?;
+            let res = match driver.execute_read(&db, sql, None).await {
+                Ok(res) => res,
+                Err(primary_err) => match fallback_sql {
+                    Some(fb) => driver.execute_read(&db, fb, None).await?,
+                    None => return Err(primary_err.into()),
+                },
+            };
             Ok::<_, LoadError>(parse_roles(engine, &res))
         });
         self.roles_task = cx.spawn(async move |this, cx| {
@@ -793,17 +809,21 @@ impl ServerDashboardView {
     }
 
     fn refresh_role_grants(&mut self, role: &ServerRole, cx: &mut Context<Self>) {
-        let Some(sql) = role_grants_query(self.engine, role) else {
+        let Some(sql) = role_grants_query(self.engine, role, &self.key.database) else {
             self.role_grants = Loadable::Ready(Vec::new());
             return;
         };
         self.role_grants = Loadable::Loading;
         let manager = self.manager.clone();
-        let (conn, db) = (self.key.connection_id.clone(), self.key.database.clone());
+        let (conn, db, engine) = (
+            self.key.connection_id.clone(),
+            self.key.database.clone(),
+            self.engine,
+        );
         let job = self.runtime.spawn(async move {
             let driver = manager.driver(&conn).await?;
             let res = driver.execute_read(&db, &sql, None).await?;
-            Ok::<_, LoadError>(parse_role_grants(&res))
+            Ok::<_, LoadError>(parse_role_grants(engine, &res))
         });
         self.grants_task = cx.spawn(async move |this, cx| {
             let res = job
@@ -2102,22 +2122,29 @@ impl ServerDashboardView {
                             ))
                             .child(segmented_switch(
                                 p,
-                                GrantScopeKind::ALL.into_iter().enumerate().map(|(i, sc)| {
-                                    MantaButton::new(("sd-grant-scope", i))
-                                        .label(sc.label())
-                                        .ghost()
-                                        .selected(self.grant_scope == sc)
-                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                            this.grant_scope = sc;
-                                            this.grant_privileges = prune_privileges_for_scope(
-                                                this.engine,
-                                                sc,
-                                                &this.grant_privileges,
-                                            );
-                                            this.confirm_grant = false;
-                                            cx.notify();
-                                        }))
-                                }),
+                                GrantScopeKind::ALL
+                                    .into_iter()
+                                    .filter(|&sc| !available_privileges(self.engine, sc).is_empty())
+                                    .enumerate()
+                                    .map(|(i, sc)| {
+                                        MantaButton::new(("sd-grant-scope", i))
+                                            .label(sc.label())
+                                            .ghost()
+                                            .selected(self.grant_scope == sc)
+                                            .on_click(cx.listener(
+                                                move |this, _: &ClickEvent, _, cx| {
+                                                    this.grant_scope = sc;
+                                                    this.grant_privileges =
+                                                        prune_privileges_for_scope(
+                                                            this.engine,
+                                                            sc,
+                                                            &this.grant_privileges,
+                                                        );
+                                                    this.confirm_grant = false;
+                                                    cx.notify();
+                                                },
+                                            ))
+                                    }),
                             ))
                             .when(self.grant_scope != GrantScopeKind::Database, |d| {
                                 d.child(table_picker).child(

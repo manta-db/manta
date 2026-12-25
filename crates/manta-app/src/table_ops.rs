@@ -2,6 +2,7 @@
 //! (`Rename`, `Truncate`, `Drop`).
 
 use manta_core::connection::{EngineKind, EnvTag, WorktreeKey};
+use manta_core::driver::DataModel;
 
 use crate::grid::{object_ref, split_object_ref};
 use crate::schema_edit::ddl::{
@@ -59,20 +60,38 @@ impl TableOpState {
         self.env_tag == EnvTag::Prod && self.kind != TableOpKind::Rename
     }
 
-    /// Validates `input` (new table name for `Rename`, or confirmation text for `Prod`
+    /// Returns `true` when this engine uses [`DataModel::Document`] (collections rather than SQL tables).
+    pub fn is_document_model(&self) -> bool {
+        self.engine.spec().data_model == DataModel::Document
+    }
+
+    /// Validates `input` (new table/collection name for `Rename`, or confirmation text for `Prod`
     /// `Drop`/`Truncate`) and returns an inline message if confirmation is blocked.
     pub fn validation_error(&self, input: &str) -> Option<&'static str> {
+        let is_doc = self.is_document_model();
         match self.kind {
             TableOpKind::Rename => {
                 let trimmed = input.trim();
                 if trimmed.is_empty() {
-                    return Some("Enter a table name.");
+                    return Some(if is_doc {
+                        "Enter a collection name."
+                    } else {
+                        "Enter a table name."
+                    });
                 }
                 if names_equal(self.engine, trimmed, self.bare_name()) {
-                    return Some("Enter a different table name.");
+                    return Some(if is_doc {
+                        "Enter a different collection name."
+                    } else {
+                        "Enter a different table name."
+                    });
                 }
                 if self.is_duplicate_name(trimmed) {
-                    return Some("A table with that name already exists.");
+                    return Some(if is_doc {
+                        "A collection with that name already exists."
+                    } else {
+                        "A table with that name already exists."
+                    });
                 }
                 None
             }
@@ -84,9 +103,17 @@ impl TableOpState {
                 if trimmed == self.bare_name() {
                     None
                 } else if trimmed.is_empty() {
-                    Some("Type the table name to confirm.")
+                    Some(if is_doc {
+                        "Type the collection name to confirm."
+                    } else {
+                        "Type the table name to confirm."
+                    })
                 } else {
-                    Some("Name does not match the table name.")
+                    Some(if is_doc {
+                        "Name does not match the collection name."
+                    } else {
+                        "Name does not match the table name."
+                    })
                 }
             }
         }
@@ -97,9 +124,29 @@ impl TableOpState {
         self.validation_error(input).is_none()
     }
 
-    /// Returns the exact dialect SQL preview for `input`, or `None` when a `Rename`
+    /// Returns the exact dialect SQL/MQL preview for `input`, or `None` when a `Rename`
     /// input is empty.
     pub fn preview_sql(&self, input: &str) -> Option<String> {
+        if self.is_document_model() {
+            let coll = serde_json::to_string(&self.object)
+                .unwrap_or_else(|_| format!("\"{}\"", self.object));
+            return match self.kind {
+                TableOpKind::Rename => {
+                    let trimmed = input.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        let next = serde_json::to_string(trimmed)
+                            .unwrap_or_else(|_| format!("\"{trimmed}\""));
+                        Some(format!("db.getCollection({coll}).renameCollection({next})"))
+                    }
+                }
+                TableOpKind::Truncate => {
+                    Some(format!("db.getCollection({coll}).deleteMany({{}})"))
+                }
+                TableOpKind::Drop => Some(format!("db.getCollection({coll}).drop()")),
+            };
+        }
         match self.kind {
             TableOpKind::Rename => {
                 let trimmed = input.trim();

@@ -60,6 +60,7 @@ fn wave2_http_olap_engines_are_registered_with_expected_sql_quoting() {
         sort: Vec::new(),
         filter: None,
         include_row_id: false,
+        ..Default::default()
     };
 
     for engine in [EngineKind::Trino, EngineKind::Presto] {

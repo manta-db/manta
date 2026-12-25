@@ -944,3 +944,380 @@ pub(super) fn parse_bigquery(result: &QueryResult) -> Result<(Plan, Option<u64>)
         None,
     ))
 }
+
+/// Extracts the explain JSON document from a MongoDB `QueryResult`.
+///
+/// `MongoDbDriver::execute_read` returns a 2-column `(_id, document)` result where `_id` is
+/// `Value::Null` and `"document"` holds `Value::Json(<explain_doc>)`. Prefer `"document"`
+/// before falling back to the first non-null JSON or text cell in row 0.
+pub(super) fn mongo_explain_json_text(result: &QueryResult) -> Result<String, String> {
+    let row = result
+        .rows
+        .first()
+        .ok_or_else(|| "The database returned no MongoDB plan".to_string())?;
+
+    if let Some(doc_col) = column(result, "document")
+        && let Some(cell) = row.get(doc_col)
+        && !matches!(cell, Value::Null)
+    {
+        let text = cell_text(cell);
+        if !text.trim().is_empty() {
+            return Ok(text);
+        }
+    }
+
+    for cell in row {
+        match cell {
+            Value::Json(j) => return Ok(j.to_string()),
+            Value::Text(s) if !s.trim().is_empty() => return Ok(s.clone()),
+            _ => {}
+        }
+    }
+
+    Err("The database returned no MongoDB plan document".into())
+}
+
+fn json_compact(v: &Json) -> String {
+    serde_json::to_string(v).unwrap_or_else(|_| v.to_string())
+}
+
+fn build_mongo_stage(stage: &Json, default_ns: Option<&str>, depth: usize) -> PlanNode {
+    if depth > 64 {
+        return PlanNode {
+            op: "…".into(),
+            ..Default::default()
+        };
+    }
+
+    // MongoDB 7/8 SBE `winningPlan` may wrap the stage tree under `queryPlan`.
+    let stage = if stage.get("stage").is_none()
+        && let Some(qp) = stage.get("queryPlan")
+    {
+        qp
+    } else {
+        stage
+    };
+
+    let op = stage
+        .get("stage")
+        .and_then(Json::as_str)
+        .unwrap_or("STAGE")
+        .to_string();
+
+    let subject = stage
+        .get("indexName")
+        .and_then(Json::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            stage
+                .get("shardName")
+                .and_then(Json::as_str)
+                .map(str::to_string)
+        })
+        .or_else(|| default_ns.map(str::to_string));
+
+    let actual_rows = num(stage, "nReturned");
+    let total_ms = num(stage, "executionTimeMillisEstimate");
+
+    let mut metrics = Vec::new();
+    for key in ["keysExamined", "docsExamined", "works", "advanced"] {
+        if let Some(v) = num(stage, key) {
+            metrics.push(format!("{key}: {}", fmt_num(v)));
+        }
+    }
+    if let Some(bounds) = stage.get("indexBounds")
+        && !bounds.is_null()
+    {
+        metrics.push(format!("indexBounds: {}", json_compact(bounds)));
+    }
+    if stage.get("usedDisk").and_then(Json::as_bool) == Some(true) {
+        metrics.push("usedDisk: true".into());
+    }
+
+    let mut details = Vec::new();
+    for key in ["filter", "keyPattern", "sortPattern", "transformBy"] {
+        if let Some(v) = stage.get(key)
+            && !v.is_null()
+        {
+            details.push(format!("{key}: {}", json_compact(v)));
+        }
+    }
+    if let Some(dir) = stage.get("direction").and_then(Json::as_str) {
+        details.push(format!("direction: {dir}"));
+    }
+    for key in ["limitAmount", "skipAmount"] {
+        if let Some(v) = num(stage, key) {
+            details.push(format!("{key}: {}", fmt_num(v)));
+        }
+    }
+
+    let mut children = Vec::new();
+    if let Some(child) = stage.get("inputStage") {
+        children.push(build_mongo_stage(child, None, depth + 1));
+    }
+    if let Some(input_stages) = stage.get("inputStages").and_then(Json::as_array) {
+        for child in input_stages {
+            children.push(build_mongo_stage(child, None, depth + 1));
+        }
+    }
+    for key in ["outerStage", "innerStage"] {
+        if let Some(child) = stage.get(key) {
+            children.push(build_mongo_stage(child, None, depth + 1));
+        }
+    }
+    if let Some(shards) = stage.get("shards").and_then(Json::as_array) {
+        for shard in shards {
+            let shard_name = shard
+                .get("shardName")
+                .and_then(Json::as_str)
+                .map(str::to_string);
+            if let Some(exec_stage) = shard.get("executionStages") {
+                let mut child = build_mongo_stage(exec_stage, None, depth + 1);
+                if child.subject.is_none() {
+                    child.subject = shard_name;
+                }
+                children.push(child);
+            } else if let Some(win) = shard.get("winningPlan") {
+                let mut child = build_mongo_stage(win, None, depth + 1);
+                if child.subject.is_none() {
+                    child.subject = shard_name;
+                }
+                children.push(child);
+            }
+        }
+    }
+
+    PlanNode {
+        op,
+        subject,
+        actual_rows,
+        total_ms,
+        metrics,
+        details,
+        children,
+        ..Default::default()
+    }
+}
+
+fn parse_mongo_query_doc(doc: &Json, depth: usize) -> Option<(PlanNode, bool, Option<f64>, Option<String>)> {
+    let ns = doc
+        .get("queryPlanner")
+        .and_then(|qp| qp.get("namespace"))
+        .and_then(Json::as_str);
+
+    if let Some(stats) = doc.get("executionStats") {
+        let exec_ms = num(stats, "executionTimeMillis");
+        let n_returned = num(stats, "nReturned");
+        let total_docs = num(stats, "totalDocsExamined");
+        let total_keys = num(stats, "totalKeysExamined");
+
+        let mut parts = Vec::new();
+        if let Some(ms) = exec_ms {
+            parts.push(format!("Execution {} ms", fmt_num(ms)));
+        }
+        if let Some(n) = n_returned {
+            parts.push(format!("Returned {}", fmt_num(n)));
+        }
+        if let Some(d) = total_docs {
+            parts.push(format!("Docs {}", fmt_num(d)));
+        }
+        if let Some(k) = total_keys {
+            parts.push(format!("Keys {}", fmt_num(k)));
+        }
+        let summary = (!parts.is_empty()).then(|| parts.join(" · "));
+
+        if let Some(stages) = stats.get("executionStages") {
+            let node = build_mongo_stage(stages, ns, depth);
+            return Some((node, true, exec_ms, summary));
+        }
+        if let Some(win) = doc
+            .get("queryPlanner")
+            .and_then(|qp| qp.get("winningPlan"))
+        {
+            let node = build_mongo_stage(win, ns, depth);
+            return Some((node, true, exec_ms, summary));
+        }
+    }
+
+    if let Some(win) = doc
+        .get("queryPlanner")
+        .and_then(|qp| qp.get("winningPlan"))
+    {
+        let node = build_mongo_stage(win, ns, depth);
+        let summary = ns.map(|n| format!("Namespace: {n}"));
+        return Some((node, false, None, summary));
+    }
+
+    None
+}
+
+fn parse_mongo_agg_stages(stages: &[Json], depth: usize) -> (Vec<PlanNode>, bool, Option<f64>, Option<String>) {
+    let mut roots = Vec::new();
+    let mut analyzed = false;
+    let mut execution_ms: Option<f64> = None;
+    let mut summary: Option<String> = None;
+
+    for stage in stages {
+        let Some(obj) = stage.as_object() else {
+            continue;
+        };
+        let actual_rows = num(stage, "nReturned");
+        let total_ms = num(stage, "executionTimeMillisEstimate");
+        if actual_rows.is_some() || total_ms.is_some() {
+            analyzed = true;
+        }
+
+        if let Some(cursor) = obj.get("$cursor") {
+            let ns = cursor
+                .get("queryPlanner")
+                .and_then(|qp| qp.get("namespace"))
+                .and_then(Json::as_str)
+                .map(str::to_string);
+            let mut children = Vec::new();
+            if let Some((inner, inner_analyzed, inner_ms, inner_summary)) =
+                parse_mongo_query_doc(cursor, depth + 1)
+            {
+                analyzed |= inner_analyzed;
+                if inner_ms.is_some() {
+                    execution_ms = inner_ms;
+                }
+                if summary.is_none() {
+                    summary = inner_summary;
+                }
+                children.push(inner);
+            }
+            roots.push(PlanNode {
+                op: "$cursor".into(),
+                subject: ns,
+                actual_rows,
+                total_ms,
+                children,
+                ..Default::default()
+            });
+            continue;
+        }
+
+        // Find the pipeline operator key (starts with `$`).
+        let op_entry = obj.iter().find(|(k, _)| k.starts_with('$'));
+        let (op, spec_val) = match op_entry {
+            Some((k, v)) => (k.clone(), Some(v)),
+            None => ("STAGE".to_string(), None),
+        };
+
+        let mut metrics = Vec::new();
+        if obj.get("usedDisk").and_then(Json::as_bool) == Some(true) {
+            metrics.push("usedDisk: true".into());
+        }
+        if let Some(bytes) = num(stage, "totalDataSizeSortedBytesEstimate") {
+            metrics.push(format!("sortedBytesEstimate: {}", fmt_num(bytes)));
+        }
+        if let Some(mem) = num(stage, "maxMemoryUsageBytes") {
+            metrics.push(format!("maxMemoryUsageBytes: {}", fmt_num(mem)));
+        }
+
+        let details = spec_val
+            .filter(|v| !v.is_null())
+            .map(|v| vec![json_compact(v)])
+            .unwrap_or_default();
+
+        roots.push(PlanNode {
+            op,
+            actual_rows,
+            total_ms,
+            metrics,
+            details,
+            ..Default::default()
+        });
+    }
+
+    (roots, analyzed, execution_ms, summary)
+}
+
+/// Parses a MongoDB `.explain("queryPlanner" | "executionStats" | "allPlansExecution")` JSON
+/// document into a [`Plan`], supporting `find`/`count` (`queryPlanner.winningPlan` &
+/// `executionStats.executionStages`), `aggregate` (`stages`), and sharded (`shards`) plans.
+pub(super) fn parse_mongodb(raw_json: &str) -> Result<Plan, String> {
+    let json: Json =
+        serde_json::from_str(raw_json).map_err(|e| format!("Unreadable MongoDB plan: {e}"))?;
+
+    // 1. Standard `find` / `count` explain document.
+    if let Some((root, analyzed, execution_ms, summary)) = parse_mongo_query_doc(&json, 0) {
+        return Ok(Plan {
+            roots: vec![root],
+            summary,
+            execution_ms,
+            analyzed,
+            ..Default::default()
+        });
+    }
+
+    // 2. Aggregation explain document (`stages` array).
+    if let Some(stages) = json.get("stages").and_then(Json::as_array) {
+        let (roots, analyzed, execution_ms, summary) = parse_mongo_agg_stages(stages, 0);
+        if !roots.is_empty() {
+            return Ok(Plan {
+                roots,
+                summary,
+                execution_ms,
+                analyzed,
+                ..Default::default()
+            });
+        }
+    }
+
+    // 3. Sharded top-level `shards` map (`{ "shard01": { "stages": [...] | "queryPlanner": ... } }`).
+    if let Some(shards_obj) = json.get("shards").and_then(Json::as_object) {
+        let mut shard_names: Vec<&String> = shards_obj.keys().collect();
+        shard_names.sort();
+
+        let mut roots = Vec::new();
+        let mut analyzed = false;
+        let mut max_ms: Option<f64> = None;
+
+        for name in shard_names {
+            let shard_val = &shards_obj[name];
+            if let Some((child, shard_analyzed, shard_ms, _)) =
+                parse_mongo_query_doc(shard_val, 1)
+            {
+                analyzed |= shard_analyzed;
+                if let Some(ms) = shard_ms {
+                    max_ms = Some(max_ms.map_or(ms, |prev| prev.max(ms)));
+                }
+                roots.push(PlanNode {
+                    op: "SHARD".into(),
+                    subject: Some(name.clone()),
+                    children: vec![child],
+                    ..Default::default()
+                });
+            } else if let Some(stages) = shard_val.get("stages").and_then(Json::as_array) {
+                let (children, shard_analyzed, shard_ms, _) = parse_mongo_agg_stages(stages, 1);
+                analyzed |= shard_analyzed;
+                if let Some(ms) = shard_ms {
+                    max_ms = Some(max_ms.map_or(ms, |prev| prev.max(ms)));
+                }
+                roots.push(PlanNode {
+                    op: "SHARD".into(),
+                    subject: Some(name.clone()),
+                    children,
+                    ..Default::default()
+                });
+            }
+        }
+
+        if !roots.is_empty() {
+            let summary = max_ms
+                .map(|ms| format!("{} shards · Max execution {} ms", roots.len(), fmt_num(ms)))
+                .or_else(|| Some(format!("{} shards", roots.len())));
+            return Ok(Plan {
+                roots,
+                summary,
+                execution_ms: max_ms,
+                analyzed,
+                ..Default::default()
+            });
+        }
+    }
+
+    Err("Unreadable MongoDB plan: missing `executionStats`, `queryPlanner`, `stages`, or `shards`"
+        .into())
+}

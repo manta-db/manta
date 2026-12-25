@@ -692,7 +692,8 @@ fn extract_druid_auth_mode(cfg: &ConnectionConfig) -> HttpAuthMode {
             | EngineOptions::Snowflake { .. }
             | EngineOptions::BigQuery { .. }
             | EngineOptions::Databricks { .. }
-            | EngineOptions::Athena { .. },
+            | EngineOptions::Athena { .. }
+            | EngineOptions::MongoDb { .. },
         )
         | None => HttpAuthMode::None,
     }
@@ -2134,6 +2135,7 @@ mod tests {
                     sort: vec![],
                     filter: Some("1=1; DROP TABLE \"wikipedia\"".into()),
                     include_row_id: false,
+                    ..Default::default()
                 },
             )
             .await,
@@ -2394,6 +2396,7 @@ mod tests {
                     sort: vec![],
                     filter: None,
                     include_row_id: false,
+                    ..Default::default()
                 },
             )
             .await
@@ -2417,6 +2420,7 @@ mod tests {
                     }],
                     filter: Some("id > 0".into()),
                     include_row_id: false,
+                    ..Default::default()
                 },
             )
             .await

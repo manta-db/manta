@@ -504,6 +504,30 @@ fn uint_u64(s: &str) -> Option<u64> {
     s.trim().parse::<u64>().ok()
 }
 
+/// Parses an optional boolean text field (`""`, `"true"`/`"false"`, `"1"`/`"0"`, `"yes"`/`"no"`).
+pub(crate) fn parse_bool_extra(raw: Option<&str>) -> Result<bool, ()> {
+    match raw.map(str::trim).unwrap_or("") {
+        "" => Ok(false),
+        v if v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("yes") => {
+            Ok(true)
+        }
+        v if v.eq_ignore_ascii_case("false") || v == "0" || v.eq_ignore_ascii_case("no") => {
+            Ok(false)
+        }
+        _ => Err(()),
+    }
+}
+
+/// Parses a comma-separated list of additional `host[:port]` entries.
+pub(crate) fn parse_additional_hosts(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 fn set_opt_field(map: &mut BTreeMap<String, String>, key: &str, value: Option<&str>) {
     match value {
         Some(v) if !v.is_empty() => {
@@ -1007,7 +1031,8 @@ impl ConnectionForm {
             | EngineOptionsKind::TrinoPresto
             | EngineOptionsKind::Druid
             | EngineOptionsKind::Pinot
-            | EngineOptionsKind::Athena => Err(manta_core::MantaError::Unsupported(
+            | EngineOptionsKind::Athena
+            | EngineOptionsKind::MongoDb => Err(manta_core::MantaError::Unsupported(
                 "This engine does not support interactive browser OAuth".into(),
             )),
         }
@@ -1091,8 +1116,57 @@ impl ConnectionForm {
                 if trimmed(&self.host).is_none() {
                     errors.push(FieldError::new(Field::Host, "Host is required"));
                 }
-                if port(&self.port).is_none() {
+                let mongo_srv = if spec.options_kind == EngineOptionsKind::MongoDb {
+                    match parse_bool_extra(self.extra_fields.get("use_srv").map(String::as_str)) {
+                        Ok(v) => v,
+                        Err(()) => {
+                            errors.push(FieldError::new(
+                                Field::ExtraField("use_srv"),
+                                "SRV DNS discovery must be true or false",
+                            ));
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                if mongo_srv {
+                    if !self.port.trim().is_empty() {
+                        errors.push(FieldError::new(
+                            Field::Port,
+                            "Port cannot be set when SRV DNS discovery is enabled",
+                        ));
+                    }
+                } else if port(&self.port).is_none() {
                     errors.push(FieldError::new(Field::Port, "Port must be 1-65535"));
+                }
+                if spec.options_kind == EngineOptionsKind::MongoDb {
+                    let additional_hosts = parse_additional_hosts(
+                        self.extra_fields
+                            .get("additional_hosts")
+                            .map(String::as_str),
+                    );
+                    let has_ssh = self.tunnel_mode == TunnelMode::Ssh
+                        || self.ssh_profile_id.is_some();
+                    if mongo_srv {
+                        if !additional_hosts.is_empty() {
+                            errors.push(FieldError::new(
+                                Field::ExtraField("additional_hosts"),
+                                "Additional hosts cannot be combined with SRV DNS discovery",
+                            ));
+                        }
+                        if has_ssh {
+                            errors.push(FieldError::new(
+                                Field::ExtraField("use_srv"),
+                                "SRV DNS discovery cannot be combined with an SSH tunnel",
+                            ));
+                        }
+                    } else if !additional_hosts.is_empty() && has_ssh {
+                        errors.push(FieldError::new(
+                            Field::ExtraField("additional_hosts"),
+                            "Additional hosts cannot be combined with an SSH tunnel",
+                        ));
+                    }
                 }
                 for ef in spec.server_extra_fields {
                     let raw = self.extra_fields.get(ef.id).map(String::as_str).unwrap_or("");
@@ -1384,6 +1458,35 @@ impl ConnectionForm {
                 set_opt_field(&mut f.cloud_fields, "catalog", catalog.as_deref());
                 set_opt_field(&mut f.cloud_fields, "aws_profile", aws_profile.as_deref());
             }
+            (
+                Some(EngineOptions::MongoDb {
+                    use_srv,
+                    additional_hosts,
+                    auth_source,
+                    replica_set,
+                    read_preference,
+                }),
+                _,
+            ) => {
+                set_opt_field(
+                    &mut f.extra_fields,
+                    "use_srv",
+                    (*use_srv).then_some("true"),
+                );
+                let joined_hosts = (!additional_hosts.is_empty()).then(|| additional_hosts.join(", "));
+                set_opt_field(
+                    &mut f.extra_fields,
+                    "additional_hosts",
+                    joined_hosts.as_deref(),
+                );
+                set_opt_field(&mut f.extra_fields, "auth_source", auth_source.as_deref());
+                set_opt_field(&mut f.extra_fields, "replica_set", replica_set.as_deref());
+                set_opt_field(
+                    &mut f.extra_fields,
+                    "read_preference",
+                    read_preference.as_deref(),
+                );
+            }
         }
         if let Some(ssh) = &cfg.ssh {
             f.tunnel_mode = TunnelMode::Ssh;
@@ -1538,7 +1641,8 @@ impl ConnectionForm {
                     | EngineOptions::Snowflake { .. }
                     | EngineOptions::BigQuery { .. }
                     | EngineOptions::Databricks { .. }
-                    | EngineOptions::Athena { .. },
+                    | EngineOptions::Athena { .. }
+                    | EngineOptions::MongoDb { .. },
                 )
                 | None => None,
             };
@@ -1675,7 +1779,10 @@ impl ConnectionForm {
             }
             ConnectionFormKind::Server => {
                 cfg.host = trimmed(&self.host);
-                cfg.port = port(&self.port);
+                let mongo_srv = spec.options_kind == EngineOptionsKind::MongoDb
+                    && parse_bool_extra(self.extra_fields.get("use_srv").map(String::as_str))
+                        .unwrap_or(false);
+                cfg.port = if mongo_srv { None } else { port(&self.port) };
                 cfg.username = trimmed(&self.username);
                 cfg.default_database = trimmed(&self.database);
                 secrets.password = secret(&self.password);
@@ -1878,6 +1985,29 @@ impl ConnectionForm {
                 auth_mode: parse_aws_auth_mode(&self.cloud_auth_mode),
                 aws_profile: get("aws_profile"),
             }),
+            EngineOptionsKind::MongoDb => {
+                let use_srv = parse_bool_extra(get("use_srv").as_deref()).unwrap_or(false);
+                let additional_hosts = parse_additional_hosts(get("additional_hosts").as_deref());
+                let auth_source = get("auth_source");
+                let replica_set = get("replica_set");
+                let read_preference = get("read_preference");
+                if !use_srv
+                    && additional_hosts.is_empty()
+                    && auth_source.is_none()
+                    && replica_set.is_none()
+                    && read_preference.is_none()
+                {
+                    None
+                } else {
+                    Some(EngineOptions::MongoDb {
+                        use_srv,
+                        additional_hosts,
+                        auth_source,
+                        replica_set,
+                        read_preference,
+                    })
+                }
+            }
         }
     }
 
@@ -3679,6 +3809,81 @@ mod tests {
             at_wg
                 .validate_for_spec(at_spec, &StoredSecrets::default(), &StoredSecrets::default())
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn mongodb_options_round_trip_and_mutual_exclusion_validation() {
+        // SRV form: blank port allowed, round-trips into EngineOptions::MongoDb.
+        let mut srv = ConnectionForm::new(EngineKind::MongoDb);
+        srv.name = "Atlas".into();
+        srv.host = "cluster0.example.net".into();
+        srv.port.clear();
+        srv.tls_enabled = true;
+        srv.extra_fields.insert("use_srv".into(), "true".into());
+        srv.extra_fields.insert("auth_source".into(), "admin".into());
+        srv.extra_fields
+            .insert("read_preference".into(), "secondaryPreferred".into());
+        let (cfg, _) = srv.to_config_and_secrets().expect("valid SRV form");
+        assert_eq!(cfg.port, None);
+        assert_eq!(
+            cfg.engine_options,
+            Some(EngineOptions::MongoDb {
+                use_srv: true,
+                additional_hosts: Vec::new(),
+                auth_source: Some("admin".into()),
+                replica_set: None,
+                read_preference: Some("secondaryPreferred".into()),
+            })
+        );
+        let loaded = ConnectionForm::from_config(&cfg);
+        assert_eq!(loaded.extra_fields.get("use_srv").map(String::as_str), Some("true"));
+        assert_eq!(
+            loaded.extra_fields.get("auth_source").map(String::as_str),
+            Some("admin")
+        );
+        assert_eq!(loaded.port, "");
+
+        // SRV mutual exclusions: port, additional_hosts, SSH tunnel.
+        let mut bad_srv = srv.clone();
+        bad_srv.port = "27017".into();
+        bad_srv
+            .extra_fields
+            .insert("additional_hosts".into(), "h2:27017".into());
+        bad_srv.tunnel_mode = TunnelMode::Ssh;
+        bad_srv.ssh_host = "bastion".into();
+        bad_srv.ssh_username = "ops".into();
+        let errs = bad_srv.validate();
+        assert!(errs.iter().any(|e| e.field == Field::Port), "{errs:?}");
+        assert!(
+            errs.iter()
+                .any(|e| e.field == Field::ExtraField("additional_hosts")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.field == Field::ExtraField("use_srv")),
+            "{errs:?}"
+        );
+
+        // Multi-host cannot combine with SSH tunnel.
+        let mut multi_ssh = ConnectionForm::new(EngineKind::MongoDb);
+        multi_ssh.name = "Replica Set".into();
+        multi_ssh.host = "h1.internal".into();
+        multi_ssh.port = "27017".into();
+        multi_ssh
+            .extra_fields
+            .insert("additional_hosts".into(), "h2.internal:27018".into());
+        multi_ssh
+            .extra_fields
+            .insert("replica_set".into(), "rs0".into());
+        multi_ssh.tunnel_mode = TunnelMode::Ssh;
+        multi_ssh.ssh_host = "bastion".into();
+        multi_ssh.ssh_username = "ops".into();
+        let errs = multi_ssh.validate();
+        assert!(
+            errs.iter()
+                .any(|e| e.field == Field::ExtraField("additional_hosts")),
+            "{errs:?}"
         );
     }
 }

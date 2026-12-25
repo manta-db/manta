@@ -16,7 +16,7 @@
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _, popover_frame};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -49,14 +49,17 @@ use manta_app::query::{
     run_script_with_limit, run_target_text,
 };
 pub use manta_app::query::QueryBottomTab;
+use manta_app::document::DocumentViewMode;
+use manta_app::document::table::flatten_document_page;
+use manta_app::mql_complete::complete_mql;
 use manta_app::query_params::{bind_params, param_names};
 use manta_app::sql_complete::{CompletionSchema, SuggestionKind, complete_sql};
 use manta_app::sql_format::format_sql;
 use manta_app::sql_spans::split_statements_with_spans;
 use manta_app::state::now_ms;
 use manta_app::ui::chrome::{
-    TypeStyleExt, empty_state, partition_toolbar_actions, section_tab_item, sub_strip_frame,
-    ui_rem,
+    TypeStyleExt, empty_state, partition_toolbar_actions, section_tab_item, segmented_switch,
+    sub_strip_frame, ui_rem,
 };
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use manta_app::ui::components::{
@@ -74,8 +77,9 @@ use manta_app::ui::tokens::{GridDensity, TypeRole};
 use manta_app::vim::{VimState, apply_vim_key, byte_offset_to_line_utf16_col};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{
-    ColumnInfo, DriverProvider as _, ObjectSchema, PageRequest, QueryResult, Value,
+    ColumnInfo, DataModel, DriverProvider as _, ObjectSchema, PageRequest, QueryResult, Value,
 };
+use manta_core::engine_spec::ClassifierKind;
 use manta_drivers::manager::ConnectionManager;
 use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
@@ -87,6 +91,7 @@ use crate::views::cell_inspector::CellInspector;
 use crate::views::chart_panel::{ChartPanel, ChartStatusMessage};
 use crate::views::map_panel::MapPanel;
 use crate::views::data_grid::{self, COPIED_FEEDBACK_DELAY};
+use crate::views::document_tree::render_readonly_bson_tree;
 use crate::views::er_diagram::helpers::atomic_write_bytes;
 use crate::views::HoistedModalChanged;
 use crate::views::export_controller::{ExportController, ExportSource};
@@ -173,13 +178,40 @@ pub struct QuerySeed {
 
 /// Structured schema of the worktree, shared with the completion provider.
 type SharedSchema = Rc<RefCell<CompletionSchema>>;
+/// Sampled document field names per collection, shared with MQL completion.
+type SharedSampledFields = Rc<RefCell<HashMap<String, Vec<String>>>>;
+
+fn editor_language_for_classifier(classifier: ClassifierKind) -> Option<&'static str> {
+    match classifier {
+        ClassifierKind::Sql => Some("sql"),
+        ClassifierKind::MongoMql => Some("json"),
+        ClassifierKind::RedisCli => None,
+    }
+}
+
+fn code_fence_for_classifier(classifier: ClassifierKind) -> &'static str {
+    match classifier {
+        ClassifierKind::Sql => "sql",
+        ClassifierKind::MongoMql => "javascript",
+        ClassifierKind::RedisCli => "text",
+    }
+}
 
 struct SqlCompletion {
+    classifier: ClassifierKind,
     schema: SharedSchema,
+    sampled_fields: SharedSampledFields,
 }
 
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+fn is_completion_char(classifier: ClassifierKind, c: char) -> bool {
+    match classifier {
+        ClassifierKind::MongoMql => is_word(c) || c == '$',
+        ClassifierKind::Sql | ClassifierKind::RedisCli => is_word(c),
+    }
 }
 
 fn lsp_kind(kind: SuggestionKind) -> CompletionItemKind {
@@ -202,11 +234,12 @@ impl CompletionProvider for SqlCompletion {
         _: &mut Window,
         _: &mut App,
     ) -> Task<Result<CompletionResponse>> {
-        let full_sql = text.to_string();
+        let full_text = text.to_string();
+        let classifier = self.classifier;
         let prefix_len: usize = text
             .chars_at(offset)
             .reversed()
-            .take_while(|c| is_word(*c))
+            .take_while(|c| is_completion_char(classifier, *c))
             .map(char::len_utf8)
             .sum();
         let replace_start = offset.saturating_sub(prefix_len);
@@ -214,7 +247,17 @@ impl CompletionProvider for SqlCompletion {
             text.offset_to_position(replace_start),
             text.offset_to_position(offset),
         );
-        let items = complete_sql(&self.schema.borrow(), &full_sql, offset)
+        let suggestions = match classifier {
+            ClassifierKind::Sql => complete_sql(&self.schema.borrow(), &full_text, offset),
+            ClassifierKind::MongoMql => complete_mql(
+                &self.schema.borrow(),
+                &self.sampled_fields.borrow(),
+                &full_text,
+                offset,
+            ),
+            ClassifierKind::RedisCli => Vec::new(),
+        };
+        let items = suggestions
             .into_iter()
             .map(|s| CompletionItem {
                 label: s.label.clone(),
@@ -231,7 +274,17 @@ impl CompletionProvider for SqlCompletion {
     }
 
     fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
-        new_text == "." || (!new_text.is_empty() && new_text.chars().all(is_word))
+        match self.classifier {
+            ClassifierKind::MongoMql => {
+                new_text == "."
+                    || new_text == "$"
+                    || (!new_text.is_empty()
+                        && new_text.chars().all(|c| is_word(c) || c == '$'))
+            }
+            ClassifierKind::Sql | ClassifierKind::RedisCli => {
+                new_text == "." || (!new_text.is_empty() && new_text.chars().all(is_word))
+            }
+        }
     }
 }
 
@@ -252,6 +305,8 @@ pub struct QueryView {
     access: AccessMode,
     editor: Entity<EditorState>,
     schema: SharedSchema,
+    #[allow(dead_code)] // Populated by DocumentView / Shell wiring in Task 6.
+    sampled_fields: SharedSampledFields,
     /// The running query; aborting it drops the driver future, which cancels the query.
     running: Option<AbortHandle>,
     /// Bumped by every run and cancel, so a stale result never replaces a newer one.
@@ -286,6 +341,10 @@ pub struct QueryView {
     plan_tab: PlanTab,
     /// Shared wide-grid, ColumnsPopover, and read-only CellInspector state.
     grid: ResultGridState,
+    /// Document result view mode (`Table | Tree | JSON`) for `DataModel::Document` engines.
+    doc_result_mode: DocumentViewMode,
+    /// Collapsed node keys in Document Tree result mode.
+    doc_tree_collapsed: HashSet<String>,
     toolbar_width: Rc<Cell<Pixels>>,
     /// Editor share (`EDITOR_SHARE_MIN..=EDITOR_SHARE_MAX`) of the vertical split.
     editor_share: f32,
@@ -360,13 +419,18 @@ impl QueryView {
         cx: &mut Context<Self>,
     ) -> Self {
         let QueryStores { library, history } = stores;
+        let classifier = connection.engine.spec().classifier;
         let schema: SharedSchema = Rc::new(RefCell::new(seed.schema));
+        let sampled_fields: SharedSampledFields = Rc::new(RefCell::new(HashMap::new()));
         let editor = cx.new(|cx| {
-            let mut editor = EditorState::new(window, cx)
-                .language("sql")
-                .default_value(seed.draft);
+            let mut editor = EditorState::new(window, cx).default_value(seed.draft);
+            if let Some(lang) = editor_language_for_classifier(classifier) {
+                editor = editor.language(lang);
+            }
             editor.lsp_mut().completion_provider = Some(Rc::new(SqlCompletion {
+                classifier,
                 schema: schema.clone(),
+                sampled_fields: sampled_fields.clone(),
             }));
             editor
         });
@@ -420,6 +484,7 @@ impl QueryView {
             access: connection.access_mode,
             editor,
             schema,
+            sampled_fields,
             running: None,
             generation: 0,
             status: None,
@@ -439,6 +504,8 @@ impl QueryView {
             plan_history: PlanHistory::default(),
             plan_tab: PlanTab::Diagram,
             grid,
+            doc_result_mode: DocumentViewMode::Table,
+            doc_tree_collapsed: HashSet::new(),
             toolbar_width: Rc::new(Cell::new(px(0.))),
             editor_share,
             runtime: services.runtime.clone(),
@@ -634,6 +701,12 @@ impl QueryView {
         *self.schema.borrow_mut() = schema;
     }
 
+    /// Updates sampled document field names per collection offered by MQL completion.
+    #[allow(dead_code)] // Called by DocumentView / Shell wiring in Task 6.
+    pub fn set_sampled_fields(&mut self, fields: HashMap<String, Vec<String>>) {
+        *self.sampled_fields.borrow_mut() = fields;
+    }
+
     /// Collects current parameter values from the Parameters strip.
     fn param_values(&self, cx: &Context<Self>) -> HashMap<String, String> {
         self.param_inputs
@@ -713,6 +786,7 @@ impl QueryView {
             sort: Vec::new(),
             filter: Some(target.filter),
             include_row_id: false,
+            ..Default::default()
         };
         let job = self.runtime.spawn(async move {
             let driver = manager.driver(&conn).await?;
@@ -1082,8 +1156,9 @@ impl QueryView {
             .as_ref()
             .map(|(_, e)| format!("\n\nError returned by {}:\n{}", engine_label(self.engine), e))
             .unwrap_or_default();
+        let fence = code_fence_for_classifier(self.engine.spec().classifier);
         let prompt = format!(
-            "{task} this {} query on database `{}` (connection `{}`):\n```sql\n{sql_trimmed}\n```{err_block}",
+            "{task} this {} query on database `{}` (connection `{}`):\n```{fence}\n{sql_trimmed}\n```{err_block}",
             engine_label(self.engine),
             self.key.database,
             self.connection_name,
@@ -2208,8 +2283,96 @@ impl QueryView {
             && !self.result_is_explain
     }
 
-    /// The result set as the grid, or as the text view the switch picked.
+    /// The result set as the grid, or as the text/document view the switch picked.
     fn render_result_body(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.engine.spec().data_model == DataModel::Document && !self.result_is_explain {
+            match self.doc_result_mode {
+                DocumentViewMode::Table => return render_grid_frame(self, "query", window, cx),
+                DocumentViewMode::Tree => {
+                    let p = palette(cx);
+                    let mono = mono_font(cx);
+                    let mono_px = mono_font_size(cx);
+                    let Some(res) = self.bottom.result.as_ref() else {
+                        return div().into_any_element();
+                    };
+                    let flat = flatten_document_page(res, 24);
+                    let weak = cx.entity().downgrade();
+                    return render_readonly_bson_tree(
+                        "query-doc-tree",
+                        &flat.raw_docs,
+                        &self.doc_tree_collapsed,
+                        move |key, _, cx| {
+                            weak.update(cx, |this, cx| {
+                                if !this.doc_tree_collapsed.remove(&key) {
+                                    this.doc_tree_collapsed.insert(key);
+                                }
+                                cx.notify();
+                            })
+                            .ok();
+                        },
+                        &p,
+                        mono,
+                        mono_px,
+                    );
+                }
+                DocumentViewMode::Json => {
+                    let p = palette(cx);
+                    let mono = mono_font(cx);
+                    let mono_px = mono_font_size(cx);
+                    let Some(res) = self.bottom.result.as_ref() else {
+                        return div().into_any_element();
+                    };
+                    let flat = flatten_document_page(res, 24);
+                    let pretty = serde_json::to_string_pretty(&flat.raw_docs)
+                        .unwrap_or_else(|_| "[]".into());
+                    let copy_text = pretty.clone();
+                    return div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_none()
+                                .px_3()
+                                .py_1()
+                                .border_b_1()
+                                .border_color(rgb(p.border))
+                                .bg(rgb(p.sidebar))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .type_role(TypeRole::Micro)
+                                        .text_color(rgb(p.muted))
+                                        .child(format!("{} documents (JSON)", flat.raw_docs.len())),
+                                )
+                                .child(
+                                    ghost_button("query-doc-json-copy", "Copy JSON", Some(IconName::Copy))
+                                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_text.clone(),
+                                            ));
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("query-doc-json-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .p_3()
+                                .font_family(mono)
+                                .text_size(px(mono_px))
+                                .text_color(rgb(p.text))
+                                .child(pretty),
+                        )
+                        .into_any_element();
+                }
+            }
+        }
         if self.grid.text_mode != ResultTextMode::Grid && !self.result_is_explain {
             render_text_view(self, cx)
         } else {
@@ -2347,8 +2510,33 @@ impl QueryView {
                 })),
             )
             .when(self.shows_text_mode_switch(), |d| {
+                let switch_el: AnyElement =
+                    if self.engine.spec().data_model == DataModel::Document {
+                        segmented_switch(
+                            &p,
+                            [
+                                (DocumentViewMode::Table, "Table"),
+                                (DocumentViewMode::Tree, "Tree"),
+                                (DocumentViewMode::Json, "JSON"),
+                            ]
+                            .into_iter()
+                            .map(|(mode, label)| {
+                                MantaButton::new(("query-doc-mode", mode as usize))
+                                    .label(label)
+                                    .ghost()
+                                    .selected(self.doc_result_mode == mode)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.doc_result_mode = mode;
+                                        cx.notify();
+                                    }))
+                            }),
+                        )
+                        .into_any_element()
+                    } else {
+                        render_text_mode_switch(self, "query", cx).into_any_element()
+                    };
                 d.child(div().w(px(1.)).h(px(16.)).mx_1().bg(rgb(p.border)))
-                    .child(render_text_mode_switch(self, "query", cx))
+                    .child(switch_el)
             })
             .child(
                 div()

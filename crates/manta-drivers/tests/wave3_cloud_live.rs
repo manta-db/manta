@@ -58,6 +58,7 @@ fn wave3_cloud_engines_are_registered_with_expected_sql_quoting() {
         sort: Vec::new(),
         filter: None,
         include_row_id: false,
+        ..Default::default()
     };
 
     let (sf_page, _) = build_page_sql_in(EngineKind::Snowflake, Some("PUBLIC"), &req);

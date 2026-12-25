@@ -1,6 +1,7 @@
 //! Multi-dialect SQL, MongoDB MQL, and Redis CLI classification for bridge read/write policy enforcement.
 
 pub mod mongo;
+pub mod mql_relax;
 pub mod redis;
 
 use std::ops::ControlFlow;

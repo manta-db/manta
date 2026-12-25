@@ -579,6 +579,12 @@ enum StreamKind {
         iter: JsonLinesObjectIter<BufReader<CountingBomReader<File>>>,
         columns: Vec<String>,
     },
+    RawJsonArray {
+        iter: JsonArrayObjectIter<BufReader<CountingBomReader<File>>>,
+    },
+    RawJsonLines {
+        iter: JsonLinesObjectIter<BufReader<CountingBomReader<File>>>,
+    },
     /// An Excel sheet, read whole up front (the format has no row-by-row reader).
     Rows {
         rows: std::iter::Zip<std::ops::RangeFrom<u64>, std::vec::IntoIter<Vec<RawCell>>>,
@@ -643,6 +649,45 @@ impl TabularStream {
             DataFormat::Xlsx => unreachable!("Excel sheets are read above"),
         };
         Ok(Self { inner })
+    }
+
+    /// Streams raw JSON objects from a JSON array or NDJSON file without projecting
+    /// onto sampled keys — each yielded row has a single `RawCell::Json` cell.
+    pub fn open_raw_json(
+        path: &Path,
+        format: DataFormat,
+        bytes_read: Arc<AtomicU64>,
+    ) -> Result<Self, String> {
+        let f = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
+        let counting = CountingBomReader::new(f, bytes_read);
+        let inner = match format {
+            DataFormat::JsonArray => StreamKind::RawJsonArray {
+                iter: JsonArrayObjectIter::new(BufReader::new(counting))?,
+            },
+            DataFormat::JsonLines => StreamKind::RawJsonLines {
+                iter: JsonLinesObjectIter::new(BufReader::new(counting)),
+            },
+            _ => {
+                return Err(format!(
+                    "Raw document stream requires JSON or JSONL, got {}",
+                    format.label()
+                ));
+            }
+        };
+        Ok(Self { inner })
+    }
+}
+
+fn map_raw_json_row(
+    row_number: u64,
+    map: serde_json::Map<String, serde_json::Value>,
+) -> ParsedRow {
+    let val = serde_json::Value::Object(map);
+    let raw = serde_json::to_string(&val).unwrap_or_default();
+    ParsedRow {
+        row_number,
+        cells: vec![RawCell::Json(val)],
+        raw_fields: vec![raw],
     }
 }
 
@@ -730,6 +775,12 @@ impl Iterator for TabularStream {
             StreamKind::JsonLines { iter, columns } => iter
                 .next()
                 .map(|res| res.map(|(rn, map)| map_json_row(rn, map, columns))),
+            StreamKind::RawJsonArray { iter } => iter
+                .next()
+                .map(|res| res.map(|(rn, map)| map_raw_json_row(rn, map))),
+            StreamKind::RawJsonLines { iter } => iter
+                .next()
+                .map(|res| res.map(|(rn, map)| map_raw_json_row(rn, map))),
             StreamKind::Rows { rows } => rows.next().map(|(row_number, cells)| {
                 let raw_fields = cells.iter().map(raw_cell_to_string).collect();
                 Ok(ParsedRow {
@@ -878,5 +929,37 @@ mod tests {
             .collect();
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|r| r.is_ok()), "got {rows:?}");
+    }
+
+    #[test]
+    fn raw_json_stream_preserves_heterogeneous_keys_and_extjson() {
+        let dir = TempDir::new().unwrap();
+        let ndjson_path = dir.path().join("docs.ndjson");
+        std::fs::write(
+            &ndjson_path,
+            "{\"_id\":{\"$oid\":\"507f1f77bcf86cd799439011\"},\"a\":1}\n\
+             {\"b\":{\"nested\":[1,2]},\"extra_late_key\":true}\n",
+        )
+        .unwrap();
+        let bytes = Arc::new(AtomicU64::new(0));
+        let rows: Vec<_> = TabularStream::open_raw_json(
+            &ndjson_path,
+            DataFormat::JsonLines,
+            bytes.clone(),
+        )
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].cells.len(), 1);
+        assert_eq!(
+            rows[0].cells[0],
+            RawCell::Json(serde_json::json!({"_id":{"$oid":"507f1f77bcf86cd799439011"},"a":1}))
+        );
+        assert_eq!(
+            rows[1].cells[0],
+            RawCell::Json(serde_json::json!({"b":{"nested":[1,2]},"extra_late_key":true}))
+        );
+        assert!(bytes.load(Ordering::Relaxed) > 0);
     }
 }

@@ -169,6 +169,7 @@ pub enum EngineOptionsKind {
     BigQuery,
     Databricks,
     Athena,
+    MongoDb,
 }
 
 /// Connection form shape: local database file, networked server, or declarative cloud form.
@@ -2160,9 +2161,59 @@ pub(crate) const ATHENA_SPEC: EngineSpec = EngineSpec {
     },
 };
 
+const MONGODB_EXTRA_FIELDS: &[ExtraFieldSpec] = &[
+    ExtraFieldSpec {
+        id: "use_srv",
+        label: "SRV DNS discovery (mongodb+srv)",
+        placeholder: "false",
+        help: Some(
+            "Set to true for mongodb+srv:// cluster hostnames (cannot combine with explicit port, additional hosts, or SSH tunnel).",
+        ),
+        kind: CloudFieldKind::Text,
+        required: false,
+        default_value: None,
+    },
+    ExtraFieldSpec {
+        id: "additional_hosts",
+        label: "Additional hosts (optional)",
+        placeholder: "host2:27017, host3:27017",
+        help: Some("Comma-separated replica set or mongos seed hosts (host:port)."),
+        kind: CloudFieldKind::Text,
+        required: false,
+        default_value: None,
+    },
+    ExtraFieldSpec {
+        id: "auth_source",
+        label: "Auth source (optional)",
+        placeholder: "admin",
+        help: Some("Authentication database (defaults to target database or admin)."),
+        kind: CloudFieldKind::Text,
+        required: false,
+        default_value: None,
+    },
+    ExtraFieldSpec {
+        id: "replica_set",
+        label: "Replica set (optional)",
+        placeholder: "rs0",
+        help: Some("Replica set name for multi-host or replica-set discovery."),
+        kind: CloudFieldKind::Text,
+        required: false,
+        default_value: None,
+    },
+    ExtraFieldSpec {
+        id: "read_preference",
+        label: "Read preference (optional)",
+        placeholder: "primary",
+        help: Some("primary, primaryPreferred, secondary, secondaryPreferred, or nearest."),
+        kind: CloudFieldKind::Text,
+        required: false,
+        default_value: None,
+    },
+];
+
 pub(crate) const MONGODB_SPEC: EngineSpec = EngineSpec {
     kind: EngineKind::MongoDb,
-    release_status: ReleaseStatus::InProgress,
+    release_status: ReleaseStatus::ReleaseComplete,
     label: "MongoDB",
     short_badge: "MG",
     category: EngineCategory::DocumentKeyValue,
@@ -2178,9 +2229,18 @@ pub(crate) const MONGODB_SPEC: EngineSpec = EngineSpec {
     url_schemes: &["mongodb", "mongodb+srv"],
     filter_syntax: FilterSyntax::MongoJson,
     sql: None,
-    server_extra_fields: &[],
-    options_kind: EngineOptionsKind::None,
-    features: NON_SQL_SERVER_FEATURES,
+    server_extra_fields: MONGODB_EXTRA_FIELDS,
+    options_kind: EngineOptionsKind::MongoDb,
+    features: EngineFeatures {
+        supports_explain: true,
+        supports_explain_analyze: true,
+        supports_sessions: true,
+        supports_users_roles: true,
+        supports_maintenance: true,
+        supports_backup_restore: true,
+        supports_interactive_cli: true,
+        ..NON_SQL_SERVER_FEATURES
+    },
 };
 
 pub(crate) const REDIS_SPEC: EngineSpec = EngineSpec {
@@ -2437,10 +2497,11 @@ mod tests {
             EngineKind::BigQuery,
             EngineKind::Databricks,
             EngineKind::Athena,
+            EngineKind::MongoDb,
         ] {
             assert_eq!(e.spec().release_status, ReleaseStatus::ReleaseComplete);
         }
-        for e in [EngineKind::MsSql, EngineKind::MongoDb, EngineKind::Redis] {
+        for e in [EngineKind::MsSql, EngineKind::Redis] {
             assert_eq!(e.spec().release_status, ReleaseStatus::InProgress);
         }
 
@@ -2589,7 +2650,13 @@ mod tests {
         );
         assert!(EngineKind::MongoDb.spec().sql.is_none());
         assert!(EngineKind::Redis.spec().sql.is_none());
-        assert!(!EngineKind::MongoDb.spec().features.supports_explain);
+        assert!(EngineKind::MongoDb.spec().features.supports_explain);
+        assert!(EngineKind::MongoDb.spec().features.supports_explain_analyze);
+        assert!(EngineKind::MongoDb.spec().features.supports_sessions);
+        assert!(EngineKind::MongoDb.spec().features.supports_users_roles);
+        assert!(EngineKind::MongoDb.spec().features.supports_maintenance);
+        assert!(EngineKind::MongoDb.spec().features.supports_backup_restore);
+        assert!(EngineKind::MongoDb.spec().features.supports_interactive_cli);
         assert!(!EngineKind::Redis.spec().features.supports_transfer);
 
         // ClickHouse native_port extra field and SQLite file encryption flag
@@ -2992,5 +3059,22 @@ mod tests {
             };
             assert!(!cloud.supports_tunnel, "{engine:?}");
         }
+    }
+
+    #[test]
+    fn mongodb_spec_exposes_options_and_extra_fields() {
+        let spec = EngineKind::MongoDb.spec();
+        assert_eq!(spec.options_kind, crate::engine_spec::EngineOptionsKind::MongoDb);
+        let ids: Vec<&str> = spec.server_extra_fields.iter().map(|f| f.id).collect();
+        assert_eq!(
+            ids,
+            [
+                "use_srv",
+                "additional_hosts",
+                "auth_source",
+                "replica_set",
+                "read_preference",
+            ]
+        );
     }
 }

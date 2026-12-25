@@ -17,7 +17,7 @@ use manta_core::driver::{
 };
 use tokio::sync::mpsc;
 
-use super::coerce::coerce_cell;
+use super::coerce::coerce_cell_for_model;
 use super::failed_writer::{FailedRowsFile, SqlErrorLogFile};
 use super::sql_split::{SqlStatementStream, check_statement_scope};
 use super::tabular::{CountingBomReader, TabularStream};
@@ -64,6 +64,9 @@ pub struct DataImportRequest {
     pub target_table: String,
     /// `(source_column_index, target_ColumnInfo)` in insert column order.
     pub mapped_columns: Vec<(usize, ColumnInfo)>,
+    /// When true, stream raw JSON/NDJSON objects directly as single-column `"document"` rows
+    /// without key projection (used for `DataModel::Document` JSON/NDJSON imports).
+    pub document_raw_mode: bool,
     pub single_transaction: bool,
     pub on_error: RowErrorPolicy,
 }
@@ -161,6 +164,7 @@ pub async fn run_data_import(
     }
 
     let start = Instant::now();
+    let data_model = driver.engine().spec().data_model;
     let created_table = req.create_table_sql.is_some();
     let plan = RowImportPlan {
         create_table_sql: req.create_table_sql.clone(),
@@ -194,13 +198,17 @@ pub async fn run_data_import(
     let prod_parse_failed = parse_failed_count.clone();
 
     let producer = tokio::task::spawn_blocking(move || -> Result<(), ImportFailure> {
-        let stream = TabularStream::open(
-            &prod_req.path,
-            prod_req.format,
-            prod_req.csv_opts,
-            prod_req.source_columns.clone(),
-            prod_bytes,
-        )
+        let stream = if prod_req.document_raw_mode {
+            TabularStream::open_raw_json(&prod_req.path, prod_req.format, prod_bytes)
+        } else {
+            TabularStream::open(
+                &prod_req.path,
+                prod_req.format,
+                prod_req.csv_opts,
+                prod_req.source_columns.clone(),
+                prod_bytes,
+            )
+        }
         .map_err(|reason| ImportFailure {
             cancelled: false,
             at_label: "Could not open file".into(),
@@ -266,9 +274,10 @@ pub async fn run_data_import(
                     .cells
                     .get(*src_idx)
                     .unwrap_or(&super::RawCell::Null);
-                match coerce_cell(
+                match coerce_cell_for_model(
                     raw_cell,
                     target_col,
+                    data_model,
                     prod_req.csv_opts.null_empty,
                     prod_req.csv_opts.trim,
                 ) {

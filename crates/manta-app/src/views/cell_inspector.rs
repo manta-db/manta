@@ -23,6 +23,9 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use manta_app::document::bson_view::{
+    BsonDisplayKind, classify_extjson, format_bson_badge, parse_typed_bson_input,
+};
 use manta_app::fk_nav::{FkTarget, PeekState, fk_target};
 use manta_app::grid::parse_cell_input;
 use manta_app::grid_copy::{CopyFormat, format_cell};
@@ -193,6 +196,7 @@ pub struct CellInspector {
     json_view_mode: JsonViewMode,
     json_collapsed: HashSet<String>,
     editing_json_path: Option<Vec<JsonPathSegment>>,
+    editing_json_bson_kind: Option<BsonDisplayKind>,
     json_leaf_input: Entity<InputState>,
     adding_json_at: Option<(Vec<JsonPathSegment>, bool)>,
     json_add_key_input: Entity<InputState>,
@@ -384,6 +388,7 @@ impl CellInspector {
             json_view_mode: JsonViewMode::Tree,
             json_collapsed: HashSet::new(),
             editing_json_path: None,
+            editing_json_bson_kind: None,
             json_leaf_input,
             adding_json_at: None,
             json_add_key_input,
@@ -480,6 +485,7 @@ impl CellInspector {
 
         if !same_cell {
             self.editing_json_path = None;
+            self.editing_json_bson_kind = None;
             self.adding_json_at = None;
             self.json_tree_error = None;
             self.json_raw_error = None;
@@ -981,8 +987,13 @@ impl CellInspector {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = json_leaf_edit_text(val);
+        let bson_kind = bson_wrapper_kind(val);
+        let text = match bson_kind {
+            Some(kind) => bson_leaf_edit_text(kind, val),
+            None => json_leaf_edit_text(val),
+        };
         self.editing_json_path = Some(path);
+        self.editing_json_bson_kind = bson_kind;
         self.adding_json_at = None;
         self.json_tree_error = None;
         self.json_leaf_input.update(cx, |s, cx| {
@@ -993,11 +1004,23 @@ impl CellInspector {
     }
 
     fn commit_json_leaf_edit(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.editing_json_path.take() else {
+        let Some(path) = self.editing_json_path.clone() else {
             return;
         };
         let raw = self.json_leaf_input.read(cx).value().to_string();
-        let new_leaf = parse_json_leaf(&raw);
+        let new_leaf = match self.editing_json_bson_kind {
+            Some(kind) => match parse_typed_bson_input(kind, &raw) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    self.json_tree_error = Some(err);
+                    cx.notify();
+                    return;
+                }
+            },
+            None => parse_json_leaf(&raw),
+        };
+        self.editing_json_path = None;
+        self.editing_json_bson_kind = None;
         match self.current_json_root() {
             Ok(Some(root)) => match json_set_path(&root, &path, new_leaf) {
                 Ok(updated) => self.stage_json_value(updated, cx),
@@ -1018,6 +1041,7 @@ impl CellInspector {
     ) {
         self.adding_json_at = Some((path, is_object));
         self.editing_json_path = None;
+        self.editing_json_bson_kind = None;
         self.json_tree_error = None;
         self.json_add_key_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -1400,6 +1424,7 @@ impl CellInspector {
             || self.editing_json_path.take().is_some()
             || self.adding_json_at.take().is_some()
         {
+            self.editing_json_bson_kind = None;
             self.focus_handle.focus(window, cx);
             cx.notify();
         } else {
@@ -1980,11 +2005,13 @@ impl CellInspector {
                         .size(ButtonSize::IconSm)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.editing_json_path = None;
+                            this.editing_json_bson_kind = None;
                             cx.notify();
                         })),
                 )
                 .into_any_element()
         } else {
+            let bson_kind = bson_wrapper_kind(&node.value);
             let (text, color, italic) = json_leaf_style(&node.value, p);
             let leaf_path = node.path.clone();
             let leaf_val = node.value.clone();
@@ -1992,13 +2019,11 @@ impl CellInspector {
                 .id(("insp-json-leaf", idx))
                 .flex_1()
                 .min_w_0()
-                .truncate()
+                .flex()
+                .items_center()
+                .gap_1()
                 .px_1()
                 .corner_sm()
-                .font_family(mono.clone())
-                .text_size(px(mono_px))
-                .text_color(rgb(color))
-                .when(italic, |d| d.italic())
                 .when(editable, |d| {
                     d.cursor_pointer()
                         .hover(|s| s.bg(rgb(p.hover)))
@@ -2010,7 +2035,20 @@ impl CellInspector {
                     let tip = block_reason.unwrap_or_default();
                     d.tooltip(move |window, cx| tooltip_sized(Tooltip::new(tip)).build(window, cx))
                 })
-                .child(text)
+                .when_some(bson_kind, |d, kind| {
+                    d.child(pill_badge(kind.label(), bson_badge_color(kind, p)).flex_none())
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(mono.clone())
+                        .text_size(px(mono_px))
+                        .text_color(rgb(color))
+                        .when(italic, |d| d.italic())
+                        .child(text),
+                )
                 .into_any_element()
         };
 
@@ -4462,7 +4500,50 @@ fn json_leaf_edit_text(val: &serde_json::Value) -> String {
     }
 }
 
+fn bson_wrapper_kind(val: &serde_json::Value) -> Option<BsonDisplayKind> {
+    if !val.is_object() {
+        return None;
+    }
+    let kind = classify_extjson(val);
+    (kind != BsonDisplayKind::Object).then_some(kind)
+}
+
+fn bson_badge_color(kind: BsonDisplayKind, p: &Palette) -> u32 {
+    match kind {
+        BsonDisplayKind::ObjectId
+        | BsonDisplayKind::Uuid
+        | BsonDisplayKind::Int32
+        | BsonDisplayKind::Int64
+        | BsonDisplayKind::Double
+        | BsonDisplayKind::Decimal128 => p.accent,
+        BsonDisplayKind::Date | BsonDisplayKind::Regex => p.warning,
+        BsonDisplayKind::Binary => p.muted,
+        _ => p.text,
+    }
+}
+
+fn bson_leaf_edit_text(kind: BsonDisplayKind, val: &serde_json::Value) -> String {
+    if kind == BsonDisplayKind::Binary
+        && let Some(bin) = val.get("$binary").and_then(serde_json::Value::as_object)
+    {
+        let sub = bin
+            .get("subType")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("00");
+        let b64 = bin
+            .get("base64")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        return format!("{sub}:{b64}");
+    }
+    format_bson_badge(val).1
+}
+
 fn json_leaf_style(val: &serde_json::Value, p: &Palette) -> (String, u32, bool) {
+    if let Some(kind) = bson_wrapper_kind(val) {
+        let (_, text) = format_bson_badge(val);
+        return (text, bson_badge_color(kind, p), false);
+    }
     match val {
         serde_json::Value::String(s) => (format!("\"{s}\""), p.success, false),
         serde_json::Value::Number(n) => (n.to_string(), p.accent, false),
@@ -4481,7 +4562,7 @@ fn flatten_json_tree(
     out: &mut Vec<JsonTreeRow>,
 ) {
     let (is_container, child_count) = match val {
-        serde_json::Value::Object(m) => (true, m.len()),
+        serde_json::Value::Object(m) if bson_wrapper_kind(val).is_none() => (true, m.len()),
         serde_json::Value::Array(a) => (true, a.len()),
         _ => (false, 0),
     };
@@ -5018,5 +5099,45 @@ mod tests {
                 Some("Read-only result")
             );
         }
+    }
+
+    #[test]
+    fn json_tree_recognizes_bson_wrappers_as_typed_leaves_and_preserves_types() {
+        use std::collections::HashSet;
+        use super::{bson_leaf_edit_text, bson_wrapper_kind, flatten_json_tree};
+        use manta_app::document::bson_view::{classify_extjson, parse_typed_bson_input};
+
+        let doc = serde_json::json!({
+            "_id": { "$oid": "507f1f77bcf86cd799439011" },
+            "created": { "$date": { "$numberLong": "1705320000000" } },
+            "i32": { "$numberInt": "42" },
+            "i64": { "$numberLong": "9000000000" },
+            "dbl": { "$numberDouble": "3.14" },
+            "dec": { "$numberDecimal": "99.95" },
+            "bin": { "$binary": { "base64": "AQID", "subType": "00" } },
+            "uid": { "$uuid": "550e8400-e29b-41d4-a716-446655440000" },
+            "nested": { "plain": "hello" }
+        });
+
+        let mut rows = Vec::new();
+        flatten_json_tree(&doc, Vec::new(), 0, "root".into(), &HashSet::new(), &mut rows);
+
+        for key in ["_id", "created", "i32", "i64", "dbl", "dec", "bin", "uid"] {
+            let row = rows
+                .iter()
+                .find(|r| r.label == key)
+                .unwrap_or_else(|| panic!("missing row for {key}"));
+            assert!(!row.is_container, "BSON wrapper `{key}` must be a leaf");
+            let kind = bson_wrapper_kind(&row.value).expect("should classify as BSON wrapper");
+            let edit_text = bson_leaf_edit_text(kind, &row.value);
+            let reparsed = parse_typed_bson_input(kind, &edit_text)
+                .unwrap_or_else(|e| panic!("failed round-trip for {key}: {e}"));
+            assert_eq!(classify_extjson(&reparsed), kind);
+        }
+
+        // Plain nested object stays a container
+        let nested = rows.iter().find(|r| r.label == "nested").unwrap();
+        assert!(nested.is_container);
+        assert!(bson_wrapper_kind(&nested.value).is_none());
     }
 }

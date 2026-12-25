@@ -6,7 +6,9 @@
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use gpui_kit::base::FocusTrapElement as _;
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::Disableable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::connection_edit::{DeleteImpact, delete_message};
@@ -14,7 +16,9 @@ use manta_app::state::TabId;
 use manta_app::table_ops::{TableOpKind, TableOpState};
 use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec, ui_rem};
 use manta_app::ui::button::ButtonSize;
-use manta_app::ui::components::{composite, danger_button, env_dot, ghost_button, primary_button};
+use manta_app::ui::components::{
+    checkbox_sized, composite, danger_button, env_dot, ghost_button, primary_button,
+};
 use manta_app::ui::theme_runtime::{mono_font, mono_font_size, palette};
 use manta_app::ui::tokens::TypeRole;
 use manta_core::connection::{EnvTag, WorktreeKey};
@@ -431,14 +435,32 @@ pub fn render_table_op(
     let sql_preview = state.state.preview_sql(&input_val);
     let shows_input = state.state.kind == TableOpKind::Rename || state.state.requires_name_confirm();
 
-    let (title, consequence, confirm_label, is_danger) = match state.state.kind {
-        TableOpKind::Rename => (
+    let is_doc = state.state.is_document_model();
+    let (title, consequence, confirm_label, is_danger) = match (state.state.kind, is_doc) {
+        (TableOpKind::Rename, true) => (
+            format!("Rename collection \"{bare_name}\""),
+            format!("Rename collection \"{}\" in this database.", state.state.object),
+            if state.running { "Renaming…" } else { "Rename" },
+            false,
+        ),
+        (TableOpKind::Rename, false) => (
             format!("Rename \"{bare_name}\""),
             format!("Rename \"{}\" in this database.", state.state.object),
             if state.running { "Renaming…" } else { "Rename" },
             false,
         ),
-        TableOpKind::Truncate => (
+        (TableOpKind::Truncate, true) => (
+            format!("Empty collection \"{bare_name}\"?"),
+            "Deletes every document in this collection while keeping its indexes. This cannot be undone."
+                .to_string(),
+            if state.running {
+                "Emptying…"
+            } else {
+                "Empty Collection"
+            },
+            true,
+        ),
+        (TableOpKind::Truncate, false) => (
             format!("Truncate \"{bare_name}\"?"),
             "Removes every row from the table while keeping its structure. This cannot be undone."
                 .to_string(),
@@ -449,7 +471,14 @@ pub fn render_table_op(
             },
             true,
         ),
-        TableOpKind::Drop => (
+        (TableOpKind::Drop, true) => (
+            format!("Drop collection \"{bare_name}\"?"),
+            "Permanently deletes the collection, all documents, and all indexes. This cannot be undone."
+                .to_string(),
+            if state.running { "Dropping…" } else { "Drop Collection" },
+            true,
+        ),
+        (TableOpKind::Drop, false) => (
             format!("Drop \"{bare_name}\"?"),
             "Permanently deletes the table and all of its data. This cannot be undone."
                 .to_string(),
@@ -494,13 +523,18 @@ pub fn render_table_op(
         .child(div().type_role(TypeRole::Body).text_color(rgb(p.muted)).child(consequence))
         .when(shows_input, |d| {
             let prompt = if state.state.kind == TableOpKind::Rename {
-                "New table name".to_string()
+                if is_doc {
+                    "New collection name".to_string()
+                } else {
+                    "New table name".to_string()
+                }
             } else {
                 format!("Type \"{bare_name}\" to confirm")
             };
             let validation_line = validation.and_then(|msg| match state.state.kind {
                 TableOpKind::Rename => {
-                    let is_unchanged = msg == "Enter a different table name.";
+                    let is_unchanged = msg == "Enter a different table name."
+                        || msg == "Enter a different collection name.";
                     Some((msg, if is_unchanged { p.muted } else { p.danger }))
                 }
                 TableOpKind::Truncate | TableOpKind::Drop => {
@@ -608,6 +642,251 @@ pub fn render_table_op(
     )
     .track_focus(&state.focus)
     .focus_trap("table-op-dialog-trap", &state.focus)
+}
+
+/// Open "New Collection…" modal (`DataModel::Document`); owned by the shell.
+pub struct NewCollectionDialog {
+    pub key: WorktreeKey,
+    pub env_tag: EnvTag,
+    pub existing_names: Vec<String>,
+    pub focus: FocusHandle,
+    pub name_input: Entity<InputState>,
+    pub capped: bool,
+    pub size_input: Entity<InputState>,
+    pub max_docs_input: Entity<InputState>,
+    pub _input_subs: Vec<Subscription>,
+    pub running: bool,
+    pub error: Option<String>,
+    pub restore_focus: Option<FocusHandle>,
+}
+
+impl NewCollectionDialog {
+    /// Builds the `db.createCollection(...)` MQL statement if inputs are valid.
+    pub fn build_mql(&self, cx: &App) -> Result<String, String> {
+        let name = self.name_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            return Err("Enter a collection name.".into());
+        }
+        if name.starts_with("system.") {
+            return Err("Collection names cannot start with `system.`.".into());
+        }
+        if self.existing_names.iter().any(|n| n == &name) {
+            return Err(format!("Collection \"{name}\" already exists."));
+        }
+        let name_json = serde_json::to_string(&name).unwrap_or_else(|_| format!("\"{name}\""));
+        if !self.capped {
+            return Ok(format!("db.createCollection({name_json})"));
+        }
+        let size_raw = self.size_input.read(cx).value().trim().to_string();
+        let size_bytes = size_raw
+            .parse::<u64>()
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or_else(|| "Capped collection requires a positive max size in bytes.".to_string())?;
+        let mut opts = vec![format!("\"capped\":true"), format!("\"size\":{size_bytes}")];
+        let max_raw = self.max_docs_input.read(cx).value().trim().to_string();
+        if !max_raw.is_empty() {
+            let max_docs = max_raw
+                .parse::<u64>()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| "Max documents must be a positive integer.".to_string())?;
+            opts.push(format!("\"max\":{max_docs}"));
+        }
+        Ok(format!(
+            "db.createCollection({name_json},{{{}}})",
+            opts.join(",")
+        ))
+    }
+}
+
+/// Renders the "New Collection…" modal over the whole window.
+pub fn render_new_collection(
+    state: &NewCollectionDialog,
+    window: &Window,
+    cx: &mut Context<Shell>,
+) -> impl IntoElement {
+    let p = palette(cx);
+    let (size, policy, allow_esc) = modal_spec(ModalKind::Confirm, state.running, false);
+    let mql_result = state.build_mql(cx);
+    let can_create = !state.running && mql_result.is_ok();
+    let preview = mql_result.as_ref().ok().cloned();
+    let validation_err = mql_result.err();
+    let name_not_empty = !state.name_input.read(cx).value().trim().is_empty();
+
+    let body = div()
+        .id("new-collection-body")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .p(ui_rem(18.))
+        .flex()
+        .flex_col()
+        .gap(ui_rem(12.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .type_role(TypeRole::Body)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(p.text))
+                        .child("Collection name"),
+                )
+                .child(
+                    div().font_family(mono_font(cx)).child(
+                        Input::new(&state.name_input)
+                            .manta_input(InputSize::Regular)
+                            .disabled(state.running),
+                    ),
+                ),
+        )
+        .child(
+            checkbox_sized(
+                Checkbox::new("new-coll-capped")
+                    .label("Capped collection (fixed maximum size)")
+                    .checked(state.capped)
+                    .disabled(state.running),
+            )
+            .on_click(cx.listener(|this, _: &bool, _, cx| {
+                this.toggle_new_collection_capped(cx);
+            })),
+        )
+        .when(state.capped, |d| {
+            d.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .type_role(TypeRole::Secondary)
+                                    .text_color(rgb(p.muted))
+                                    .child("Max size (bytes)"),
+                            )
+                            .child(
+                                div().font_family(mono_font(cx)).child(
+                                    Input::new(&state.size_input)
+                                        .manta_input(InputSize::Regular)
+                                        .disabled(state.running),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .type_role(TypeRole::Secondary)
+                                    .text_color(rgb(p.muted))
+                                    .child("Max documents (optional)"),
+                            )
+                            .child(
+                                div().font_family(mono_font(cx)).child(
+                                    Input::new(&state.max_docs_input)
+                                        .manta_input(InputSize::Regular)
+                                        .disabled(state.running),
+                                ),
+                            ),
+                    ),
+            )
+        })
+        .when_some(validation_err.filter(|_| name_not_empty || state.capped), |d, msg| {
+            d.child(
+                div()
+                    .type_role(TypeRole::Secondary)
+                    .text_color(rgb(p.danger))
+                    .child(msg),
+            )
+        })
+        .when_some(preview, |d, mql| {
+            d.child(
+                div()
+                    .p_2p5()
+                    .corner_md()
+                    .bg(rgb(p.bg))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .font_family(mono_font(cx))
+                    .text_size(px(mono_font_size(cx)))
+                    .text_color(rgb(p.text))
+                    .child(mql),
+            )
+        })
+        .when_some(state.error.clone(), |d, err| {
+            d.child(
+                div()
+                    .type_role(TypeRole::Secondary)
+                    .text_color(rgb(p.danger))
+                    .child(err),
+            )
+        });
+
+    let footer_right = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            ghost_button("new-coll-cancel", "Cancel", None)
+                .size(ButtonSize::Dialog)
+                .disabled(state.running)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.cancel_new_collection(window, cx);
+                })),
+        )
+        .child(
+            primary_button(
+                "new-coll-confirm",
+                if state.running {
+                    "Creating…"
+                } else {
+                    "Create Collection"
+                },
+                None,
+            )
+            .size(ButtonSize::Dialog)
+            .disabled(!can_create)
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.confirm_new_collection(window, cx);
+            })),
+        );
+
+    let shell = cx.entity().downgrade();
+    modal_shell(
+        "new-collection-dialog",
+        size,
+        window.viewport_size(),
+        policy,
+        allow_esc,
+        move |window, cx| {
+            if allow_esc {
+                shell
+                    .update(cx, |this, cx| this.cancel_new_collection(window, cx))
+                    .ok();
+            }
+        },
+        format!("New Collection in \"{}\"", state.key.database),
+        Some(env_dot(state.env_tag, cx).flex_none().into_any_element()),
+        body,
+        None,
+        footer_right,
+        cx,
+    )
+    .track_focus(&state.focus)
+    .focus_trap("new-collection-dialog-trap", &state.focus)
 }
 
 #[cfg(test)]

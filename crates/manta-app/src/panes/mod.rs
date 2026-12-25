@@ -154,9 +154,11 @@ use crate::views::star_card::{self, StarCard};
 use crate::views::update_card;
 use manta_app::license::ProFeature;
 use crate::views::confirm_dialog::{
-    self, CloseExportConfirm, CloseReason, DeleteConfirm, GroupDeleteConfirm, TableOpConfirm,
-    UpdateRestartConfirm, close_reason,
+    self, CloseExportConfirm, CloseReason, DeleteConfirm, GroupDeleteConfirm, NewCollectionDialog,
+    TableOpConfirm, UpdateRestartConfirm, close_reason,
 };
+use crate::views::document_view::{DocumentView, DocumentViewEvent};
+use manta_app::document::DocumentSubTab;
 use crate::views::connection_form::{ConnectionFormView, FormEvent, FormServices};
 use crate::views::connection_import_dialog::{
     ConnectionImportEvent, ImportConnectionsDialog, ImportTab,
@@ -214,6 +216,7 @@ struct ActiveImport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveInspectorKind {
     Table,
+    Document,
     Query,
     Result,
     ErDiagram,
@@ -222,6 +225,7 @@ enum ActiveInspectorKind {
 
 pub(crate) enum WeakInspectorHost {
     Table(WeakEntity<TableView>),
+    Document(WeakEntity<DocumentView>),
     Query(WeakEntity<QueryView>),
     Result(WeakEntity<ResultGrid>),
     ErDiagram(WeakEntity<ErDiagramView>),
@@ -392,6 +396,10 @@ pub struct Shell {
     update_restart_confirm: Option<UpdateRestartConfirm>,
     /// The open table lifecycle confirm dialog (`Rename`, `Truncate`, `Drop`).
     table_confirm: Option<TableOpConfirm>,
+    /// The open "New Collection…" modal (`DataModel::Document`).
+    new_collection_dialog: Option<NewCollectionDialog>,
+    /// Abort handle for an in-flight `db.createCollection(...)` job.
+    new_collection_abort: Option<AbortHandle>,
     /// Generation counter for table lifecycle DDL jobs, so cancelled/superseded ops cannot
     /// touch dialog or workspace state on late completion.
     table_op_generation: u64,
@@ -422,6 +430,12 @@ pub struct Shell {
     /// RightDock inspector routing, and compact-density toggling.
     /// Tab ids are only unique per worktree.
     tables: HashMap<(WorktreeKey, TabId), (Entity<TableView>, Vec<Subscription>)>,
+    /// Views of Document tabs (`TabKind::Document`, `DataModel::Document`), with event,
+    /// inspector, density, and hoisted-modal subscriptions.
+    pub(crate) documents: HashMap<(WorktreeKey, TabId), (Entity<DocumentView>, Vec<Subscription>)>,
+    /// Sampled field names per `(WorktreeKey -> collection -> field_paths)` from `DocumentView`
+    /// Schema Sampling, forwarded to `QueryView` for MQL autocomplete.
+    sampled_fields: HashMap<WorktreeKey, HashMap<String, Vec<String>>>,
     /// Per-worktree active or recently completed import state.
     imports: HashMap<WorktreeKey, ActiveImport>,
     /// Currently open Import Data or Import SQL modal, if any.
@@ -727,6 +741,8 @@ impl Shell {
             close_export_confirm: None,
             update_restart_confirm: None,
             table_confirm: None,
+            new_collection_dialog: None,
+            new_collection_abort: None,
             table_op_generation: 0,
             table_op_abort: None,
             delete_error: None,
@@ -739,6 +755,8 @@ impl Shell {
             pruned_saved_worktrees: false,
             cli_tabs: HashMap::new(),
             tables: HashMap::new(),
+            documents: HashMap::new(),
+            sampled_fields: HashMap::new(),
             imports: HashMap::new(),
             import_modal: None,
             new_tables: HashMap::new(),
@@ -2305,7 +2323,7 @@ impl Shell {
         let mut tables = Vec::new();
         for group in groups {
             for kind_group in &group.kinds {
-                if kind_group.kind == "table" {
+                if kind_group.kind == "table" || kind_group.kind == "collection" {
                     for name in &kind_group.objects {
                         tables.push(object_ref(engine, group.schema.as_deref(), name));
                     }
@@ -3027,10 +3045,20 @@ impl Shell {
         }
     }
 
-    /// Shows `object` (a driver object reference) of the active database in its Table tab,
-    /// opening one unless it is already open.
+    /// Returns `true` when `key`'s connection uses [`DataModel::Document`].
+    fn is_document_worktree(&self, key: &WorktreeKey) -> bool {
+        self.connection(&key.connection_id)
+            .is_some_and(|c| c.engine.spec().data_model == DataModel::Document)
+    }
+
+    /// Shows `object` (a driver object reference) of the active database in its Table or
+    /// Document tab, opening one unless it is already open.
     fn open_object(&mut self, key: &WorktreeKey, object: String, cx: &mut Context<Self>) {
-        self.state.worktree_mut(key).open_object(object);
+        if self.is_document_worktree(key) {
+            self.state.worktree_mut(key).open_document(object, None);
+        } else {
+            self.state.worktree_mut(key).open_object(object);
+        }
         self.sync_inspector_flags(cx);
         cx.notify();
     }
@@ -3046,13 +3074,22 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.state.worktree_mut(key).open_tab_beside(
-            target,
-            TabKind::Table { object, jump: None },
-            side,
-        );
+        let is_doc = self.is_document_worktree(key);
+        let kind = if is_doc {
+            TabKind::Document {
+                object,
+                initial_filter: None,
+            }
+        } else {
+            TabKind::Table { object, jump: None }
+        };
+        self.state.worktree_mut(key).open_tab_beside(target, kind, side);
         if self.state.active_worktree_key() == Some(key) {
-            self.ensure_table_views(window, cx);
+            if is_doc {
+                self.ensure_document_views(window, cx);
+            } else {
+                self.ensure_table_views(window, cx);
+            }
         }
         self.sync_inspector_flags(cx);
         cx.notify();
@@ -3221,7 +3258,8 @@ impl Shell {
         }
     }
 
-    /// Opens or activates `object` in `key` and switches its `TableView` to Structure mode.
+    /// Opens or activates `object` in `key` and switches its `TableView` to Structure mode
+    /// (or its `DocumentView` to Indexes on `DataModel::Document` engines).
     pub(crate) fn open_object_structure(
         &mut self,
         key: WorktreeKey,
@@ -3229,6 +3267,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_document_worktree(&key) {
+            self.open_document_sub_tab(key, object, DocumentSubTab::Indexes, window, cx);
+            return;
+        }
         let tab_id = self.state.worktree_mut(&key).open_object(object);
         if self.state.active_worktree_key() == Some(&key) {
             self.ensure_table_views(window, cx);
@@ -3238,6 +3280,105 @@ impl Shell {
         }
         self.sync_inspector_flags(cx);
         cx.notify();
+    }
+
+    /// Opens or activates `object`'s `DocumentView` tab and selects `sub_tab`.
+    pub(crate) fn open_document_sub_tab(
+        &mut self,
+        key: WorktreeKey,
+        object: String,
+        sub_tab: DocumentSubTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_id = self.state.worktree_mut(&key).open_document(object, None);
+        if self.state.active_worktree_key() == Some(&key) {
+            self.ensure_document_views(window, cx);
+        }
+        if let Some((view, _)) = self.documents.get(&(key, tab_id)) {
+            view.update(cx, |v, cx| v.set_sub_tab(sub_tab, window, cx));
+        }
+        self.sync_inspector_flags(cx);
+        cx.notify();
+    }
+
+    /// Creates the views of the active worktree's Document tabs (`TabKind::Document`) that
+    /// have none yet.
+    fn ensure_document_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.state.active_worktree_key().cloned() else {
+            return;
+        };
+        let (Some(conn), Some(worktree)) = (
+            self.connection(&key.connection_id).cloned(),
+            self.state.worktree(&key),
+        ) else {
+            return;
+        };
+        let missing: Vec<(TabId, String, Option<String>)> = worktree
+            .tabs
+            .iter()
+            .filter_map(|t| match &t.kind {
+                TabKind::Document {
+                    object,
+                    initial_filter,
+                } => Some((t.id, object.clone(), initial_filter.clone())),
+                _ => None,
+            })
+            .filter(|(id, ..)| !self.documents.contains_key(&(key.clone(), *id)))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        for (id, object, initial_filter) in missing {
+            let view = cx.new(|cx| {
+                DocumentView::new(
+                    key.clone(),
+                    &conn,
+                    object,
+                    initial_filter,
+                    self.run_history.clone(),
+                    &self.services,
+                    window,
+                    cx,
+                )
+            });
+            let wk = key.clone();
+            let doc_sub = cx.subscribe_in(
+                &view,
+                window,
+                move |this, _, event: &DocumentViewEvent, window, cx| match event {
+                    DocumentViewEvent::OpenInQuery(mql) => {
+                        this.open_query_with(&wk, mql.clone(), None, None, cx);
+                    }
+                    DocumentViewEvent::OpenExplain(mql) => {
+                        this.open_query_with(&wk, mql.clone(), Some(TabStart::Explain), None, cx);
+                    }
+                    DocumentViewEvent::CollectionSchemaChanged => {
+                        this.load_objects(wk.clone(), cx);
+                    }
+                    DocumentViewEvent::OpenImportData(obj) => {
+                        this.start_import_picker(wk.clone(), Some(obj.clone()), false, window, cx);
+                    }
+                    DocumentViewEvent::SampledFields(coll, fields) => {
+                        let map = this.sampled_fields.entry(wk.clone()).or_default();
+                        map.insert(coll.clone(), fields.clone());
+                        let snapshot = map.clone();
+                        for ((qk, _), (qv, _)) in &this.queries {
+                            if qk == &wk {
+                                qv.update(cx, |q, _| q.set_sampled_fields(snapshot.clone()));
+                            }
+                        }
+                    }
+                },
+            );
+            let [insp_sub, density_sub] = self.subscribe_inspector_and_density(&view, cx);
+            let modal_sub = self.subscribe_hoisted_modal(&view, cx);
+            self.documents.insert(
+                (key.clone(), id),
+                (view, vec![doc_sub, insp_sub, density_sub, modal_sub]),
+            );
+        }
+        self.sync_inspector_flags(cx);
     }
 
     /// Creates the views of the active worktree's Table and Schema tabs that have none yet.
@@ -3798,6 +3939,7 @@ impl Shell {
                     .filter(|o| {
                         o.kind.eq_ignore_ascii_case("table")
                             || o.kind.eq_ignore_ascii_case("base table")
+                            || o.kind.eq_ignore_ascii_case("collection")
                     })
                     .map(|o| match &o.schema {
                         Some(s) if !s.is_empty() => format!("{s}.{}", o.name),
@@ -3967,6 +4109,10 @@ impl Shell {
                     cx,
                 )
             });
+            if let Some(sampled) = self.sampled_fields.get(&key) {
+                let sampled = sampled.clone();
+                view.update(cx, |qv, _| qv.set_sampled_fields(sampled));
+            }
             let target = key.clone();
             let drafts = cx.subscribe(&view, move |shell, _, event: &DraftChanged, _| {
                 shell
@@ -4103,6 +4249,10 @@ impl Shell {
                 .get(&slot)
                 .is_some_and(|(v, _)| v.read(cx).has_staged_rows())
             || self
+                .documents
+                .get(&slot)
+                .is_some_and(|(v, _)| v.read(cx).has_staged_changes())
+            || self
                 .queries
                 .get(&slot)
                 .is_some_and(|(v, _)| v.read(cx).has_unsaved_text(cx));
@@ -4179,11 +4329,15 @@ impl Shell {
         cx.notify();
     }
 
-    /// Whether the Table, Query, or Result tab at `slot` is running an export.
+    /// Whether the Table, Document, Query, or Result tab at `slot` is running an export.
     fn exporting(&self, slot: &(WorktreeKey, TabId), cx: &App) -> bool {
         self.tables
             .get(slot)
             .is_some_and(|(v, _)| v.read(cx).exporting())
+            || self
+                .documents
+                .get(slot)
+                .is_some_and(|(v, _)| v.read(cx).exporting())
             || self
                 .queries
                 .get(slot)
@@ -4400,13 +4554,15 @@ impl Shell {
         }
     }
 
-    /// Opens the Export dialog of the active Table, Query, or Result tab, when its Export is enabled.
+    /// Opens the Export dialog of the active Table, Document, Query, or Result tab, when its Export is enabled.
     fn export_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(slot) = self.active_export_slot(cx) else {
             return;
         };
         if let Some((view, _)) = self.tables.get(&slot) {
             view.update(cx, |v, cx| v.open_export(window, cx));
+        } else if let Some((view, _)) = self.documents.get(&slot) {
+            view.update(cx, |v, cx| v.request_export(window, cx));
         } else if let Some((view, _)) = self.queries.get(&slot) {
             view.update(cx, |v, cx| v.open_export(window, cx));
         } else if let Some((view, _)) = self.results.get(&slot) {
@@ -4414,7 +4570,7 @@ impl Shell {
         }
     }
 
-    /// Opens the Export dialog for `object` in `key` (activating or opening its Table tab).
+    /// Opens the Export dialog for `object` in `key` (activating or opening its Table or Document tab).
     pub(crate) fn export_table(
         &mut self,
         key: WorktreeKey,
@@ -4422,6 +4578,18 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_document_worktree(&key) {
+            let tab_id = self.state.worktree_mut(&key).open_document(object, None);
+            self.sync_inspector_flags(cx);
+            if self.state.active_worktree_key() == Some(&key) {
+                self.ensure_document_views(window, cx);
+            }
+            if let Some((view, _)) = self.documents.get(&(key, tab_id)) {
+                view.update(cx, |dv, cx| dv.request_export(window, cx));
+            }
+            cx.notify();
+            return;
+        }
         let tab_id = self.state.worktree_mut(&key).open_object(object);
         self.sync_inspector_flags(cx);
         if self.state.active_worktree_key() == Some(&key) {
@@ -4433,7 +4601,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// The active tab's key when it is a Table, Query, or Result tab whose Export is enabled.
+    /// The active tab's key when it is a Table, Document, Query, or Result tab whose Export is enabled.
     fn active_export_slot(&self, cx: &App) -> Option<(WorktreeKey, TabId)> {
         let key = self.state.active_worktree_key()?;
         let slot = (key.clone(), self.state.worktree(key)?.active_tab()?);
@@ -4441,6 +4609,10 @@ impl Shell {
             .tables
             .get(&slot)
             .is_some_and(|(v, _)| v.read(cx).can_export())
+            || self
+                .documents
+                .get(&slot)
+                .is_some_and(|(v, _)| v.read(cx).can_export())
             || self
                 .queries
                 .get(&slot)
@@ -4454,8 +4626,9 @@ impl Shell {
 
     /// Closes a tab of `key`. For an agent tab, revokes its token, then drops the PTY.
     fn close_tab(&mut self, key: &WorktreeKey, tab: TabId, cx: &mut Context<Self>) {
-        // Dropping a table, structure editor, ER diagram, or query view cancels its running task.
+        // Dropping a table, document, structure editor, ER diagram, or query view cancels its running task.
         self.tables.remove(&(key.clone(), tab));
+        self.documents.remove(&(key.clone(), tab));
         self.new_tables.remove(&(key.clone(), tab));
         self.er_diagrams.remove(&(key.clone(), tab));
         self.routine_views.remove(&(key.clone(), tab));
@@ -4614,6 +4787,7 @@ impl Shell {
         let tab = wt.tabs.iter().find(|t| t.id == tab_id)?;
         let kind = match tab.kind {
             TabKind::Table { .. } => ActiveInspectorKind::Table,
+            TabKind::Document { .. } => ActiveInspectorKind::Document,
             TabKind::Query { .. } => ActiveInspectorKind::Query,
             TabKind::Result { .. } => ActiveInspectorKind::Result,
             TabKind::ErDiagram { .. } => ActiveInspectorKind::ErDiagram,
@@ -4643,6 +4817,10 @@ impl Shell {
             .as_ref()
             .filter(|(_, _, k)| *k == ActiveInspectorKind::Table)
             .map(|(wk, id, _)| (wk.clone(), *id));
+        let active_document = active
+            .as_ref()
+            .filter(|(_, _, k)| *k == ActiveInspectorKind::Document)
+            .map(|(wk, id, _)| (wk.clone(), *id));
         let active_query = active
             .as_ref()
             .filter(|(_, _, k)| *k == ActiveInspectorKind::Query)
@@ -4666,6 +4844,13 @@ impl Shell {
             if view.read(cx).is_inspector_open() != open {
                 view.update(cx, |tv, cx| tv.set_inspector_open(open, cx));
                 changed.push(WeakInspectorHost::Table(view.downgrade()));
+            }
+        }
+        for (slot, (view, _)) in &self.documents {
+            let open = active_document.as_ref() == Some(slot);
+            if view.read(cx).is_inspector_open() != open {
+                view.update(cx, |dv, cx| dv.set_inspector_open(open, cx));
+                changed.push(WeakInspectorHost::Document(view.downgrade()));
             }
         }
         for (slot, (view, _)) in &self.queries {
@@ -4712,6 +4897,11 @@ impl Shell {
                     view.update(cx, |tv, cx| tv.sync_inspector_if_needed(window, cx));
                 }
             }
+            ActiveInspectorKind::Document => {
+                if let Some((view, _)) = self.documents.get(&slot) {
+                    view.update(cx, |dv, cx| dv.sync_inspector_if_needed(window, cx));
+                }
+            }
             ActiveInspectorKind::Query => {
                 if let Some((view, _)) = self.queries.get(&slot) {
                     view.update(cx, |qv, cx| qv.sync_inspector_if_needed(window, cx));
@@ -4736,6 +4926,10 @@ impl Shell {
                 let tv = view.read(cx);
                 tv.is_data_mode()
                     .then(|| tv.inspector().clone().into_any_element())
+            }
+            ActiveInspectorKind::Document => {
+                let (view, _) = self.documents.get(&slot)?;
+                Some(view.read(cx).inspector().clone().into_any_element())
             }
             ActiveInspectorKind::Query => {
                 let (view, _) = self.queries.get(&slot)?;
@@ -5612,9 +5806,13 @@ impl Shell {
                 tv.has_export_dialog() || tv.has_delete_commit_confirm()
             }
         }) || self
-            .queries
+            .documents
             .iter()
-            .any(|((key, _), (view, _))| key == active_key && view.read(cx).has_export_dialog())
+            .any(|((key, _), (view, _))| key == active_key && view.read(cx).has_modal_open())
+            || self
+                .queries
+                .iter()
+                .any(|((key, _), (view, _))| key == active_key && view.read(cx).has_export_dialog())
             || self
                 .results
                 .iter()
@@ -5644,6 +5842,7 @@ impl Shell {
             || self.close_export_confirm.is_some()
             || self.update_restart_confirm.is_some()
             || self.table_confirm.is_some()
+            || self.new_collection_dialog.is_some()
             || self.has_active_view_modal_open(cx)
     }
 
@@ -5670,6 +5869,10 @@ impl Shell {
         }
         if let Some(confirm) = &self.table_confirm {
             confirm.cancel_focus.focus(window, cx);
+            return;
+        }
+        if let Some(dialog) = &self.new_collection_dialog {
+            dialog.focus.focus(window, cx);
             return;
         }
         if let Some((dialog, _)) = &self.rewind_dialog {
@@ -5769,6 +5972,19 @@ impl Shell {
                     }
                 }
             }
+            for ((key, tab_id), (view, _)) in &self.documents {
+                if key == active_key && matches_tab(*tab_id) {
+                    let dv = view.read(cx);
+                    if dv.has_insert_modal() {
+                        view.update(cx, |dv, cx| dv.focus_insert_modal(window, cx));
+                        return true;
+                    }
+                    if let Some(dialog) = dv.export_dialog() {
+                        dialog.read(cx).first_focus().focus(window, cx);
+                        return true;
+                    }
+                }
+            }
         }
         false
     }
@@ -5817,6 +6033,10 @@ impl Shell {
         } else if let Some(confirm) = &self.table_confirm {
             if !confirm.running {
                 self.cancel_table_op(window, cx);
+            }
+        } else if let Some(dialog) = &self.new_collection_dialog {
+            if !dialog.running {
+                self.cancel_new_collection(window, cx);
             }
         } else if self.update_restart_confirm.is_some() {
             self.cancel_update_restart(window, cx);
@@ -8096,6 +8316,7 @@ impl Shell {
                     .close_object_tabs(&state.object);
                 for tab_id in closed {
                     self.tables.remove(&(state.key.clone(), tab_id));
+                    self.documents.remove(&(state.key.clone(), tab_id));
                 }
                 self.sync_inspector_flags(cx);
             }
@@ -8110,6 +8331,10 @@ impl Shell {
                         let next = new_ref.clone();
                         view.update(cx, |v, cx| v.rename_object(next, cx));
                     }
+                    if let Some((view, _)) = self.documents.get(&(state.key.clone(), tab_id)) {
+                        let next = new_ref.clone();
+                        view.update(cx, |v, cx| v.rename_object(next, cx));
+                    }
                 }
             }
             TableOpKind::Truncate => {
@@ -8118,8 +8343,207 @@ impl Shell {
                         view.update(cx, |v, cx| v.reload_after_truncate(cx));
                     }
                 }
+                for ((k, _), (view, _)) in &self.documents {
+                    if k == &state.key && view.read(cx).object() == state.object {
+                        view.update(cx, |v, cx| v.reload_after_truncate(cx));
+                    }
+                }
             }
         }
+    }
+
+    /// Opens the "New Collection…" modal (`DataModel::Document`) for `key`.
+    pub(crate) fn open_new_collection_modal(
+        &mut self,
+        key: WorktreeKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_modal_open(cx) || self.is_read_only(&key) || !self.is_document_worktree(&key) {
+            return;
+        }
+        let Some(conn) = self.connection(&key.connection_id).cloned() else {
+            return;
+        };
+        let existing_names = self.available_tables(&key);
+        let restore_focus = window.focused(cx);
+        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. orders"));
+        name_input.update(cx, |s, cx| s.focus(window, cx));
+        let size_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("5242880")
+                .default_value("5242880")
+        });
+        let max_docs_input = cx.new(|cx| InputState::new(window, cx).placeholder("Optional"));
+
+        let mut input_subs = Vec::new();
+        for inp in [&name_input, &size_input, &max_docs_input] {
+            input_subs.push(cx.subscribe_in(
+                inp,
+                window,
+                |shell, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        if let Some(d) = shell.new_collection_dialog.as_mut() {
+                            d.error = None;
+                        }
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        let can = shell
+                            .new_collection_dialog
+                            .as_ref()
+                            .is_some_and(|d| !d.running && d.build_mql(cx).is_ok());
+                        if can {
+                            shell.confirm_new_collection(window, cx);
+                        }
+                    }
+                    _ => {}
+                },
+            ));
+        }
+
+        self.plus_menu.open = false;
+        self.dismiss_explorer_popovers();
+        self.new_collection_dialog = Some(NewCollectionDialog {
+            key,
+            env_tag: conn.env_tag,
+            existing_names,
+            focus: cx.focus_handle(),
+            name_input,
+            capped: false,
+            size_input,
+            max_docs_input,
+            _input_subs: input_subs,
+            running: false,
+            error: None,
+            restore_focus,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_new_collection_capped(&mut self, cx: &mut Context<Self>) {
+        if let Some(d) = self.new_collection_dialog.as_mut() {
+            d.capped = !d.capped;
+            d.error = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cancel_new_collection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = self.new_collection_abort.take() {
+            handle.abort();
+        }
+        let Some(dialog) = self.new_collection_dialog.take() else {
+            return;
+        };
+        dialog
+            .restore_focus
+            .unwrap_or_else(|| self.focus.clone())
+            .focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_new_collection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.new_collection_dialog.as_ref() else {
+            return;
+        };
+        if dialog.running {
+            return;
+        }
+        let mql = match dialog.build_mql(cx) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let key = dialog.key.clone();
+        let coll_name = dialog.name_input.read(cx).value().trim().to_string();
+        if self.is_read_only(&key) {
+            if let Some(d) = self.new_collection_dialog.as_mut() {
+                d.error = Some("Connection is read-only.".into());
+            }
+            cx.notify();
+            return;
+        }
+        let connection_name = self
+            .connection(&key.connection_id)
+            .map_or_else(|| key.connection_id.clone(), |c| c.name.clone());
+
+        if let Some(d) = self.new_collection_dialog.as_mut() {
+            d.running = true;
+            d.error = None;
+        }
+        let manager = self.services.manager.clone();
+        let conn_id = key.connection_id.clone();
+        let db = key.database.clone();
+        let exec_mql = mql.clone();
+        let at_ms = now_ms();
+        let started = Instant::now();
+
+        let job = self.services.runtime.spawn(async move {
+            let driver = manager.driver(&conn_id).await.map_err(|e| e.to_string())?;
+            driver
+                .execute_write(&db, &exec_mql)
+                .await
+                .map_err(|e| e.to_string())
+        });
+        if let Some(prev) = self.new_collection_abort.replace(job.abort_handle()) {
+            prev.abort();
+        }
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = match job.await {
+                Ok(r) => r,
+                Err(e) if e.is_cancelled() => return,
+                Err(e) => Err(format!("Create collection failed: {e}")),
+            };
+            this.update_in(cx, |shell, window, cx| {
+                shell.new_collection_abort = None;
+                let (outcome, duration_ms) = match &result {
+                    Ok(qr) => (Outcome::Affected(qr.rows_affected), qr.execution_time_ms),
+                    Err(err) => (
+                        Outcome::Error(err.clone()),
+                        started.elapsed().as_millis() as u64,
+                    ),
+                };
+                shell.run_history.update(cx, |history, cx| {
+                    history.record(
+                        NewRun {
+                            connection_id: key.connection_id.clone(),
+                            connection_name,
+                            database: key.database.clone(),
+                            source: Source::Schema,
+                            sql: mql,
+                            at_ms,
+                            duration_ms,
+                            outcome,
+                        },
+                        cx,
+                    );
+                });
+                match result {
+                    Ok(_) => {
+                        let Some(dialog) = shell.new_collection_dialog.take() else {
+                            return;
+                        };
+                        dialog
+                            .restore_focus
+                            .unwrap_or_else(|| shell.focus.clone())
+                            .focus(window, cx);
+                        shell.load_objects(key.clone(), cx);
+                        shell.open_object(&key, coll_name, cx);
+                    }
+                    Err(err) => {
+                        if let Some(d) = shell.new_collection_dialog.as_mut() {
+                            d.running = false;
+                            d.error = Some(err);
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Delete in the confirm dialog: closes it (and the connection's edit form) and deletes.
@@ -8230,6 +8654,17 @@ impl Shell {
             self.table_op_generation = self.table_op_generation.wrapping_add(1);
             self.table_confirm = None;
         }
+        if self
+            .new_collection_dialog
+            .as_ref()
+            .is_some_and(|d| d.key.connection_id == id)
+        {
+            if let Some(handle) = self.new_collection_abort.take() {
+                handle.abort();
+            }
+            self.new_collection_dialog = None;
+        }
+        self.sampled_fields.retain(|k, _| k.connection_id != id);
         let sessions: Vec<String> = self
             .agents
             .iter()
@@ -8364,6 +8799,11 @@ impl Shell {
         }
         self.sync_history_names(cx);
         for ((key, _), (view, _)) in &self.tables {
+            if key.connection_id == id {
+                view.update(cx, |view, cx| view.set_connection(new, cx));
+            }
+        }
+        for ((key, _), (view, _)) in &self.documents {
             if key.connection_id == id {
                 view.update(cx, |view, cx| view.set_connection(new, cx));
             }
@@ -10690,7 +11130,7 @@ impl Shell {
             .tabs
             .iter()
             .filter_map(|t| match &t.kind {
-                TabKind::Table { object, .. }
+                TabKind::Table { object, .. } | TabKind::Document { object, .. }
                     if target_object.is_none_or(|o| o.eq_ignore_ascii_case(object)) =>
                 {
                     Some(t.id)
@@ -10701,6 +11141,9 @@ impl Shell {
         for tid in tab_ids {
             if let Some((view, _)) = self.tables.get(&(key.clone(), tid)) {
                 view.update(cx, |tv, cx| tv.reload_after_import(cx));
+            }
+            if let Some((view, _)) = self.documents.get(&(key.clone(), tid)) {
+                view.update(cx, |dv, cx| dv.reload_after_import(cx));
             }
         }
     }
@@ -10725,6 +11168,22 @@ impl Shell {
                 }
                 if let Some(confirm) = tv.render_delete_commit_dialog(view, window, cx) {
                     target.push(confirm);
+                }
+            }
+        }
+        for ((key, tab_id), (view, _)) in &self.documents {
+            if key == active_key {
+                let target = if Some(*tab_id) == active_tab {
+                    &mut active_out
+                } else {
+                    &mut out
+                };
+                let dv = view.read(cx);
+                if let Some(dialog) = dv.export_dialog() {
+                    target.push(dialog.into_any_element());
+                }
+                if let Some(insert_modal) = dv.render_insert_modal(view, window, cx) {
+                    target.push(insert_modal);
                 }
             }
         }
@@ -10803,6 +11262,7 @@ impl Render for Shell {
         }
         let p = palette(cx);
         self.ensure_table_views(window, cx);
+        self.ensure_document_views(window, cx);
         self.ensure_new_table_views(window, cx);
         self.ensure_er_views(window, cx);
         self.ensure_routine_views(cx);
@@ -10823,6 +11283,9 @@ impl Render for Shell {
                 for host in synced_inspectors {
                     match host {
                         WeakInspectorHost::Table(w) => {
+                            w.update(cx, |_, cx| cx.notify()).ok();
+                        }
+                        WeakInspectorHost::Document(w) => {
                             w.update(cx, |_, cx| cx.notify()).ok();
                         }
                         WeakInspectorHost::Query(w) => {
@@ -11134,6 +11597,9 @@ impl Render for Shell {
             })
             .when_some(self.table_confirm.as_ref(), |d, confirm| {
                 d.child(confirm_dialog::render_table_op(confirm, window, cx))
+            })
+            .when_some(self.new_collection_dialog.as_ref(), |d, dialog| {
+                d.child(confirm_dialog::render_new_collection(dialog, window, cx))
             })
             .when_some(self.import_modal.as_ref(), |d, modal| match modal {
                 ImportModal::Data { view, .. } => d.child(view.clone()),

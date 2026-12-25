@@ -9,6 +9,7 @@ use super::clickhouse::CLICKHOUSE_DASHBOARD;
 use super::databricks::DATABRICKS_DASHBOARD;
 use super::druid::DRUID_DASHBOARD;
 use super::duckdb::DUCKDB_DASHBOARD;
+use super::mongo::MONGO_DASHBOARD;
 use super::mysql::{MARIADB_DASHBOARD, MYSQL_DASHBOARD};
 use super::olap_mysql::{DORIS_DASHBOARD, STARROCKS_DASHBOARD};
 use super::postgres::POSTGRES_DASHBOARD;
@@ -87,12 +88,26 @@ pub trait DashboardDialect: Send + Sync {
         None
     }
 
+    /// Optional fallback query for listing roles/users if [`Self::roles_query`] fails.
+    fn fallback_roles_query(&self) -> Option<&'static str> {
+        None
+    }
+
     fn parse_roles(&self, _result: &QueryResult) -> Vec<ServerRole> {
         Vec::new()
     }
 
     fn role_grants_query(&self, _role: &ServerRole) -> Option<String> {
         None
+    }
+
+    /// Database-aware variant of [`Self::role_grants_query`]; defaults to [`Self::role_grants_query`].
+    fn role_grants_query_for_db(&self, role: &ServerRole, _database: &str) -> Option<String> {
+        self.role_grants_query(role)
+    }
+
+    fn parse_role_grants(&self, result: &QueryResult) -> Vec<String> {
+        super::default_parse_role_grants(result)
     }
 
     fn available_privileges(&self, _scope: GrantScopeKind) -> &'static [Privilege] {
@@ -141,7 +156,7 @@ pub fn dashboard_dialect(engine: EngineKind) -> DialectSupport<dyn DashboardDial
         EngineKind::Athena => DialectSupport::NotApplicable(
             "Amazon Athena does not expose SQL system tables for query sessions or cluster metrics",
         ),
-        EngineKind::MongoDb => DialectSupport::Todo("MongoDB server dashboard and maintenance"),
+        EngineKind::MongoDb => DialectSupport::Supported(&MONGO_DASHBOARD),
         EngineKind::Redis => DialectSupport::Todo("Redis server dashboard and maintenance"),
     }
 }
@@ -313,9 +328,27 @@ mod tests {
             "Athena dashboard should be NotApplicable"
         );
 
+        let mongo = dashboard_dialect(EngineKind::MongoDb)
+            .as_supported()
+            .expect("MongoDb dashboard supported");
+        assert!(mongo.supports_sessions());
+        assert!(mongo.supports_users_roles());
+        assert!(mongo.sessions_query().is_some());
+        assert!(mongo.metrics_query().is_some());
+        assert!(mongo.optional_status_query().is_some());
+        assert!(mongo.roles_query().is_some());
+        assert!(mongo.fallback_roles_query().is_some());
+        assert_eq!(
+            mongo.available_ops(),
+            &[
+                MaintenanceOp::MongoValidate,
+                MaintenanceOp::MongoCollStats,
+                MaintenanceOp::MongoCompact,
+            ]
+        );
+
         for engine in [
             EngineKind::MsSql,
-            EngineKind::MongoDb,
             EngineKind::Redis,
         ] {
             assert!(
@@ -361,7 +394,6 @@ mod tests {
             EngineKind::QuestDb,
             EngineKind::Pinot,
             EngineKind::Athena,
-            EngineKind::MongoDb,
             EngineKind::Redis,
         ] {
             assert!(!crate::server_dashboard::supports_sessions(engine));

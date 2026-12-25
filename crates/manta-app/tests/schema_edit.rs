@@ -47,6 +47,7 @@ fn sample_orders_schema() -> ObjectSchema {
                 is_primary: true,
                 constraint_name: None,
                 is_immutable: false,
+                ..Default::default()
             },
             IndexInfo {
                 name: "idx_orders_status".to_string(),
@@ -55,6 +56,7 @@ fn sample_orders_schema() -> ObjectSchema {
                 is_primary: false,
                 constraint_name: None,
                 is_immutable: false,
+                ..Default::default()
             },
         ],
         foreign_keys: vec![ForeignKeyInfo {
@@ -317,6 +319,7 @@ fn locked_fields_and_immutable_indexes_ignore_mutations() {
         is_primary: false,
         constraint_name: None,
         is_immutable: true,
+        ..Default::default()
     });
     let mut pg = SchemaEditorState::new_alter(EngineKind::Postgres, pg_schema);
     let gen_id = pg.columns[3].id;
@@ -346,6 +349,7 @@ fn locked_fields_and_immutable_indexes_ignore_mutations() {
         is_primary: false,
         constraint_name: None,
         is_immutable: false,
+        ..Default::default()
     });
     let mut sq_state = SchemaEditorState::new_alter(EngineKind::Sqlite, sq_auto);
     let auto_idx_id = sq_state.indexes[2].id;
@@ -361,6 +365,7 @@ fn locked_fields_and_immutable_indexes_ignore_mutations() {
         is_primary: false,
         constraint_name: None,
         is_immutable: false,
+        ..Default::default()
     });
     let mut sq_utf8_state = SchemaEditorState::new_alter(EngineKind::Sqlite, sq_utf8);
     let utf8_idx_id = sq_utf8_state.indexes[2].id;

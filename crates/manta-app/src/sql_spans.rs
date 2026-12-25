@@ -5,7 +5,7 @@
 //! MySQL `DELIMITER`.
 
 use manta_core::connection::EngineKind;
-use manta_core::engine_spec::{IdentQuoteStyle, SqlParserDialectKind};
+use manta_core::engine_spec::{ClassifierKind, IdentQuoteStyle, SqlParserDialectKind};
 
 /// One executable SQL statement located within the original source string.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -357,9 +357,61 @@ fn split_with_windows(engine: EngineKind, sql: &str) -> Vec<SpanWindow> {
     out
 }
 
+fn split_redis_with_windows(input: &str) -> Vec<SpanWindow> {
+    let content_start = if input.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
+    let mut out = Vec::new();
+    let mut next_index = 1u64;
+    let mut line_start = content_start;
+
+    while line_start < input.len() {
+        let line_end = input[line_start..]
+            .find('\n')
+            .map_or(input.len(), |off| line_start + off);
+        let win_end = (line_end + 1).min(input.len());
+        if let Some((start, end)) = trim_span(input, line_start, line_end) {
+            let trimmed = &input[start..end];
+            if !trimmed.starts_with('#') && !trimmed.starts_with("//") {
+                out.push(SpanWindow {
+                    span: StatementSpan {
+                        index: next_index,
+                        start,
+                        end,
+                        line: line_number_at(input, start),
+                        sql: trimmed.to_string(),
+                    },
+                    win_start: line_start,
+                    win_end,
+                });
+                next_index += 1;
+            }
+        }
+        line_start = win_end;
+    }
+    out
+}
+
+fn split_windows_for_engine(engine: EngineKind, input: &str) -> Vec<SpanWindow> {
+    match engine.spec().classifier {
+        ClassifierKind::Sql => split_with_windows(engine, input),
+        ClassifierKind::MongoMql => crate::mql_format::split_mql_with_windows(input)
+            .into_iter()
+            .map(|w| SpanWindow {
+                span: w.span,
+                win_start: w.win_start,
+                win_end: w.win_end,
+            })
+            .collect(),
+        ClassifierKind::RedisCli => split_redis_with_windows(input),
+    }
+}
+
 /// Splits `sql` into executable statements with exact byte spans and 1-based line numbers.
 pub fn split_statements_with_spans(engine: EngineKind, sql: &str) -> Vec<StatementSpan> {
-    split_with_windows(engine, sql)
+    split_windows_for_engine(engine, sql)
         .into_iter()
         .map(|w| w.span)
         .collect()
@@ -376,7 +428,7 @@ pub fn statement_at_cursor(
     sql: &str,
     cursor_byte: usize,
 ) -> Option<StatementSpan> {
-    let windows = split_with_windows(engine, sql);
+    let windows = split_windows_for_engine(engine, sql);
     if windows.is_empty() {
         return None;
     }
@@ -554,5 +606,26 @@ mod tests {
         let maria_spans = split_statements_with_spans(EngineKind::MariaDb, maria_sql);
         assert_eq!(maria_spans.len(), 2, "{maria_spans:?}");
         assert_eq!(maria_spans[1].sql, "SELECT 3");
+    }
+
+    #[test]
+    fn dispatches_mongo_mql_and_redis_cli_by_classifier_kind() {
+        let mql = "db.users.find({ a: 'x;y' }).limit(5);\ndb.orders.countDocuments({})";
+        let mql_spans = split_statements_with_spans(EngineKind::MongoDb, mql);
+        assert_eq!(mql_spans.len(), 2, "{mql_spans:?}");
+        assert_eq!(mql_spans[0].sql, "db.users.find({ a: 'x;y' }).limit(5)");
+        assert_eq!(mql_spans[1].sql, "db.orders.countDocuments({})");
+        assert_eq!(
+            statement_at_cursor(EngineKind::MongoDb, mql, mql_spans[1].start + 3)
+                .unwrap()
+                .index,
+            2
+        );
+
+        let redis = "# comment\nGET user:1\n\nSET user:2 \"hello\"\n";
+        let redis_spans = split_statements_with_spans(EngineKind::Redis, redis);
+        assert_eq!(redis_spans.len(), 2, "{redis_spans:?}");
+        assert_eq!(redis_spans[0].sql, "GET user:1");
+        assert_eq!(redis_spans[1].sql, "SET user:2 \"hello\"");
     }
 }

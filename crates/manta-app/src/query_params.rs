@@ -5,6 +5,7 @@
 use std::ops::Range;
 
 use manta_core::connection::EngineKind;
+use manta_core::engine_spec::ClassifierKind;
 
 /// One `:name` placeholder: its name and the byte range of `:name` in the text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +29,9 @@ fn backslash_escapes(engine: EngineKind) -> bool {
 
 /// Every placeholder of `sql`, in text order.
 pub fn find_params(engine: EngineKind, sql: &str) -> Vec<Param> {
+    if engine.spec().classifier != ClassifierKind::Sql {
+        return Vec::new();
+    }
     let chars: Vec<(usize, char)> = sql.char_indices().collect();
     let at = |i: usize| chars.get(i).map(|&(_, c)| c);
     let offset = |i: usize| chars.get(i).map_or(sql.len(), |&(o, _)| o);
@@ -281,5 +285,17 @@ mod tests {
             bind_params(Sqlite, "select 1", values),
             Ok("select 1".into())
         );
+    }
+
+    #[test]
+    fn ignores_non_sql_engines_like_mongodb_json_colons() {
+        assert!(
+            find_params(
+                EngineKind::MongoDb,
+                r#"db.users.find({"active":true,"name":"alice"})"#
+            )
+            .is_empty()
+        );
+        assert!(find_params(EngineKind::Redis, "GET user:active").is_empty());
     }
 }
