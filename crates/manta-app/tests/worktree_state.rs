@@ -4,7 +4,8 @@ use manta_app::state::{
 };
 use manta_app::ui::prefs::UiPrefs;
 use manta_core::connection::WorktreeKey;
-use manta_core::driver::{RoutineInfo, RoutineKind};
+use manta_core::driver::{DataModel, RoutineInfo, RoutineKind};
+use manta_core::ipc::UiEvent;
 
 fn agent(id: &str) -> TabKind {
     TabKind::Agent {
@@ -16,6 +17,13 @@ fn table(object: &str) -> TabKind {
     TabKind::Table {
         object: object.into(),
         jump: None,
+    }
+}
+
+fn keyvalue(pattern: &str) -> TabKind {
+    TabKind::KeyValue {
+        pattern: pattern.into(),
+        selected_key: None,
     }
 }
 
@@ -1414,4 +1422,94 @@ fn clear_placements_drops_every_worktree() {
     ws.clear_placements();
     assert_eq!(ws.worktree(&ka).unwrap().pending_placement, None);
     assert_eq!(ws.worktree(&kb).unwrap().pending_placement, None);
+}
+
+#[test]
+fn open_keyvalue_reuses_tab_for_same_pattern() {
+    let mut wt = WorktreeState::default();
+    let users = wt.open_keyvalue("user:*".into());
+    assert_eq!(wt.tabs[0].kind, keyvalue("user:*"));
+    assert_eq!(wt.tabs[0].title, "user:*");
+    wt.set_selected_key(users, Some("user:42".into()));
+
+    let sessions = wt.open_keyvalue("session:*".into());
+    assert_ne!(sessions, users);
+    assert_eq!(wt.active_tab(), Some(sessions));
+
+    assert_eq!(wt.open_keyvalue("user:*".into()), users);
+    assert_eq!(wt.tabs.len(), 2);
+    assert_eq!(wt.active_tab(), Some(users));
+    assert_eq!(
+        wt.tabs[0].kind,
+        TabKind::KeyValue {
+            pattern: "user:*".into(),
+            selected_key: Some("user:42".into()),
+        },
+        "the selection stays"
+    );
+    assert_layout_valid(&wt);
+}
+
+#[test]
+fn set_selected_key_only_changes_keyvalue_tabs() {
+    let mut wt = WorktreeState::default();
+    let kv = wt.open_keyvalue("*".into());
+    let orders = wt.open_object("orders".into());
+    wt.set_selected_key(orders, Some("k".into()));
+    assert_eq!(wt.tabs[1].kind, table("orders"));
+    wt.set_selected_key(kv, Some("k".into()));
+    wt.set_selected_key(kv, None);
+    assert_eq!(wt.tabs[0].kind, keyvalue("*"));
+}
+
+#[test]
+fn agent_open_uses_the_tab_for_the_data_model() {
+    let model_of = |id: &str| match id {
+        "mongo" => DataModel::Document,
+        "redis" => DataModel::KeyValue,
+        _ => DataModel::Tabular,
+    };
+    let document = TabKind::Document {
+        object: "o".into(),
+        initial_filter: None,
+    };
+    for (conn, kind) in [
+        ("pg", table("o")),
+        ("mongo", document),
+        ("redis", keyvalue("o")),
+        ("unknown", table("o")),
+    ] {
+        let key = WorktreeKey::new(conn, "db");
+        let open = |session: Option<&str>| UiEvent::OpenObjectTab {
+            worktree: key.clone(),
+            object: "o".into(),
+            agent_session_id: session.map(Into::into),
+        };
+        let mut ws = WorkspaceState::default();
+        let wt = ws.worktree_mut(&key);
+        wt.open_tab(TabKind::ServerDashboard);
+        let term = wt.open_tab(agent("s1"));
+
+        // Without an agent pane: a background layout, reused by the next open.
+        for _ in 0..2 {
+            ws.apply_ui_event(open(None), model_of);
+            let wt = ws.worktree(&key).unwrap();
+            assert_eq!(wt.tabs.len(), 3, "{conn}");
+            assert_eq!(wt.tabs[2].kind, kind, "{conn}");
+            assert_eq!(wt.active_tab(), Some(term), "{conn}: focus stays");
+        }
+
+        // From the agent's pane: a companion beside it, reused even with a selected key.
+        for _ in 0..2 {
+            ws.apply_ui_event(open(Some("s1")), model_of);
+            let wt = ws.worktree_mut(&key);
+            assert_eq!(wt.tabs.len(), 4, "{conn}");
+            assert_eq!(wt.tabs[3].title, "o");
+            let companion = wt.tabs[3].id;
+            assert_eq!(wt.shown_tabs(), vec![term, companion], "{conn}");
+            assert_eq!(wt.active_tab(), Some(term), "{conn}: focus stays");
+            assert_layout_valid(wt);
+            wt.set_selected_key(companion, Some("o:1".into()));
+        }
+    }
 }

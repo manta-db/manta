@@ -809,6 +809,7 @@ fn tab_icon(shell: &Shell, tab: &TabState) -> IconRef {
         TabKind::Cli { .. } => IconName::Terminal,
         TabKind::Table { .. } => IconName::Table,
         TabKind::Document { .. } => IconName::Braces,
+        TabKind::KeyValue { .. } => IconName::Key,
         TabKind::Schema { .. } | TabKind::NewTable { .. } => IconName::TableProperties,
         TabKind::Query { .. } => IconName::SquareCode,
         TabKind::Result { .. } => IconName::Rows3,
@@ -2426,6 +2427,10 @@ fn pane_card(
             }
         }
         TabKind::Document { .. } => match shell.documents.get(&(key.clone(), id)) {
+            Some((view, _)) => view.clone().into_any_element(),
+            None => empty_state(&p, "Loading…").into_any_element(),
+        },
+        TabKind::KeyValue { .. } => match shell.keyvalues.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
             None => empty_state(&p, "Loading…").into_any_element(),
         },

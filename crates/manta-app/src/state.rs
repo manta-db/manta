@@ -24,7 +24,7 @@ use manta_core::agent_resume::AgentSessionRecord;
 use manta_core::approval::{ApprovalEvent, ApprovalRecord, ApprovalRequest, ApprovalState};
 use manta_core::classifier::StatementKind;
 use manta_core::connection::{EngineKind, EnvTag, WorktreeKey};
-use manta_core::driver::{CellEdit, QueryResult, RoutineInfo, Value};
+use manta_core::driver::{CellEdit, DataModel, QueryResult, RoutineInfo, Value};
 use manta_core::ipc::UiEvent;
 use manta_drivers::sql_util::{build_edit_sql, build_edit_sql_in};
 
@@ -84,6 +84,13 @@ pub enum TabKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         initial_filter: Option<String>,
     },
+    /// Key browser of a key-value database (`DataModel::KeyValue`). `selected_key`: the open
+    /// key as `KvBytes::display` writes it.
+    KeyValue {
+        pattern: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected_key: Option<String>,
+    },
     /// Interactive native database CLI (`psql`, `mysql`, `sqlite3`, `duckdb`) on a PTY.
     Cli {
         label: String,
@@ -91,11 +98,39 @@ pub enum TabKind {
 }
 
 impl TabKind {
+    /// The tab that shows `object` on a connection of data model `model`.
+    pub fn for_object(model: DataModel, object: String) -> Self {
+        match model {
+            DataModel::Tabular => Self::Table { object, jump: None },
+            DataModel::Document => Self::Document {
+                object,
+                initial_filter: None,
+            },
+            DataModel::KeyValue => Self::KeyValue {
+                pattern: object,
+                selected_key: None,
+            },
+        }
+    }
+
+    /// Whether an open tab of this kind already shows what opening `wanted` would.
+    fn shows(&self, wanted: &TabKind) -> bool {
+        match (self, wanted) {
+            (Self::KeyValue { pattern: open, .. }, Self::KeyValue { pattern, .. }) => {
+                open == pattern
+            }
+            _ => self == wanted,
+        }
+    }
+
     fn default_title(&self) -> String {
         match self {
             Self::Table { object, .. }
             | Self::Schema { object }
-            | Self::Document { object, .. } => object.clone(),
+            | Self::Document { object, .. }
+            | Self::KeyValue {
+                pattern: object, ..
+            } => object.clone(),
             Self::NewTable { .. } => "New Table".into(),
             Self::Query { .. } => "Query".into(),
             Self::Agent { .. } => "Agent".into(),
@@ -528,6 +563,31 @@ impl WorktreeState {
         })
     }
 
+    /// Shows the KeyValue tab of `pattern` (`DataModel::KeyValue`), opening one unless one is
+    /// already open; its selected key stays.
+    pub fn open_keyvalue(&mut self, pattern: String) -> TabId {
+        let kind = TabKind::for_object(DataModel::KeyValue, pattern);
+        let open = self.tabs.iter().find(|t| t.kind.shows(&kind)).map(|t| t.id);
+        match open {
+            Some(id) => {
+                self.activate_tab(id);
+                id
+            }
+            None => self.open_tab(kind),
+        }
+    }
+
+    /// Stores the selected key of a KeyValue tab; other tab kinds are left untouched.
+    pub fn set_selected_key(&mut self, id: TabId, key: Option<String>) {
+        if let Some(TabState {
+            kind: TabKind::KeyValue { selected_key, .. },
+            ..
+        }) = self.tabs.iter_mut().find(|t| t.id == id)
+        {
+            *selected_key = key;
+        }
+    }
+
     /// Opens `kind` for an agent (`manta open`, `manta query --open-tab`). With a live agent
     /// pane for `agent_session_id` it lands beside it: right of the agent, then stacked below
     /// the previous companion, up to [`Self::MAX_AGENT_COMPANIONS`]; further opens overflow into
@@ -582,14 +642,16 @@ impl WorktreeState {
             .count()
     }
 
-    /// `manta open` of `object`: an open plain Table pane in the agent's own layout is returned
-    /// unchanged (nothing moves or takes focus); otherwise opens like
-    /// [`Self::open_tab_for_agent`]. Without a live agent pane any open plain Table tab counts.
+    /// `manta open` of `object` in the tab for `model`: an open plain pane of it in the agent's
+    /// own layout is returned unchanged (nothing moves or takes focus); otherwise opens like
+    /// [`Self::open_tab_for_agent`]. Without a live agent pane any open plain tab counts.
     pub fn open_object_for_agent(
         &mut self,
         object: String,
+        model: DataModel,
         agent_session_id: Option<&str>,
     ) -> TabId {
+        let kind = TabKind::for_object(model, object);
         let agent_layout = agent_session_id
             .and_then(|s| {
                 self.tabs
@@ -598,19 +660,16 @@ impl WorktreeState {
             })
             .and_then(|t| self.layouts.layout_of(t.id));
         let existing = match agent_layout {
-            Some(l) => self.layouts.panes(l).into_iter().find(|p| {
-                self.tabs.iter().any(|t| {
-                    t.id == *p
-                        && matches!(&t.kind, TabKind::Table { object: o, jump: None } if *o == object)
-                })
-            }),
-            None => self.plain_table_tab(&object),
+            Some(l) => self
+                .layouts
+                .panes(l)
+                .into_iter()
+                .find(|p| self.tabs.iter().any(|t| t.id == *p && t.kind.shows(&kind))),
+            None => self.tabs.iter().find(|t| t.kind.shows(&kind)).map(|t| t.id),
         };
         match existing {
             Some(id) => id,
-            None => {
-                self.open_tab_for_agent(TabKind::Table { object, jump: None }, agent_session_id)
-            }
+            None => self.open_tab_for_agent(kind, agent_session_id),
         }
     }
 
@@ -1182,17 +1241,22 @@ impl WorkspaceState {
     }
 
     /// Applies a bridge event to its worktree: `manta open` shows (or reuses) the object's
-    /// Table tab, `manta query --open-tab` opens a Result tab, and audit lines extend the
-    /// session history. The active worktree does not change.
-    pub fn apply_ui_event(&mut self, event: UiEvent) {
+    /// Table, Document or KeyValue tab (`model_of` gives a connection id's data model),
+    /// `manta query --open-tab` opens a Result tab, and audit lines extend the session history.
+    /// The active worktree does not change.
+    pub fn apply_ui_event(&mut self, event: UiEvent, model_of: impl Fn(&str) -> DataModel) {
         match event {
             UiEvent::OpenObjectTab {
                 worktree,
                 object,
                 agent_session_id,
             } => {
-                self.worktree_mut(&worktree)
-                    .open_object_for_agent(object, agent_session_id.as_deref());
+                let model = model_of(&worktree.connection_id);
+                self.worktree_mut(&worktree).open_object_for_agent(
+                    object,
+                    model,
+                    agent_session_id.as_deref(),
+                );
             }
             UiEvent::OpenQueryResultTab {
                 worktree,
@@ -2183,6 +2247,23 @@ impl WorkspaceState {
             ws.worktrees.insert(sw.key, wt);
         }
         (ws, wakes)
+    }
+
+    /// Turns the Table tabs of key-value connections (`is_kv` by connection id) into KeyValue
+    /// tabs in place: ids, layouts and the active tab stay, a jump filter goes.
+    pub fn migrate_keyvalue_tabs(&mut self, is_kv: impl Fn(&str) -> bool) {
+        for (key, wt) in &mut self.worktrees {
+            if !is_kv(&key.connection_id) {
+                continue;
+            }
+            for tab in &mut wt.tabs {
+                if let TabKind::Table { object, .. } = &mut tab.kind {
+                    let pattern = std::mem::take(object);
+                    tab.kind = TabKind::for_object(DataModel::KeyValue, pattern);
+                    tab.title = tab.kind.default_title();
+                }
+            }
+        }
     }
 
     /// Drops worktrees whose connection id is not in `keep`; returns their keys.

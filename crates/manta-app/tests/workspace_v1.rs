@@ -3,12 +3,14 @@
 //! frozen; never regenerate it.
 
 use manta_app::state::{
-    SavedTabKind, SavedWorkspace, SplitAxis, SplitNode, TabId, TabKind, Wake, WorkspaceState,
+    SavedTabKind, SavedWorkspace, SplitAxis, SplitNode, SplitSide, TabId, TabKind, Wake,
+    WorkspaceState, WorktreeState,
 };
 use manta_core::agent::{AgentId, BuiltInAgent};
 use manta_core::agent_resume::{AgentSessionRecord, ProviderSession};
 use manta_core::connection::WorktreeKey;
 use manta_core::driver::{RoutineInfo, RoutineKind};
+use manta_core::keyvalue::KvBytes;
 
 const V1: &str = include_str!("fixtures/workspace_v1.json");
 
@@ -130,4 +132,82 @@ fn v1_file_loads_and_restores() {
         other => panic!("expected a split, got {other:?}"),
     }
     assert_eq!(wt.active_tab(), Some(TabId(2)));
+}
+
+#[test]
+fn keyvalue_tab_round_trips_in_workspace_json() {
+    let key = WorktreeKey::new("redis-1", "db0");
+    let raw = KvBytes(vec![0xff]);
+    let mut ws = WorkspaceState::default();
+    let wt = ws.worktree_mut(&key);
+    let users = wt.open_keyvalue("user:*".into());
+    wt.set_selected_key(users, Some(raw.display()));
+    wt.open_keyvalue("*".into());
+
+    let json = serde_json::to_string(&ws.capture(|_, _, _| None, &Default::default())).unwrap();
+    let (back, wakes) = WorkspaceState::restore(serde_json::from_str(&json).unwrap());
+    let restored = back.worktree(&key).unwrap();
+    assert!(wakes.is_empty());
+    assert_eq!(restored, ws.worktree(&key).unwrap());
+    let TabKind::KeyValue {
+        pattern,
+        selected_key: Some(selected),
+    } = &restored.tabs[0].kind
+    else {
+        panic!("expected a selected key, got {:?}", restored.tabs[0].kind);
+    };
+    assert_eq!(pattern, "user:*");
+    assert_eq!(KvBytes::parse_display(selected).unwrap(), raw);
+
+    // A tab saved without a selection has no `selected_key` at all.
+    let bare: TabKind = serde_json::from_str(r#"{"KeyValue":{"pattern":"*"}}"#).unwrap();
+    assert_eq!(bare, restored.tabs[1].kind);
+    assert_eq!(serde_json::to_string(&bare).unwrap(), r#"{"KeyValue":{"pattern":"*"}}"#);
+}
+
+#[test]
+fn saved_table_tab_on_key_value_connection_becomes_keyvalue() {
+    let (redis, pg) = (WorktreeKey::new("redis-1", "db0"), WorktreeKey::new("pg-1", "app"));
+    let mut ws = WorkspaceState::default();
+    for key in [&redis, &pg] {
+        let wt = ws.worktree_mut(key);
+        let users = wt.open_object("user:*".into());
+        let query = TabKind::Query {
+            draft: "GET a".into(),
+            saved: None,
+            file: None,
+        };
+        wt.open_tab_beside(users, query, SplitSide::Right);
+        wt.open_jump("user:*".into(), "42".into(), "user:* · 42".into());
+        wt.activate_tab(users);
+    }
+    let json = serde_json::to_string(&ws.capture(|_, _, _| None, &Default::default())).unwrap();
+    let (mut ws, _) = WorkspaceState::restore(serde_json::from_str(&json).unwrap());
+    let before = ws.worktree(&redis).unwrap().clone();
+    let pg_before = ws.worktree(&pg).unwrap().clone();
+
+    ws.migrate_keyvalue_tabs(|id| id == "redis-1");
+
+    let wt = ws.worktree(&redis).unwrap();
+    let users = TabKind::KeyValue {
+        pattern: "user:*".into(),
+        selected_key: None,
+    };
+    let kinds: Vec<_> = wt.tabs.iter().map(|t| t.kind.clone()).collect();
+    assert_eq!(
+        kinds,
+        vec![users.clone(), before.tabs[1].kind.clone(), users],
+        "both tables become keys, the jump filter goes"
+    );
+    let titles: Vec<_> = wt.tabs.iter().map(|t| t.title.as_str()).collect();
+    assert_eq!(titles, ["user:*", "Query", "user:*"]);
+    let ids = |wt: &WorktreeState| wt.tabs.iter().map(|t| t.id).collect::<Vec<_>>();
+    assert_eq!(ids(wt), ids(&before));
+    assert_eq!(wt.layouts(), before.layouts());
+    assert_eq!(wt.active_tab(), before.active_tab());
+    assert_eq!(ws.worktree(&pg).unwrap(), &pg_before);
+
+    let migrated = ws.worktree(&redis).unwrap().clone();
+    ws.migrate_keyvalue_tabs(|id| id == "redis-1");
+    assert_eq!(ws.worktree(&redis).unwrap(), &migrated, "a second run changes nothing");
 }

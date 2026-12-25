@@ -178,7 +178,10 @@ fn active_object<'a>(shell: &'a Shell, key: &WorktreeKey) -> Option<&'a str> {
     match &wt.tabs.iter().find(|t| t.id == id)?.kind {
         TabKind::Table { object, .. }
         | TabKind::Schema { object }
-        | TabKind::Document { object, .. } => Some(object.as_str()),
+        | TabKind::Document { object, .. }
+        | TabKind::KeyValue {
+            pattern: object, ..
+        } => Some(object.as_str()),
         _ => None,
     }
 }

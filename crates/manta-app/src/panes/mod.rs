@@ -158,6 +158,7 @@ use crate::views::confirm_dialog::{
     TableOpConfirm, UpdateRestartConfirm, close_reason,
 };
 use crate::views::document_view::{DocumentView, DocumentViewEvent};
+use crate::views::keyvalue_view::{KeyValueView, KeyValueViewEvent};
 use manta_app::document::DocumentSubTab;
 use crate::views::connection_form::{ConnectionFormView, FormEvent, FormServices};
 use crate::views::connection_import_dialog::{
@@ -433,6 +434,8 @@ pub struct Shell {
     /// Views of Document tabs (`TabKind::Document`, `DataModel::Document`), with event,
     /// inspector, density, and hoisted-modal subscriptions.
     pub(crate) documents: HashMap<(WorktreeKey, TabId), (Entity<DocumentView>, Vec<Subscription>)>,
+    /// Views of KeyValue tabs (`TabKind::KeyValue`), with their event subscription.
+    keyvalues: HashMap<(WorktreeKey, TabId), (Entity<KeyValueView>, Subscription)>,
     /// Sampled field names per `(WorktreeKey -> collection -> field_paths)` from `DocumentView`
     /// Schema Sampling, forwarded to `QueryView` for MQL autocomplete.
     sampled_fields: HashMap<WorktreeKey, HashMap<String, Vec<String>>>,
@@ -756,6 +759,7 @@ impl Shell {
             cli_tabs: HashMap::new(),
             tables: HashMap::new(),
             documents: HashMap::new(),
+            keyvalues: HashMap::new(),
             sampled_fields: HashMap::new(),
             imports: HashMap::new(),
             import_modal: None,
@@ -968,7 +972,10 @@ impl Shell {
                                 );
                                 return;
                             }
-                            shell.state.apply_ui_event(event);
+                            let connections = &shell.connections;
+                            shell
+                                .state
+                                .apply_ui_event(event, |id| connection_data_model(connections, id));
                             cx.notify();
                         })
                         .is_err()
@@ -2021,6 +2028,10 @@ impl Shell {
                     list
                 })
                 .into();
+            let connections = &shell.connections;
+            shell.state.migrate_keyvalue_tabs(|id| {
+                connection_data_model(connections, id) == DataModel::KeyValue
+            });
             shell.sync_history_names(cx);
             shell.sync_mcp_workspace_connections(cx);
             shell.sync_compare_connections(cx);
@@ -3051,14 +3062,20 @@ impl Shell {
             .is_some_and(|c| c.engine.spec().data_model == DataModel::Document)
     }
 
-    /// Shows `object` (a driver object reference) of the active database in its Table or
-    /// Document tab, opening one unless it is already open.
+    fn data_model(&self, key: &WorktreeKey) -> DataModel {
+        connection_data_model(&self.connections, &key.connection_id)
+    }
+
+    /// Shows `object` (a driver object reference) of the active database in its Table,
+    /// Document or KeyValue tab, opening one unless it is already open.
     fn open_object(&mut self, key: &WorktreeKey, object: String, cx: &mut Context<Self>) {
-        if self.is_document_worktree(key) {
-            self.state.worktree_mut(key).open_document(object, None);
-        } else {
-            self.state.worktree_mut(key).open_object(object);
-        }
+        let model = self.data_model(key);
+        let worktree = self.state.worktree_mut(key);
+        match model {
+            DataModel::Tabular => worktree.open_object(object),
+            DataModel::Document => worktree.open_document(object, None),
+            DataModel::KeyValue => worktree.open_keyvalue(object),
+        };
         self.sync_inspector_flags(cx);
         cx.notify();
     }
@@ -3074,21 +3091,14 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let is_doc = self.is_document_worktree(key);
-        let kind = if is_doc {
-            TabKind::Document {
-                object,
-                initial_filter: None,
-            }
-        } else {
-            TabKind::Table { object, jump: None }
-        };
+        let model = self.data_model(key);
+        let kind = TabKind::for_object(model, object);
         self.state.worktree_mut(key).open_tab_beside(target, kind, side);
         if self.state.active_worktree_key() == Some(key) {
-            if is_doc {
-                self.ensure_document_views(window, cx);
-            } else {
-                self.ensure_table_views(window, cx);
+            match model {
+                DataModel::Tabular => self.ensure_table_views(window, cx),
+                DataModel::Document => self.ensure_document_views(window, cx),
+                DataModel::KeyValue => self.ensure_keyvalue_views(window, cx),
             }
         }
         self.sync_inspector_flags(cx);
@@ -3259,7 +3269,8 @@ impl Shell {
     }
 
     /// Opens or activates `object` in `key` and switches its `TableView` to Structure mode
-    /// (or its `DocumentView` to Indexes on `DataModel::Document` engines).
+    /// (or its `DocumentView` to Indexes on `DataModel::Document` engines). Keys have no
+    /// structure: `DataModel::KeyValue` engines open the keys.
     pub(crate) fn open_object_structure(
         &mut self,
         key: WorktreeKey,
@@ -3267,9 +3278,16 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_document_worktree(&key) {
-            self.open_document_sub_tab(key, object, DocumentSubTab::Indexes, window, cx);
-            return;
+        match self.data_model(&key) {
+            DataModel::Tabular => {}
+            DataModel::Document => {
+                self.open_document_sub_tab(key, object, DocumentSubTab::Indexes, window, cx);
+                return;
+            }
+            DataModel::KeyValue => {
+                self.open_object(&key, object, cx);
+                return;
+            }
         }
         let tab_id = self.state.worktree_mut(&key).open_object(object);
         if self.state.active_worktree_key() == Some(&key) {
@@ -3379,6 +3397,62 @@ impl Shell {
             );
         }
         self.sync_inspector_flags(cx);
+    }
+
+    /// Creates the views of the active worktree's KeyValue tabs that have none yet.
+    fn ensure_keyvalue_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.state.active_worktree_key().cloned() else {
+            return;
+        };
+        let (Some(conn), Some(worktree)) = (
+            self.connection(&key.connection_id).cloned(),
+            self.state.worktree(&key),
+        ) else {
+            return;
+        };
+        let missing: Vec<(TabId, String, Option<String>)> = worktree
+            .tabs
+            .iter()
+            .filter_map(|t| match &t.kind {
+                TabKind::KeyValue {
+                    pattern,
+                    selected_key,
+                } => Some((t.id, pattern.clone(), selected_key.clone())),
+                _ => None,
+            })
+            .filter(|(id, ..)| !self.keyvalues.contains_key(&(key.clone(), *id)))
+            .collect();
+        for (id, pattern, selected) in missing {
+            let view = cx.new(|cx| {
+                KeyValueView::new(
+                    key.clone(),
+                    &conn,
+                    pattern,
+                    selected,
+                    self.run_history.clone(),
+                    &self.services,
+                    window,
+                    cx,
+                )
+            });
+            let wk = key.clone();
+            let sub = cx.subscribe(&view, move |this, _, event: &KeyValueViewEvent, cx| {
+                match event {
+                    KeyValueViewEvent::OpenInQuery(command) => {
+                        this.open_query_with(&wk, command.clone(), None, None, cx);
+                    }
+                    KeyValueViewEvent::SelectionChanged(selected) => {
+                        this.state
+                            .worktree_mut(&wk)
+                            .set_selected_key(id, selected.clone());
+                    }
+                    KeyValueViewEvent::KeyspaceChanged => this.load_objects(wk.clone(), cx),
+                    // Nothing in the shell uses key names yet.
+                    KeyValueViewEvent::KeysLoaded(_) => {}
+                }
+            });
+            self.keyvalues.insert((key.clone(), id), (view, sub));
+        }
     }
 
     /// Creates the views of the active worktree's Table and Schema tabs that have none yet.
@@ -4570,7 +4644,8 @@ impl Shell {
         }
     }
 
-    /// Opens the Export dialog for `object` in `key` (activating or opening its Table or Document tab).
+    /// Opens the Export dialog for `object` in `key` (activating or opening its Table or Document
+    /// tab). Does nothing on a key-value connection, which has no key export yet.
     pub(crate) fn export_table(
         &mut self,
         key: WorktreeKey,
@@ -4578,17 +4653,21 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_document_worktree(&key) {
-            let tab_id = self.state.worktree_mut(&key).open_document(object, None);
-            self.sync_inspector_flags(cx);
-            if self.state.active_worktree_key() == Some(&key) {
-                self.ensure_document_views(window, cx);
+        match self.data_model(&key) {
+            DataModel::Tabular => {}
+            DataModel::Document => {
+                let tab_id = self.state.worktree_mut(&key).open_document(object, None);
+                self.sync_inspector_flags(cx);
+                if self.state.active_worktree_key() == Some(&key) {
+                    self.ensure_document_views(window, cx);
+                }
+                if let Some((view, _)) = self.documents.get(&(key, tab_id)) {
+                    view.update(cx, |dv, cx| dv.request_export(window, cx));
+                }
+                cx.notify();
+                return;
             }
-            if let Some((view, _)) = self.documents.get(&(key, tab_id)) {
-                view.update(cx, |dv, cx| dv.request_export(window, cx));
-            }
-            cx.notify();
-            return;
+            DataModel::KeyValue => return,
         }
         let tab_id = self.state.worktree_mut(&key).open_object(object);
         self.sync_inspector_flags(cx);
@@ -4629,6 +4708,7 @@ impl Shell {
         // Dropping a table, document, structure editor, ER diagram, or query view cancels its running task.
         self.tables.remove(&(key.clone(), tab));
         self.documents.remove(&(key.clone(), tab));
+        self.keyvalues.remove(&(key.clone(), tab));
         self.new_tables.remove(&(key.clone(), tab));
         self.er_diagrams.remove(&(key.clone(), tab));
         self.routine_views.remove(&(key.clone(), tab));
@@ -4798,11 +4878,16 @@ impl Shell {
     }
 
     fn open_jump(&mut self, key: &WorktreeKey, target: &FkTarget, cx: &mut Context<Self>) {
-        self.state.worktree_mut(key).open_jump(
-            target.object.clone(),
-            target.filter.clone(),
-            target.tab_title(),
-        );
+        let model = self.data_model(key);
+        let worktree = self.state.worktree_mut(key);
+        match model {
+            DataModel::Tabular | DataModel::Document => worktree.open_jump(
+                target.object.clone(),
+                target.filter.clone(),
+                target.tab_title(),
+            ),
+            DataModel::KeyValue => worktree.open_keyvalue(target.object.clone()),
+        };
         self.sync_inspector_flags(cx);
         cx.notify();
     }
@@ -8808,6 +8893,11 @@ impl Shell {
                 view.update(cx, |view, cx| view.set_connection(new, cx));
             }
         }
+        for ((key, _), (view, _)) in &self.keyvalues {
+            if key.connection_id == id {
+                view.update(cx, |view, cx| view.set_connection(new, cx));
+            }
+        }
         for ((key, _), (editor, _)) in &self.new_tables {
             if key.connection_id == id {
                 editor.update(cx, |editor, cx| editor.set_connection(new, cx));
@@ -11263,6 +11353,7 @@ impl Render for Shell {
         let p = palette(cx);
         self.ensure_table_views(window, cx);
         self.ensure_document_views(window, cx);
+        self.ensure_keyvalue_views(window, cx);
         self.ensure_new_table_views(window, cx);
         self.ensure_er_views(window, cx);
         self.ensure_routine_views(cx);
@@ -11687,6 +11778,18 @@ fn parse_function_ref(s: &str) -> (Option<String>, String) {
     (parts.pop(), name)
 }
 
+/// The data model of connection `id`; `Tabular` while it is not known (deleted, or the list is
+/// not loaded yet).
+fn connection_data_model(connections: &Loadable<Vec<ConnectionConfig>>, id: &str) -> DataModel {
+    match connections {
+        Loadable::Ready(list) => list
+            .iter()
+            .find(|c| c.id == id)
+            .map_or(DataModel::Tabular, |c| c.engine.spec().data_model),
+        Loadable::Loading | Loadable::Failed(_) => DataModel::Tabular,
+    }
+}
+
 /// Connection ids to drop restored worktrees by: only the first loaded list, and only when it
 /// is not empty (a missing connections file loads empty and must not wipe saved tabs). Later
 /// reloads never prune: a connection deleted while running is handled by its delete.
@@ -11720,6 +11823,34 @@ fn sweep_session_files(services: &Services, asleep: &HashMap<(WorktreeKey, TabId
             }
         }
     });
+}
+
+#[cfg(test)]
+mod data_model_tests {
+    use super::connection_data_model;
+    use manta_app::explorer::{LoadError, Loadable};
+    use manta_core::connection::{ConnectionConfig, EngineKind, EnvTag};
+    use manta_core::driver::DataModel;
+
+    #[test]
+    fn unknown_connections_count_as_tabular() {
+        let list = [EngineKind::Postgres, EngineKind::MongoDb, EngineKind::Redis]
+            .map(|engine| ConnectionConfig::new("c", engine, EnvTag::Local));
+        let ids = list.each_ref().map(|c| c.id.clone());
+        let ready = Loadable::Ready(list.to_vec());
+        assert_eq!(
+            ids.each_ref().map(|id| connection_data_model(&ready, id)),
+            [DataModel::Tabular, DataModel::Document, DataModel::KeyValue]
+        );
+        assert_eq!(connection_data_model(&ready, "gone"), DataModel::Tabular);
+        let redis = &ids[2];
+        for not_loaded in [
+            Loadable::Loading,
+            Loadable::Failed(LoadError::Other("no file".into())),
+        ] {
+            assert_eq!(connection_data_model(&not_loaded, redis), DataModel::Tabular);
+        }
+    }
 }
 
 #[cfg(test)]

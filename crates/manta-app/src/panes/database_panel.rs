@@ -24,6 +24,7 @@ use manta_app::document::{DocumentSubTab, format_mql_collection_ref};
 use manta_app::table_ops::TableOpKind;
 use manta_core::connection::EngineKind;
 use manta_core::driver::DataModel;
+use manta_core::keyvalue::KvBytes;
 use manta_drivers::sql_util::quote_qualified;
 
 use super::Shell;
@@ -546,11 +547,17 @@ pub(super) fn object_context_menu(
         let (shell_struct, key_struct, obj_struct) = (shell.clone(), key.clone(), object.clone());
         let (shell_query, key_query, obj_query) = (shell.clone(), key.clone(), object.clone());
         let engine = *engine;
-        let is_document = engine.spec().data_model == DataModel::Document;
+        let data_model = engine.spec().data_model;
+        let is_document = data_model == DataModel::Document;
+        let open_label = match data_model {
+            DataModel::Tabular => "Open Data",
+            DataModel::Document => "Open Documents",
+            DataModel::KeyValue => "Open Keys",
+        };
 
         let mut menu = menu
             .item(
-                MenuItem::new(if is_document { "Open Documents" } else { "Open Data" })
+                MenuItem::new(open_label)
                     .icon(*open_icon)
                     .on_click(move |_, window, cx| {
                         in_db(&shell_open, &key_open, cx, |this, cx| {
@@ -610,6 +617,18 @@ pub(super) fn object_context_menu(
                                 format_mql_collection_ref(&obj_query)
                             );
                             this.open_query_with(&key_query, mql, None, None, cx);
+                        });
+                    }),
+            );
+        } else if data_model == DataModel::KeyValue {
+            menu = menu.item(
+                MenuItem::new("New Query")
+                    .icon(IconName::SquareCode)
+                    .on_click(move |_, _, cx| {
+                        in_db(&shell_query, &key_query, cx, |this, cx| {
+                            let pattern = KvBytes(obj_query.clone().into_bytes()).to_token();
+                            let scan = format!("SCAN 0 MATCH {pattern} COUNT 100");
+                            this.open_query_with(&key_query, scan, None, None, cx);
                         });
                     }),
             );
