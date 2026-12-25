@@ -15,8 +15,9 @@ use manta_core::connection::{ConnectionConfig, ResolvedSecrets};
 use manta_core::keyvalue::KvBytes;
 use manta_core::{MantaError, Result};
 use rustls::pki_types::ServerName;
+use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpStream;
-use tokio::task::AbortHandle;
+use tokio::task::{AbortHandle, Id};
 use tokio_rustls::TlsConnector;
 
 use crate::ssh::{ActiveTunnel, SshTunnelManager};
@@ -25,6 +26,17 @@ use crate::tls::build_rustls_config;
 const DEFAULT_REDIS_PORT: u16 = 6379;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How servers refuse a login, without the parts that can repeat what the client sent.
+const LOGIN_REFUSALS: [&str; 7] = [
+    "WRONGPASS invalid username-password pair or user is disabled",
+    "ERR invalid password",
+    "ERR AUTH <password> called without any password configured for the default user",
+    "ERR Client sent AUTH, but no password is set",
+    "ERR unknown command",
+    "ERR max number of clients reached",
+    "DENIED Redis is running in protected mode",
+];
 
 /// Opens connections with the user's settings.
 pub(super) struct Connector {
@@ -79,6 +91,7 @@ impl Connector {
             .await
             .map_err(|e| MantaError::Connection(format!("Redis connect failed ({addr}): {e}")))?;
         let _ = tcp.set_nodelay(true);
+        let _ = keep_alive(&tcp);
 
         let stream: Pin<Box<dyn AsyncStream + Send>> = if self.cfg.tls.enabled {
             let key = self.secrets.tls_client_key_pem.as_deref();
@@ -95,7 +108,7 @@ impl Connector {
             Box::pin(tcp)
         };
 
-        // Without `CLIENT SETINFO`: old servers refuse it, and some proxies hang up on it.
+        // Without `CLIENT SETINFO`, which servers before 7.2 do not know.
         let mut info = RedisConnectionInfo::default().set_db(0).set_skip_set_lib_name();
         if let Some(pass) = self.secrets.password.as_deref().filter(|p| !p.is_empty()) {
             info = info.set_password(pass);
@@ -107,7 +120,7 @@ impl Connector {
         let config = AsyncConnectionConfig::new().set_response_timeout(Some(RESPONSE_TIMEOUT));
         let (mut conn, driver) = MultiplexedConnection::new_with_config(&info, stream, config)
             .await
-            .map_err(redis_error)?;
+            .map_err(login_error)?;
         let driver = tokio::spawn(driver).abort_handle();
         {
             let mut drivers = lock(&self.drivers);
@@ -116,7 +129,8 @@ impl Connector {
         }
         if db != 0 {
             let mut select = ::redis::cmd("SELECT");
-            select.arg(db).exec_async(&mut conn).await.map_err(redis_error)?;
+            let selected = select.arg(db).exec_async(&mut conn).await;
+            selected.map_err(|e| hide_password(redis_error(e), &self.secrets))?;
         }
         Ok(Driven { conn, driver })
     }
@@ -126,6 +140,27 @@ impl Connector {
 pub(super) struct Pool {
     connector: Connector,
     shared: Mutex<HashMap<u32, Driven>>,
+}
+
+/// Takes a connection out of [`Pool::shared`] when dropped while `armed`. Callers that already
+/// use the connection keep it.
+struct Forget<'a> {
+    shared: &'a Mutex<HashMap<u32, Driven>>,
+    db: u32,
+    driver: Id,
+    armed: bool,
+}
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut shared = lock(self.shared);
+        if shared.get(&self.db).is_some_and(|c| c.driver.id() == self.driver) {
+            shared.remove(&self.db);
+        }
+    }
 }
 
 impl Pool {
@@ -143,7 +178,8 @@ impl Pool {
 
     /// Runs a command that may change data. It is never sent twice.
     pub async fn write(&self, db: u32, cmd: &Cmd) -> Result<Value> {
-        self.attempt(db, |conn| run(conn, cmd)).await?.map_err(write_error)
+        // A dropped write keeps its connection. On a new one, the next write could overtake it.
+        self.attempt(db, false, |conn| run(conn, cmd)).await?.map_err(write_error)
     }
 
     /// Like [`Self::read`], for a pipeline.
@@ -171,18 +207,20 @@ impl Pool {
     where
         F: Future<Output = RedisResult<T>>,
     {
-        let mut result = self.attempt(db, &send).await?;
+        let mut result = self.attempt(db, true, &send).await?;
         if matches!(&result, Err(e) if e.is_io_error() && !e.is_timeout()) {
-            result = self.attempt(db, &send).await?;
+            result = self.attempt(db, true, &send).await?;
         }
         result.map_err(redis_error)
     }
 
-    /// Calls `send` with the connection of `db`, and forgets that connection if it fails. The
-    /// outer error means that nothing was sent.
+    /// Calls `send` with the connection of `db`, and forgets that connection if it fails. With
+    /// `forget_on_drop`, also if the caller stops waiting: the connection may be dead, and later
+    /// commands would wait behind this one. The outer error means that nothing was sent.
     async fn attempt<T, F>(
         &self,
         db: u32,
+        forget_on_drop: bool,
         send: impl Fn(MultiplexedConnection) -> F,
     ) -> Result<RedisResult<T>>
     where
@@ -199,13 +237,14 @@ impl Pool {
                 opened
             }
         };
+        let mut forget = Forget {
+            shared: &self.shared,
+            db,
+            driver: used.driver.id(),
+            armed: forget_on_drop,
+        };
         let result = send(used.conn).await;
-        if result.as_ref().is_err_and(connection_failed) {
-            let mut shared = lock(&self.shared);
-            if shared.get(&db).is_some_and(|c| c.driver.id() == used.driver.id()) {
-                shared.remove(&db);
-            }
-        }
+        forget.armed = result.as_ref().is_err_and(connection_failed);
         Ok(result)
     }
 }
@@ -220,6 +259,15 @@ async fn run(mut conn: MultiplexedConnection, cmd: &Cmd) -> RedisResult<Value> {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Makes the system close an idle connection about 30 s after its peer went silent.
+fn keep_alive(tcp: &TcpStream) -> std::io::Result<()> {
+    let probes = TcpKeepalive::new()
+        .with_time(Duration::from_secs(15))
+        .with_interval(Duration::from_secs(5))
+        .with_retries(3);
+    SockRef::from(tcp).set_tcp_keepalive(&probes)
 }
 
 fn redis_host(cfg: &ConnectionConfig) -> String {
@@ -252,13 +300,49 @@ pub(super) fn server_message(code: &str, detail: Option<&str>) -> String {
     }
 }
 
-pub(super) fn redis_error(e: RedisError) -> MantaError {
+fn error_reply(e: &RedisError) -> Option<String> {
     let from_server = |e: &ServerError| server_message(e.code(), e.details());
-    let message = match e.clone().into_server_errors() {
+    match e.clone().into_server_errors() {
         Some(errors) => errors.first().map(|(_, e)| from_server(e)),
         None => e.code().map(|code| server_message(code, e.detail())),
-    };
-    match message {
+    }
+}
+
+/// An error from `AUTH`. Servers can repeat its arguments, whole or cut off, so their own words
+/// are never shown.
+fn login_error(e: RedisError) -> MantaError {
+    if e.is_io_error() {
+        return redis_error(e);
+    }
+    let reply = error_reply(&e).unwrap_or_default();
+    match LOGIN_REFUSALS.iter().find(|known| reply.starts_with(**known)) {
+        Some(known) => MantaError::Auth(known.to_string()),
+        None => hidden_answer(),
+    }
+}
+
+/// Replaces an error in which the server repeats the password.
+pub(super) fn hide_password(e: MantaError, secrets: &ResolvedSecrets) -> MantaError {
+    let password = secrets.password.as_deref().filter(|p| !p.is_empty());
+    match &e {
+        MantaError::Auth(m) | MantaError::Driver(m)
+            if password.is_some_and(|p| m.contains(p)) && !LOGIN_REFUSALS.contains(&m.as_str()) =>
+        {
+            hidden_answer()
+        }
+        _ => e,
+    }
+}
+
+fn hidden_answer() -> MantaError {
+    MantaError::Auth(
+        "the server refused the login. Its answer is not shown because it may contain the password"
+            .into(),
+    )
+}
+
+pub(super) fn redis_error(e: RedisError) -> MantaError {
+    match error_reply(&e) {
         Some(m)
             if e.kind() == ErrorKind::AuthenticationFailed
                 || ["NOAUTH", "WRONGPASS", "NOPERM"].iter().any(|code| m.starts_with(code)) =>
@@ -282,4 +366,22 @@ pub(super) fn write_error(e: RedisError) -> MantaError {
         ));
     }
     redis_error(e)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_silent_peer_is_found_in_half_a_minute() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        keep_alive(&tcp).unwrap();
+        let socket = SockRef::from(&tcp);
+        assert!(socket.keepalive().unwrap());
+        let probes = socket.tcp_keepalive_interval().unwrap()
+            * socket.tcp_keepalive_retries().unwrap();
+        assert_eq!(socket.tcp_keepalive_time().unwrap() + probes, Duration::from_secs(30));
+    }
 }

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ::redis::aio::MultiplexedConnection;
-use ::redis::{Pipeline, Value as Reply, cmd, from_redis_value_ref};
+use ::redis::{Pipeline, ServerError, Value as Reply, cmd, from_redis_value_ref};
 use async_trait::async_trait;
 use manta_core::classifier::redis::{parse_cli_args, session_block_reason};
 use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
@@ -34,7 +34,7 @@ mod connect;
 mod mock;
 mod reply;
 
-use connect::{Connector, Pool, command, redis_error, write_error};
+use connect::{Connector, Pool, command, hide_password, redis_error, write_error};
 use reply::{bytes_cell, cell, info_rows, json, object, to_query_result};
 
 const SCAN_LIMIT: usize = 2_000;
@@ -146,7 +146,8 @@ impl RedisDriver {
             default_db: default_db_index(cfg),
             capabilities: OnceCell::new(),
         };
-        drv.pool.read(drv.default_db, &cmd("PING")).await?;
+        let ping = drv.pool.read(drv.default_db, &cmd("PING")).await;
+        ping.map_err(|e| hide_password(e, secrets))?;
         Ok(drv)
     }
 
@@ -742,8 +743,20 @@ impl DriverAdapter for RedisDriver {
             let mut pipe = ::redis::pipe();
             pipe.cmd("INFO").arg("server");
             pipe.cmd("COMMAND").arg("INFO").arg(&["ACL", "HPTTL", "JSON.GET", "MEMORY"]);
-            // Either command may be refused. Then the version or the features stay unknown.
             let replies = self.pool.read_pipe(self.default_db, pipe.ignore_errors()).await?;
+            // A server may refuse either command for good. Then the version or the features stay
+            // unknown. Any other error can pass, so it must not be cached.
+            let refused = |e: &ServerError| {
+                let unknown = |d: &str| d.to_lowercase().starts_with("unknown ");
+                e.code() == "NOPERM" || e.details().is_some_and(unknown)
+            };
+            for reply in &replies {
+                if let Reply::ServerError(e) = reply
+                    && !refused(e)
+                {
+                    return Err(redis_error(e.clone().into()));
+                }
+            }
             let version = match replies.first() {
                 Some(Reply::BulkString(info)) => info_rows(info)
                     .into_iter()
@@ -783,6 +796,8 @@ mod tests {
     use manta_core::driver::{RowDelete, RowInsert};
 
     use super::mock::{HASH, Mock, spawn_mock_redis};
+
+    const PASSWORD: &str = "correct-horse-battery-staple";
 
     async fn connect_mock() -> (RedisDriver, Mock, tokio::task::JoinHandle<()>) {
         let (port, mock, handle) = spawn_mock_redis().await;
@@ -1350,22 +1365,166 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn capabilities_are_probed_again_after_a_busy_server() {
+        for command in ["INFO server", "COMMAND INFO ACL HPTTL JSON.GET MEMORY"] {
+            let (drv, mock, _server) = connect_mock().await;
+            mock.answer_once(command, "-BUSY Redis is busy running a script.");
+            let err = drv.kv_capabilities().await.unwrap_err();
+            assert!(err.to_string().contains("BUSY Redis is busy"), "{err}");
+            let found = drv.kv_capabilities().await.unwrap();
+            assert_eq!((found.server_version.as_str(), found.acl), ("8.0.1", true));
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_probes_mean_unknown_capabilities() {
+        for refusal in [
+            "-NOPERM User x has no permissions to run this command",
+            "-ERR unknown command 'INFO', with args beginning with: 'server'",
+            "-ERR Unknown subcommand or wrong number of arguments for 'INFO'",
+        ] {
+            let (drv, mock, _server) = connect_mock().await;
+            mock.answer_once("INFO server", refusal);
+            mock.answer_once("COMMAND INFO ACL HPTTL JSON.GET MEMORY", refusal);
+            for _ in 0..2 {
+                let found = drv.kv_capabilities().await.unwrap();
+                assert_eq!((found.server_version.as_str(), found.acl), ("", false), "{refusal}");
+            }
+            assert_eq!(mock.times("INFO server"), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_errors_never_contain_the_password() {
+        let cut_off = &PASSWORD[..12];
+        for (command, reply) in [
+            (
+                format!("AUTH {PASSWORD}"),
+                format!("-ERR unknown command 'AUTH', with args beginning with: '{PASSWORD}' "),
+            ),
+            // Redis cuts long arguments off.
+            (
+                format!("AUTH {PASSWORD}"),
+                format!("-ERR unknown command 'AUTH', with args beginning with: '{cut_off}' "),
+            ),
+            (format!("AUTH {PASSWORD}"), format!("-{PASSWORD}")),
+            (format!("AUTH {PASSWORD}"), format!("-WRONGPASS {PASSWORD}")),
+            (format!("AUTH {PASSWORD}"), format!("${PASSWORD}")),
+            (format!("AUTH {PASSWORD}"), format!("+{PASSWORD}")),
+            ("PING".into(), format!("-ERR last login used {PASSWORD}")),
+        ] {
+            let (port, mock, _server) = spawn_mock_redis().await;
+            mock.answer_once(&command, &reply);
+            let secrets = ResolvedSecrets {
+                password: Some(PASSWORD.into()),
+                ..Default::default()
+            };
+            let Err(err) = connect_to(port, secrets).await else {
+                panic!("connected after {reply}");
+            };
+            assert!(matches!(err, MantaError::Auth(_)), "{reply}: {err}");
+            for text in [err.to_string(), format!("{err:?}")] {
+                assert!(!text.contains(cut_off), "{reply}: {text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_password_from_the_usual_refusal_does_not_hide_it() {
+        let (port, mock, _server) = spawn_mock_redis().await;
+        let refusal = "WRONGPASS invalid username-password pair or user is disabled";
+        mock.answer_once("AUTH password", &format!("-{refusal}."));
+        let secrets = ResolvedSecrets {
+            password: Some("password".into()),
+            ..Default::default()
+        };
+        let Err(err) = connect_to(port, secrets).await else {
+            panic!("connected with a wrong password");
+        };
+        assert!(matches!(&err, MantaError::Auth(m) if m == refusal), "{err}");
+    }
+
+    #[tokio::test]
+    async fn select_errors_never_contain_the_password() {
+        let (port, mock, _server) = spawn_mock_redis().await;
+        let secrets = ResolvedSecrets {
+            password: Some(PASSWORD.into()),
+            ..Default::default()
+        };
+        let drv = connect_to(port, secrets).await.unwrap();
+        mock.answer_once("SELECT 99", "-ERR DB index is out of range");
+        let err = get(&drv, "db99", "k").await.unwrap_err();
+        assert!(err.to_string().contains("ERR DB index is out of range"), "{err}");
+        mock.answer_once("SELECT 99", &format!("-ERR no {PASSWORD}"));
+        let err = get(&drv, "db99", "k").await.unwrap_err();
+        assert!(!err.to_string().contains(PASSWORD), "{err}");
+    }
+
+    #[tokio::test]
+    async fn giving_up_on_a_read_does_not_block_later_ones() {
+        let (drv, mock, _server) = connect_mock().await;
+        let drv = Arc::new(drv);
+        mock.delay("GET slow", Duration::from_secs(1));
+        let gave_up = {
+            let drv = drv.clone();
+            tokio::spawn(async move { get(&drv, "db0", "slow").await })
+        };
+        while mock.times("GET slow") == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // This caller waits on the same connection.
+        let other = {
+            let drv = drv.clone();
+            tokio::spawn(async move { get(&drv, "db0", "user:1").await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        gave_up.abort();
+        assert!(gave_up.await.is_err());
+
+        assert_eq!(get(&drv, "db0", "k").await.unwrap(), Value::Text("from db0".into()));
+        assert!(!other.is_finished());
+        assert_eq!(mock.connections(), 2);
+        assert_eq!(other.await.unwrap().unwrap(), Value::Text("alice".into()));
+        assert_eq!(mock.times("GET user:1"), 1);
+    }
+
+    #[tokio::test]
+    async fn giving_up_on_a_write_keeps_the_order_of_writes() {
+        let (drv, mock, _server) = connect_mock().await;
+        mock.delay("SET a 1", Duration::from_millis(200));
+        let gave_up =
+            tokio::time::timeout(Duration::from_millis(50), drv.execute_write("db0", "SET a 1"));
+        assert!(gave_up.await.is_err());
+        drv.execute_write("db0", "SET a 2").await.unwrap();
+        assert_eq!(mock.connections(), 1);
+    }
+
+    #[tokio::test]
     async fn close_ends_every_connection() {
-        let (drv, _mock, _server) = connect_mock().await;
+        let (drv, mock, _server) = connect_mock().await;
         get(&drv, "db3", "k").await.unwrap();
         let mut dedicated = drv.pool.dedicated(0).await.unwrap();
+        let open_connections = async |count| {
+            while mock.open_connections() != count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let limit = Duration::from_secs(5);
+        // The shared `db0` and `db3` connections, and the dedicated one.
+        tokio::time::timeout(limit, open_connections(3)).await.unwrap();
         drv.close().await.unwrap();
         assert!(cmd("PING").exec_async(&mut dedicated).await.is_err());
+        tokio::time::timeout(limit, open_connections(0)).await.unwrap();
     }
 
     #[tokio::test]
     async fn a_failed_transaction_is_an_error() {
         for (reply, expected) in [
-            ("*-1\r\n", "aborted"),
-            ("*1\r\n-WRONGTYPE wrong kind of value\r\n", "WRONGTYPE wrong kind of value"),
+            ("*-1", "aborted"),
+            ("*1\r\n-WRONGTYPE wrong kind of value", "WRONGTYPE wrong kind of value"),
         ] {
             let (drv, mock, _server) = connect_mock().await;
-            mock.answer_exec_with(reply);
+            mock.answer_once("EXEC", reply);
             let err = update_value(&drv, "user:1", "bob").await.unwrap_err();
             assert!(err.to_string().contains(expected), "{err}");
         }

@@ -5538,6 +5538,7 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "serde_json",
+ "socket2",
  "tempfile",
  "tiberius",
  "tokio",

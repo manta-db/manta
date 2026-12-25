@@ -30,7 +30,7 @@ databricks = ["http-driver"]
 athena = ["http-driver"]
 http-driver = ["dep:reqwest"]
 mssql = ["dep:tiberius", "dep:tokio-util", "dep:futures-util", "dep:chrono"]
-redis = ["dep:redis", "dep:tokio-rustls"]
+redis = ["dep:redis", "dep:socket2", "dep:tokio-rustls"]
 mongodb = ["dep:mongodb", "dep:futures-util"]
 sqlcipher = ["dep:rusqlite", "rusqlite/bundled-sqlcipher-vendored-openssl"]
 
@@ -58,6 +58,7 @@ rustls-native-certs = "0.8"
 rustls-pemfile = "2"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+socket2 = { version = "0.6", optional = true, features = ["all"] }
 tiberius = { version = "0.13", optional = true, default-features = false, features = ["tds73", "rustls", "chrono", "rust_decimal"] }
 tokio = { workspace = true, features = ["fs", "sync", "rt", "net", "io-util", "time", "macros", "process"] }
 tokio-postgres = { version = "0.7", optional = true }

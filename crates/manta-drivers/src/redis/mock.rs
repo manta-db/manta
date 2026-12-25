@@ -30,9 +30,10 @@ pub(super) struct Mock {
     out_of_memory: Arc<AtomicBool>,
     /// `MULTI` is refused, as real Redis does when the user lacks the permission.
     no_multi: Arc<AtomicBool>,
-    /// Sent instead of the real `EXEC` reply.
-    exec_reply: Arc<Mutex<Option<&'static str>>>,
+    /// Command lines with the reply they get once. Such a command does not run.
+    answers: Arc<Mutex<Vec<(String, String)>>>,
     connections: Arc<AtomicUsize>,
+    open_connections: Arc<AtomicUsize>,
 }
 
 impl Mock {
@@ -58,12 +59,17 @@ impl Mock {
         self.no_multi.store(true, Ordering::SeqCst);
     }
 
-    pub fn answer_exec_with(&self, reply: &'static str) {
-        *self.exec_reply.lock().unwrap() = Some(reply);
+    pub fn answer_once(&self, command: &str, reply: &str) {
+        self.answers.lock().unwrap().push((command.into(), format!("{reply}\r\n")));
     }
 
+    /// How many connections were ever opened.
     pub fn connections(&self) -> usize {
         self.connections.load(Ordering::SeqCst)
+    }
+
+    pub fn open_connections(&self) -> usize {
+        self.open_connections.load(Ordering::SeqCst)
     }
 
     pub fn log(&self) -> Vec<(u32, Vec<String>)> {
@@ -265,10 +271,21 @@ pub(super) async fn spawn_mock_redis() -> (u16, Mock, tokio::task::JoinHandle<()
     let handle = tokio::spawn(async move {
         while let Ok((sock, _)) = listener.accept().await {
             server.connections.fetch_add(1, Ordering::SeqCst);
-            tokio::spawn(serve(server.clone(), sock));
+            server.open_connections.fetch_add(1, Ordering::SeqCst);
+            let server = server.clone();
+            tokio::spawn(async move {
+                serve(server.clone(), sock).await;
+                server.open_connections.fetch_sub(1, Ordering::SeqCst);
+            });
         }
     });
     (port, mock, handle)
+}
+
+/// Removes and returns what the test planned for the command `line`.
+fn take_line<T>(plans: &Mutex<Vec<(String, T)>>, line: &str) -> Option<T> {
+    let mut plans = plans.lock().unwrap();
+    plans.iter().position(|(c, _)| c == line).map(|i| plans.remove(i).1)
 }
 
 async fn serve(server: Mock, sock: TcpStream) {
@@ -285,7 +302,10 @@ async fn serve(server: Mock, sock: TcpStream) {
         if cmd == "SELECT" {
             db = toks.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
         }
+        let line = toks.join(" ");
+        let answer = take_line(&server.answers, &line);
         let reply: Vec<u8> = match (cmd.as_str(), queue.as_mut()) {
+            _ if answer.is_some() => answer.unwrap_or_default().into(),
             ("MULTI", _) if server.no_multi.load(Ordering::SeqCst) => {
                 b"-NOPERM User default has no permissions to run the 'multi' command\r\n".to_vec()
             }
@@ -297,9 +317,8 @@ async fn serve(server: Mock, sock: TcpStream) {
                 queue = None;
                 b"+OK\r\n".to_vec()
             }
-            ("EXEC", _) => match (queue.take(), *server.exec_reply.lock().unwrap()) {
-                (Some(_), Some(reply)) => reply.into(),
-                (Some((commands, false)), None) => {
+            ("EXEC", _) => match queue.take() {
+                Some((commands, false)) => {
                     let mut store = server.store.lock().unwrap();
                     let replies: Vec<Vec<u8>> =
                         commands.iter().map(|c| mock_reply(&mut store, db, c)).collect();
@@ -317,15 +336,11 @@ async fn serve(server: Mock, sock: TcpStream) {
             }
             _ => mock_reply(&mut server.store.lock().unwrap(), db, &toks),
         };
-        let line = toks.join(" ");
         let held = server.delayed.lock().unwrap().take_if(|(d, _)| *d == line);
         if let Some((_, by)) = held {
             tokio::time::sleep(by).await;
         }
-        let hang_up = {
-            let mut hang_ups = server.hang_ups.lock().unwrap();
-            hang_ups.iter().position(|(c, _)| *c == line).map(|i| hang_ups.remove(i).1)
-        };
+        let hang_up = take_line(&server.hang_ups, &line);
         if hang_up != Some(false) {
             let _ = reader.get_mut().write_all(&reply).await;
         }
