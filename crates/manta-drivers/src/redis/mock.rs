@@ -13,6 +13,9 @@ type Store = BTreeMap<String, (String, i64, String)>;
 
 type CommandLog = Arc<Mutex<Vec<(u32, Vec<String>)>>>;
 
+/// Returns the reply to a command and how long to hold it back, or `None` for the usual reply.
+type Script = Box<dyn FnMut(&[String]) -> Option<(Vec<u8>, Duration)> + Send>;
+
 pub(super) const HASH: &str = "5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8";
 
 #[derive(Clone, Default)]
@@ -32,6 +35,9 @@ pub(super) struct Mock {
     no_multi: Arc<AtomicBool>,
     /// Command lines with the reply they get once. Such a command does not run.
     answers: Arc<Mutex<Vec<(String, String)>>>,
+    script: Arc<Mutex<Option<Script>>>,
+    /// No `TYPE` or `PTTL` is answered before a connection has sent this many of them.
+    metadata_batch: Arc<AtomicUsize>,
     connections: Arc<AtomicUsize>,
     open_connections: Arc<AtomicUsize>,
 }
@@ -61,6 +67,22 @@ impl Mock {
 
     pub fn answer_once(&self, command: &str, reply: &str) {
         self.answers.lock().unwrap().push((command.into(), format!("{reply}\r\n")));
+    }
+
+    pub fn script(
+        &self,
+        reply: impl FnMut(&[String]) -> Option<(Vec<u8>, Duration)> + Send + 'static,
+    ) {
+        *self.script.lock().unwrap() = Some(Box::new(reply));
+    }
+
+    pub fn hold_metadata_until(&self, commands: usize) {
+        self.metadata_batch.store(commands, Ordering::SeqCst);
+    }
+
+    pub fn insert(&self, key: &str, kind: &str, value: &str) {
+        let entry = (kind.into(), -1, value.into());
+        self.store.lock().unwrap().insert(key.into(), entry);
     }
 
     /// How many connections were ever opened.
@@ -119,6 +141,11 @@ fn bulk_array(items: &[&[u8]]) -> Vec<u8> {
     array(&items.iter().map(|i| bulk(i)).collect::<Vec<_>>())
 }
 
+/// The reply of `SCAN`, `HSCAN`, `SSCAN` or `ZSCAN`.
+pub(super) fn scan_reply(cursor: u64, items: &[&[u8]]) -> Vec<u8> {
+    array(&[bulk(cursor.to_string().as_bytes()), bulk_array(items)])
+}
+
 fn mock_reply(store: &mut Store, db: u32, toks: &[String]) -> Vec<u8> {
     let cmd = toks.first().map(|s| s.to_ascii_uppercase()).unwrap_or_default();
     let k = toks.get(1).cloned().unwrap_or_default();
@@ -169,8 +196,9 @@ fn mock_reply(store: &mut Store, db: u32, toks: &[String]) -> Vec<u8> {
                 .filter(|k| pat == "*" || k.starts_with(prefix))
                 .map(|k| k.as_bytes())
                 .collect();
-            array(&[bulk(b"0"), bulk_array(&matched)])
+            scan_reply(0, &matched)
         }
+        "DBSIZE" => format!(":{}\r\n", store.len()).into_bytes(),
         "TYPE" => {
             let ty = store.get(&k).map(|e| e.0.as_str()).unwrap_or("none");
             format!("+{ty}\r\n").into_bytes()
@@ -191,13 +219,42 @@ fn mock_reply(store: &mut Store, db: u32, toks: &[String]) -> Vec<u8> {
             Some((_, _, v)) => bulk(v.as_bytes()),
             None => b"$-1\r\n".to_vec(),
         },
+        "STRLEN" => format!(":{}\r\n", store.get(&k).map_or(0, |e| e.2.len())).into_bytes(),
+        "GETRANGE" => {
+            let value = store.get(&k).map_or(&[][..], |e| e.2.as_bytes());
+            let end = value.len().min(number(3) as usize + 1);
+            bulk(&value[end.min(number(2) as usize)..end])
+        }
+        "JSON.GET" => match store.get(&k) {
+            Some((_, _, v)) => bulk(v.as_bytes()),
+            None => b"$-1\r\n".to_vec(),
+        },
+        "OBJECT" => bulk(b"raw"),
+        "MEMORY" => b":64\r\n".to_vec(),
+        "HPTTL" => array(&vec![b":5000\r\n".to_vec(); toks.len() - 4]),
+        "HSCAN" => scan_reply(0, &[b"name", b"bob"]),
+        "SSCAN" => scan_reply(0, &[b"a", b"b"]),
+        "ZSCAN" => scan_reply(0, &[b"a", b"1"]),
+        "XLEN" => b":2\r\n".to_vec(),
+        "XREVRANGE" => array(&[array(&[bulk(b"1-0"), bulk_array(&[b"a", b"x"])])]),
+        "XINFO" => array(&[array(&[
+            bulk(b"name"),
+            bulk(b"g1"),
+            bulk(b"consumers"),
+            b":1\r\n".to_vec(),
+            bulk(b"pending"),
+            b":3\r\n".to_vec(),
+            bulk(b"last-delivered-id"),
+            bulk(b"1-0"),
+            bulk(b"lag"),
+            b"$-1\r\n".to_vec(),
+        ])]),
         "HGETALL" if k == "cfg" => bulk_array(&[b"a", &[0xff, 0x00]]),
         "HGETALL" => bulk_array(&[b"name", b"bob"]),
         "LRANGE" | "SMEMBERS" | "ZRANGE" => bulk_array(&[b"a", b"b"]),
-        "LLEN" | "SCARD" | "ZCARD" => {
+        "LLEN" | "SCARD" | "ZCARD" | "HLEN" => {
             format!(":{}\r\n", if k.starts_with("big") { 201 } else { 2 }).into_bytes()
         }
-        "HLEN" => b":2\r\n".to_vec(),
         "SET" => {
             store.insert(k, ("string".into(), -1, arg(2)));
             b"+OK\r\n".to_vec()
@@ -261,6 +318,8 @@ pub(super) async fn spawn_mock_redis() -> (u16, Mock, tokio::task::JoinHandle<()
         m.insert("big".into(), ("list".into(), -1, "a".into()));
         m.insert("big_set".into(), ("set".into(), -1, "a".into()));
         m.insert("big_zset".into(), ("zset".into(), -1, "a".into()));
+        m.insert("big_hash".into(), ("hash".into(), -1, "a".into()));
+        m.insert("doc".into(), ("ReJSON-RL".into(), -1, r#"{"a":1}"#.into()));
         // `PTTL` answers 0: less than a millisecond is left.
         m.insert("expiring".into(), ("string".into(), 0, "a".into()));
         m.insert("board".into(), ("zset".into(), -1, "a".into()));
@@ -292,6 +351,8 @@ async fn serve(server: Mock, sock: TcpStream) {
     let mut db = 0;
     // `MULTI` queue, and whether a command was refused while queueing.
     let mut queue: Option<(Vec<Vec<String>>, bool)> = None;
+    // Replies to `TYPE` and `PTTL` that wait for `metadata_batch`, and their number.
+    let mut held = (Vec::new(), 0);
     let mut reader = BufReader::new(sock);
     while let Some(args) = read_command(&mut reader).await {
         let toks: Vec<String> =
@@ -303,9 +364,14 @@ async fn serve(server: Mock, sock: TcpStream) {
             db = toks.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
         }
         let line = toks.join(" ");
-        let answer = take_line(&server.answers, &line);
-        let reply: Vec<u8> = match (cmd.as_str(), queue.as_mut()) {
-            _ if answer.is_some() => answer.unwrap_or_default().into(),
+        let mut answer = take_line(&server.answers, &line).map(String::into_bytes);
+        let scripted = server.script.lock().unwrap().as_mut().and_then(|script| script(&toks));
+        if let Some((reply, delay)) = scripted {
+            tokio::time::sleep(delay).await;
+            answer = Some(reply);
+        }
+        let mut reply: Vec<u8> = match (cmd.as_str(), queue.as_mut()) {
+            _ if answer.is_some() => answer.unwrap_or_default(),
             ("MULTI", _) if server.no_multi.load(Ordering::SeqCst) => {
                 b"-NOPERM User default has no permissions to run the 'multi' command\r\n".to_vec()
             }
@@ -336,8 +402,16 @@ async fn serve(server: Mock, sock: TcpStream) {
             }
             _ => mock_reply(&mut server.store.lock().unwrap(), db, &toks),
         };
-        let held = server.delayed.lock().unwrap().take_if(|(d, _)| *d == line);
-        if let Some((_, by)) = held {
+        let batch = server.metadata_batch.load(Ordering::SeqCst);
+        if batch > 0 && matches!(cmd.as_str(), "TYPE" | "PTTL") {
+            held.0.append(&mut reply);
+            held.1 += 1;
+            if held.1 == batch {
+                reply = std::mem::take(&mut held.0);
+            }
+        }
+        let delayed = server.delayed.lock().unwrap().take_if(|(d, _)| *d == line);
+        if let Some((_, by)) = delayed {
             tokio::time::sleep(by).await;
         }
         let hang_up = take_line(&server.hang_ups, &line);

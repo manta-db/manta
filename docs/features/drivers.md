@@ -26,7 +26,7 @@ The driver layer turns a saved `ConnectionConfig` plus `ResolvedSecrets` into a 
 - `crates/manta-drivers/src/athena.rs`: Amazon Athena SigV4 JSON-RPC driver (`StartQueryExecution` / `GetQueryExecution` / `GetQueryResults` / `StopQueryExecution`, `ListTableMetadata` introspection).
 - `crates/manta-drivers/src/duckdb.rs`: embedded duckdb on `spawn_blocking`. Also exports `query_tabular_with_duckdb` and `write_parquet_bytes`.
 - `crates/manta-drivers/src/mongodb.rs`: official `mongodb` crate (`rustls-tls`, `dns-resolver`). Supports `EngineOptions::MongoDb` (SRV `mongodb+srv://`, multi-host seedlists, `authSource`, `replicaSet`, `readPreference`), lossless Canonical Extended JSON `fetch_page` with projection, field-level `$set`/`$unset` patches and `replace_one` via `apply_mutations`, cursor-based `stream_read`/`import_rows`, and the shell-style MQL parser (`parse_mql_command`, `MqlCommand`).
-- `crates/manta-drivers/src/redis/`: `redis` crate (RESP2) over Manta's own TCP, TLS and tunnel. `connect.rs` holds `Connector` (dial) and `Pool` (shared connections, retries), `reply.rs` turns replies into tables and hides secrets, `mod.rs` is the adapter.
+- `crates/manta-drivers/src/redis/`: `redis` crate (RESP2) over Manta's own TCP, TLS and tunnel. `connect.rs` holds `Connector` (dial) and `Pool` (shared connections, retries), `reply.rs` turns replies into tables and hides secrets, `scan.rs` scans keys and reads values in pages (`kv_scan`, `kv_read`, and the values for `fetch_page` and `stream_read`), `mod.rs` is the adapter.
 - `crates/manta-core/src/classifier/{mod,redis,mongo}.rs`: query read-only classifiers (`QueryClassifier`, `is_read_only_redis_tokens`), dispatched via `EngineSpec::classifier` (`ClassifierKind`), exhaustive `SqlParserDialectKind`, and `SqlSyntaxSpec::extra_dangerous_functions`. Several drivers use them.
 - `crates/manta-drivers/src/{ssh,tls,profiles,cloud_auth,store}.rs`: connection plumbing. See `docs/features/connections.md`.
 
@@ -162,6 +162,10 @@ Type mapping to `Value`:
 - Redis: `kv_capabilities` caches its answer. Only `NOPERM` and unknown commands count as "feature absent". Errors that can pass, such as `BUSY` and `LOADING`, are returned and not cached.
 - Redis: an atomic pipeline is sent in one piece. If the user may not run `MULTI`, the server still runs the other commands one by one, so `apply_mutations` tries `MULTI` + `DISCARD` first.
 - Redis: `to_query_result` replaces the passwords in `CONFIG GET` and the hashes in `ACL LIST` / `ACL GETUSER` with `<redacted>`. Every reply to a user or agent command must go through it.
+- Redis: `kv_scan` and `kv_read` stop after about 1 s and return a cursor. A page may be empty and still have a `next_cursor`. Two pages may hold the same key, field or member: only one page is free of duplicates.
+- Redis: `fetch_page` loads at most `COLLECTION_ITEM_CAP` (200) items per collection, and `check_rewritable` refuses to save a longer one. A shorter one must therefore be complete. `HSCAN` and `SSCAN` can return a few items of a small collection and a cursor for the rest, so `load_rows` follows the cursor and has no time limit.
+- Redis: a key that the ACL user may not read is listed with the type `unknown`. In `fetch_page`, a forbidden value is a `<NOPERM …>` cell; in `stream_read` it is an error.
+- Redis: `stream_read` sends rows in scan order and ignores `sort`. A key can come twice when the server shrinks its key table during the scan.
 - MongoDB: the driver default database is `admin`, but `EngineKind::implicit_default_database` returns `test`.
 - `build_edit_sql_in` rejects an empty `primary_key` with `QueryRejected`, because the statement would otherwise update every row. Keep that check.
 - `PageRequest.filter` is raw SQL and cannot be bound. Run page queries only on read-only paths.
@@ -256,7 +260,7 @@ Type mapping to `Value`:
     cargo test -p manta-drivers --test mongodb_live -- --ignored
     ```
   - The same PG/MySQL env vars run the `manta-app` live tests (`data_rewind`, `server_dashboard`): `cargo test -p manta-app -- --ignored live_`.
-- No live test targets MSSQL; its coverage is the inline unit tests. `tests/redis_live.rs` (`MANTA_TEST_REDIS_URL`) covers Redis value edits and reply tables.
+- No live test targets MSSQL; its coverage is the inline unit tests. `tests/redis_live.rs` (`MANTA_TEST_REDIS_URL`) covers Redis value edits, reply tables, key scans and paged reads of every type.
 
 ## Common changes
 - **Add a trait method:** add it to `DriverAdapter` with a default body that returns `Unsupported` or empty, so the other drivers still compile. Override it per engine. Add a `Mock` test in `driver.rs` for the default.

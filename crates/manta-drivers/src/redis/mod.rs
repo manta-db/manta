@@ -2,14 +2,17 @@
 //!
 //! Exposes `DataModel::KeyValue` through `DriverAdapter`:
 //! - `list_databases`: `db0`..`dbN` (from `CONFIG GET databases`, fallback `db0..db15`).
-//! - `get_schema`: scans keys and groups them into `*` (all keys) plus top `prefix:*` keyspaces.
-//! - `fetch_page`: `SCAN` with glob/prefix filter + `TYPE` + `TTL` + value inspection for
-//!   `string`, `hash`, `list`, `set`, `zset`.
+//! - `get_schema`: scans up to 5,000 keys and groups them into `*` (all keys) plus the 64 largest
+//!   `prefix:*` keyspaces.
+//! - `fetch_page`: `SCAN` with glob/prefix filter + `TYPE` + `PTTL` + values of `string`, `hash`,
+//!   `list`, `set`, `zset`, with at most 200 items per collection.
+//! - `kv_scan` / `kv_read`: pages of keys and of one value. `stream_read`: all keys, whole values.
 //! - `execute_read` / `execute_write`: Redis CLI command execution with strict read-only
 //!   allowlist on `execute_read`.
 //! - `apply_edits` / `apply_mutations`: inline value & TTL editing (`EXPIRE`/`PERSIST`),
 //!   key creation, and `DEL`.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
@@ -21,11 +24,14 @@ use manta_core::classifier::redis::{parse_cli_args, session_block_reason};
 use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::driver::{
     CellEdit, ColumnInfo, DataModel, DriverAdapter, DriverCapabilities, ObjectSchema, PageRequest,
-    QueryResult, RowMutation, SchemaSummary, SortDirection, Value,
+    QueryResult, ReadBatch, ReadSource, RowMutation, SchemaSummary, SortDirection, Value,
 };
-use manta_core::keyvalue::{KvBytes, KvCapabilities, KvTopology};
+use manta_core::keyvalue::{
+    KvBytes, KvCapabilities, KvReadRequest, KvScanPage, KvScanRequest, KvTopology, KvValuePage,
+};
 use manta_core::{MantaError, Result};
 use tokio::sync::OnceCell;
+use tokio::sync::mpsc::Sender;
 
 use crate::ssh::SshTunnelManager;
 
@@ -33,11 +39,14 @@ mod connect;
 #[cfg(test)]
 mod mock;
 mod reply;
+mod scan;
 
 use connect::{Connector, Pool, command, hide_password, redis_error, write_error};
-use reply::{bytes_cell, cell, info_rows, json, object, to_query_result};
+use reply::{info_rows, to_query_result};
+use scan::VALUE_BATCH;
 
 const SCAN_LIMIT: usize = 2_000;
+const SCHEMA_KEYS: usize = 5_000;
 const COLLECTION_ITEM_CAP: usize = 200;
 const MAX_TTL_SECS: i64 = 9_000_000_000_000_000;
 
@@ -49,27 +58,23 @@ async fn check_rewritable(
 ) -> Result<()> {
     let (length, mut read) = match current_type {
         "string" => return Ok(()),
-        // Hashes are loaded whole, so they have no length limit.
-        "hash" => (None, cmd("HGETALL")),
-        "list" => (Some("LLEN"), cmd("LRANGE")),
-        "set" => (Some("SCARD"), cmd("SMEMBERS")),
-        "zset" => (Some("ZCARD"), cmd("ZRANGE")),
+        "hash" => ("HLEN", cmd("HGETALL")),
+        "list" => ("LLEN", cmd("LRANGE")),
+        "set" => ("SCARD", cmd("SMEMBERS")),
+        "zset" => ("ZCARD", cmd("ZRANGE")),
         other => return Err(unwritable_type(key, other)),
     };
     read.arg(&key.0);
     if matches!(current_type, "list" | "zset") {
         read.arg(0).arg(-1);
     }
-    if let Some(length) = length {
-        let count: i64 =
-            cmd(length).arg(&key.0).query_async(conn).await.map_err(redis_error)?;
-        if count > COLLECTION_ITEM_CAP as i64 {
-            return Err(MantaError::QueryRejected(format!(
-                "'{}' holds {count} items and only {COLLECTION_ITEM_CAP} are loaded; \
-                 saving would drop the rest",
-                key.display()
-            )));
-        }
+    let count: i64 = cmd(length).arg(&key.0).query_async(conn).await.map_err(redis_error)?;
+    if count > COLLECTION_ITEM_CAP as i64 {
+        return Err(MantaError::QueryRejected(format!(
+            "'{}' holds {count} items and only {COLLECTION_ITEM_CAP} are loaded; \
+             saving would drop the rest",
+            key.display()
+        )));
     }
     let items: Vec<Vec<u8>> = read.query_async(conn).await.map_err(redis_error)?;
     if items.iter().any(|item| std::str::from_utf8(item).is_err()) {
@@ -89,7 +94,7 @@ fn unwritable_type(key: &KvBytes, key_type: &str) -> MantaError {
 }
 
 fn missing_key(key: &KvBytes) -> MantaError {
-    MantaError::QueryRejected(format!("key '{}' does not exist: it may have expired", key.display()))
+    MantaError::QueryRejected(format!("key '{}' no longer exists: it may have expired", key.display()))
 }
 
 /// The exact bytes of a key cell.
@@ -158,64 +163,26 @@ impl RedisDriver {
             parse_db_index(database)
         }
     }
+}
 
-    async fn scan_keys(&self, db: u32, pattern: &str, max_keys: usize) -> Result<Vec<KvBytes>> {
-        let mut cursor = 0u64;
-        let mut keys = Vec::new();
-        loop {
-            let mut scan = cmd("SCAN");
-            scan.arg(cursor).arg("MATCH").arg(pattern).arg("COUNT").arg(200);
-            let reply = self.pool.read(db, &scan).await?;
-            let (next, batch): (u64, Vec<Vec<u8>>) =
-                from_redis_value_ref(&reply).map_err(|e| redis_error(e.into()))?;
-            keys.extend(batch.into_iter().map(KvBytes));
-            if keys.len() >= max_keys {
-                keys.truncate(max_keys);
-                return Ok(keys);
+/// The glob for a keyspace and the grid's filter. A filter without wildcards matches anywhere.
+fn key_pattern(object: &str, filter: Option<&str>) -> String {
+    match filter.map(str::trim).filter(|f| !f.is_empty()) {
+        Some(f) => {
+            if f.contains('*') || f.contains('?') || f.contains('[') {
+                f.to_string()
+            } else {
+                format!("*{f}*")
             }
-            if next == 0 {
-                return Ok(keys);
-            }
-            cursor = next;
         }
-    }
-
-    async fn inspect_key(&self, db: u32, key: &KvBytes) -> Result<(String, i64, Value)> {
-        let read = async |name: &str, args: &[&str]| {
-            self.pool.read(db, cmd(name).arg(&key.0).arg(args)).await
-        };
-        let key_type = cell(read("TYPE", &[]).await?).to_string();
-        let ttl = from_redis_value_ref(&read("TTL", &[]).await?).unwrap_or(-1);
-        let stop = (COLLECTION_ITEM_CAP - 1).to_string();
-        let value = match key_type.as_str() {
-            "string" => cell(read("GET", &[]).await?),
-            "hash" => match read("HGETALL", &[]).await? {
-                Reply::Array(items) => Value::Json(object(items)),
-                other => cell(other),
-            },
-            "list" => cell(read("LRANGE", &["0", &stop]).await?),
-            "set" => match read("SMEMBERS", &[]).await? {
-                Reply::Array(mut items) => {
-                    items.truncate(COLLECTION_ITEM_CAP);
-                    cell(Reply::Array(items))
-                }
-                other => cell(other),
-            },
-            "zset" => match read("ZRANGE", &["0", &stop, "WITHSCORES"]).await? {
-                Reply::Array(items) => {
-                    let entries = items.as_chunks().0.iter().map(|[member, score]| {
-                        serde_json::json!({
-                            "member": json(member.clone()),
-                            "score": json(score.clone()),
-                        })
-                    });
-                    Value::Json(entries.collect())
-                }
-                other => cell(other),
-            },
-            other => Value::Text(format!("<{other}>")),
-        };
-        Ok((key_type, ttl, value))
+        None => {
+            let obj = object.trim();
+            if obj.is_empty() {
+                "*".to_string()
+            } else {
+                obj.to_string()
+            }
+        }
     }
 }
 
@@ -448,7 +415,14 @@ impl DriverAdapter for RedisDriver {
             });
         }
 
-        let keys = self.scan_keys(db_idx, "*", 500).await?;
+        let scan = KvScanRequest {
+            pattern: KvBytes("*".into()),
+            type_filter: None,
+            cursor: None,
+            target: SCHEMA_KEYS,
+        };
+        let (mut keys, _, _) = self.scan_names(db_idx, &scan).await?;
+        keys.truncate(SCHEMA_KEYS);
         let mut prefixes: BTreeMap<String, usize> = BTreeMap::new();
         for key in &keys {
             if let Some(end) = key.0.iter().position(|&b| b == b':')
@@ -467,7 +441,11 @@ impl DriverAdapter for RedisDriver {
             indexes: Vec::new(),
             foreign_keys: Vec::new(),
         }];
-        for (prefix, _) in prefixes.into_iter().take(64) {
+        let mut largest: Vec<(String, usize)> = prefixes.into_iter().collect();
+        largest.sort_by_key(|(_, keys)| Reverse(*keys));
+        largest.truncate(64);
+        largest.sort();
+        for (prefix, _) in largest {
             objects.push(ObjectSchema {
                 name: prefix,
                 schema: None,
@@ -488,42 +466,31 @@ impl DriverAdapter for RedisDriver {
         let start = Instant::now();
         let db_idx = self.db_index(database);
 
-        let pattern = match req.filter.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
-            Some(f) => {
-                if f.contains('*') || f.contains('?') || f.contains('[') {
-                    f.to_string()
-                } else {
-                    format!("*{f}*")
-                }
-            }
-            None => {
-                let obj = req.object.trim();
-                if obj.is_empty() {
-                    "*".to_string()
-                } else {
-                    obj.to_string()
-                }
-            }
+        let mut scan = KvScanRequest {
+            pattern: KvBytes(key_pattern(&req.object, req.filter.as_deref()).into()),
+            type_filter: None,
+            cursor: None,
+            target: SCAN_LIMIT,
         };
-
-        let mut keys = self.scan_keys(db_idx, &pattern, SCAN_LIMIT).await?;
+        let mut keys = Vec::new();
+        loop {
+            let (found, next, _) = self.scan_names(db_idx, &scan).await?;
+            keys.extend(found);
+            scan.cursor = next;
+            if scan.cursor.is_none() || keys.len() >= SCAN_LIMIT {
+                break;
+            }
+        }
+        keys.truncate(SCAN_LIMIT);
         keys.sort();
         keys.dedup();
         let total = keys.len() as u64;
 
+        let page = keys.into_iter().skip(req.offset as usize).take(req.limit.max(1)).collect();
+        let (page, _) = self.describe(db_idx, page).await?;
         let mut rows = Vec::new();
-        for key in keys
-            .into_iter()
-            .skip(req.offset as usize)
-            .take(req.limit.max(1))
-        {
-            let (ty, ttl, val) = self.inspect_key(db_idx, &key).await?;
-            rows.push(vec![
-                bytes_cell(key.0),
-                Value::Text(ty),
-                Value::Int(ttl),
-                val,
-            ]);
+        for keys in page.chunks(VALUE_BATCH) {
+            rows.extend(self.load_rows(db_idx, keys, false).await?);
         }
 
         if let Some(sort) = req.sort.first() {
@@ -581,6 +548,39 @@ impl DriverAdapter for RedisDriver {
             start.elapsed().as_millis() as u64,
             limit,
         ))
+    }
+
+    /// Rows come in the order of the scan: sorting them would need every row in memory.
+    async fn stream_read(
+        &self,
+        database: &str,
+        source: ReadSource,
+        batch: usize,
+        tx: Sender<ReadBatch>,
+    ) -> Result<u64> {
+        let result = match source {
+            ReadSource::Object { object, filter, .. } => {
+                if tx.send(ReadBatch::Columns(kv_columns())).await.is_err() {
+                    return Ok(0);
+                }
+                let pattern = key_pattern(&object, filter.as_deref());
+                return self.stream_keys(self.db_index(database), pattern, batch, &tx).await;
+            }
+            ReadSource::Query(command) => self.execute_read(database, &command, None).await?,
+        };
+        if tx.send(ReadBatch::Columns(result.columns)).await.is_err() {
+            return Ok(0);
+        }
+        let mut sent = 0;
+        let mut rows = result.rows.into_iter();
+        loop {
+            let chunk: Vec<Vec<Value>> = rows.by_ref().take(batch.max(1)).collect();
+            let count = chunk.len() as u64;
+            if count == 0 || tx.send(ReadBatch::Rows(chunk)).await.is_err() {
+                return Ok(sent);
+            }
+            sent += count;
+        }
     }
 
     async fn execute_write(&self, database: &str, statement: &str) -> Result<QueryResult> {
@@ -781,6 +781,14 @@ impl DriverAdapter for RedisDriver {
         self.capabilities.get_or_try_init(probe).await.cloned()
     }
 
+    async fn kv_scan(&self, database: &str, req: KvScanRequest) -> Result<KvScanPage> {
+        self.scan_page(self.db_index(database), &req).await
+    }
+
+    async fn kv_read(&self, database: &str, req: KvReadRequest) -> Result<KvValuePage> {
+        self.read_page(self.db_index(database), &req).await
+    }
+
     async fn close(&self) -> Result<()> {
         self.pool.close();
         Ok(())
@@ -799,7 +807,7 @@ mod tests {
 
     const PASSWORD: &str = "correct-horse-battery-staple";
 
-    async fn connect_mock() -> (RedisDriver, Mock, tokio::task::JoinHandle<()>) {
+    pub(super) async fn connect_mock() -> (RedisDriver, Mock, tokio::task::JoinHandle<()>) {
         let (port, mock, handle) = spawn_mock_redis().await;
         let drv = connect_to(port, ResolvedSecrets::default()).await.unwrap();
         (drv, mock, handle)
@@ -994,6 +1002,14 @@ mod tests {
             let err = update_value(&drv, key, value).await.unwrap_err();
             assert!(err.to_string().contains("201 items"), "{key}: {err}");
         }
+        assert!(!sent(&mock, "DEL"));
+    }
+
+    #[tokio::test]
+    async fn refuses_to_save_a_partly_loaded_hash() {
+        let (drv, mock, _server) = connect_mock().await;
+        let err = update_value(&drv, "big_hash", r#"{"a":"1"}"#).await.unwrap_err();
+        assert!(matches!(&err, MantaError::QueryRejected(m) if m.contains("201 items")), "{err}");
         assert!(!sent(&mock, "DEL"));
     }
 

@@ -1,0 +1,1206 @@
+//! Cursor scans of the keyspace, and values read in parts.
+
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use ::redis::{Cmd, FromRedisValue, Value as Reply, cmd, from_redis_value, pipe};
+use manta_core::driver::{DriverAdapter, ReadBatch, Value};
+use manta_core::keyvalue::{
+    KvBytes, KvHashField, KvItems, KvKeyInfo, KvReadRequest, KvScanPage, KvScanRequest,
+    KvStreamEntry, KvStreamGroup, KvType, KvValuePage,
+};
+use manta_core::{MantaError, Result};
+use tokio::sync::mpsc::Sender;
+
+use super::connect::redis_error;
+use super::reply::{bytes_cell, json, object};
+use super::{COLLECTION_ITEM_CAP, RedisDriver, missing_key};
+
+/// `SCAN` looks at this many keys at first.
+const SCAN_COUNT: usize = 500;
+/// `COUNT` doubles up to this while rounds find fewer than [`FEW_MATCHES`] items.
+const MAX_SCAN_COUNT: usize = 10_000;
+const FEW_MATCHES: usize = 50;
+const TIME_BUDGET: Duration = Duration::from_secs(1);
+const MAX_JSON_BYTES: u64 = 10 * 1024 * 1024;
+/// How many values one pipeline reads.
+pub(super) const VALUE_BATCH: usize = 100;
+/// Items per command when a whole collection is read.
+const WHOLE_COUNT: usize = 1000;
+
+type Pair = (Vec<u8>, Vec<u8>);
+
+/// A position on the server and the size of the next step.
+struct Cursor {
+    at: u64,
+    count: usize,
+    /// Names already returned: a `SCAN` command may repeat one.
+    seen: HashSet<Vec<u8>>,
+}
+
+impl Cursor {
+    fn new(cursor: Option<&str>, count: usize) -> Result<Self> {
+        let at = cursor.unwrap_or("0").parse();
+        Ok(Self {
+            at: at.map_err(|_| {
+                MantaError::QueryRejected(format!(
+                    "'{}' is not a position to read from",
+                    cursor.unwrap_or_default()
+                ))
+            })?,
+            count,
+            seen: HashSet::new(),
+        })
+    }
+
+    /// Adds the arguments after the name and key of a `SCAN`, `HSCAN`, `SSCAN` or `ZSCAN`.
+    fn scan_args(&self, cmd: &mut Cmd, pattern: Option<&[u8]>) {
+        cmd.arg(self.at);
+        if let Some(pattern) = pattern {
+            cmd.arg("MATCH").arg(pattern);
+        }
+        cmd.arg("COUNT").arg(self.count);
+    }
+
+    /// The new items in the reply to such a command. Moves to the next round.
+    fn scanned<T: FromRedisValue>(
+        &mut self,
+        reply: Reply,
+        name: impl Fn(&T) -> &Vec<u8>,
+    ) -> Result<Vec<T>> {
+        let (next, mut items): (u64, Vec<T>) = parse(reply)?;
+        self.at = next;
+        if items.len() < FEW_MATCHES && self.count < MAX_SCAN_COUNT {
+            self.count = (self.count * 2).min(MAX_SCAN_COUNT);
+        }
+        items.retain(|item| self.seen.insert(name(item).clone()));
+        Ok(items)
+    }
+}
+
+/// Reads one string or collection in parts.
+struct Loader<'a> {
+    key: &'a KvBytes,
+    filter: Option<&'a str>,
+    cursor: Cursor,
+    /// The last stream entry that was read.
+    last_id: Option<String>,
+    items: KvItems,
+    /// Whether another part may follow.
+    more: bool,
+}
+
+impl<'a> Loader<'a> {
+    /// `count` is the size of a part, or 0 for the usual size.
+    fn new(
+        key: &'a KvBytes,
+        kv_type: &KvType,
+        cursor: Option<&str>,
+        filter: Option<&'a str>,
+        count: usize,
+    ) -> Result<Self> {
+        let (items, usual) = match kv_type {
+            KvType::String => (KvItems::String(KvBytes(Vec::new())), 1024 * 1024),
+            KvType::Hash => (KvItems::Hash(Vec::new()), 200),
+            KvType::List => (KvItems::List { start: 0, items: Vec::new() }, 200),
+            KvType::Set => (KvItems::Set(Vec::new()), 200),
+            KvType::ZSet => (KvItems::ZSet(Vec::new()), 200),
+            KvType::Stream => (KvItems::Stream { entries: Vec::new(), groups: Vec::new() }, 100),
+            KvType::Json => (KvItems::Json(String::new()), 1),
+            KvType::Other(_) => (KvItems::Unsupported, 1),
+        };
+        let is_stream = *kv_type == KvType::Stream;
+        let mut loader = Self {
+            key,
+            filter,
+            cursor: Cursor::new(
+                cursor.filter(|_| !is_stream),
+                if count == 0 { usual } else { count },
+            )?,
+            last_id: cursor.filter(|_| is_stream).map(String::from),
+            items,
+            more: false,
+        };
+        if let KvItems::List { start, .. } = &mut loader.items {
+            *start = loader.cursor.at;
+        }
+        Ok(loader)
+    }
+
+    /// The command that reads the next part. JSON documents and unknown types have none.
+    fn command(&self) -> Option<Cmd> {
+        let on_key = |name: &str| {
+            let mut cmd = cmd(name);
+            cmd.arg(&self.key.0);
+            cmd
+        };
+        let range = |name: &str| {
+            let mut cmd = on_key(name);
+            let end = self.cursor.at.saturating_add(self.cursor.count as u64 - 1);
+            cmd.arg(self.cursor.at).arg(end);
+            cmd
+        };
+        let scan = |name: &str| {
+            let mut cmd = on_key(name);
+            self.cursor.scan_args(&mut cmd, self.filter.map(str::as_bytes));
+            cmd
+        };
+        Some(match &self.items {
+            KvItems::String(_) => range("GETRANGE"),
+            KvItems::Hash(_) => scan("HSCAN"),
+            KvItems::List { .. } => range("LRANGE"),
+            KvItems::Set(_) => scan("SSCAN"),
+            KvItems::ZSet(_) if self.filter.is_some() => scan("ZSCAN"),
+            KvItems::ZSet(_) => {
+                let mut cmd = range("ZRANGE");
+                cmd.arg("WITHSCORES");
+                cmd
+            }
+            KvItems::Stream { .. } => {
+                let mut cmd = on_key("XREVRANGE");
+                match &self.last_id {
+                    Some(id) => cmd.arg(format!("({id}")),
+                    None => cmd.arg("+"),
+                };
+                cmd.arg("-").arg("COUNT").arg(self.cursor.count);
+                cmd
+            }
+            KvItems::Json(_) | KvItems::Unsupported => return None,
+        })
+    }
+
+    /// Whether the position is a cursor of the server, not an index.
+    fn scans(&self) -> bool {
+        match self.items {
+            KvItems::Hash(_) | KvItems::Set(_) => true,
+            KvItems::ZSet(_) => self.filter.is_some(),
+            KvItems::String(_)
+            | KvItems::List { .. }
+            | KvItems::Stream { .. }
+            | KvItems::Json(_)
+            | KvItems::Unsupported => false,
+        }
+    }
+
+    /// Adds the reply to [`Self::command`].
+    fn accept(&mut self, reply: Reply) -> Result<()> {
+        let (before, scans) = (self.len(), self.scans());
+        match &mut self.items {
+            KvItems::String(value) => value.0 = parse(reply)?,
+            KvItems::Hash(fields) => {
+                let new = self.cursor.scanned(reply, |(field, _): &Pair| field)?;
+                fields.extend(new.into_iter().map(|(field, value)| KvHashField {
+                    field: KvBytes(field),
+                    value: KvBytes(value),
+                    ttl_ms: None,
+                }));
+            }
+            KvItems::List { items, .. } => {
+                items.extend(parse::<Vec<Vec<u8>>>(reply)?.into_iter().map(KvBytes));
+            }
+            KvItems::Set(members) => {
+                members.extend(self.cursor.scanned(reply, |m| m)?.into_iter().map(KvBytes));
+            }
+            KvItems::ZSet(members) => {
+                let new: Vec<(Vec<u8>, String)> = if scans {
+                    self.cursor.scanned(reply, |(member, _)| member)?
+                } else {
+                    parse(reply)?
+                };
+                members.extend(new.into_iter().map(|(member, score)| (KvBytes(member), score)));
+            }
+            KvItems::Stream { entries, .. } => {
+                let new: Vec<(String, Vec<Pair>)> = parse(reply)?;
+                entries.extend(new.into_iter().map(|(id, fields)| KvStreamEntry {
+                    id,
+                    fields: fields.into_iter().map(|(f, v)| (KvBytes(f), KvBytes(v))).collect(),
+                }));
+                self.last_id = entries.last().map(|e| e.id.clone());
+            }
+            KvItems::Json(_) | KvItems::Unsupported => {}
+        }
+        if scans {
+            self.more = self.cursor.at != 0;
+        } else {
+            let new = self.len() - before;
+            self.cursor.at += new as u64;
+            self.more = new == self.cursor.count;
+        }
+        Ok(())
+    }
+
+    fn len(&self) -> usize {
+        match &self.items {
+            KvItems::String(value) => value.0.len(),
+            KvItems::Hash(fields) => fields.len(),
+            KvItems::List { items, .. } => items.len(),
+            KvItems::Set(members) => members.len(),
+            KvItems::ZSet(members) => members.len(),
+            KvItems::Stream { entries, .. } => entries.len(),
+            KvItems::Json(_) | KvItems::Unsupported => 0,
+        }
+    }
+
+    fn next_cursor(&self) -> Option<String> {
+        self.more.then(|| self.last_id.clone().unwrap_or_else(|| self.cursor.at.to_string()))
+    }
+}
+
+fn parse<T: FromRedisValue>(reply: Reply) -> Result<T> {
+    match reply {
+        Reply::ServerError(e) => Err(redis_error(e.into())),
+        reply => from_redis_value(reply).map_err(|e| redis_error(e.into())),
+    }
+}
+
+/// Refused for this user, by the ACL.
+fn is_forbidden(reply: &Reply) -> bool {
+    matches!(reply, Reply::ServerError(e) if e.code() == "NOPERM")
+}
+
+fn check_json_size(key: &KvBytes, size: u64) -> Result<()> {
+    if size <= MAX_JSON_BYTES {
+        return Ok(());
+    }
+    Err(MantaError::QueryRejected(format!(
+        "'{}' is a JSON document of {size} bytes; only documents up to 10 MiB can be opened",
+        key.display()
+    )))
+}
+
+/// The groups in an `XINFO GROUPS` reply.
+fn stream_groups(reply: Reply) -> Result<Vec<KvStreamGroup>> {
+    let groups: Vec<HashMap<String, Reply>> = parse(reply)?;
+    let group = |mut group: HashMap<String, Reply>| {
+        let mut take = |name: &str| group.remove(name).unwrap_or(Reply::Nil);
+        Ok(KvStreamGroup {
+            name: KvBytes(parse(take("name"))?),
+            consumers: parse(take("consumers"))?,
+            pending: parse(take("pending"))?,
+            last_id: parse(take("last-delivered-id"))?,
+        })
+    };
+    groups.into_iter().map(group).collect()
+}
+
+/// At most `cap` items as a grid cell.
+fn grid_cell(items: KvItems, cap: usize) -> Value {
+    let bulk = |b: KvBytes| Reply::BulkString(b.0);
+    match items {
+        KvItems::Hash(fields) => {
+            let fields = fields.into_iter().take(cap);
+            Value::Json(object(fields.flat_map(|f| [bulk(f.field), bulk(f.value)]).collect()))
+        }
+        KvItems::List { items, .. } | KvItems::Set(items) => {
+            Value::Json(items.into_iter().take(cap).map(|item| json(bulk(item))).collect())
+        }
+        KvItems::ZSet(members) => {
+            let entries = members.into_iter().take(cap).map(|(member, score)| {
+                serde_json::json!({ "member": json(bulk(member)), "score": score })
+            });
+            Value::Json(entries.collect())
+        }
+        KvItems::Stream { entries, .. } => {
+            let entries = entries.into_iter().take(cap).map(|entry| {
+                let fields = entry.fields.into_iter().flat_map(|(f, v)| [bulk(f), bulk(v)]);
+                serde_json::json!({ "id": entry.id, "fields": object(fields.collect()) })
+            });
+            Value::Json(entries.collect())
+        }
+        // Not collections.
+        KvItems::String(_) | KvItems::Json(_) | KvItems::Unsupported => Value::Null,
+    }
+}
+
+impl RedisDriver {
+    /// The names of at least `req.target` keys, unless the scan ends or its time is up. Also
+    /// returns the next cursor and how many keys the server looked at.
+    pub(super) async fn scan_names(
+        &self,
+        db: u32,
+        req: &KvScanRequest,
+    ) -> Result<(Vec<KvBytes>, Option<String>, u64)> {
+        let start = Instant::now();
+        let mut cursor = Cursor::new(req.cursor.as_deref(), SCAN_COUNT)?;
+        let (mut keys, mut examined) = (Vec::new(), 0);
+        loop {
+            let mut scan = cmd("SCAN");
+            cursor.scan_args(&mut scan, Some(&req.pattern.0));
+            if let Some(kv_type) = &req.type_filter {
+                scan.arg("TYPE").arg(kv_type.as_redis());
+            }
+            examined += cursor.count as u64;
+            let reply = self.pool.read(db, &scan).await?;
+            keys.extend(cursor.scanned(reply, |key| key)?.into_iter().map(KvBytes));
+            if cursor.at == 0 || keys.len() >= req.target || start.elapsed() >= TIME_BUDGET {
+                let next = (cursor.at != 0).then(|| cursor.at.to_string());
+                return Ok((keys, next, examined));
+            }
+        }
+    }
+
+    /// Type and TTL of `keys`, without the keys that are gone, and the size of the database if the
+    /// user may see it.
+    pub(super) async fn describe(
+        &self,
+        db: u32,
+        keys: Vec<KvBytes>,
+    ) -> Result<(Vec<KvKeyInfo>, Option<u64>)> {
+        let mut pipe = pipe();
+        pipe.ignore_errors().cmd("DBSIZE");
+        for key in &keys {
+            pipe.cmd("TYPE").arg(&key.0).cmd("PTTL").arg(&key.0);
+        }
+        let mut replies = self.pool.read_pipe(db, &pipe).await?.into_iter();
+        let mut next = || replies.next().filter(|reply| !is_forbidden(reply));
+        let total = next().map(parse).transpose()?;
+        let mut found = Vec::new();
+        for key in keys {
+            let kv_type = next().map_or(Ok("unknown".into()), parse::<String>)?;
+            let ttl = next().map_or(Ok(-1), parse::<i64>)?;
+            if let Some(kv_type) = KvType::from_reply(&kv_type).filter(|_| ttl != -2) {
+                found.push(KvKeyInfo { key, kv_type, ttl_ms: ttl.try_into().ok() });
+            }
+        }
+        Ok((found, total))
+    }
+
+    pub(super) async fn scan_page(&self, db: u32, req: &KvScanRequest) -> Result<KvScanPage> {
+        let (keys, next_cursor, examined) = self.scan_names(db, req).await?;
+        let (keys, total) = self.describe(db, keys).await?;
+        Ok(KvScanPage {
+            keys,
+            next_cursor,
+            examined: examined.min(total.unwrap_or(examined)),
+            total_keys: total.unwrap_or(0),
+            restart: false,
+        })
+    }
+
+    pub(super) async fn read_page(&self, db: u32, req: &KvReadRequest) -> Result<KvValuePage> {
+        let start = Instant::now();
+        let key = &req.key;
+        let mut type_of = cmd("TYPE");
+        type_of.arg(&key.0);
+        let (kv_type, features) =
+            tokio::join!(self.pool.read(db, &type_of), self.kv_capabilities());
+        let kv_type = parse::<String>(kv_type?)?;
+        let kv_type = KvType::from_reply(&kv_type).ok_or_else(|| missing_key(key))?;
+        // A failed probe counts as a server without optional features.
+        let (has_memory, has_field_ttl) =
+            features.map_or((false, false), |f| (f.memory_usage, f.hash_field_ttl));
+
+        let mut loader =
+            Loader::new(key, &kv_type, req.cursor.as_deref(), req.filter.as_deref(), req.count)?;
+        let target = loader.cursor.count;
+        let page = loader.command();
+        let length = match kv_type {
+            KvType::String => Some("STRLEN"),
+            KvType::Hash => Some("HLEN"),
+            KvType::List => Some("LLEN"),
+            KvType::Set => Some("SCARD"),
+            KvType::ZSet => Some("ZCARD"),
+            KvType::Stream => Some("XLEN"),
+            KvType::Json | KvType::Other(_) => None,
+        };
+        let mut pipe = pipe();
+        pipe.ignore_errors().cmd("OBJECT").arg("ENCODING").arg(&key.0);
+        if has_memory {
+            pipe.cmd("MEMORY").arg("USAGE").arg(&key.0);
+        }
+        if let Some(length) = length {
+            pipe.cmd(length).arg(&key.0);
+        }
+        if let Some(page) = &page {
+            pipe.add_command(page.clone());
+        }
+        if kv_type == KvType::Stream {
+            pipe.cmd("XINFO").arg("GROUPS").arg(&key.0);
+        }
+        // Last, so that a key that is still there was there for the whole pipeline.
+        pipe.cmd("PTTL").arg(&key.0);
+        let mut replies = self.pool.read_pipe(db, &pipe).await?;
+        let ttl: i64 = parse(replies.pop().unwrap_or(Reply::Nil))?;
+        if ttl == -2 {
+            return Err(missing_key(key));
+        }
+        let mut replies = replies.into_iter();
+        let mut next = || replies.next().unwrap_or(Reply::Nil);
+        let encoding = parse(next()).ok();
+        let memory_bytes = if has_memory { parse(next()).ok() } else { None };
+        let mut total_len = if length.is_some() { parse(next())? } else { 0 };
+        if page.is_some() {
+            loader.accept(next())?;
+        }
+        if let KvItems::Stream { groups, .. } = &mut loader.items {
+            *groups = stream_groups(next()).unwrap_or_default();
+        }
+
+        if loader.scans() {
+            while loader.more && loader.len() < target && start.elapsed() < TIME_BUDGET {
+                self.load_next(db, &mut loader).await?;
+            }
+        } else {
+            loader.more &= loader.cursor.at < total_len;
+        }
+        match &mut loader.items {
+            KvItems::Hash(fields) if has_field_ttl => self.load_field_ttls(db, key, fields).await?,
+            KvItems::Json(text) => {
+                check_json_size(key, memory_bytes.unwrap_or(0))?;
+                let reply = self.pool.read(db, cmd("JSON.GET").arg(&key.0)).await?;
+                *text = parse::<Option<String>>(reply)?.ok_or_else(|| missing_key(key))?;
+                total_len = text.len() as u64;
+                if memory_bytes.is_none() {
+                    check_json_size(key, total_len)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(KvValuePage {
+            ttl_ms: ttl.try_into().ok(),
+            total_len,
+            encoding,
+            memory_bytes,
+            next_cursor: loader.next_cursor(),
+            items: loader.items,
+            kv_type,
+        })
+    }
+
+    async fn load_next(&self, db: u32, loader: &mut Loader<'_>) -> Result<()> {
+        match loader.command() {
+            Some(command) => loader.accept(self.pool.read(db, &command).await?),
+            None => Ok(()),
+        }
+    }
+
+    async fn load_field_ttls(
+        &self,
+        db: u32,
+        key: &KvBytes,
+        fields: &mut [KvHashField],
+    ) -> Result<()> {
+        if fields.is_empty() {
+            return Ok(());
+        }
+        let mut pipe = pipe();
+        pipe.ignore_errors().cmd("HPTTL").arg(&key.0).arg("FIELDS").arg(fields.len());
+        for field in fields.iter() {
+            pipe.arg(&field.field.0);
+        }
+        for reply in self.pool.read_pipe(db, &pipe).await? {
+            let ttls: Vec<i64> = parse(reply).unwrap_or_default();
+            for (field, ttl) in fields.iter_mut().zip(ttls) {
+                field.ttl_ms = ttl.try_into().ok();
+            }
+        }
+        Ok(())
+    }
+
+    /// The grid rows of `keys`, without the keys that are gone. With `whole`, collections of any
+    /// size are complete, and a value that the user may not read is an error. Otherwise they are
+    /// cut after [`COLLECTION_ITEM_CAP`] items.
+    ///
+    /// There is no time limit: `check_rewritable` relies on collections up to the cap being
+    /// complete, and `HSCAN` can return a few fields of a small hash and a cursor for the rest.
+    pub(super) async fn load_rows(
+        &self,
+        db: u32,
+        keys: &[KvKeyInfo],
+        whole: bool,
+    ) -> Result<Vec<Vec<Value>>> {
+        let (cap, count) = if whole {
+            (usize::MAX, WHOLE_COUNT)
+        } else {
+            (COLLECTION_ITEM_CAP, COLLECTION_ITEM_CAP)
+        };
+        let mut pipe = pipe();
+        pipe.ignore_errors();
+        let mut reads = Vec::new();
+        for info in keys {
+            let loader = Loader::new(&info.key, &info.kv_type, None, None, count)?;
+            let get = |name: &str| {
+                let mut cmd = cmd(name);
+                cmd.arg(&info.key.0);
+                Some(cmd)
+            };
+            let command = match info.kv_type {
+                KvType::String => get("GET"),
+                KvType::Json if whole => get("JSON.GET"),
+                KvType::Stream if !whole => None,
+                _ => loader.command(),
+            };
+            reads.push((info, loader, command.is_some()));
+            if let Some(command) = command {
+                pipe.add_command(command);
+            }
+        }
+        let replies =
+            if pipe.is_empty() { Vec::new() } else { self.pool.read_pipe(db, &pipe).await? };
+        let mut replies = replies.into_iter();
+        let mut rows = Vec::new();
+        for (info, loader, is_read) in reads {
+            let value = if is_read {
+                let first = replies.next().unwrap_or(Reply::Nil);
+                match self.load_value(db, loader, first, cap).await {
+                    Ok(Some(value)) => value,
+                    Ok(None) => continue,
+                    Err(MantaError::Auth(refusal)) if !whole => Value::Text(format!("<{refusal}>")),
+                    Err(e) => return Err(e),
+                }
+            } else {
+                Value::Text(format!("<{}>", info.kv_type.as_redis()))
+            };
+            // Rounded like the reply to `TTL`.
+            let ttl = info.ttl_ms.map_or(-1, |ms| ((ms + 500) / 1000) as i64);
+            rows.push(vec![
+                bytes_cell(info.key.0.clone()),
+                Value::Text(info.kv_type.as_redis().into()),
+                Value::Int(ttl),
+                value,
+            ]);
+        }
+        Ok(rows)
+    }
+
+    /// The value that starts with the reply `first`, or `None` if the key is gone.
+    async fn load_value(
+        &self,
+        db: u32,
+        mut loader: Loader<'_>,
+        first: Reply,
+        cap: usize,
+    ) -> Result<Option<Value>> {
+        if matches!(loader.items, KvItems::String(_) | KvItems::Json(_)) {
+            return Ok(parse::<Option<Vec<u8>>>(first)?.map(bytes_cell));
+        }
+        loader.accept(first)?;
+        while loader.more && loader.len() < cap {
+            self.load_next(db, &mut loader).await?;
+        }
+        // Only a stream can exist without items.
+        let exists = loader.len() > 0 || matches!(loader.items, KvItems::Stream { .. });
+        Ok(exists.then(|| grid_cell(loader.items, cap)))
+    }
+
+    /// Sends the rows of every key that matches `pattern`, in the order of the scan.
+    // shortcut: a key comes twice if the server returns it on two pages, which happens when it
+    // shrinks its key table. Remember the sent keys if that matters more than the memory they need.
+    pub(super) async fn stream_keys(
+        &self,
+        db: u32,
+        pattern: String,
+        batch: usize,
+        tx: &Sender<ReadBatch>,
+    ) -> Result<u64> {
+        let mut req = KvScanRequest {
+            pattern: KvBytes(pattern.into()),
+            type_filter: None,
+            cursor: None,
+            target: SCAN_COUNT,
+        };
+        let mut sent = 0;
+        loop {
+            let page = tokio::select! {
+                _ = tx.closed() => return Ok(sent),
+                page = self.scan_page(db, &req) => page?,
+            };
+            for keys in page.keys.chunks(batch.clamp(1, VALUE_BATCH)) {
+                let rows = tokio::select! {
+                    _ = tx.closed() => return Ok(sent),
+                    rows = self.load_rows(db, keys, true) => rows?,
+                };
+                let count = rows.len() as u64;
+                if count > 0 && tx.send(ReadBatch::Rows(rows)).await.is_err() {
+                    return Ok(sent);
+                }
+                sent += count;
+            }
+            req.cursor = page.next_cursor;
+            if req.cursor.is_none() {
+                return Ok(sent);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use manta_core::MantaError;
+    use manta_core::driver::{DriverAdapter, PageRequest, ReadBatch, ReadSource, Value};
+    use manta_core::keyvalue::{
+        KvBytes, KvHashField, KvItems, KvReadRequest, KvScanRequest, KvStreamEntry, KvStreamGroup,
+        KvType, KvValuePage,
+    };
+    use tokio::sync::mpsc;
+
+    use crate::redis::RedisDriver;
+    use crate::redis::mock::{Mock, scan_reply};
+    use crate::redis::tests::connect_mock;
+
+    const NO_DELAY: Duration = Duration::ZERO;
+    const MIB: usize = 1024 * 1024;
+
+    fn bytes(s: &str) -> KvBytes {
+        KvBytes(s.into())
+    }
+
+    fn scan(pattern: &str) -> KvScanRequest {
+        KvScanRequest { pattern: bytes(pattern), type_filter: None, cursor: None, target: 500 }
+    }
+
+    fn read(key: &str) -> KvReadRequest {
+        KvReadRequest { key: bytes(key), cursor: None, filter: None, count: 0 }
+    }
+
+    /// The `COUNT` of every `command` that the mock received.
+    fn counts(mock: &Mock, command: &str) -> Vec<usize> {
+        let count = |c: &Vec<String>| {
+            let at = c.iter().position(|a| a == "COUNT").unwrap();
+            c[at + 1].parse().unwrap()
+        };
+        mock.commands().iter().filter(|c| c[0] == command).map(count).collect()
+    }
+
+    /// Answers each `command` with the next of `replies`, and with the last one from then on.
+    fn answer_in_turn(mock: &Mock, command: &'static str, replies: Vec<Vec<u8>>) {
+        let mut turn = 0;
+        mock.script(move |c| {
+            (c[0] == command).then(|| {
+                turn += 1;
+                (replies[turn.min(replies.len()) - 1].clone(), NO_DELAY)
+            })
+        });
+    }
+
+    fn assert_no_whole_reads(mock: &Mock) {
+        for command in mock.commands() {
+            let line = command.join(" ");
+            assert!(!["HGETALL", "SMEMBERS", "KEYS"].contains(&command[0].as_str()), "{line}");
+            assert!(command[0] != "LRANGE" || command[3] != "-1", "{line}");
+        }
+    }
+
+    async fn stream(drv: &RedisDriver, object: &str, batch: usize) -> (u64, Vec<Vec<Value>>) {
+        let (tx, mut rx) = mpsc::channel(100);
+        let source = ReadSource::Object { object: object.into(), filter: None, sort: Vec::new() };
+        let sent = drv.stream_read("db0", source, batch, tx).await.unwrap();
+        assert!(matches!(rx.recv().await, Some(ReadBatch::Columns(c)) if c.len() == 4));
+        let mut rows = Vec::new();
+        while let Some(message) = rx.recv().await {
+            let ReadBatch::Rows(part) = message else {
+                panic!("the columns came twice");
+            };
+            assert!((1..=batch).contains(&part.len()));
+            rows.extend(part);
+        }
+        (sent, rows)
+    }
+
+    async fn fetch(drv: &RedisDriver, object: &str) -> Vec<Vec<Value>> {
+        let req = PageRequest { object: object.into(), limit: 100, ..Default::default() };
+        drv.fetch_page("db0", req).await.unwrap().rows
+    }
+
+    #[tokio::test]
+    async fn scan_uses_one_pipeline_for_metadata() {
+        let (drv, mock, _server) = connect_mock().await;
+        for i in 0..500 {
+            mock.insert(&format!("many:{i}"), "hash", "a");
+        }
+        mock.hold_metadata_until(1000);
+        let page = tokio::time::timeout(Duration::from_secs(5), drv.kv_scan("db0", scan("many:*")));
+        let page = page.await.expect("the commands were not sent together").unwrap();
+        assert_eq!(page.keys.len(), 500);
+        assert!(page.keys.iter().all(|k| k.kv_type == KvType::Hash && k.ttl_ms.is_none()));
+        assert_eq!(page.next_cursor, None);
+        assert!(page.total_keys > 500);
+        assert_eq!(page.examined, 500);
+    }
+
+    #[tokio::test]
+    async fn scan_returns_within_the_time_budget() {
+        let (drv, mock, _server) = connect_mock().await;
+        mock.script(|c| {
+            ["SCAN", "HSCAN"]
+                .contains(&c[0].as_str())
+                .then(|| (scan_reply(1, &[]), Duration::from_millis(50)))
+        });
+        let start = Instant::now();
+        let mut filtered = read("user:2");
+        filtered.filter = Some("rare*".into());
+        // Two databases, so that neither waits for the other.
+        let (page, value) =
+            tokio::join!(drv.kv_scan("db0", scan("rare:*")), drv.kv_read("db1", filtered));
+        assert!(start.elapsed() < Duration::from_millis(1500), "{:?}", start.elapsed());
+        let page = page.unwrap();
+        assert_eq!(page.next_cursor.as_deref(), Some("1"));
+        assert!(page.examined > 0);
+        assert!(page.examined <= page.total_keys);
+        assert_eq!(value.unwrap().next_cursor.as_deref(), Some("1"));
+    }
+
+    #[tokio::test]
+    async fn scan_page_has_no_duplicate_keys() {
+        let (drv, mock, _server) = connect_mock().await;
+        let replies = vec![
+            scan_reply(5, &[b"user:1", b"user:2", b"user:1"]),
+            scan_reply(0, &[b"user:2", b"board"]),
+        ];
+        answer_in_turn(&mock, "SCAN", replies);
+        let page = drv.kv_scan("db0", scan("*")).await.unwrap();
+        let keys: Vec<String> = page.keys.iter().map(|k| k.key.display()).collect();
+        assert_eq!(keys, ["user:1", "user:2", "board"]);
+        assert_eq!(page.keys[0].ttl_ms, Some(120_000));
+    }
+
+    #[tokio::test]
+    async fn sparse_scan_raises_the_count() {
+        let (drv, mock, _server) = connect_mock().await;
+        let mut replies = vec![scan_reply(9, &[]); 7];
+        replies.push(scan_reply(0, &[]));
+        answer_in_turn(&mock, "SCAN", replies);
+        drv.kv_scan("db0", scan("rare:*")).await.unwrap();
+        assert_eq!(counts(&mock, "SCAN"), [500, 1000, 2000, 4000, 8000, 10_000, 10_000, 10_000]);
+    }
+
+    #[tokio::test]
+    async fn a_scan_stops_at_its_target_and_goes_on_from_its_cursor() {
+        let (drv, mock, _server) = connect_mock().await;
+        answer_in_turn(&mock, "SCAN", vec![scan_reply(77, &[b"user:1", b"user:2"])]);
+        let mut req = scan("user:*");
+        req.target = 2;
+        req.type_filter = Some(KvType::Hash);
+        let page = drv.kv_scan("db0", req.clone()).await.unwrap();
+        assert_eq!(page.next_cursor.as_deref(), Some("77"));
+        req.cursor = page.next_cursor;
+        drv.kv_scan("db0", req).await.unwrap();
+        for cursor in [0, 77] {
+            let line = format!("SCAN {cursor} MATCH user:* COUNT 500 TYPE hash");
+            assert_eq!(mock.times(&line), 1, "{line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scan_drops_expired_keys_and_keeps_forbidden_ones() {
+        let (drv, mock, _server) = connect_mock().await;
+        mock.insert("secret", "string", "x");
+        let keys: [&[u8]; 4] = [b"gone", b"secret", b"board", b"user:1"];
+        answer_in_turn(&mock, "SCAN", vec![scan_reply(0, &keys)]);
+        mock.answer_once("TYPE secret", "-NOPERM No permissions to access a key");
+        mock.answer_once("PTTL secret", "-NOPERM No permissions to access a key");
+        mock.answer_once("DBSIZE", "-NOPERM no permissions");
+        // This key expired after its `TYPE`.
+        mock.answer_once("PTTL board", ":-2");
+        let page = drv.kv_scan("db0", scan("*")).await.unwrap();
+        assert_eq!((page.examined, page.total_keys), (500, 0));
+        let keys: Vec<_> = page.keys.iter().map(|k| (k.key.display(), k.kv_type.clone())).collect();
+        assert_eq!(
+            keys,
+            [
+                ("secret".to_string(), KvType::Other("unknown".into())),
+                ("user:1".to_string(), KvType::String),
+            ]
+        );
+        mock.answer_once("TYPE secret", "-BUSY Redis is busy running a script.");
+        let err = drv.kv_scan("db0", scan("*")).await.unwrap_err();
+        assert!(err.to_string().contains("BUSY"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_broken_cursor_is_an_error() {
+        let (drv, mock, _server) = connect_mock().await;
+        let mut req = scan("*");
+        req.cursor = Some("x1".into());
+        assert!(matches!(drv.kv_scan("db0", req).await, Err(MantaError::QueryRejected(_))));
+        assert_eq!(counts(&mock, "SCAN"), [0; 0]);
+        for key in ["user:1", "user:2", "session:abc", "big_set", "board"] {
+            let mut req = read(key);
+            req.cursor = Some("-1".into());
+            let res = drv.kv_read("db0", req).await;
+            assert!(matches!(res, Err(MantaError::QueryRejected(_))), "{key}: {res:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_never_load_whole_collections() {
+        let (drv, mock, _server) = connect_mock().await;
+        for key in ["user:1", "user:2", "session:abc", "big_set", "board", "events", "doc"] {
+            drv.kv_read("db0", read(key)).await.unwrap();
+        }
+        fetch(&drv, "*").await;
+        stream(&drv, "*", 10).await;
+        assert_no_whole_reads(&mock);
+    }
+
+    #[tokio::test]
+    async fn every_type_is_read_with_its_metadata() {
+        let (drv, mock, _server) = connect_mock().await;
+        let page = async |key: &str| {
+            let page = drv.kv_read("db0", read(key)).await.unwrap();
+            assert_eq!(page.encoding.as_deref(), Some("raw"), "{key}");
+            assert_eq!(page.memory_bytes, Some(64), "{key}");
+            assert_eq!(page.next_cursor, None, "{key}");
+            page
+        };
+        let text = page("user:1").await;
+        assert_eq!((text.total_len, text.ttl_ms), (5, Some(120_000)));
+        assert_eq!(text.items, KvItems::String(bytes("alice")));
+        let hash = page("user:2").await;
+        assert_eq!((hash.total_len, hash.ttl_ms), (2, None));
+        let field = KvHashField { field: bytes("name"), value: bytes("bob"), ttl_ms: Some(5000) };
+        assert_eq!(hash.items, KvItems::Hash(vec![field]));
+        assert_eq!(mock.times("HPTTL user:2 FIELDS 1 name"), 1);
+        let items = vec![bytes("a"), bytes("b")];
+        let list = KvItems::List { start: 0, items: items.clone() };
+        assert_eq!(page("session:abc").await.items, list);
+        mock.insert("tags", "set", "a");
+        assert_eq!(page("tags").await.items, KvItems::Set(items));
+        mock.script(|c| {
+            (c[0] == "ZRANGE").then(|| (b"*2\r\n$1\r\na\r\n$5\r\n1e+30\r\n".to_vec(), NO_DELAY))
+        });
+        assert_eq!(page("board").await.items, KvItems::ZSet(vec![(bytes("a"), "1e+30".into())]));
+        let events = page("events").await;
+        assert_eq!(events.total_len, 2);
+        assert_eq!(
+            events.items,
+            KvItems::Stream {
+                entries: vec![KvStreamEntry {
+                    id: "1-0".into(),
+                    fields: vec![(bytes("a"), bytes("x"))],
+                }],
+                groups: vec![KvStreamGroup {
+                    name: bytes("g1"),
+                    consumers: 1,
+                    pending: 3,
+                    last_id: "1-0".into(),
+                }],
+            }
+        );
+        let doc = page("doc").await;
+        assert_eq!((doc.kv_type, doc.total_len), (KvType::Json, 7));
+        assert_eq!(doc.items, KvItems::Json(r#"{"a":1}"#.into()));
+        mock.insert("bloom", "MBbloom--", "x");
+        assert_eq!(page("bloom").await.items, KvItems::Unsupported);
+        for line in [
+            "GETRANGE user:1 0 1048575",
+            "HSCAN user:2 0 COUNT 200",
+            "LRANGE session:abc 0 199",
+            "SSCAN tags 0 COUNT 200",
+            "ZRANGE board 0 199 WITHSCORES",
+            "XREVRANGE events + - COUNT 100",
+        ] {
+            assert_eq!(mock.times(line), 1, "{line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_scan_leaves_the_connection_usable() {
+        let (drv, mock, _server) = connect_mock().await;
+        mock.script(|c| {
+            (c[0] == "SCAN").then(|| (scan_reply(0, &[b"user:2"]), Duration::from_millis(300)))
+        });
+        let dropped =
+            tokio::time::timeout(Duration::from_millis(20), drv.kv_scan("db0", scan("*"))).await;
+        assert!(dropped.is_err());
+        let page = drv.kv_read("db0", read("user:1")).await.unwrap();
+        assert_eq!(page.items, KvItems::String(bytes("alice")));
+    }
+
+    #[tokio::test]
+    async fn string_read_is_capped() {
+        let (drv, mock, _server) = connect_mock().await;
+        mock.insert("large", "string", &"x".repeat(3 * MIB));
+        let mut req = read("large");
+        let mut sizes = Vec::new();
+        loop {
+            let page = drv.kv_read("db0", req.clone()).await.unwrap();
+            assert_eq!(page.total_len, 3 * 1024 * 1024);
+            let KvItems::String(part) = page.items else {
+                panic!("not a string: {:?}", page.items);
+            };
+            sizes.push(part.0.len());
+            if sizes.len() == 1 {
+                assert_eq!(page.next_cursor.as_deref(), Some("1048576"));
+            }
+            req.cursor = page.next_cursor;
+            if req.cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(sizes, [MIB; 3]);
+    }
+
+    #[tokio::test]
+    async fn expired_key_reads_as_not_found() {
+        let (drv, mock, _server) = connect_mock().await;
+        let gone = |res: Result<KvValuePage, MantaError>| match res {
+            Err(MantaError::QueryRejected(m)) => assert!(m.contains("no longer exists"), "{m}"),
+            other => panic!("{other:?}"),
+        };
+        gone(drv.kv_read("db0", read("missing")).await);
+        // The key expires after its `TYPE`.
+        for key in ["user:1", "user:2", "events", "doc"] {
+            mock.answer_once(&format!("PTTL {key}"), ":-2");
+            gone(drv.kv_read("db0", read(key)).await);
+        }
+        mock.answer_once("JSON.GET doc", "$-1");
+        gone(drv.kv_read("db0", read("doc")).await);
+    }
+
+    #[tokio::test]
+    async fn a_failed_probe_does_not_fail_a_read() {
+        let (drv, mock, _server) = connect_mock().await;
+        mock.script(|c| (c[0] == "INFO").then(|| (b"-BUSY Redis is busy.\r\n".to_vec(), NO_DELAY)));
+        let page = drv.kv_read("db0", read("user:2")).await.unwrap();
+        let KvItems::Hash(fields) = page.items else {
+            panic!("not a hash: {:?}", page.items);
+        };
+        assert_eq!((fields.len(), fields[0].ttl_ms, page.memory_bytes), (1, None, None));
+        drv.kv_read("db0", read("doc")).await.unwrap();
+        drv.kv_scan("db0", scan("*")).await.unwrap();
+        for command in mock.commands() {
+            assert!(!["HPTTL", "MEMORY"].contains(&command[0].as_str()), "{command:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_extras_are_left_out_but_a_refused_page_is_an_error() {
+        let (drv, mock, _server) = connect_mock().await;
+        mock.script(|c| {
+            ["OBJECT", "MEMORY", "HPTTL", "XINFO"]
+                .contains(&c[0].as_str())
+                .then(|| (b"-NOPERM no permissions\r\n".to_vec(), NO_DELAY))
+        });
+        let hash = drv.kv_read("db0", read("user:2")).await.unwrap();
+        assert_eq!((hash.encoding, hash.memory_bytes), (None, None));
+        assert!(
+            matches!(&hash.items, KvItems::Hash(f) if f[0].ttl_ms.is_none()),
+            "{:?}",
+            hash.items
+        );
+        let events = drv.kv_read("db0", read("events")).await.unwrap();
+        let KvItems::Stream { entries, groups } = events.items else {
+            panic!("not a stream: {:?}", events.items);
+        };
+        assert_eq!((entries.len(), groups.len()), (1, 0));
+        for (key, line) in [
+            ("user:2", "HSCAN user:2 0 COUNT 200"),
+            ("user:2", "HLEN user:2"),
+            ("doc", "JSON.GET doc"),
+        ] {
+            mock.answer_once(line, "-NOPERM no permissions for this");
+            let err = drv.kv_read("db0", read(key)).await.unwrap_err();
+            assert!(err.to_string().contains("NOPERM no permissions for this"), "{line}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_filtered_page_goes_on_until_it_is_full() {
+        let (drv, mock, _server) = connect_mock().await;
+        let replies = vec![
+            scan_reply(3, &[]),
+            scan_reply(5, &[b"a", b"1", b"a", b"1"]),
+            scan_reply(8, &[b"b", b"2", b"c", b"3"]),
+        ];
+        answer_in_turn(&mock, "ZSCAN", replies);
+        let mut req = read("board");
+        req.filter = Some("*x*".into());
+        req.count = 2;
+        let page = drv.kv_read("db0", req).await.unwrap();
+        let members = [("a", "1"), ("b", "2"), ("c", "3")];
+        // The third item came in the same reply as the second.
+        assert_eq!(
+            page.items,
+            KvItems::ZSet(members.map(|(m, s)| (bytes(m), s.to_string())).to_vec())
+        );
+        assert_eq!(page.next_cursor.as_deref(), Some("8"));
+        assert_eq!(mock.times("ZSCAN board 0 MATCH *x* COUNT 2"), 1);
+    }
+
+    #[tokio::test]
+    async fn lists_and_sorted_sets_go_on_by_index_and_streams_by_id() {
+        let (drv, mock, _server) = connect_mock().await;
+        let mut req = read("big");
+        req.count = 2;
+        req.cursor = Some("4".into());
+        let page = drv.kv_read("db0", req).await.unwrap();
+        assert!(matches!(page.items, KvItems::List { start: 4, ref items } if items.len() == 2));
+        assert_eq!(page.next_cursor.as_deref(), Some("6"));
+        assert_eq!(mock.times("LRANGE big 4 5"), 1);
+
+        let mut req = read("events");
+        req.count = 1;
+        let page = drv.kv_read("db0", req.clone()).await.unwrap();
+        assert_eq!(page.next_cursor.as_deref(), Some("1-0"));
+        req.cursor = page.next_cursor;
+        drv.kv_read("db0", req).await.unwrap();
+        assert_eq!(mock.times("XREVRANGE events (1-0 - COUNT 1"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_large_document_is_refused() {
+        let (drv, mock, _server) = connect_mock().await;
+        let too_large = |res: Result<KvValuePage, MantaError>| match res {
+            Err(MantaError::QueryRejected(m)) => assert!(m.contains("10 MiB"), "{m}"),
+            other => panic!("{other:?}"),
+        };
+        mock.answer_once("MEMORY USAGE doc", &format!(":{}", 10 * MIB + 1));
+        too_large(drv.kv_read("db0", read("doc")).await);
+        assert_eq!(mock.times("JSON.GET doc"), 0);
+        // Without `MEMORY USAGE`, the length of the text counts.
+        mock.insert("doc", "ReJSON-RL", &format!("\"{}\"", "x".repeat(10 * MIB)));
+        mock.answer_once("MEMORY USAGE doc", "-NOPERM no permissions");
+        too_large(drv.kv_read("db0", read("doc")).await);
+    }
+
+    #[tokio::test]
+    async fn fetch_page_loads_a_small_collection_whole() {
+        let (drv, mock, _server) = connect_mock().await;
+        mock.insert("tags", "set", "a");
+        // After many deletes, the first reply can hold only some of the fields.
+        let mut turn = 0;
+        mock.script(move |c| {
+            ["HSCAN", "SSCAN"].contains(&c[0].as_str()).then(|| {
+                turn += 1;
+                match turn {
+                    1 => (scan_reply(7, &[b"a", b"1"]), Duration::from_millis(1100)),
+                    2 => (scan_reply(0, &[b"b", b"2"]), NO_DELAY),
+                    3 => (scan_reply(7, &[b"x"]), NO_DELAY),
+                    _ => (scan_reply(0, &[b"y"]), NO_DELAY),
+                }
+            })
+        });
+        let hash = fetch(&drv, "user:2").await.remove(0);
+        assert_eq!(hash[1], Value::Text("hash".into()));
+        assert_eq!(hash[2], Value::Int(-1));
+        assert_eq!(hash[3], Value::Json(serde_json::json!({"a": "1", "b": "2"})));
+        let set = fetch(&drv, "tags").await.remove(0);
+        assert_eq!(set[3], Value::Json(serde_json::json!(["x", "y"])));
+    }
+
+    #[tokio::test]
+    async fn fetch_page_loads_at_most_200_items() {
+        let (drv, mock, _server) = connect_mock().await;
+        let names: Vec<String> = (0..300).map(|i| format!("m{i}")).collect();
+        let items: Vec<&[u8]> = names.iter().map(|n| n.as_bytes()).collect();
+        answer_in_turn(&mock, "SSCAN", vec![scan_reply(0, &items)]);
+        let row = fetch(&drv, "big_set").await.remove(0);
+        assert!(matches!(&row[3], Value::Json(j) if j.as_array().unwrap().len() == 200));
+        // A stream keeps its placeholder.
+        assert_eq!(fetch(&drv, "events").await[0][3], Value::Text("<stream>".into()));
+    }
+
+    #[tokio::test]
+    async fn one_unreadable_key_does_not_hide_the_others() {
+        let (drv, mock, _server) = connect_mock().await;
+        mock.answer_once("HSCAN user:2 0 COUNT 200", "-NOPERM no permissions");
+        // This key expires before its value is read.
+        mock.insert("user:3", "string", "x");
+        mock.answer_once("GET user:3", "$-1");
+        let rows = fetch(&drv, "user:*").await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][3], Value::Text("alice".into()));
+        assert!(rows[1][3].to_string().contains("NOPERM"), "{:?}", rows[1]);
+    }
+
+    #[tokio::test]
+    async fn schema_lists_the_64_largest_prefixes() {
+        let (drv, mock, _server) = connect_mock().await;
+        let mut names: Vec<String> = (0..70).map(|i| format!("a{i:02}:x")).collect();
+        names.extend((0..6000).map(|i| format!("z:{i}")));
+        let replies = names
+            .chunks(1000)
+            .enumerate()
+            .map(|(i, part)| {
+                let items: Vec<&[u8]> = part.iter().map(|n| n.as_bytes()).collect();
+                scan_reply(i as u64 + 1, &items)
+            })
+            .collect();
+        answer_in_turn(&mock, "SCAN", replies);
+        let schema = drv.get_schema("db0", None).await.unwrap();
+        let objects: Vec<&str> = schema.objects.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(objects.len(), 65);
+        assert_eq!((objects[0], objects[1], objects[64]), ("*", "a00:*", "z:*"));
+        assert_eq!(counts(&mock, "SCAN").len(), 5);
+        assert!(mock.commands().iter().all(|c| c[0] != "TYPE"));
+    }
+
+    #[tokio::test]
+    async fn stream_read_sends_every_key_and_whole_collections() {
+        let (drv, mock, _server) = connect_mock().await;
+        mock.insert("s:text", "string", "hello");
+        mock.insert("s:hash", "hash", "a");
+        mock.insert("s:events", "stream", "a");
+        mock.insert("s:json", "ReJSON-RL", r#"{"a":1}"#);
+        mock.insert("s:other", "MBbloom--", "a");
+        let mut scans = 0;
+        let mut turn = 0;
+        mock.script(move |c| match c[0].as_str() {
+            "SCAN" => {
+                scans += 1;
+                let reply = match scans {
+                    1 => scan_reply(4, &[b"s:text", b"s:hash"]),
+                    2 => scan_reply(6, &[]),
+                    _ => scan_reply(0, &[b"s:events", b"s:json", b"s:other"]),
+                };
+                Some((reply, NO_DELAY))
+            }
+            "HSCAN" => {
+                turn += 1;
+                let fields: Vec<String> = (0..300).map(|i| format!("{turn}-{i}")).collect();
+                let items: Vec<&[u8]> =
+                    fields.iter().flat_map(|f| [f.as_bytes(), b"v".as_slice()]).collect();
+                Some((scan_reply(if turn < 3 { turn } else { 0 }, &items), NO_DELAY))
+            }
+            "XREVRANGE" if c[2] != "+" => Some((b"*0\r\n".to_vec(), NO_DELAY)),
+            _ => None,
+        });
+        let (sent, rows) = stream(&drv, "s:*", 2).await;
+        assert_eq!(sent, 5);
+        let cells: Vec<(String, String)> =
+            rows.iter().map(|r| (r[0].to_string(), r[3].to_string())).collect();
+        assert_eq!(cells[0], ("s:text".into(), "hello".into()));
+        assert!(matches!(&rows[1][3], Value::Json(j) if j.as_object().unwrap().len() == 900));
+        assert_eq!(
+            rows[2][3],
+            Value::Json(serde_json::json!([{"id": "1-0", "fields": {"a": "x"}}]))
+        );
+        assert_eq!(cells[3], ("s:json".into(), r#"{"a":1}"#.into()));
+        assert_eq!(cells[4].1, "<MBbloom-->");
+        assert_no_whole_reads(&mock);
+    }
+
+    #[tokio::test]
+    async fn stream_read_stops_when_the_receiver_is_gone() {
+        let (drv, mock, _server) = connect_mock().await;
+        // Without an end, and without a row to send.
+        mock.script(|c| (c[0] == "SCAN").then(|| (scan_reply(1, &[]), Duration::from_millis(5))));
+        let (tx, mut rx) = mpsc::channel(1);
+        let source = ReadSource::Object { object: "*".into(), filter: None, sort: Vec::new() };
+        let receive = async {
+            rx.recv().await.unwrap();
+            drop(rx);
+        };
+        let read = drv.stream_read("db0", source, 10, tx);
+        let both = async { tokio::join!(read, receive) };
+        let (sent, ()) = tokio::time::timeout(Duration::from_secs(5), both).await.unwrap();
+        assert_eq!(sent.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn stream_read_still_runs_commands() {
+        let (drv, _mock, _server) = connect_mock().await;
+        let (tx, mut rx) = mpsc::channel(10);
+        let source = ReadSource::Query("LRANGE session:abc 0 5".into());
+        assert_eq!(drv.stream_read("db0", source, 1, tx).await.unwrap(), 2);
+        assert!(matches!(rx.recv().await, Some(ReadBatch::Columns(_))));
+        for i in 0..2 {
+            assert!(
+                matches!(rx.recv().await, Some(ReadBatch::Rows(r)) if r[0][0] == Value::Int(i))
+            );
+        }
+    }
+}
