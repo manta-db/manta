@@ -6,6 +6,10 @@ use std::time::Instant;
 
 use manta_core::keyvalue::{KvBytes, KvKeyInfo, KvScanPage};
 
+use crate::db_tree::NavKey;
+use crate::grid::thousands;
+use crate::usage_state::format_compact_tokens;
+
 pub const MAX_LOADED_KEYS: usize = 100_000;
 /// Building and dropping the tree recurse once per level, and a stack overflow aborts the app.
 const MAX_DEPTH: usize = 32;
@@ -27,6 +31,46 @@ pub enum KeyRow {
     },
 }
 
+/// Names a row across changes of the list.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RowId {
+    Folder(String),
+    Key(KvBytes),
+}
+
+impl KeyRow {
+    pub fn id(&self) -> RowId {
+        match self {
+            Self::Folder { path, .. } => RowId::Folder(path.clone()),
+            Self::Key { info, .. } => RowId::Key(info.key.clone()),
+        }
+    }
+
+    pub fn is(&self, id: &RowId) -> bool {
+        match (self, id) {
+            (Self::Folder { path, .. }, RowId::Folder(id)) => path == id,
+            (Self::Key { info, .. }, RowId::Key(id)) => info.key == *id,
+            (Self::Folder { .. }, RowId::Key(_)) | (Self::Key { .. }, RowId::Folder(_)) => false,
+        }
+    }
+
+    pub fn depth(&self) -> usize {
+        match self {
+            Self::Folder { depth, .. } | Self::Key { depth, .. } => *depth,
+        }
+    }
+}
+
+/// What an arrow key does.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RowNav {
+    /// Go to this row.
+    Select(usize),
+    /// Open or close this folder.
+    Toggle(String),
+    Stay,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum KeyTtl {
     Persistent,
@@ -42,6 +86,30 @@ pub struct ScanStatus {
     pub total: u64,
     pub complete: bool,
     pub at_cap: bool,
+}
+
+impl ScanStatus {
+    /// How many keys the next page should bring, or `None` when `goal` keys are loaded or no more
+    /// can be.
+    pub fn next_target(&self, goal: usize) -> Option<usize> {
+        let missing = goal.min(MAX_LOADED_KEYS).saturating_sub(self.loaded);
+        (missing > 0 && !self.complete && !self.at_cap).then_some(missing)
+    }
+
+    pub fn footer(&self) -> String {
+        let keys = if self.loaded == 1 { "key" } else { "keys" };
+        let examined = format_compact_tokens(self.examined.max(self.loaded as u64));
+        let scanned = match (self.complete, self.total) {
+            // The server may refuse to say how many keys it has.
+            (_, 0) => examined,
+            (true, total) => format_compact_tokens(total),
+            (false, total) => format!("{examined}/{}", format_compact_tokens(total)),
+        };
+        format!(
+            "{} {keys} · {scanned} scanned",
+            thousands(self.loaded as u64)
+        )
+    }
 }
 
 /// A folder while the tree is built.
@@ -186,6 +254,62 @@ impl KeyList {
             self.toggled.insert(folder.into());
         }
         self.cache = None;
+    }
+
+    /// What `key` does with the cursor on the row `cursor`, in the `rows` that this list gave.
+    /// A cursor in a closed folder, or on a key that is not loaded, starts at its folder.
+    pub fn navigate(&self, rows: &[KeyRow], cursor: Option<&RowId>, key: NavKey) -> RowNav {
+        let shown = cursor.and_then(|id| rows.iter().position(|row| row.is(id)));
+        let Some(at) = shown.or_else(|| self.folder_around(rows, cursor?)) else {
+            return match key {
+                NavKey::Down if !rows.is_empty() => RowNav::Select(0),
+                _ => RowNav::Stay,
+            };
+        };
+        if shown.is_none() && matches!(key, NavKey::Up | NavKey::Left) {
+            return RowNav::Select(at);
+        }
+        let row = &rows[at];
+        match (key, row) {
+            (NavKey::Up, _) if at > 0 => RowNav::Select(at - 1),
+            (NavKey::Down, _) if at + 1 < rows.len() => RowNav::Select(at + 1),
+            (
+                NavKey::Left,
+                KeyRow::Folder {
+                    path, open: true, ..
+                },
+            )
+            | (
+                NavKey::Right,
+                KeyRow::Folder {
+                    path, open: false, ..
+                },
+            ) => RowNav::Toggle(path.clone()),
+            (NavKey::Right, KeyRow::Folder { .. }) => RowNav::Select(at + 1),
+            (NavKey::Left, _) => rows[..at]
+                .iter()
+                .rposition(|above| above.depth() < row.depth())
+                .map_or(RowNav::Stay, RowNav::Select),
+            (NavKey::Up | NavKey::Down | NavKey::Right, _) => RowNav::Stay,
+        }
+    }
+
+    /// The deepest folder in `rows` that `id` belongs to.
+    fn folder_around(&self, rows: &[KeyRow], id: &RowId) -> Option<usize> {
+        let name = match id {
+            RowId::Folder(path) => path.as_str(),
+            RowId::Key(key) => key.as_utf8()?,
+        };
+        let in_folder = |path: &str| {
+            name.strip_prefix(path)
+                .is_some_and(|rest| rest.starts_with(&self.separator))
+        };
+        rows.iter()
+            .rposition(|row| matches!(row, KeyRow::Folder { path, .. } if in_folder(path)))
+    }
+
+    pub fn get(&self, key: &KvBytes) -> Option<&KvKeyInfo> {
+        self.keys.get(key).map(|(info, _)| info)
     }
 
     /// A key that is not in the list counts as persistent.
@@ -536,6 +660,161 @@ mod tests {
         assert_eq!(list.ttl_at(&bytes("short"), later(5_000)), KeyTtl::Expired);
         assert_eq!(list.ttl_at(&bytes("short"), later(9_000)), KeyTtl::Expired);
         assert_eq!(list.rows(false).len(), 2);
+    }
+
+    #[test]
+    fn a_scan_goes_on_until_its_goal_the_end_or_the_cap() {
+        let status = ScanStatus {
+            loaded: 120,
+            ..Default::default()
+        };
+        let cases = [
+            (ScanStatus::default(), 500, Some(500)),
+            (status, 500, Some(380)),
+            (status, 120, None),
+            (status, usize::MAX, Some(MAX_LOADED_KEYS - 120)),
+            (
+                ScanStatus {
+                    complete: true,
+                    ..status
+                },
+                500,
+                None,
+            ),
+            (
+                ScanStatus {
+                    at_cap: true,
+                    ..status
+                },
+                500,
+                None,
+            ),
+        ];
+        for (status, goal, target) in cases {
+            assert_eq!(status.next_target(goal), target, "{status:?} to {goal}");
+        }
+    }
+
+    #[test]
+    fn footer_examples() {
+        let status = |loaded, examined, total, complete| ScanStatus {
+            loaded,
+            examined,
+            total,
+            complete,
+            at_cap: false,
+        };
+        for (status, text) in [
+            (
+                status(1_504, 40_000, 1_200_000, false),
+                "1,504 keys · 40k/1.2M scanned",
+            ),
+            (status(1, 500, 0, false), "1 key · 500 scanned"),
+            // `SCAN` may return a few more keys than it was asked to look at.
+            (status(501, 500, 9_000, false), "501 keys · 501/9.0k scanned"),
+            // The counts of `SCAN` are estimates: a complete scan saw every key.
+            (
+                status(2_000, 990_000, 1_000_000, true),
+                "2,000 keys · 1.0M scanned",
+            ),
+            (status(7, 500, 0, true), "7 keys · 500 scanned"),
+            (status(0, 0, 0, true), "0 keys · 0 scanned"),
+        ] {
+            assert_eq!(status.footer(), text);
+        }
+    }
+
+    /// Walks from `cursor` with `keys` and returns the label of each row it selects, `+label` or
+    /// `-label` for each folder it opens or closes, and `.` where nothing happens.
+    fn walk(list: &mut KeyList, mut cursor: Option<RowId>, keys: &[NavKey]) -> Vec<String> {
+        let mut steps = Vec::new();
+        for &key in keys {
+            let rows = list.rows(true);
+            steps.push(match list.navigate(&rows, cursor.as_ref(), key) {
+                RowNav::Select(ix) => {
+                    cursor = Some(rows[ix].id());
+                    match &rows[ix] {
+                        KeyRow::Folder { label, .. } | KeyRow::Key { label, .. } => label.clone(),
+                    }
+                }
+                RowNav::Toggle(path) => {
+                    let open = rows.iter().any(
+                        |r| matches!(r, KeyRow::Folder { path: p, open: true, .. } if *p == path),
+                    );
+                    list.toggle(&path);
+                    format!("{}{path}", if open { '-' } else { '+' })
+                }
+                RowNav::Stay => ".".into(),
+            });
+        }
+        steps
+    }
+
+    #[test]
+    fn arrows_walk_the_tree() {
+        use NavKey::*;
+        let mut list = loaded("*", &["a:b:1", "a:2", "c"]);
+        assert_eq!(
+            walk(
+                &mut list,
+                None,
+                &[Up, Down, Right, Right, Right, Right, Down, Down, Down]
+            ),
+            [".", "a", "+a", "b", "+a:b", "1", "2", "c", "."]
+        );
+        let c = Some(RowId::Key(bytes("c")));
+        assert_eq!(
+            walk(
+                &mut list,
+                c,
+                &[Right, Left, Up, Up, Left, Left, Left, Left, Left, Up]
+            ),
+            [".", ".", "2", "1", "b", "-a:b", "a", "-a", ".", "."]
+        );
+    }
+
+    #[test]
+    fn arrows_start_at_the_folder_of_a_hidden_key() {
+        use NavKey::*;
+        let mut list = loaded("*", &["a:b:1", "a:b:2", "ab:3", "c"]);
+        // `a:b:9` is not loaded, but its folder is there.
+        for key in ["a:b:1", "a:b:9"] {
+            let hidden = || Some(RowId::Key(bytes(key)));
+            for (press, step) in [(Up, "a"), (Left, "a"), (Down, "ab"), (Right, "+a")] {
+                assert_eq!(
+                    walk(&mut list, hidden(), &[press]),
+                    [step],
+                    "{key} {press:?}"
+                );
+            }
+            // One level of its folders is open now.
+            assert_eq!(walk(&mut list, hidden(), &[Up]), ["b"]);
+            list.toggle("a");
+        }
+        let folder = Some(RowId::Folder("a:b".into()));
+        assert_eq!(walk(&mut list, folder, &[Down]), ["ab"]);
+        for missing in [bytes("x"), KvBytes(b"a:\xff".to_vec())] {
+            let missing = || Some(RowId::Key(missing.clone()));
+            assert_eq!(walk(&mut list, missing(), &[Up]), ["."]);
+            assert_eq!(walk(&mut list, missing(), &[Down]), ["a"]);
+        }
+    }
+
+    #[test]
+    fn a_folder_and_a_key_with_one_name_are_two_rows() {
+        let mut list = loaded("*", &["user", "user:1"]);
+        let key = Some(RowId::Key(bytes("user")));
+        assert_eq!(
+            walk(&mut list, key, &[NavKey::Up, NavKey::Up]),
+            ["user", "."]
+        );
+    }
+
+    #[test]
+    fn get_finds_loaded_keys() {
+        let list = loaded("*", &["a"]);
+        assert_eq!(list.get(&bytes("a")), Some(&info(bytes("a"), None)));
+        assert_eq!(list.get(&bytes("b")), None);
     }
 
     #[test]

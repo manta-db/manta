@@ -36,6 +36,7 @@ pub mod import_dialog;
 pub mod import_sql_dialog;
 pub mod import_status;
 pub mod inline_picker;
+pub mod keyvalue_list;
 pub mod keyvalue_view;
 pub mod manta_bundle_dialog;
 pub mod map_panel;

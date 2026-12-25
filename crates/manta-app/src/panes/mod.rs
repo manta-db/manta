@@ -56,6 +56,7 @@ use manta_app::mcp::{
 };
 use manta_app::sql_complete::CompletionSchema;
 use manta_app::query_library::QueryLibrary;
+use manta_app::keyvalue::keyspace_counts;
 use manta_app::layout::{SplitAxis, SplitNode};
 use manta_app::state::{
     ApprovalSheetUiState, Direction, DropAnchor, DropTarget, LayoutId, PaneDrop, RightDockState,
@@ -317,6 +318,9 @@ pub struct Shell {
     favorite_in_flight: HashSet<String>,
     /// Databases (worktrees) per connection id, loaded when the connection is selected.
     databases: HashMap<String, Loadable<Vec<String>>>,
+    /// Keys per database, by connection id. Only for key-value connections, and only while the
+    /// server tells. A database that is missing has no keys.
+    key_counts: HashMap<String, HashMap<String, u64>>,
     /// Object tree per database, loaded when the database is selected.
     objects: HashMap<WorktreeKey, Loadable<Vec<SchemaGroup>>>,
     /// Table and column names per database, from the same load, for Query-tab completion.
@@ -702,6 +706,7 @@ impl Shell {
             connection_groups: Vec::new(),
             favorite_in_flight: HashSet::new(),
             databases: HashMap::new(),
+            key_counts: HashMap::new(),
             objects: HashMap::new(),
             completion_schemas: HashMap::new(),
             schemas: HashMap::new(),
@@ -2032,6 +2037,10 @@ impl Shell {
             shell.state.migrate_keyvalue_tabs(|id| {
                 connection_data_model(connections, id) == DataModel::KeyValue
             });
+            // The views of the table tabs that just became key-value tabs.
+            shell.tables.retain(|(key, _), _| {
+                connection_data_model(connections, &key.connection_id) != DataModel::KeyValue
+            });
             shell.sync_history_names(cx);
             shell.sync_mcp_workspace_connections(cx);
             shell.sync_compare_connections(cx);
@@ -2105,9 +2114,30 @@ impl Shell {
         let ready = result.as_ref().ok().cloned();
         self.databases.insert(id.clone(), result.into());
         if let Some(dbs) = ready {
+            self.load_key_counts(&id, cx);
             self.maybe_activate_initial_worktree(&id, &dbs, cx);
         }
         self.sync_mcp_dialog_view(cx); // refresh connected dots
+    }
+
+    /// Asks a key-value server how many keys its databases have. When it refuses, the sidebar
+    /// shows no counts.
+    fn load_key_counts(&self, id: &str, cx: &mut Context<Self>) {
+        if connection_data_model(&self.connections, id) != DataModel::KeyValue {
+            return;
+        }
+        let (manager, id) = (self.services.manager.clone(), id.to_string());
+        let conn = id.clone();
+        let job = self.services.runtime.spawn(async move {
+            let driver = manager.driver(&conn).await?;
+            Ok::<_, LoadError>(driver.execute_read("", "INFO keyspace", None).await?)
+        });
+        Self::on_done(cx, job, move |shell, result, _| {
+            match result {
+                Ok(info) => shell.key_counts.insert(id, keyspace_counts(&info)),
+                Err(_) => shell.key_counts.remove(&id),
+            };
+        });
     }
 
     fn maybe_activate_initial_worktree(
@@ -2167,6 +2197,12 @@ impl Shell {
             shell.databases.insert(id.clone(), result.into());
             shell.sync_mcp_dialog_view(cx); // refresh connected dots
             if let Some(dbs) = ready {
+                shell.load_key_counts(&id, cx);
+                for ((key, _), (view, _)) in &shell.keyvalues {
+                    if key.connection_id == id {
+                        view.update(cx, |view, cx| view.reconnected(cx));
+                    }
+                }
                 shell.maybe_activate_initial_worktree(&id, &dbs, cx);
                 let trees: Vec<WorktreeKey> = shell
                     .objects
@@ -3446,7 +3482,10 @@ impl Shell {
                             .worktree_mut(&wk)
                             .set_selected_key(id, selected.clone());
                     }
-                    KeyValueViewEvent::KeyspaceChanged => this.load_objects(wk.clone(), cx),
+                    KeyValueViewEvent::KeyspaceChanged => {
+                        this.load_key_counts(&wk.connection_id, cx);
+                        this.load_objects(wk.clone(), cx);
+                    }
                     // Nothing in the shell uses key names yet.
                     KeyValueViewEvent::KeysLoaded(_) => {}
                 }
@@ -5388,6 +5427,7 @@ impl Shell {
             }
             AppAction::Refresh => {
                 if let Some(key) = self.state.active_worktree_key().cloned() {
+                    self.load_key_counts(&key.connection_id, cx);
                     self.load_objects(key, cx);
                 }
             }
@@ -5819,7 +5859,7 @@ impl Shell {
                     _ => location.clone(),
                 };
                 for kind_group in &group.kinds {
-                    let kind = if kind_group.kind == "table" {
+                    let kind = if kind_group.kind == "table" || kind_group.kind == "keyspace" {
                         PaletteKind::Table
                     } else if kind_group.kind.contains("view") {
                         PaletteKind::View
@@ -6979,6 +7019,7 @@ impl Shell {
     }
 
     pub(crate) fn refresh_database(&mut self, key: WorktreeKey, cx: &mut Context<Self>) {
+        self.load_key_counts(&key.connection_id, cx);
         self.load_objects(key.clone(), cx);
         self.refresh_linked_sql_folder(&key, cx);
     }
@@ -8792,6 +8833,7 @@ impl Shell {
         match outcome {
             DeleteOutcome::Removed => {
                 self.databases.remove(&id);
+                self.key_counts.remove(&id);
                 self.objects.retain(|key, _| key.connection_id != id);
                 self.completion_schemas
                     .retain(|key, _| key.connection_id != id);

@@ -13,6 +13,7 @@ use manta_app::db_tree::{
     changed_span, match_range, navigate, selection_fill,
 };
 use manta_app::explorer::{LoadError, Loadable, filter_explorer_tree, kind_heading};
+use manta_app::grid::thousands;
 use manta_app::state::TabKind;
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use manta_app::ui::chrome::{CornerExt as _, TypeStyleExt, ui_rem};
@@ -740,6 +741,12 @@ impl Shell {
                 this.press_tree_chevron(&row_id, cx);
             }));
         let (click_section, click_key, new_key) = (section.to_string(), key.clone(), key.clone());
+        // Dim only what is known to be empty.
+        let keys = self
+            .key_counts
+            .get(&key.connection_id)
+            .map(|counts| counts.get(&key.database).copied().unwrap_or(0));
+        let empty = keys == Some(0);
         let tabs_label = match tabs {
             0 => None,
             1 => Some("1 tab".to_string()),
@@ -763,7 +770,8 @@ impl Shell {
                 Icon::new(IconName::Database)
                     .size(ui_rem(14.))
                     .flex_none()
-                    .text_color(rgb(if active { p.accent } else { p.muted })),
+                    .text_color(rgb(if active { p.accent } else { p.muted }))
+                    .when(empty && !active, |d| d.opacity(0.5)),
             )
             .child(
                 div()
@@ -773,8 +781,18 @@ impl Shell {
                     .when(active, |d| {
                         d.font_weight(FontWeight::MEDIUM).text_color(rgb(p.text))
                     })
+                    .when(empty && !active, |d| d.opacity(0.5))
                     .child(match_label(&key.database, &query, p)),
             )
+            .when_some(keys.filter(|keys| *keys > 0), |d, keys| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .type_role(TypeRole::Micro)
+                        .text_color(rgb(p.muted))
+                        .child(thousands(keys)),
+                )
+            })
             .when(badge > 0, |d| d.child(approval_badge(p, badge)))
             .child(
                 // `N tabs` and the hover buttons share this slot.

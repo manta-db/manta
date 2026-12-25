@@ -17,6 +17,7 @@
 - `crates/manta-app/src/panes/mod.rs`: `Shell` (about 11k lines). It holds all view entities, action handlers, palette items, workspace saving, update and license wiring.
 - `crates/manta-app/src/panes/workspace_pane.rs`: center rendering: tab row, layout tree, pane cards, drop overlays, approval sheet/toast, connect banners.
 - `crates/manta-app/src/panes/{sidebar.rs,explorer_pane.rs,db_tree_view.rs,database_panel.rs}`: Explorer sidebar pieces.
+- `crates/manta-app/src/views/{keyvalue_view.rs,keyvalue_list.rs}`: key browser of a `KeyValue` tab.
 - `crates/manta-app/src/views/command_palette.rs`: palette view and `PaletteState`.
 - `crates/manta-app/src/views/plus_menu.rs`: "+" menu popover and `PlusMenuState`.
 - `crates/manta-app/src/views/shortcuts_dialog.rs`: Keyboard Shortcuts modal with search and click-to-rebind.
@@ -74,9 +75,18 @@ Persistence loop: every 1 s `save_workspace` captures (`WorkspaceState::capture`
 
 Restore: `Result` and `NewTable` tabs are dropped on capture. `Agent` tabs save their `AgentSessionRecord` (running only, or the asleep record). On restore they get a new uuid session id and a `Wake`. `Cli` tabs get `Wake::Cli`. Asleep tabs start when shown (`ensure_woken_tabs`). A Query tab whose `.sql` file is gone keeps the draft and drops the link. Inconsistent layouts are rebuilt as one layout per tab.
 
-Tab for an object: every way to open an object (tree, palette, drag, deep link, `manta open`) picks the tab by the connection's `DataModel`. A connection that is not known (deleted, or the list is still loading) counts as `Tabular`. So `reload_connections` calls `migrate_keyvalue_tabs` after each load: it turns Table tabs on key-value connections, saved by an older version or opened before the list loaded, into KeyValue tabs. Ids, layouts and the active tab stay. Views are created only for known connections, so no `TableView` exists for those tabs.
+Tab for an object: every way to open an object (tree, palette, drag, deep link, `manta open`) picks the tab by the connection's `DataModel`. A connection that is not known (deleted, or the list is still loading) counts as `Tabular`. So `reload_connections` calls `migrate_keyvalue_tabs` after each load: it turns Table tabs on key-value connections, saved by an older version or opened before the list loaded, into KeyValue tabs. Ids, layouts and the active tab stay. It then drops the `tables` entries of key-value connections, so no `TableView` stays behind for those tabs.
 
-Command palette: `open_palette(filter)` gathers `palette_items` once (actions first, open tabs/agents, connections, databases, loaded tables/views, routines, saved queries). `search` ranks results: prefix, then word-start, then subsequence, then shorter title. Ctrl+O sets the filter to `PaletteKind::Table`.
+Key browser: `KeyValueView` (`views/keyvalue_view.rs` has the scan, the search and the selected key; `views/keyvalue_list.rs` has the rows, the arrow keys and the footer) shows the `KeyList` of `manta_app::keyvalue::keys`.
+- A scan calls `kv_scan` page by page and shows each page. It pauses after 500 new keys, and each Load more brings 5,000 more. The list stops at `MAX_LOADED_KEYS`. `ScanStatus::next_target` decides whether another page follows.
+- The search box starts with the tab's pattern. Typing starts a scan after 300 ms, Enter at once. A typed search is not saved: the tab keeps its pattern and title.
+- Stop, a new search, a refresh, another type, an edited connection and closing the tab abort the job, which drops the driver call. A page of an older scan is dropped by its `KeyList` generation. After an edited connection, `reconnect_after` calls `KeyValueView::reconnected`, because only then the new driver is there.
+- `cursor` is the row the arrow keys start from: a folder or a key. `selected` is the key on the right side. Both are names, not row numbers, so new pages do not move them.
+- `KeyList::rows` is not cheap for 100,000 keys. Call `update_rows` after a change of the list, and never while painting.
+- A TTL that counts down asks for one repaint a second later (`ttl_text`). A hidden tab is not painted, so it stops asking.
+- `SelectionChanged` is sent only when the user selects another key, not while the view starts or loads.
+
+Command palette: `open_palette(filter)` gathers `palette_items` once (actions first, open tabs/agents, connections, databases, loaded tables/views/keyspaces, routines, saved queries). `search` ranks results: prefix, then word-start, then subsequence, then shorter title. Ctrl+O sets the filter to `PaletteKind::Table`.
 
 Keyboard: chords that terminals use (Ctrl+K/N/O/B, Esc) are bound in `Workspace && !Terminal` and fall through to a focused terminal. Only chords where `allowed_in_terminal` is true are bound in plain `Workspace`. Ctrl+Shift+C/V are never bound. User overrides (`UiPrefs.shortcut_overrides`, id to gpui keystroke string) are applied by `rebind_keys`: baseline widget bindings (captured once in `BaselineKeyBindings`), then `default_bindings_filtered(overridden)`, then the overrides last (last bound wins).
 

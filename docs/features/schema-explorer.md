@@ -13,7 +13,7 @@ The left sidebar tree (sections, then connections, databases, schemas, kind head
 - `crates/manta-app/src/panes/db_tree_view.rs`: `impl Shell` for the virtual tree list: `sync_tree_rows`, `db_extras`, `on_tree_key`, `activate_tree_row`, and the per-row renderers.
 - `crates/manta-app/src/panes/database_panel.rs`: row builders and context menus for database children: `saved_queries`, `object_row`, `object_context_menu`, `routine_row`, `routine_context_menu`, `schema_context_menu`, `linked_sql_folder_section`, `table_folders_section`, `kind_icon`.
 - `crates/manta-app/src/panes/explorer_pane.rs`: Connections list pieces: section headers (Favorites/Groups/Ungrouped), connection rows, drag-and-drop (`DraggedConnection`, `DraggedGroup`, `ConnDropTarget`), `connection_menu`, `render_header_menu`, `status_mark`, `database_error`.
-- `crates/manta-app/src/panes/mod.rs`: `Shell` state and loaders: `load_databases`, `load_objects`, `load_routines`, `open_object`, `open_object_structure`, `open_routine`, `open_table_op`, `confirm_table_op`, `cancel_table_op`, `apply_table_op_success`, `available_tables`, `available_schemas`.
+- `crates/manta-app/src/panes/mod.rs`: `Shell` state and loaders: `load_databases`, `load_key_counts`, `load_objects`, `load_routines`, `open_object`, `open_object_structure`, `open_routine`, `open_table_op`, `confirm_table_op`, `cancel_table_op`, `apply_table_op_success`, `available_tables`, `available_schemas`.
 - `crates/manta-app/src/views/routine_view.rs`: `RoutineView`, a read-only DDL tab for function/procedure/trigger/sequence/event/macro.
 - `crates/manta-app/src/views/schema_inspector.rs`: only `highlighted_sql(sql, cx)`, a shared SQL syntax highlighter for DDL previews. It is not an inspector panel.
 
@@ -47,6 +47,7 @@ The left sidebar tree (sections, then connections, databases, schemas, kind head
    - the completion schema via `set_completion_schema`
 
    After that it calls `sync_available_tables` (pushes the table list to StructureEditors) and `sync_er_diagrams` (pushes objects to open ER views).
+   For a key-value connection, `load_key_counts` runs `INFO keyspace` next to this, when the database list loads, on a refresh and on `KeyspaceChanged`. The parsed counts (`keyvalue::keyspace_counts`) go to `key_counts[connection]`. A database row shows its count, and a database without keys is dimmed. When the server refuses, there is no entry: no counts, nothing dimmed.
 3. **Routines.** `load_routines` runs `driver.list_routines(&db)` into `routines[key]`. A failure only produces a `RoutinesError` note row after the object rows.
 4. **Rows.** `Shell::sync_tree_rows` (`db_tree_view.rs`) builds sections from the connection list (`build_sections`), collects `db_extras` (library saved queries, linked SQL files, table folders), and calls `build_rows`. It splices `tree_list` only over `changed_span`, so scroll position survives. It then recomputes `tree_fill` and `tree_enter`.
 5. **Row ids.** Ids are hierarchical and `|`-separated:
@@ -80,7 +81,7 @@ The left sidebar tree (sections, then connections, databases, schemas, kind head
 
 ## Persistence & config
 - Tree expand state is the in-memory `Shell.tree_toggled: HashSet<String>`. It holds only ids whose state differs from `default_open`. `collapse_all_tree` clears it. It is not written to disk (only `panes/mod.rs` and `db_tree_view.rs` touch it).
-- Loaded metadata (`databases`, `objects`, `routines`, `schemas`) is an in-memory cache on `Shell`. It is refreshed by `refresh_database(key)` or by `load_objects` after DDL.
+- Loaded metadata (`databases`, `key_counts`, `objects`, `routines`, `schemas`) is an in-memory cache on `Shell`. It is refreshed by `refresh_database(key)` or by `load_objects` after DDL.
 - Section grouping, favorites, and tags come from `connection_org` and `ui_prefs.connection_view`, which are outside this doc's scope.
 - Saved queries, linked SQL files, and table folders come from the library (`self.library`) and are surfaced through `DbExtras`.
 

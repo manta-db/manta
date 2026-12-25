@@ -267,6 +267,8 @@ pub(super) fn saved_queries(
 pub(super) fn kind_icon(kind: &str) -> IconName {
     if kind.contains("view") {
         IconName::Eye
+    } else if kind == "keyspace" {
+        IconName::Key
     } else {
         IconName::Table
     }
@@ -591,76 +593,80 @@ pub(super) fn object_context_menu(
                         });
                     }),
             );
-        if is_document {
-            for (label, icon, sub_tab) in [
-                ("Manage Indexes", IconName::Key, DocumentSubTab::Indexes),
-                ("Analyze Schema", IconName::Search, DocumentSubTab::Schema),
-                ("New Aggregation", IconName::Braces, DocumentSubTab::Aggregations),
-            ] {
-                let (sh, wk, ob) = (shell.clone(), key.clone(), object.clone());
-                menu = menu.item(MenuItem::new(label).icon(icon).on_click(
-                    move |_, window, cx| {
-                        in_db(&sh, &wk, cx, |this, cx| {
-                            this.focus.focus(window, cx);
-                            this.open_document_sub_tab(wk.clone(), ob.clone(), sub_tab, window, cx);
-                        });
-                    },
-                ));
-            }
-            menu = menu.item(
-                MenuItem::new("New Query")
-                    .icon(IconName::SquareCode)
-                    .on_click(move |_, _, cx| {
-                        in_db(&shell_query, &key_query, cx, |this, cx| {
-                            let mql = format!(
-                                "{}.find({{}}).limit(100)\n",
-                                format_mql_collection_ref(&obj_query)
-                            );
-                            this.open_query_with(&key_query, mql, None, None, cx);
-                        });
-                    }),
-            );
-        } else if data_model == DataModel::KeyValue {
-            menu = menu.item(
-                MenuItem::new("New Query")
-                    .icon(IconName::SquareCode)
-                    .on_click(move |_, _, cx| {
-                        in_db(&shell_query, &key_query, cx, |this, cx| {
-                            let pattern = KvBytes(obj_query.clone().into_bytes()).to_token();
-                            let scan = format!("SCAN 0 MATCH {pattern} COUNT 100");
-                            this.open_query_with(&key_query, scan, None, None, cx);
-                        });
-                    }),
-            );
-        } else {
-            menu = menu.item(
-                MenuItem::new("Open Structure")
-                    .icon(IconName::TableProperties)
-                    .on_click(move |_, window, cx| {
-                        in_db(&shell_struct, &key_struct, cx, |this, cx| {
-                            this.focus.focus(window, cx);
-                            this.open_object_structure(
-                                key_struct.clone(),
-                                obj_struct.clone(),
-                                window,
-                                cx,
-                            );
-                        });
-                    }),
-            );
-            if engine.spec().sql.is_some() {
+        match data_model {
+            DataModel::Document => {
+                for (label, icon, sub_tab) in [
+                    ("Manage Indexes", IconName::Key, DocumentSubTab::Indexes),
+                    ("Analyze Schema", IconName::Search, DocumentSubTab::Schema),
+                    ("New Aggregation", IconName::Braces, DocumentSubTab::Aggregations),
+                ] {
+                    let (sh, wk, ob) = (shell.clone(), key.clone(), object.clone());
+                    menu = menu.item(MenuItem::new(label).icon(icon).on_click(
+                        move |_, window, cx| {
+                            in_db(&sh, &wk, cx, |this, cx| {
+                                this.focus.focus(window, cx);
+                                this.open_document_sub_tab(wk.clone(), ob.clone(), sub_tab, window, cx);
+                            });
+                        },
+                    ));
+                }
                 menu = menu.item(
                     MenuItem::new("New Query")
                         .icon(IconName::SquareCode)
                         .on_click(move |_, _, cx| {
                             in_db(&shell_query, &key_query, cx, |this, cx| {
-                                let (schema, name) = split_object_ref(engine, &obj_query);
-                                let qualified = quote_qualified(engine, schema, name);
-                                let sql = format!("SELECT * FROM {qualified} LIMIT 100;\n");
-                                this.open_query_with(&key_query, sql, None, None, cx);
+                                let mql = format!(
+                                    "{}.find({{}}).limit(100)\n",
+                                    format_mql_collection_ref(&obj_query)
+                                );
+                                this.open_query_with(&key_query, mql, None, None, cx);
                             });
                         }),
                 );
+            }
+            DataModel::KeyValue => {
+                menu = menu.item(
+                    MenuItem::new("New Query")
+                        .icon(IconName::SquareCode)
+                        .on_click(move |_, _, cx| {
+                            in_db(&shell_query, &key_query, cx, |this, cx| {
+                                let pattern = KvBytes(obj_query.clone().into_bytes()).to_token();
+                                let scan = format!("SCAN 0 MATCH {pattern} COUNT 100");
+                                this.open_query_with(&key_query, scan, None, None, cx);
+                            });
+                        }),
+                );
+            }
+            DataModel::Tabular => {
+                menu = menu.item(
+                    MenuItem::new("Open Structure")
+                        .icon(IconName::TableProperties)
+                        .on_click(move |_, window, cx| {
+                            in_db(&shell_struct, &key_struct, cx, |this, cx| {
+                                this.focus.focus(window, cx);
+                                this.open_object_structure(
+                                    key_struct.clone(),
+                                    obj_struct.clone(),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                );
+                if engine.spec().sql.is_some() {
+                    menu = menu.item(
+                        MenuItem::new("New Query")
+                            .icon(IconName::SquareCode)
+                            .on_click(move |_, _, cx| {
+                                in_db(&shell_query, &key_query, cx, |this, cx| {
+                                    let (schema, name) = split_object_ref(engine, &obj_query);
+                                    let qualified = quote_qualified(engine, schema, name);
+                                    let sql = format!("SELECT * FROM {qualified} LIMIT 100;\n");
+                                    this.open_query_with(&key_query, sql, None, None, cx);
+                                });
+                            }),
+                    );
+                }
             }
         }
         if *is_table {

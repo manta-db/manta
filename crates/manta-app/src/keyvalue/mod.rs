@@ -1,5 +1,10 @@
 //! GPUI-free models of the key-value screen.
 
+use std::collections::HashMap;
+
+use manta_core::driver::{QueryResult, Value};
+use manta_core::keyvalue::KvType;
+
 pub mod keys;
 pub mod staged;
 
@@ -27,6 +32,36 @@ pub fn format_ttl(ttl_ms: Option<u64>) -> String {
     }
 }
 
+/// The choices of the type filter. `json`: the server may have RedisJSON.
+pub fn type_filters(json: bool) -> impl Iterator<Item = (&'static str, KvType)> {
+    [
+        ("String", KvType::String),
+        ("Hash", KvType::Hash),
+        ("List", KvType::List),
+        ("Set", KvType::Set),
+        ("Sorted set", KvType::ZSet),
+        ("Stream", KvType::Stream),
+        ("JSON", KvType::Json),
+    ]
+    .into_iter()
+    .filter(move |(_, kv_type)| json || *kv_type != KvType::Json)
+}
+
+/// The number of keys per database in the reply to `INFO keyspace`, which leaves out databases
+/// without keys.
+pub fn keyspace_counts(info: &QueryResult) -> HashMap<String, u64> {
+    let count = |row: &Vec<Value>| {
+        let [_, Value::Text(database), Value::Text(stats)] = row.as_slice() else {
+            return None;
+        };
+        let keys = stats
+            .split(',')
+            .find_map(|stat| stat.strip_prefix("keys="))?;
+        Some((database.clone(), keys.parse().ok()?))
+    };
+    info.rows.iter().filter_map(count).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -44,6 +79,56 @@ mod tests {
         ] {
             assert_eq!(search_pattern(input), pattern, "{input:?}");
         }
+    }
+
+    #[test]
+    fn keyspace_counts_reads_the_info_table() {
+        let row = |section: &str, name: &str, value: &str| {
+            [section, name, value]
+                .map(|s| Value::Text(s.into()))
+                .to_vec()
+        };
+        let table = |rows| QueryResult {
+            rows,
+            ..Default::default()
+        };
+        let counts = keyspace_counts(&table(vec![
+            row(
+                "Keyspace",
+                "db0",
+                "keys=1003421,expires=1212,avg_ttl=4280157,subexpiry=0",
+            ),
+            row("Keyspace", "db12", "keys=2,expires=0,avg_ttl=0"),
+            // Not a count: ignored.
+            row("Keyspace", "db3", "expires=0"),
+            row("Keyspace", "db4", "keys=many"),
+        ]));
+        assert_eq!(
+            counts,
+            HashMap::from([("db0".into(), 1_003_421), ("db12".into(), 2)])
+        );
+        assert!(keyspace_counts(&table(Vec::new())).is_empty());
+    }
+
+    #[test]
+    fn type_filters_leave_out_json_without_the_module() {
+        let labels = |json| {
+            type_filters(json)
+                .map(|(label, _)| label)
+                .collect::<Vec<_>>()
+        };
+        let mut all = vec![
+            "String",
+            "Hash",
+            "List",
+            "Set",
+            "Sorted set",
+            "Stream",
+            "JSON",
+        ];
+        assert_eq!(labels(true), all);
+        all.pop();
+        assert_eq!(labels(false), all);
     }
 
     #[test]
