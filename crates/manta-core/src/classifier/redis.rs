@@ -296,12 +296,22 @@ pub fn session_block_reason(tokens: &[String]) -> Option<String> {
             | "BRPOPLPUSH" | "BLMOVE" | "BLMPOP" | "BZPOPMIN" | "BZPOPMAX" | "BZMPOP" | "WAIT"
             | "WAITAOF" => true,
             "CLIENT" => tokens.get(1).is_some_and(|t| is(t, "REPLY")),
-            // `XREADGROUP GROUP <group> <consumer>`: the names may spell `BLOCK` or `STREAMS`.
-            "XREAD" | "XREADGROUP" => tokens
-                .iter()
-                .skip(if cmd == "XREAD" { 1 } else { 4 })
-                .take_while(|t| !is(t, "STREAMS"))
-                .any(|t| is(t, "BLOCK")),
+            "SCRIPT" => tokens.get(1).is_some_and(|t| is(t, "DEBUG")),
+            "XREAD" | "XREADGROUP" => {
+                // Options come in any order and end at `STREAMS`.
+                let mut options = tokens.iter().skip(1);
+                loop {
+                    match options.next() {
+                        Some(t) if is(t, "BLOCK") => break true,
+                        // `GROUP <group> <consumer>`: the names may spell `BLOCK` or `STREAMS`.
+                        Some(t) if is(t, "GROUP") => {
+                            options.nth(1);
+                        }
+                        Some(t) if !is(t, "STREAMS") => {}
+                        _ => break false,
+                    }
+                }
+            }
             _ => false,
         };
     blocked.then(|| {
@@ -497,6 +507,9 @@ mod tests {
             "BZMPOP 0 1 z MIN",
             "XREAD block 0 STREAMS s $",
             "XREADGROUP GROUP streams c COUNT 1 BLOCK 0 STREAMS s >",
+            "XREADGROUP BLOCK 1500 GROUP g c STREAMS k >",
+            "XREADGROUP COUNT 1 BLOCK 1500 GROUP g c STREAMS k >",
+            "script debug yes",
             "WAIT 1 0",
             "WAITAOF 1 0 0",
         ] {
@@ -510,6 +523,8 @@ mod tests {
             "XREAD COUNT 1 STREAMS s 0",
             "XREAD STREAMS block 0",
             "XREADGROUP GROUP block c STREAMS s >",
+            "XREADGROUP COUNT 1 GROUP g block STREAMS s >",
+            "SCRIPT EXISTS abc",
         ] {
             assert!(!blocked(cmd), "{cmd}");
         }

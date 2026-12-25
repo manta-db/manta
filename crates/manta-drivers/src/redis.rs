@@ -583,6 +583,12 @@ fn write_commands(key: &str, key_type: &str, value: &Value) -> Result<Vec<Vec<St
         Value::Null => String::new(),
         Value::Text(s) => s.clone(),
         Value::Json(j) => j.to_string(),
+        // Its text form is a `<N bytes>` placeholder, not the bytes.
+        Value::Bytes(_) => {
+            return Err(MantaError::QueryRejected(format!(
+                "'{key}' holds binary data that the grid cannot write"
+            )));
+        }
         other => other.to_string(),
     };
     let del = vec!["DEL".to_string(), key.to_string()];
@@ -1291,8 +1297,10 @@ mod tests {
             "HGETALL" if k == "cfg" => bulk_array(&[b"a", &[0xff, 0x00]]),
             "HGETALL" => bulk_array(&[b"name", b"bob"]),
             "LRANGE" | "SMEMBERS" | "ZRANGE" => bulk_array(&[b"a", b"b"]),
-            "LLEN" => format!(":{}\r\n", if k == "big" { 201 } else { 2 }).into_bytes(),
-            "SCARD" | "ZCARD" | "HLEN" => b":2\r\n".to_vec(),
+            "LLEN" | "SCARD" | "ZCARD" => {
+                format!(":{}\r\n", if k.starts_with("big") { 201 } else { 2 }).into_bytes()
+            }
+            "HLEN" => b":2\r\n".to_vec(),
             "SET" => {
                 store.insert(k, ("string".into(), -1, arg(2)));
                 b"+OK\r\n".to_vec()
@@ -1346,6 +1354,10 @@ mod tests {
             m.insert("user:2".into(), ("hash".into(), -1, "name=bob".into()));
             m.insert("session:abc".into(), ("list".into(), 60, "a,b".into()));
             m.insert("big".into(), ("list".into(), -1, "a".into()));
+            m.insert("big_set".into(), ("set".into(), -1, "a".into()));
+            m.insert("big_zset".into(), ("zset".into(), -1, "a".into()));
+            // `PTTL` answers 0: less than a millisecond is left.
+            m.insert("expiring".into(), ("string".into(), 0, "a".into()));
             m.insert("board".into(), ("zset".into(), -1, "a".into()));
             m.insert("cfg".into(), ("hash".into(), -1, "a".into()));
             m.insert("events".into(), ("stream".into(), -1, "e".into()));
@@ -1582,6 +1594,43 @@ mod tests {
         let err = update_value(&drv, "big", r#"["a"]"#).await.unwrap_err();
         assert!(matches!(err, MantaError::QueryRejected(_)));
         assert!(!sent(&mock, "DEL"));
+    }
+
+    #[tokio::test]
+    async fn refuses_to_save_a_partly_loaded_set_or_zset() {
+        let (drv, mock, _server) = connect_mock().await;
+        for (key, value) in [("big_set", r#"["a"]"#), ("big_zset", r#"[{"member":"a"}]"#)] {
+            let err = update_value(&drv, key, value).await.unwrap_err();
+            assert!(err.to_string().contains("201 items"), "{key}: {err}");
+        }
+        assert!(!sent(&mock, "DEL"));
+    }
+
+    #[tokio::test]
+    async fn restoring_an_almost_expired_ttl_never_sends_zero() {
+        let (drv, mock, _server) = connect_mock().await;
+        update_value(&drv, "expiring", "b").await.unwrap();
+        let expires: Vec<String> = mock
+            .commands()
+            .into_iter()
+            .filter(|c| c[0] == "PEXPIRE")
+            .map(|c| c.join(" "))
+            .collect();
+        assert_eq!(expires, vec!["PEXPIRE expiring 1"]);
+    }
+
+    #[tokio::test]
+    async fn binary_placeholders_are_never_written() {
+        let (drv, mock, _server) = connect_mock().await;
+        let row = RowInsert {
+            values: vec![
+                ("key".into(), Value::Text("copy".into())),
+                ("value".into(), Value::Bytes(vec![0xff, 0x00, 0x01])),
+            ],
+        };
+        let res = drv.apply_mutations("db0", "*", &[RowMutation::Insert(row)]).await;
+        assert!(matches!(res, Err(MantaError::QueryRejected(_))), "{res:?}");
+        assert!(!sent(&mock, "SET"));
     }
 
     #[tokio::test]
