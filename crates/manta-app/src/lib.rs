@@ -29,6 +29,7 @@ pub mod grid_filter;
 pub mod grid_scroll;
 pub mod history;
 pub mod import;
+pub mod keyvalue;
 pub mod layout;
 pub mod license;
 pub mod manta_bundle;

@@ -1,0 +1,531 @@
+//! The loaded keys of one scan, shown as a tree or a flat list.
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
+
+use manta_core::keyvalue::{KvBytes, KvKeyInfo, KvScanPage};
+
+pub const MAX_LOADED_KEYS: usize = 100_000;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeyRow {
+    Folder {
+        path: String,
+        label: String,
+        depth: usize,
+        count: usize,
+        partial: bool,
+        open: bool,
+    },
+    Key {
+        info: KvKeyInfo,
+        label: String,
+        depth: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum KeyTtl {
+    Persistent,
+    /// Milliseconds.
+    Remaining(u64),
+    Expired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ScanStatus {
+    pub loaded: usize,
+    pub examined: u64,
+    pub total: u64,
+    pub complete: bool,
+    pub at_cap: bool,
+}
+
+/// A folder while the tree is built.
+#[derive(Default)]
+struct Node<'a> {
+    folders: BTreeMap<&'a str, Node<'a>>,
+    /// Each key with its last segment, or `None` to label it with its whole name.
+    keys: Vec<(&'a KvKeyInfo, Option<&'a str>)>,
+    count: usize,
+}
+
+fn text_label(text: &str) -> String {
+    KvBytes(text.into()).display()
+}
+
+pub struct KeyList {
+    separator: String,
+    pattern: String,
+    generation: u64,
+    /// Each key with the time its TTL counts from.
+    keys: BTreeMap<KvBytes, (KvKeyInfo, Instant)>,
+    /// Folders that differ from how the pattern starts them.
+    toggled: HashSet<String>,
+    examined: u64,
+    total: u64,
+    last_page: bool,
+    cut: bool,
+    /// The rows of the last `rows` call, with its `tree` argument.
+    cache: Option<(bool, Arc<Vec<KeyRow>>)>,
+}
+
+impl KeyList {
+    pub fn new(separator: String) -> Self {
+        Self {
+            separator,
+            pattern: String::new(),
+            generation: 0,
+            keys: BTreeMap::new(),
+            toggled: HashSet::new(),
+            examined: 0,
+            total: 0,
+            last_page: false,
+            cut: false,
+            cache: None,
+        }
+    }
+
+    /// Starts a scan. The same pattern again is a refresh, which keeps the toggled folders.
+    pub fn begin(&mut self, pattern: &str) -> u64 {
+        if pattern != self.pattern {
+            self.pattern = pattern.into();
+            self.toggled.clear();
+        }
+        self.keys.clear();
+        (self.examined, self.total) = (0, 0);
+        (self.last_page, self.cut) = (false, false);
+        self.cache = None;
+        self.generation += 1;
+        self.generation
+    }
+
+    /// Returns `false` for a page of an earlier scan.
+    pub fn push(&mut self, generation: u64, page: KvScanPage, now: Instant) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        for info in page.keys {
+            if self.keys.len() >= MAX_LOADED_KEYS && !self.keys.contains_key(&info.key) {
+                self.cut = true;
+                continue;
+            }
+            self.keys.insert(info.key.clone(), (info, now));
+        }
+        self.examined = self.examined.saturating_add(page.examined);
+        self.total = page.total_keys;
+        self.last_page = page.next_cursor.is_none();
+        self.cache = None;
+        true
+    }
+
+    pub fn rows(&mut self, tree: bool) -> Arc<Vec<KeyRow>> {
+        if let Some((cached, rows)) = &self.cache
+            && *cached == tree
+        {
+            return rows.clone();
+        }
+        let mut root = Node::default();
+        for (info, _) in self.keys.values() {
+            match info.key.as_utf8() {
+                Some(name) if tree && !self.separator.is_empty() => {
+                    let mut node = &mut root;
+                    let mut rest = name;
+                    while let Some((folder, after)) = rest.split_once(&self.separator) {
+                        node = node.folders.entry(folder).or_default();
+                        node.count += 1;
+                        rest = after;
+                    }
+                    node.keys.push((info, (!rest.is_empty()).then_some(rest)));
+                }
+                _ => root.keys.push((info, None)),
+            }
+        }
+        let mut rows = Vec::new();
+        self.emit(&root, "", 0, &mut rows);
+        let rows = Arc::new(rows);
+        self.cache = Some((tree, rows.clone()));
+        rows
+    }
+
+    fn emit(&self, node: &Node, parent: &str, depth: usize, rows: &mut Vec<KeyRow>) {
+        for (name, folder) in &node.folders {
+            let path = match depth {
+                0 => name.to_string(),
+                _ => format!("{parent}{}{name}", self.separator),
+            };
+            // Search results start open, so that they are visible.
+            let open = (self.pattern != "*") != self.toggled.contains(&path);
+            rows.push(KeyRow::Folder {
+                path: path.clone(),
+                label: text_label(name),
+                depth,
+                count: folder.count,
+                partial: !self.status().complete,
+                open,
+            });
+            if open {
+                self.emit(folder, &path, depth + 1, rows);
+            }
+        }
+        rows.extend(node.keys.iter().map(|&(info, name)| KeyRow::Key {
+            info: info.clone(),
+            label: name.map_or_else(|| info.key.display(), text_label),
+            depth,
+        }));
+    }
+
+    pub fn toggle(&mut self, folder: &str) {
+        if !self.toggled.remove(folder) {
+            self.toggled.insert(folder.into());
+        }
+        self.cache = None;
+    }
+
+    /// A key that is not in the list counts as persistent.
+    pub fn ttl_at(&self, key: &KvBytes, now: Instant) -> KeyTtl {
+        let Some((info, loaded)) = self.keys.get(key) else {
+            return KeyTtl::Persistent;
+        };
+        let Some(ttl) = info.ttl_ms else {
+            return KeyTtl::Persistent;
+        };
+        let elapsed = now.saturating_duration_since(*loaded).as_millis();
+        match ttl.saturating_sub(u64::try_from(elapsed).unwrap_or(u64::MAX)) {
+            0 => KeyTtl::Expired,
+            left => KeyTtl::Remaining(left),
+        }
+    }
+
+    pub fn remove(&mut self, key: &KvBytes) {
+        if self.keys.remove(key).is_some() {
+            self.cache = None;
+        }
+    }
+
+    pub fn status(&self) -> ScanStatus {
+        ScanStatus {
+            loaded: self.keys.len(),
+            // `SCAN` counts are estimates, so their sum can pass the number of keys.
+            examined: match self.total {
+                0 => self.examined,
+                total => self.examined.min(total),
+            },
+            total: self.total,
+            complete: self.last_page && !self.cut,
+            at_cap: self.keys.len() >= MAX_LOADED_KEYS,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use manta_core::keyvalue::{KvBytes, KvKeyInfo, KvScanPage, KvType};
+
+    use super::*;
+
+    fn bytes(s: &str) -> KvBytes {
+        KvBytes(s.as_bytes().to_vec())
+    }
+
+    fn info(key: KvBytes, ttl_ms: Option<u64>) -> KvKeyInfo {
+        KvKeyInfo {
+            key,
+            kv_type: KvType::String,
+            ttl_ms,
+        }
+    }
+
+    fn page(names: &[&str], next: Option<&str>) -> KvScanPage {
+        KvScanPage {
+            keys: names.iter().map(|n| info(bytes(n), None)).collect(),
+            next_cursor: next.map(String::from),
+            examined: names.len() as u64,
+            total_keys: 1_000_000,
+            restart: false,
+        }
+    }
+
+    fn loaded(pattern: &str, names: &[&str]) -> KeyList {
+        let mut list = KeyList::new(":".into());
+        let generation = list.begin(pattern);
+        assert!(list.push(generation, page(names, None), Instant::now()));
+        list
+    }
+
+    /// One line per row, indented by depth. A folder is `+label count` or `-label count`.
+    fn shown(list: &mut KeyList, tree: bool) -> Vec<String> {
+        list.rows(tree)
+            .iter()
+            .map(|row| match row {
+                KeyRow::Folder {
+                    label,
+                    depth,
+                    count,
+                    open,
+                    ..
+                } => {
+                    let mark = if *open { '-' } else { '+' };
+                    format!("{}{mark}{label} {count}", "  ".repeat(*depth))
+                }
+                KeyRow::Key { label, depth, .. } => format!("{}{label}", "  ".repeat(*depth)),
+            })
+            .collect()
+    }
+
+    fn partial(list: &mut KeyList) -> bool {
+        list.rows(true)
+            .iter()
+            .any(|row| matches!(row, KeyRow::Folder { partial: true, .. }))
+    }
+
+    #[test]
+    fn stale_page_is_dropped() {
+        let mut list = KeyList::new(":".into());
+        let first = list.begin("a*");
+        let second = list.begin("b*");
+        assert_ne!(first, second);
+        assert!(!list.push(first, page(&["a"], None), Instant::now()));
+        assert!(list.rows(true).is_empty());
+        assert_eq!(list.status(), ScanStatus::default());
+    }
+
+    #[test]
+    fn keys_are_deduplicated_across_pages() {
+        let mut list = KeyList::new(":".into());
+        let generation = list.begin("*");
+        list.push(
+            generation,
+            page(&["a", "b", "a"], Some("1")),
+            Instant::now(),
+        );
+        list.push(generation, page(&["b", "c"], None), Instant::now());
+        assert_eq!(shown(&mut list, false), ["a", "b", "c"]);
+        let status = ScanStatus {
+            loaded: 3,
+            examined: 5,
+            total: 1_000_000,
+            complete: true,
+            at_cap: false,
+        };
+        assert_eq!(list.status(), status);
+    }
+
+    #[test]
+    fn examined_never_passes_the_total() {
+        let mut list = KeyList::new(":".into());
+        let generation = list.begin("*");
+        let mut small = page(&["a", "b"], Some("1"));
+        small.total_keys = 3;
+        list.push(generation, small.clone(), Instant::now());
+        list.push(generation, small, Instant::now());
+        assert_eq!(list.status().examined, 3);
+    }
+
+    #[test]
+    fn tree_groups_by_separator() {
+        let mut list = KeyList::new(":".into());
+        let generation = list.begin("user*");
+        list.push(
+            generation,
+            page(&["user:2", "a", "user:1", "user:"], Some("7")),
+            Instant::now(),
+        );
+        assert_eq!(
+            shown(&mut list, true),
+            ["-user 3", "  user:", "  1", "  2", "a"]
+        );
+        assert!(partial(&mut list));
+        list.push(generation, page(&[], None), Instant::now());
+        assert!(!partial(&mut list));
+        assert_eq!(shown(&mut list, false), ["a", "user:", "user:1", "user:2"]);
+    }
+
+    #[test]
+    fn folders_come_first_and_sort_by_their_name() {
+        // As whole keys, `a-b:x` sorts before `a:x`.
+        let mut list = loaded("*", &["a-b:x", "a:x", "0"]);
+        assert_eq!(shown(&mut list, true), ["+a 1", "+a-b 1", "0"]);
+    }
+
+    #[test]
+    fn a_key_and_a_folder_can_share_a_name() {
+        let mut list = loaded("*", &["user", "user:1"]);
+        assert_eq!(shown(&mut list, true), ["+user 1", "user"]);
+    }
+
+    #[test]
+    fn folders_nest() {
+        let mut list = loaded("user*", &["user:1:name", "user:1:mail"]);
+        assert_eq!(
+            shown(&mut list, true),
+            ["-user 2", "  -1 2", "    mail", "    name"]
+        );
+        list.toggle("user:1");
+        assert_eq!(shown(&mut list, true), ["-user 2", "  +1 2"]);
+    }
+
+    #[test]
+    fn a_longer_separator_and_no_separator() {
+        let mut list = KeyList::new("::".into());
+        let generation = list.begin("a*");
+        list.push(generation, page(&["a::b:c"], None), Instant::now());
+        assert_eq!(shown(&mut list, true), ["-a 1", "  b:c"]);
+        let mut list = KeyList::new(String::new());
+        let generation = list.begin("a*");
+        list.push(generation, page(&["a:b"], None), Instant::now());
+        assert_eq!(shown(&mut list, true), ["a:b"]);
+    }
+
+    #[test]
+    fn binary_keys_get_a_flat_row() {
+        let binary = KvBytes(b"user:\xff".to_vec());
+        let mut list = loaded("user*", &["user:1", "z\n:1"]);
+        let generation = list.begin("user*");
+        let mut with_binary = page(&["user:1", "z\n:1"], None);
+        with_binary.keys.push(info(binary.clone(), None));
+        list.push(generation, with_binary, Instant::now());
+        assert_eq!(
+            shown(&mut list, true),
+            ["-user 1", "  1", r#"-"z\x0a" 1"#, "  1", r#""user:\xff""#]
+        );
+    }
+
+    #[test]
+    fn list_stops_at_the_cap() {
+        let mut list = KeyList::new(":".into());
+        let generation = list.begin("*");
+        let names: Vec<String> = (0..MAX_LOADED_KEYS - 1).map(|i| format!("k{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        list.push(generation, page(&names, Some("1")), Instant::now());
+        assert!(!list.status().at_cap);
+        list.push(generation, page(&["k0", "x", "y"], None), Instant::now());
+        let status = list.status();
+        assert_eq!(status.loaded, MAX_LOADED_KEYS);
+        assert!(status.at_cap && !status.complete);
+        // A later last page does not bring back what was cut.
+        list.push(generation, page(&["k1"], None), Instant::now());
+        assert!(!list.status().complete);
+    }
+
+    #[test]
+    fn exactly_the_cap_is_complete() {
+        let names: Vec<String> = (0..MAX_LOADED_KEYS).map(|i| format!("k{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let list = loaded("*", &names);
+        assert!(list.status().at_cap && list.status().complete);
+    }
+
+    #[test]
+    fn folders_start_open_for_a_search() {
+        assert_eq!(shown(&mut loaded("*", &["a:1"]), true), ["+a 1"]);
+        assert_eq!(shown(&mut loaded("a*", &["a:1"]), true), ["-a 1", "  1"]);
+    }
+
+    #[test]
+    fn refresh_keeps_toggled_folders() {
+        let mut list = loaded("*", &["a:1"]);
+        list.toggle("a");
+        let generation = list.begin("*");
+        list.push(generation, page(&["a:1"], None), Instant::now());
+        assert_eq!(shown(&mut list, true), ["-a 1", "  1"]);
+        list.toggle("a");
+        assert_eq!(shown(&mut list, true), ["+a 1"]);
+        list.toggle("a");
+        let generation = list.begin("a*");
+        list.push(generation, page(&["a:1"], None), Instant::now());
+        assert_eq!(shown(&mut list, true), ["-a 1", "  1"]);
+    }
+
+    #[test]
+    fn rows_are_shared_until_something_changes() {
+        let mut list = loaded("a*", &["a:1", "a:2"]);
+        let mut last = list.rows(true);
+        assert!(Arc::ptr_eq(&last, &list.rows(true)));
+        let mut changed = |list: &mut KeyList, tree: bool| {
+            let next = list.rows(tree);
+            assert!(!Arc::ptr_eq(&last, &next));
+            last = next;
+        };
+        changed(&mut list, false);
+        changed(&mut list, true);
+        list.toggle("a");
+        changed(&mut list, true);
+        list.remove(&bytes("a:1"));
+        changed(&mut list, true);
+        assert_eq!(list.status().loaded, 1);
+        let generation = list.begin("a*");
+        changed(&mut list, true);
+        list.push(generation, page(&["a:3"], None), Instant::now());
+        changed(&mut list, true);
+    }
+
+    #[test]
+    fn ttl_counts_down_from_the_push() {
+        let mut list = KeyList::new(":".into());
+        let generation = list.begin("*");
+        let now = Instant::now();
+        let mut ttls = page(&["forever"], None);
+        ttls.keys.push(info(bytes("short"), Some(5_000)));
+        list.push(generation, ttls, now);
+        let later = |ms| now + Duration::from_millis(ms);
+        assert_eq!(
+            list.ttl_at(&bytes("forever"), later(9_000)),
+            KeyTtl::Persistent
+        );
+        assert_eq!(
+            list.ttl_at(&bytes("short"), later(2_000)),
+            KeyTtl::Remaining(3_000)
+        );
+        assert_eq!(list.ttl_at(&bytes("short"), later(5_000)), KeyTtl::Expired);
+        assert_eq!(list.ttl_at(&bytes("short"), later(9_000)), KeyTtl::Expired);
+        assert_eq!(list.rows(false).len(), 2);
+    }
+
+    #[test]
+    #[ignore = "timing: run with cargo test --release"]
+    fn rows_for_100k_keys_is_fast() {
+        type Name = fn(usize) -> String;
+        let shapes: [(&str, Name); 2] = [
+            ("50 folders", |i| format!("ns{}:user:{i}", i % 50)),
+            // The worst case: one folder for every key.
+            ("100k folders", |i| format!("app:user:{i}:profile")),
+        ];
+        for (shape, name) in shapes {
+            let pages: Vec<KvScanPage> = (0..MAX_LOADED_KEYS)
+                .collect::<Vec<_>>()
+                .chunks(500)
+                .map(|chunk| {
+                    let names: Vec<String> = chunk.iter().map(|&i| name(i)).collect();
+                    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                    page(&names, Some("1"))
+                })
+                .collect();
+            let mut list = KeyList::new(":".into());
+            let generation = list.begin("a*");
+            let (last, first) = pages.split_last().unwrap();
+            for page in first {
+                list.push(generation, page.clone(), Instant::now());
+            }
+            list.rows(true);
+            let start = Instant::now();
+            list.push(generation, last.clone(), Instant::now());
+            let pushed = start.elapsed();
+            let rows = list.rows(true).len();
+            let both = start.elapsed();
+            list.toggle("app");
+            list.toggle("app");
+            let start = Instant::now();
+            list.rows(true);
+            let build = start.elapsed();
+            println!(
+                "{shape}: {rows} rows, push {pushed:?}, push + rows {both:?}, build {build:?}"
+            );
+            assert!(build < Duration::from_millis(100), "{shape}: {build:?}");
+        }
+    }
+}
