@@ -26,7 +26,7 @@ use manta_core::{MantaError, Result};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
@@ -116,10 +116,17 @@ impl AsyncWrite for RedisStream {
 struct RedisConn {
     reader: BufReader<RedisStream>,
     selected_db: u32,
+    /// Set while a reply is outstanding. A dropped or failed command leaves it set, because the
+    /// next read would get that command's reply.
+    interrupted: bool,
 }
 
 impl RedisConn {
     async fn send_cmd(&mut self, args: &[&str]) -> Result<RespValue> {
+        if self.interrupted {
+            return Err(MantaError::Connection("Redis connection was interrupted".into()));
+        }
+        self.interrupted = true;
         let mut wire = Vec::with_capacity(64);
         wire.extend_from_slice(format!("*{}\r\n", args.len()).as_bytes());
         for a in args {
@@ -139,6 +146,7 @@ impl RedisConn {
             .map_err(|e| MantaError::Connection(format!("Redis flush failed: {e}")))?;
 
         let resp = read_resp(&mut self.reader).await?;
+        self.interrupted = false;
         if let RespValue::Error(msg) = resp {
             let lower = msg.to_ascii_lowercase();
             if lower.contains("noauth") || lower.contains("wrongpass") || lower.contains("noperm") {
@@ -247,11 +255,93 @@ pub fn is_read_only_redis_command(tokens: &[String]) -> bool {
     manta_core::classifier::redis::is_read_only_redis_tokens(tokens)
 }
 
+fn redis_host(cfg: &ConnectionConfig) -> String {
+    cfg.host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .unwrap_or("127.0.0.1")
+        .to_string()
+}
+
+fn default_db_index(cfg: &ConnectionConfig) -> u32 {
+    cfg.default_database
+        .as_deref()
+        .map(parse_db_index)
+        .unwrap_or(0)
+}
+
+/// TCP (or TLS, through `tunnel` when there is one), `AUTH`, `SELECT` and `PING`.
+async fn open_conn(
+    cfg: &ConnectionConfig,
+    secrets: &ResolvedSecrets,
+    tunnel: Option<&ActiveTunnel>,
+) -> Result<RedisConn> {
+    let host = redis_host(cfg);
+    let port = cfg.port.unwrap_or(DEFAULT_REDIS_PORT);
+    let (connect_host, connect_port) = match tunnel {
+        Some(t) => ("127.0.0.1".to_string(), t.local_port()),
+        None => (host.clone(), port),
+    };
+    let addr = format!("{connect_host}:{connect_port}");
+    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
+        .await
+        .map_err(|_| MantaError::Connection(format!("Redis connect timed out: {addr}")))?
+        .map_err(|e| MantaError::Connection(format!("Redis connect failed ({addr}): {e}")))?;
+    let _ = tcp.set_nodelay(true);
+
+    let stream = if cfg.tls.enabled {
+        let tls_cfg = build_rustls_config(&cfg.tls, secrets.tls_client_key_pem.as_deref())?;
+        let connector = TlsConnector::from(Arc::new(tls_cfg));
+        let server_name = ServerName::try_from(host.clone())
+            .map_err(|_| MantaError::Connection(format!("invalid TLS host '{host}'")))?;
+        let tls = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| MantaError::Connection(format!("Redis TLS handshake failed: {e}")))?;
+        RedisStream::Tls(Box::new(tls))
+    } else {
+        RedisStream::Tcp(tcp)
+    };
+
+    let mut conn = RedisConn {
+        reader: BufReader::new(stream),
+        selected_db: 0,
+        interrupted: false,
+    };
+
+    let username = cfg
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty());
+    if let Some(pass) = secrets.password.as_deref().filter(|p| !p.is_empty()) {
+        match username {
+            Some(user) => {
+                conn.send_cmd(&["AUTH", user, pass]).await?;
+            }
+            None => {
+                conn.send_cmd(&["AUTH", pass]).await?;
+            }
+        }
+    }
+
+    let default_db = default_db_index(cfg);
+    if default_db != 0 {
+        conn.select_db(default_db).await?;
+    }
+    conn.send_cmd(&["PING"]).await?;
+
+    Ok(conn)
+}
+
 /// Async Redis / Valkey adapter.
 pub struct RedisDriver {
     conn: Mutex<RedisConn>,
     default_db: u32,
-    _tunnel: Option<ActiveTunnel>,
+    cfg: ConnectionConfig,
+    secrets: ResolvedSecrets,
+    tunnel: Option<ActiveTunnel>,
 }
 
 impl RedisDriver {
@@ -261,76 +351,40 @@ impl RedisDriver {
         secrets: &ResolvedSecrets,
         ssh: Arc<SshTunnelManager>,
     ) -> Result<Self> {
-        let host = cfg
-            .host
-            .as_deref()
-            .map(str::trim)
-            .filter(|h| !h.is_empty())
-            .unwrap_or("127.0.0.1")
-            .to_string();
+        let host = redis_host(cfg);
         let port = cfg.port.unwrap_or(DEFAULT_REDIS_PORT);
         let tunnel = ssh.open_for_connection(cfg, secrets, &host, port).await?;
-        let (connect_host, connect_port) = match &tunnel {
-            Some(t) => ("127.0.0.1".to_string(), t.local_port()),
-            None => (host.clone(), port),
-        };
-        let addr = format!("{connect_host}:{connect_port}");
-        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
-            .await
-            .map_err(|_| MantaError::Connection(format!("Redis connect timed out: {addr}")))?
-            .map_err(|e| MantaError::Connection(format!("Redis connect failed ({addr}): {e}")))?;
-        let _ = tcp.set_nodelay(true);
-
-        let stream = if cfg.tls.enabled {
-            let tls_cfg = build_rustls_config(&cfg.tls, secrets.tls_client_key_pem.as_deref())?;
-            let connector = TlsConnector::from(Arc::new(tls_cfg));
-            let server_name = ServerName::try_from(host.clone())
-                .map_err(|_| MantaError::Connection(format!("invalid TLS host '{host}'")))?;
-            let tls = connector
-                .connect(server_name, tcp)
-                .await
-                .map_err(|e| MantaError::Connection(format!("Redis TLS handshake failed: {e}")))?;
-            RedisStream::Tls(Box::new(tls))
-        } else {
-            RedisStream::Tcp(tcp)
-        };
-
-        let mut conn = RedisConn {
-            reader: BufReader::new(stream),
-            selected_db: 0,
-        };
-
-        let username = cfg
-            .username
-            .as_deref()
-            .map(str::trim)
-            .filter(|u| !u.is_empty());
-        if let Some(pass) = secrets.password.as_deref().filter(|p| !p.is_empty()) {
-            match username {
-                Some(user) => {
-                    conn.send_cmd(&["AUTH", user, pass]).await?;
-                }
-                None => {
-                    conn.send_cmd(&["AUTH", pass]).await?;
-                }
-            }
-        }
-
-        let default_db = cfg
-            .default_database
-            .as_deref()
-            .map(parse_db_index)
-            .unwrap_or(0);
-        if default_db != 0 {
-            conn.select_db(default_db).await?;
-        }
-        conn.send_cmd(&["PING"]).await?;
+        let conn = open_conn(cfg, secrets, tunnel.as_ref()).await?;
 
         Ok(Self {
             conn: Mutex::new(conn),
-            default_db,
-            _tunnel: tunnel,
+            default_db: default_db_index(cfg),
+            cfg: cfg.clone(),
+            secrets: secrets.clone(),
+            tunnel,
         })
+    }
+
+    /// Locks the connection, replacing it first if it was interrupted. The interrupted command
+    /// is never sent again.
+    async fn lock(&self) -> Result<MutexGuard<'_, RedisConn>> {
+        let mut conn = self.conn.lock().await;
+        if conn.interrupted {
+            *conn = open_conn(&self.cfg, &self.secrets, self.tunnel.as_ref()).await?;
+        }
+        Ok(conn)
+    }
+
+    /// Locks the connection with `database` selected.
+    async fn session(&self, database: &str) -> Result<MutexGuard<'_, RedisConn>> {
+        let db_idx = if database.trim().is_empty() {
+            self.default_db
+        } else {
+            parse_db_index(database)
+        };
+        let mut conn = self.lock().await?;
+        conn.select_db(db_idx).await?;
+        Ok(conn)
     }
 
     async fn scan_keys(conn: &mut RedisConn, pattern: &str, max_keys: usize) -> Result<Vec<String>> {
@@ -723,7 +777,7 @@ impl DriverAdapter for RedisDriver {
     }
 
     async fn list_databases(&self) -> Result<Vec<String>> {
-        let mut conn = self.conn.lock().await;
+        let mut conn = self.lock().await?;
         let count = match conn.send_cmd(&["CONFIG", "GET", "databases"]).await {
             Ok(RespValue::Array(Some(items))) if items.len() >= 2 => items[1]
                 .as_i64()
@@ -736,13 +790,8 @@ impl DriverAdapter for RedisDriver {
     }
 
     async fn get_schema(&self, database: &str, object: Option<&str>) -> Result<SchemaSummary> {
-        let db_idx = if database.trim().is_empty() {
-            self.default_db
-        } else {
-            parse_db_index(database)
-        };
-        let mut conn = self.conn.lock().await;
-        conn.select_db(db_idx).await?;
+        let mut conn = self.session(database).await?;
+        let db_idx = conn.selected_db;
 
         if let Some(obj) = object {
             return Ok(SchemaSummary {
@@ -795,13 +844,7 @@ impl DriverAdapter for RedisDriver {
 
     async fn fetch_page(&self, database: &str, req: PageRequest) -> Result<QueryResult> {
         let start = Instant::now();
-        let db_idx = if database.trim().is_empty() {
-            self.default_db
-        } else {
-            parse_db_index(database)
-        };
-        let mut conn = self.conn.lock().await;
-        conn.select_db(db_idx).await?;
+        let mut conn = self.session(database).await?;
 
         let pattern = match req.filter.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
             Some(f) => {
@@ -886,13 +929,7 @@ impl DriverAdapter for RedisDriver {
                 tokens[0]
             )));
         }
-        let db_idx = if database.trim().is_empty() {
-            self.default_db
-        } else {
-            parse_db_index(database)
-        };
-        let mut conn = self.conn.lock().await;
-        conn.select_db(db_idx).await?;
+        let mut conn = self.session(database).await?;
 
         let start = Instant::now();
         let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
@@ -910,13 +947,7 @@ impl DriverAdapter for RedisDriver {
         if tokens.is_empty() {
             return Err(MantaError::QueryRejected("empty Redis command".into()));
         }
-        let db_idx = if database.trim().is_empty() {
-            self.default_db
-        } else {
-            parse_db_index(database)
-        };
-        let mut conn = self.conn.lock().await;
-        conn.select_db(db_idx).await?;
+        let mut conn = self.session(database).await?;
 
         let start = Instant::now();
         let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
@@ -942,13 +973,7 @@ impl DriverAdapter for RedisDriver {
         _table: &str,
         mutations: &[RowMutation],
     ) -> Result<u64> {
-        let db_idx = if database.trim().is_empty() {
-            self.default_db
-        } else {
-            parse_db_index(database)
-        };
-        let mut conn = self.conn.lock().await;
-        conn.select_db(db_idx).await?;
+        let mut conn = self.session(database).await?;
 
         let mut applied = 0u64;
         for m in mutations {
@@ -1036,22 +1061,59 @@ mod tests {
     use manta_core::driver::{RowDelete, RowInsert};
     use tokio::net::TcpListener;
 
-    type MockRedisStore = Arc<Mutex<BTreeMap<String, (String, i64, String)>>>;
+    type MockRedisStore = Arc<std::sync::Mutex<BTreeMap<String, (String, i64, String)>>>;
 
-    async fn spawn_mock_redis() -> (u16, tokio::task::JoinHandle<()>) {
+    #[derive(Clone, Default)]
+    struct Mock {
+        store: MockRedisStore,
+        /// Every command received, with the database its connection had selected.
+        log: Arc<std::sync::Mutex<Vec<(u32, Vec<String>)>>>,
+        /// A command line whose next reply is held back.
+        delayed: Arc<std::sync::Mutex<Option<String>>>,
+    }
+
+    impl Mock {
+        fn delay(&self, command: &str) {
+            *self.delayed.lock().unwrap() = Some(command.into());
+        }
+
+        fn log(&self) -> Vec<(u32, Vec<String>)> {
+            self.log.lock().unwrap().clone()
+        }
+    }
+
+    async fn connect_mock() -> (RedisDriver, Mock, tokio::task::JoinHandle<()>) {
+        let (port, mock, handle) = spawn_mock_redis().await;
+        let mut cfg = ConnectionConfig::new("redis-test", EngineKind::Redis, EnvTag::Local);
+        cfg.host = Some("127.0.0.1".into());
+        cfg.port = Some(port);
+        let ssh = Arc::new(SshTunnelManager::new(
+            Vec::new(),
+            std::env::temp_dir().join("manta-redis-test-kh"),
+        ));
+        let drv = RedisDriver::connect(&cfg, &ResolvedSecrets::default(), ssh)
+            .await
+            .unwrap();
+        (drv, mock, handle)
+    }
+
+    async fn spawn_mock_redis() -> (u16, Mock, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let store: MockRedisStore = Arc::new(Mutex::new({
-            let mut m = BTreeMap::new();
+        let mock = Mock::default();
+        {
+            let mut m = mock.store.lock().unwrap();
             m.insert("user:1".into(), ("string".into(), 120, "alice".into()));
             m.insert("user:2".into(), ("hash".into(), -1, "name=bob".into()));
             m.insert("session:abc".into(), ("list".into(), 60, "a,b".into()));
-            m
-        }));
+        }
+        let server = mock.clone();
         let handle = tokio::spawn(async move {
             while let Ok((sock, _)) = listener.accept().await {
-                let store = store.clone();
+                let server = server.clone();
                 tokio::spawn(async move {
+                    let store = server.store.clone();
+                    let mut db = 0;
                     let mut reader = BufReader::new(RedisStream::Tcp(sock));
                     while let Ok(RespValue::Array(Some(args))) = read_resp(&mut reader).await {
                         let toks: Vec<String> =
@@ -1060,6 +1122,10 @@ mod tests {
                             .first()
                             .map(|s| s.to_ascii_uppercase())
                             .unwrap_or_default();
+                        server.log.lock().unwrap().push((db, toks.clone()));
+                        if cmd == "SELECT" {
+                            db = toks.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+                        }
                         let reply: Vec<u8> = match cmd.as_str() {
                             "PING" => b"+PONG\r\n".to_vec(),
                             "SELECT" | "AUTH" => b"+OK\r\n".to_vec(),
@@ -1067,7 +1133,7 @@ mod tests {
                             "SCAN" => {
                                 let pat = toks.get(3).map(String::as_str).unwrap_or("*");
                                 let prefix = pat.trim_end_matches('*');
-                                let guard = store.lock().await;
+                                let guard = store.lock().unwrap();
                                 let matched: Vec<String> = guard
                                     .keys()
                                     .filter(|k| pat == "*" || k.starts_with(prefix))
@@ -1081,7 +1147,7 @@ mod tests {
                             }
                             "TYPE" => {
                                 let k = toks.get(1).cloned().unwrap_or_default();
-                                let guard = store.lock().await;
+                                let guard = store.lock().unwrap();
                                 let ty = guard
                                     .get(&k)
                                     .map(|e| e.0.as_str())
@@ -1090,13 +1156,13 @@ mod tests {
                             }
                             "TTL" => {
                                 let k = toks.get(1).cloned().unwrap_or_default();
-                                let guard = store.lock().await;
+                                let guard = store.lock().unwrap();
                                 let ttl = guard.get(&k).map(|e| e.1).unwrap_or(-2);
                                 format!(":{ttl}\r\n").into_bytes()
                             }
                             "GET" => {
                                 let k = toks.get(1).cloned().unwrap_or_default();
-                                let guard = store.lock().await;
+                                let guard = store.lock().unwrap();
                                 match guard.get(&k) {
                                     Some((_, _, v)) => format!("${}\r\n{v}\r\n", v.len()).into_bytes(),
                                     None => b"$-1\r\n".to_vec(),
@@ -1111,7 +1177,7 @@ mod tests {
                             "SET" => {
                                 let k = toks.get(1).cloned().unwrap_or_default();
                                 let v = toks.get(2).cloned().unwrap_or_default();
-                                let mut guard = store.lock().await;
+                                let mut guard = store.lock().unwrap();
                                 let ttl = guard.get(&k).map(|e| e.1).unwrap_or(-1);
                                 guard.insert(k, ("string".into(), ttl, v));
                                 b"+OK\r\n".to_vec()
@@ -1119,7 +1185,7 @@ mod tests {
                             "EXPIRE" => {
                                 let k = toks.get(1).cloned().unwrap_or_default();
                                 let ttl = toks.get(2).and_then(|s| s.parse().ok()).unwrap_or(-1);
-                                let mut guard = store.lock().await;
+                                let mut guard = store.lock().unwrap();
                                 if let Some(e) = guard.get_mut(&k) {
                                     e.1 = ttl;
                                 }
@@ -1127,7 +1193,7 @@ mod tests {
                             }
                             "PERSIST" => {
                                 let k = toks.get(1).cloned().unwrap_or_default();
-                                let mut guard = store.lock().await;
+                                let mut guard = store.lock().unwrap();
                                 if let Some(e) = guard.get_mut(&k) {
                                     e.1 = -1;
                                 }
@@ -1135,34 +1201,29 @@ mod tests {
                             }
                             "DEL" => {
                                 let k = toks.get(1).cloned().unwrap_or_default();
-                                let mut guard = store.lock().await;
+                                let mut guard = store.lock().unwrap();
                                 let removed = i64::from(guard.remove(&k).is_some());
                                 format!(":{removed}\r\n").into_bytes()
                             }
                             _ => b"-ERR unknown command\r\n".to_vec(),
                         };
+                        let line = toks.join(" ");
+                        let held = server.delayed.lock().unwrap().take_if(|d| *d == line);
+                        if held.is_some() {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
                         let _ = reader.get_mut().write_all(&reply).await;
                         let _ = reader.get_mut().flush().await;
                     }
                 });
             }
         });
-        (port, handle)
+        (port, mock, handle)
     }
 
     #[tokio::test]
     async fn redis_driver_end_to_end_key_browser_ttl_and_cli() {
-        let (port, handle) = spawn_mock_redis().await;
-        let mut cfg = ConnectionConfig::new("redis-test", EngineKind::Redis, EnvTag::Local);
-        cfg.host = Some("127.0.0.1".into());
-        cfg.port = Some(port);
-        let ssh = Arc::new(SshTunnelManager::new(
-            Vec::new(),
-            std::env::temp_dir().join("manta-redis-test-kh"),
-        ));
-        let drv = RedisDriver::connect(&cfg, &ResolvedSecrets::default(), ssh)
-            .await
-            .unwrap();
+        let (drv, _mock, handle) = connect_mock().await;
 
         assert_eq!(drv.engine(), EngineKind::Redis);
         assert_eq!(drv.capabilities().data_model, DataModel::KeyValue);
@@ -1234,6 +1295,44 @@ mod tests {
         assert_eq!(added.rows[0][0], Value::Text("carol".into()));
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_command_does_not_shift_later_replies() {
+        let (drv, mock, _server) = connect_mock().await;
+        mock.delay("GET user:2");
+        let dropped = tokio::time::timeout(
+            Duration::from_millis(100),
+            drv.execute_read("db0", "GET user:2", None),
+        )
+        .await;
+        assert!(dropped.is_err());
+
+        let got = drv.execute_read("db0", "GET user:1", None).await.unwrap();
+        assert_eq!(got.rows[0][0], Value::Text("alice".into()));
+        let sent = mock.log().iter().filter(|(_, c)| c.join(" ") == "GET user:2").count();
+        assert_eq!(sent, 1);
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_select_does_not_leave_the_wrong_database() {
+        let (drv, mock, _server) = connect_mock().await;
+        mock.delay("SELECT 1");
+        let dropped = tokio::time::timeout(
+            Duration::from_millis(100),
+            drv.execute_write("db1", "SET a 1"),
+        )
+        .await;
+        assert!(dropped.is_err());
+
+        drv.execute_write("db0", "SET b 2").await.unwrap();
+        let writes: Vec<(u32, String)> = mock
+            .log()
+            .into_iter()
+            .filter(|(_, c)| c[0] == "SET")
+            .map(|(db, c)| (db, c.join(" ")))
+            .collect();
+        assert_eq!(writes, vec![(0, "SET b 2".to_string())]);
     }
 
     #[test]
