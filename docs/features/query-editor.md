@@ -113,7 +113,7 @@ Redis autocomplete (`ClassifierKind::RedisCli`) works on the current line:
 3. For the others, `allowed_words` walks through `args` of the table and tells which words can stand there. `KEY_NAMES` are keys. `numkeys` counts the keys after it, and `STREAMS` is followed by as many keys as IDs. Highlighting uses the same function.
 4. Key names come from the open key browsers of the same `WorktreeKey` (`KeyTabs`, weak handles that the shell shares) at that moment, at most 50 in byte order. Nothing is copied, and completion sends no command.
 5. The menu selects its first row, and Enter and Tab accept it. So the first row at a typed key is the text as typed, and there is no menu if no other key fits. Never put another key first: `RENAME tmp user:1` and Enter would overwrite `user:10`.
-6. The menu opens after any typed character. After a space it opens only if the command still needs an argument (`GET `, not `DEL a ` or `SET k v `), so that Enter makes a new line. The options of `SET k v ` appear with their first letter. No shortcut opens the menu by hand: the editor has the action `ShowCompletions`, but no key is bound to it.
+6. The menu opens after any typed character. After a space it opens only if the command still needs an argument (`GET `, not `DEL a ` or `SET k v `) and nothing else follows on the line, so that Enter makes a new line. The options of `SET k v ` appear with their first letter. No shortcut opens the menu by hand: the editor has the action `ShowCompletions`, but no key is bound to it.
 
 On Postgres, objects outside `public` are labelled `schema.name` (`unqualified_object_label`). The schema comes from `QuerySeed::schema` and is replaced via `QueryView::set_schema`.
 

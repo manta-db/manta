@@ -617,14 +617,16 @@ impl<'a> RedisCursor<'a> {
         })
     }
 
-    /// Whether the menu opens here by itself. After a space it does so only if the command still
-    /// needs an argument, so that Enter makes a new line after a finished one.
+    /// Whether the menu opens here by itself. After a space it does so only at the end of a line
+    /// whose command still needs an argument, so that Enter adds nothing to a finished one.
     pub fn opens_menu(&self) -> bool {
         let args: Vec<&KvBytes> = self.args.iter().collect();
+        let at_end = self.at + 1 == args.len();
         !self.replaced.is_empty()
-            || find_command(&args[..self.at]).is_none_or(|(command, words)| {
-                !allowed_words(command.args, &args[words..])[self.at - words].end
-            })
+            || at_end
+                && find_command(&args[..self.at]).is_none_or(|(command, words)| {
+                    !allowed_words(command.args, &args[words..])[self.at - words].end
+                })
     }
 
     /// The summary of the command or subcommand `label`, if that is offered here.
@@ -1155,7 +1157,11 @@ mod tests {
 
     #[test]
     fn the_menu_opens_after_a_space_only_for_a_missing_argument() {
-        let opens = |text: &str| RedisCursor::at(text, text.len()).unwrap().opens_menu();
+        let opens = |text: &str| {
+            let offset = text.find('|').unwrap_or(text.len());
+            let text = text.replacen('|', "", 1);
+            RedisCursor::at(&text, offset).unwrap().opens_menu()
+        };
         for text in [
             "GET ",
             "CONFIG ",
@@ -1165,6 +1171,9 @@ mod tests {
             "XREAD STREAMS ",
             "SET k v E",
             "DEL a b",
+            "RENAME a |  ",
+            "RENAME a |\r\nGET b",
+            "DEL a| b",
         ] {
             assert!(opens(text), "{text}");
         }
@@ -1177,6 +1186,9 @@ mod tests {
             "COMMAND ",
             "ACL LOG ",
             "DBSIZE ",
+            "DEL | b",
+            "RENAME a | b",
+            "ZADD k | 1 m",
         ] {
             assert!(!opens(text), "{text}");
         }
