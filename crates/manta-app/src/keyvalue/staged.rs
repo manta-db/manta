@@ -496,7 +496,7 @@ mod tests {
 
     use manta_core::keyvalue::{KvBytes, KvOp, KvType};
 
-    use manta_core::connection::EngineKind;
+    use manta_core::connection::{EngineKind, EngineOptions};
 
     use super::*;
 
@@ -1246,6 +1246,13 @@ mod tests {
         assert!(!with(&|now| now.name = "sessions".into()));
         assert!(with(&|now| now.access_mode = AccessMode::ReadOnly));
         assert!(with(&|now| now.host = Some("other".into())));
+        let options = |json: &str| {
+            let options: EngineOptions = serde_json::from_str(json).unwrap();
+            with(&move |now| now.engine_options = Some(options.clone()))
+        };
+        assert!(options(r#"{"kind":"redis","topology":"cluster"}"#));
+        assert!(options(r#"{"kind":"redis","extra_nodes":["h2"]}"#));
+        assert!(!options(r#"{"kind":"redis","key_separator":"/"}"#));
         assert!(refusal(&edited, None, false).is_some(), "it was deleted");
         let mut read_only = edited.clone();
         read_only.access_mode = AccessMode::ReadOnly;

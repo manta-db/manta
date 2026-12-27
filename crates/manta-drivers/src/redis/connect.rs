@@ -63,6 +63,12 @@ impl Connector {
         secrets: &ResolvedSecrets,
         ssh: &SshTunnelManager,
     ) -> Result<Self> {
+        if let Some(why) = cfg.kv_topology().unsupported() {
+            return Err(MantaError::Unsupported(why.into()));
+        }
+        if let Some((_, why)) = cfg.topology_problems().into_iter().next() {
+            return Err(MantaError::Unsupported(why));
+        }
         let port = cfg.port.unwrap_or(DEFAULT_REDIS_PORT);
         Ok(Self {
             tunnel: ssh.open_for_connection(cfg, secrets, &redis_host(cfg), port).await?,

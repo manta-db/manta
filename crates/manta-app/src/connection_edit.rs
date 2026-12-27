@@ -1,6 +1,6 @@
 //! GPUI-free classification of what an edit changed, so the shell knows what to refresh.
 
-use manta_core::connection::{AccessMode, ConnectionConfig};
+use manta_core::connection::{AccessMode, ConnectionConfig, EngineOptions};
 
 /// What differs between the saved config and the edited one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -10,10 +10,36 @@ pub struct ConnectionChange {
     pub scope: bool,
     /// Anything that affects how the connection is made (or a secret): drop the cached driver.
     pub details: bool,
+    /// Only the names of keys are split differently: the server stays the same.
+    pub key_separator: bool,
     /// The new access mode is read-only and the old one was not.
     pub became_read_only: bool,
     /// The project repo path changed: applies to agents launched afterwards.
     pub repo_path: bool,
+}
+
+/// The options that affect how the connection is made, without the ones that say nothing new.
+fn connect_options(cfg: &ConnectionConfig) -> Option<EngineOptions> {
+    let options = cfg.engine_options.clone()?;
+    // Each field by name, so that a new one has to be sorted in here.
+    let EngineOptions::Redis {
+        topology,
+        extra_nodes,
+        sentinel_master,
+        sentinel_uses_auth,
+        key_separator: _,
+    } = options
+    else {
+        return Some(options);
+    };
+    EngineOptions::Redis {
+        topology,
+        extra_nodes,
+        sentinel_master,
+        sentinel_uses_auth,
+        key_separator: None,
+    }
+    .unless_default()
 }
 
 /// Compares `old` and `new`; `secrets_edited` is true when any secret was set or cleared.
@@ -40,7 +66,9 @@ pub fn classify_change(
             || old.ssh_profile_id != new.ssh_profile_id
             || old.aws_iam != new.aws_iam
             || old.socks5_proxy != new.socks5_proxy
+            || connect_options(old) != connect_options(new)
             || secrets_edited,
+        key_separator: old.key_separator() != new.key_separator(),
         became_read_only: new.access_mode == AccessMode::ReadOnly
             && old.access_mode != AccessMode::ReadOnly,
         repo_path: old.project_repo_path != new.project_repo_path,
@@ -79,8 +107,11 @@ pub fn apply_steps(change: ConnectionChange) -> Vec<ApplyStep> {
     } else if change.details {
         steps.push(ApplyStep::RejectPending(SETTINGS_CHANGED_NOTE));
     }
-    if change.details {
+    // The driver splits the key names of the sidebar.
+    if change.details || change.key_separator {
         steps.push(ApplyStep::RetireDriver);
+    }
+    if change.details {
         steps.push(ApplyStep::ReloadTrees);
     }
     steps
@@ -199,5 +230,66 @@ mod tests {
             username: None,
         });
         assert!(classify_change(&base, &c5, false).details);
+    }
+
+    fn changed(
+        base: &ConnectionConfig,
+        change: impl FnOnce(&mut ConnectionConfig),
+    ) -> ConnectionChange {
+        let mut new = base.clone();
+        change(&mut new);
+        classify_change(base, &new, false)
+    }
+
+    #[test]
+    fn options_that_lead_to_another_server_are_details() {
+        let mut redis = sample_cfg();
+        redis.engine = EngineKind::Redis;
+        let with = |json: serde_json::Value| {
+            let options = serde_json::from_value(json).unwrap();
+            move |c: &mut ConnectionConfig| c.engine_options = Some(options)
+        };
+        let reconnect = [
+            ApplyStep::RejectPending(SETTINGS_CHANGED_NOTE),
+            ApplyStep::RetireDriver,
+            ApplyStep::ReloadTrees,
+        ];
+        assert!(changed(&redis, |c| c.host = Some("other".into())).details);
+        for options in [
+            serde_json::json!({"kind": "redis", "topology": "cluster"}),
+            serde_json::json!({"kind": "redis", "extra_nodes": ["h2"]}),
+            serde_json::json!({"kind": "redis", "sentinel_master": "m"}),
+            serde_json::json!({"kind": "redis", "sentinel_uses_auth": true}),
+        ] {
+            let change = changed(&redis, with(options.clone()));
+            assert!(change.details, "{options}");
+            assert_eq!(apply_steps(change), reconnect);
+        }
+        // What an older file says, and what is saved now.
+        let same = changed(&redis, with(serde_json::json!({"kind": "redis"})));
+        assert_eq!(same, ConnectionChange::default());
+
+        let mut clickhouse = sample_cfg();
+        clickhouse.engine = EngineKind::ClickHouse;
+        with(serde_json::json!({"kind": "click_house", "native_port": 9000}))(&mut clickhouse);
+        assert_eq!(changed(&clickhouse, |_| {}), ConnectionChange::default());
+        let other = serde_json::json!({"kind": "click_house", "native_port": 9001});
+        assert_eq!(apply_steps(changed(&clickhouse, with(other))), reconnect);
+        assert!(changed(&clickhouse, |c| c.engine_options = None).details);
+    }
+
+    #[test]
+    fn another_key_separator_only_gets_a_new_driver() {
+        let mut redis = sample_cfg();
+        redis.engine = EngineKind::Redis;
+        let separator = |text: &str| {
+            let json = serde_json::json!({"kind": "redis", "key_separator": text});
+            let options = serde_json::from_value(json).unwrap();
+            move |c: &mut ConnectionConfig| c.engine_options = Some(options)
+        };
+        let change = changed(&redis, separator("/"));
+        assert!(!change.details && change.key_separator);
+        assert_eq!(apply_steps(change), [ApplyStep::RetireDriver]);
+        assert_eq!(changed(&redis, separator(":")), ConnectionChange::default());
     }
 }

@@ -614,7 +614,8 @@ pub(crate) fn should_resolve_redshift_iam(
                     | EngineOptions::BigQuery { .. }
                     | EngineOptions::Databricks { .. }
                     | EngineOptions::Athena { .. }
-                    | EngineOptions::MongoDb { .. },
+                    | EngineOptions::MongoDb { .. }
+                    | EngineOptions::Redis { .. },
                 ) => cfg.aws_iam.is_some() && password_empty,
             }
         }

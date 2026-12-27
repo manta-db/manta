@@ -181,6 +181,10 @@ impl KeyList {
         }
     }
 
+    pub fn separator(&self) -> &str {
+        &self.separator
+    }
+
     /// Starts a scan. The same pattern again is a refresh, which keeps the toggled folders.
     pub fn begin(&mut self, pattern: &str) -> u64 {
         if pattern != self.pattern {

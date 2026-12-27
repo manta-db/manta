@@ -150,6 +150,7 @@ pub fn field_tab(field: Field) -> FormTab {
         Field::Name
         | Field::Host
         | Field::Port
+        | Field::Database
         | Field::FilePath
         | Field::ExtraField(_)
         | Field::CloudField(_) => FormTab::General,

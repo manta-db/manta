@@ -56,7 +56,7 @@ A connection is a persisted `ConnectionConfig`: JSON with no secrets, plus one s
    - Server engines: General, Ssh, Tls, Safety.
    - File engines: General, Safety (SQLite also has Ssh).
    - Cloud engines (Snowflake, BigQuery, Databricks, Athena): fields and auth modes come from the engine's declarative `CloudFormSpec`; there is no Ssh tab. Interactive auth modes use the PKCE browser flow in `manta-drivers` and store tokens in the keyring.
-   - Engine-specific settings (`EngineSpec::server_extra_fields`, for example MongoDB's replica set) are saved in `ConnectionConfig::engine_options` (`EngineOptions`).
+   - Engine-specific settings (`EngineSpec::server_extra_fields`, for example MongoDB's replica set) are saved in `ConnectionConfig::engine_options` (`EngineOptions`). A field can be a `CloudFieldKind::Select` or `Toggle`. `ConnectionForm::shows_extra_field` hides fields that do not apply now. A hidden field keeps its value, and its error shows under the name.
    - SQLite additionally gets Ssh, for remote SQLite over SSH.
    - The Ssh tab carries a `TunnelMode` (Off / Ssh / Command). SSH-profile, SOCKS5 and IAM fields are also on the form.
 3. Paste URL: `parse_for_engine` → `apply_url`.
@@ -64,6 +64,7 @@ A connection is a persisted `ConnectionConfig`: JSON with no secrets, plus one s
    - TLS flags: `sslmode=require|verify-*`, `ssl`, `useSSL` or `tls` set to `true` or `1`. The schemes `clickhouses`, `rediss` and `mongodb+srv` also imply TLS.
    - File engines accept `sqlite:`, `file:` and `duckdb:` paths.
    - `apply_url` only overwrites the fields the URL gave. It can switch TLS and SSH on, never off.
+   - Redis: `?topology=cluster|sentinel&master=…&nodes=h2:6379,h3`. `connection_url` writes them only for Cluster and Sentinel. A URL without `topology` resets `REDIS_URL_FIELDS` to Standalone, so no old node stays. The key separator and `sentinel_uses_auth` are not in the URL. Settings that cannot work, and an unknown topology, are `UrlError::Invalid`.
 4. Test (`ConnectionFormView::test_connection`):
    - In `spawn_blocking`: `to_config_and_secrets` (new connection), or `to_config_and_edits` + `store.merged_secrets` (edit). The work is off the UI thread because reading the mTLS key file and the keyring blocks.
    - Then `ConnectionManager::test`.
@@ -73,7 +74,7 @@ A connection is a persisted `ConnectionConfig`: JSON with no secrets, plus one s
    - New: `store.save(cfg, secrets)`.
    - Edit: `store.update(cfg, SecretEdits)`. `to_config_and_edits` keeps the original's `id`, `secret_ref`, `engine` and `credential_source`.
    - The view emits `FormEvent::Saved` / `Updated{old,new,secrets_edited}`.
-   - The shell runs `classify_change`, then `apply_steps`. A `details` change rejects pending approvals and runs `ConnectionManager::retire` and a tree reload. A downgrade to read-only rejects pending approvals with `READ_ONLY_NOTE`.
+   - The shell runs `classify_change`, then `apply_steps`. A `details` change (also in `engine_options`) rejects pending approvals and runs `ConnectionManager::retire` and a tree reload. Another Redis key separator alone only retires the driver: staged saves and a running restore go on, and the sidebar uses it after a refresh. A downgrade to read-only rejects pending approvals with `READ_ONLY_NOTE`.
 6. Delete: `store.delete(id)` removes the keyring blob first, then the JSON row. `delete_message(DeleteImpact)` gives the confirm text.
 
 ### Connect-time resolution
@@ -170,6 +171,9 @@ Then the driver factory calls `SshTunnelManager::open_for_connection`:
 - `ConnectionManager::test` and `driver` load and resolve config in `spawn_blocking`. The keyring and the credential CLIs block, so never call them on the UI thread.
 - `credential_source` has no form UI: it is preserved from the original on edit (`to_config_and_edits`).
 - Serde backward compatibility: every newer `ConnectionConfig` field uses `#[serde(default, skip_serializing_if)]`. `connection_config_deserializes_legacy_json_without_org_fields` guards this. Keep new fields optional.
+- An older Manta cannot read `connections.json` when it holds a kind of `EngineOptions` that it does not know. So Redis options that are all the default are saved as `None` (`EngineOptions::unless_default`).
+- Redis Cluster and Sentinel: `keyvalue::SUPPORTED_TOPOLOGIES` is the one list of what works. The form offers these. For the others it shows a notice and keeps the settings, and the driver and the CLI tab refuse to connect (`KvTopology::unsupported`), so they are never used as one server. `ConnectionConfig::topology_problems` has the rules that the form, the URL and the driver share: no tunnel or proxy, only database 0 for Cluster, a master name for Sentinel, valid nodes.
+- Read the key separator with `ConnectionConfig::key_separator`: blank means `:`, anything else is used exactly. It can hold `*` or `[`, so escape it in every glob, above all in the pattern of a delete.
 - Tags: `normalize_tags` splits commas, trims, truncates to `MAX_TAG_CHARS` (48 chars), dedups case-insensitively, and caps at `MAX_CONNECTION_TAGS` (16).
 - `fingerprint`: hosts `localhost`, `::1`, `0.0.0.0` and `::` normalize to `127.0.0.1`. A missing port uses `default_port`. File paths are canonicalized, with a lexical fallback. The fingerprint is used by import dedup and by project detection.
 - `UrlError` text never includes the URL, because the URL may hold a password. Errors that the view shows from secret reads are replaced with a generic message.

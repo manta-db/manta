@@ -162,6 +162,7 @@ fn apply_steps_read_only_and_details() {
     let change = ConnectionChange {
         scope: true,
         details: true,
+        key_separator: false,
         became_read_only: true,
         repo_path: true,
     };

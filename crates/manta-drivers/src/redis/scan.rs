@@ -698,8 +698,8 @@ mod tests {
     use tokio::sync::mpsc;
 
     use crate::redis::RedisDriver;
-    use crate::redis::mock::{Mock, scan_reply};
-    use crate::redis::tests::connect_mock;
+    use crate::redis::mock::{Mock, scan_reply, spawn_mock_redis};
+    use crate::redis::tests::{connect_mock, connect_with};
 
     const NO_DELAY: Duration = Duration::ZERO;
     const MIB: usize = 1024 * 1024;
@@ -1258,6 +1258,29 @@ mod tests {
             fetch(&drv, object).await;
             stream(&drv, object, 10).await;
             assert_eq!(mock.times(&format!("SCAN 0 MATCH {object} COUNT 500")), 2, "{object}");
+        }
+    }
+
+    #[tokio::test]
+    async fn prefixes_end_at_the_separator_of_the_connection() {
+        let keys: [&[u8]; 7] =
+            [b"a::1", b"a::b::2", b"b:c::1", b"x/1", b"*[1", b"::1", b"plain:1"];
+        for (separator, expected) in [
+            ("::", vec!["*", "a::*", "b:c::*"]),
+            ("/", vec!["*", "x/*"]),
+            // Part of a pattern would match keys of other prefixes.
+            ("*[", vec!["*"]),
+            ("[", vec!["*", r"\*\[*"]),
+            ("  ", vec!["*", "a:*", "b:*", "plain:*"]),
+        ] {
+            let (port, mock, _server) = spawn_mock_redis().await;
+            let options = serde_json::json!({"kind": "redis", "key_separator": separator});
+            let options = serde_json::from_value(options).unwrap();
+            let drv = connect_with(port, Default::default(), Some(options)).await.unwrap();
+            answer_in_turn(&mock, "SCAN", vec![scan_reply(0, &keys)]);
+            let schema = drv.get_schema("db0", None).await.unwrap();
+            let objects: Vec<&str> = schema.objects.iter().map(|o| o.name.as_str()).collect();
+            assert_eq!(objects, expected, "{separator:?}");
         }
     }
 

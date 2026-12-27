@@ -13,6 +13,7 @@ use crate::engine_spec::{
     POSTGRES_SPEC, PRESTO_SPEC, QUESTDB_SPEC, REDIS_SPEC, REDSHIFT_SPEC, SNOWFLAKE_SPEC,
     SQLITE_SPEC, STARROCKS_SPEC, TRINO_SPEC,
 };
+use crate::keyvalue::{KvTopology, parse_db_index, parse_node};
 
 /// Supported database engines across tabular, document, and key-value models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -432,6 +433,35 @@ pub enum EngineOptions {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         read_preference: Option<String>,
     },
+    Redis {
+        #[serde(default)]
+        topology: KvTopology,
+        /// `host:port` of the other nodes or Sentinels. The port may be left out.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        extra_nodes: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sentinel_master: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sentinel_uses_auth: bool,
+        /// See [`ConnectionConfig::key_separator`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_separator: Option<String>,
+    },
+}
+
+impl EngineOptions {
+    /// `None` for Redis options that are all the default. An older Manta cannot read a file with
+    /// a kind of options that it does not know.
+    pub fn unless_default(self) -> Option<Self> {
+        let default = Self::Redis {
+            topology: KvTopology::default(),
+            extra_nodes: Vec::new(),
+            sentinel_master: None,
+            sentinel_uses_auth: false,
+            key_separator: None,
+        };
+        (self != default).then_some(self)
+    }
 }
 
 /// Persistent connection metadata (excluding raw secret material).
@@ -481,6 +511,9 @@ pub struct ConnectionConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_options: Option<EngineOptions>,
 }
+
+/// What splits the names of keys into folders when a connection does not say it.
+pub const DEFAULT_KEY_SEPARATOR: &str = ":";
 
 /// Agent read time limit given to new and pre-existing connections.
 pub const DEFAULT_AGENT_QUERY_TIMEOUT_SECS: u32 = 30;
@@ -572,6 +605,70 @@ impl ConnectionConfig {
             socks5_proxy: None,
             engine_options: None,
         }
+    }
+
+    pub fn kv_topology(&self) -> KvTopology {
+        if let Some(EngineOptions::Redis { topology, .. }) = &self.engine_options {
+            *topology
+        } else {
+            KvTopology::Standalone
+        }
+    }
+
+    /// What splits the names of keys into folders.
+    pub fn key_separator(&self) -> &str {
+        if let Some(EngineOptions::Redis { key_separator: Some(text), .. }) = &self.engine_options
+            && !text.trim().is_empty()
+        {
+            text
+        } else {
+            DEFAULT_KEY_SEPARATOR
+        }
+    }
+
+    /// Why Cluster or Sentinel cannot work with these settings. Each problem comes with the id of
+    /// its form field: `database`, or one of `EngineSpec::server_extra_fields`.
+    pub fn topology_problems(&self) -> Vec<(&'static str, String)> {
+        let Some(EngineOptions::Redis { topology, extra_nodes, sentinel_master, .. }) =
+            &self.engine_options
+        else {
+            return Vec::new();
+        };
+        let mut problems = Vec::new();
+        let label = topology.label();
+        match topology {
+            KvTopology::Standalone => return problems,
+            KvTopology::Cluster => {
+                if parse_db_index(self.default_database.as_deref().unwrap_or_default()) != 0 {
+                    problems.push(("database", format!("{label} has only database 0")));
+                }
+            }
+            KvTopology::Sentinel => {
+                if sentinel_master.as_deref().is_none_or(|name| name.trim().is_empty()) {
+                    problems.push(("sentinel_master", format!("{label} needs a master name")));
+                }
+            }
+        }
+        let tunnel = if self.ssh.is_some() || self.ssh_profile_id.is_some() {
+            Some("an SSH tunnel")
+        } else if self.tunnel_command.is_some() {
+            Some("a tunnel command")
+        } else if self.socks5_proxy.is_some() {
+            Some("a SOCKS5 proxy")
+        } else {
+            None
+        };
+        if let Some(tunnel) = tunnel {
+            problems.push(("topology", format!("{label} cannot be used with {tunnel}")));
+        }
+        // A variable has its value only when connecting.
+        let known = extra_nodes.iter().filter(|node| !node.contains('$'));
+        if let Some(problem) =
+            known.filter_map(|node| parse_node(node, topology.default_port()).err()).next()
+        {
+            problems.push(("extra_nodes", problem));
+        }
+        problems
     }
 
     /// Returns true when a production connection is configured to auto-approve writes.
@@ -869,6 +966,147 @@ mod tests {
         assert_eq!(val["kind"], "mongo_db");
         let back: EngineOptions = serde_json::from_value(val).unwrap();
         assert_eq!(back, full);
+    }
+
+    fn redis(options: &str) -> ConnectionConfig {
+        let mut cfg = ConnectionConfig::new("cache", EngineKind::Redis, EnvTag::Local);
+        cfg.host = Some("h1".into());
+        cfg.port = Some(6379);
+        cfg.engine_options = Some(serde_json::from_str(options).unwrap());
+        cfg
+    }
+
+    #[test]
+    fn old_redis_connection_loads_as_standalone() {
+        let old = r#"{"id":"r1","name":"cache","engine":"Redis","env_tag":"Local","host":"h1",
+            "port":6379,"username":null,"default_database":null,"file_path":null,
+            "secret_ref":null,"tls":{"enabled":false,"danger_accept_invalid_certs":false},
+            "ssh":null,"project_repo_path":null,"access_mode":"ApprovalRequired"}"#;
+        let cfg: ConnectionConfig = serde_json::from_str(old).unwrap();
+        assert_eq!(cfg.engine_options, None);
+        assert_eq!(cfg.kv_topology(), KvTopology::Standalone);
+        assert_eq!(cfg.key_separator(), ":");
+        assert_eq!(cfg.topology_problems(), []);
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("engine_options"));
+    }
+
+    #[test]
+    fn redis_options_with_defaults_load_and_are_not_stored_again() {
+        for json in [
+            r#"{"kind":"redis"}"#,
+            r#"{"kind":"redis","topology":"standalone","extra_nodes":[],"sentinel_master":null,
+                "sentinel_uses_auth":false,"key_separator":null}"#,
+        ] {
+            let options: EngineOptions = serde_json::from_str(json).unwrap();
+            assert_eq!(options.unless_default(), None, "{json}");
+        }
+        let full = EngineOptions::Redis {
+            topology: KvTopology::Sentinel,
+            extra_nodes: vec!["h2:26379".into()],
+            sentinel_master: Some("mymaster".into()),
+            sentinel_uses_auth: true,
+            key_separator: Some("::".into()),
+        };
+        let json = serde_json::to_string(&full).unwrap();
+        assert_eq!(serde_json::from_str::<EngineOptions>(&json).unwrap(), full);
+        assert_eq!(full.clone().unless_default(), Some(full));
+    }
+
+    #[test]
+    fn a_blank_key_separator_is_the_default_and_others_are_exact() {
+        for (stored, used) in [("", ":"), ("  ", ":"), ("/", "/"), (" / ", " / "), ("::", "::")] {
+            let options = serde_json::json!({ "kind": "redis", "key_separator": stored });
+            assert_eq!(redis(&options.to_string()).key_separator(), used);
+        }
+    }
+
+    #[test]
+    fn topologies_have_an_id_that_reads_back() {
+        for topology in [KvTopology::Standalone, KvTopology::Cluster, KvTopology::Sentinel] {
+            assert_eq!(KvTopology::from_id(topology.id()), Some(topology));
+            assert_eq!(serde_json::to_value(topology).unwrap(), topology.id());
+        }
+        assert_eq!(KvTopology::from_id("foo"), None);
+        assert_eq!(KvTopology::Standalone.unsupported(), None);
+        let why = KvTopology::Cluster.unsupported();
+        assert_eq!(why, Some("Redis Cluster is not supported yet."));
+    }
+
+    #[test]
+    fn cluster_and_sentinel_problems_name_their_field() {
+        let cluster = r#"{"kind":"redis","topology":"cluster","extra_nodes":["h2","[::1]:7000"]}"#;
+        let sentinel = r#"{"kind":"redis","topology":"sentinel","sentinel_master":"m"}"#;
+        let found = |options: &str, change: &dyn Fn(&mut ConnectionConfig)| {
+            let mut cfg = redis(options);
+            change(&mut cfg);
+            cfg.topology_problems()
+        };
+        for database in ["", "0", "db0", "DB0"] {
+            let problems = found(cluster, &|c| c.default_database = Some(database.into()));
+            assert_eq!(problems, [], "{database}");
+        }
+        for database in ["1", "db1", " db15 "] {
+            let set = |c: &mut ConnectionConfig| c.default_database = Some(database.into());
+            let problems = found(cluster, &set);
+            assert_eq!((problems.len(), problems[0].0), (1, "database"), "{database}");
+            assert_eq!(found(sentinel, &set), []);
+        }
+        for json in [
+            r#"{"kind":"redis","topology":"sentinel"}"#,
+            r#"{"kind":"redis","topology":"sentinel","sentinel_master":" "}"#,
+        ] {
+            let problems = found(json, &|_| {});
+            assert_eq!((problems.len(), problems[0].0), (1, "sentinel_master"));
+        }
+
+        type Change = fn(&mut ConnectionConfig);
+        let tunnels: [(&str, Change); 4] = [
+            ("SSH tunnel", |c| c.ssh = Some(SshConfig::default())),
+            ("SSH tunnel", |c| c.ssh_profile_id = Some("p".into())),
+            ("SOCKS5 proxy", |c| {
+                c.socks5_proxy =
+                    Some(Socks5ProxyConfig { host: "p".into(), port: 1080, username: None })
+            }),
+            ("tunnel command", |c| {
+                c.tunnel_command = Some(TunnelCommandConfig {
+                    command: "x".into(),
+                    local_port: None,
+                    ready_timeout_secs: 1,
+                })
+            }),
+        ];
+        for (name, set) in tunnels {
+            for (options, label) in [(cluster, "Redis Cluster"), (sentinel, "Redis Sentinel")] {
+                let problems = found(options, &set);
+                assert_eq!((problems.len(), problems[0].0), (1, "topology"));
+                assert!(problems[0].1.contains(name) && problems[0].1.contains(label));
+            }
+            assert_eq!(found(r#"{"kind":"redis","key_separator":"/"}"#, &set), []);
+        }
+    }
+
+    #[test]
+    fn a_bad_node_is_named_and_a_password_in_it_is_not() {
+        let problems = |node: &str| {
+            let options =
+                serde_json::json!({"kind":"redis","topology":"cluster","extra_nodes":["h2", node]});
+            redis(&options.to_string()).topology_problems()
+        };
+        // A variable is only known when connecting.
+        for node in ["h3", "h3:1", "10.0.0.1:65535", "[::1]", "[fe80::1%eth0]:1", "${N:-h:x}"] {
+            assert_eq!(problems(node), [], "{node}");
+        }
+        for node in ["h3:", "h3:0", "h3:65536", "h3:x", ":1", "::1", "[::1", "[h3]:1", "[::1]1",
+            "h 3", "h3/1", "redis://h3"]
+        {
+            let found = problems(node);
+            assert_eq!((found.len(), found[0].0), (1, "extra_nodes"), "{node}");
+            assert!(found[0].1.contains(&format!("“{node}”")), "{}", found[0].1);
+        }
+        let found = problems("user:secret@h3:1");
+        assert!(found[0].0 == "extra_nodes" && !found[0].1.contains("secret"), "{found:?}");
+        assert_eq!(parse_node("h3", 26379), Ok(("h3".into(), 26379)));
+        assert_eq!(parse_node("[::1]:7", 26379), Ok(("::1".into(), 7)));
     }
 
     #[test]

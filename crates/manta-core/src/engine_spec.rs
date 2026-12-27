@@ -75,6 +75,10 @@ pub enum CloudFieldKind {
     FilePath,
     Port,
     Integer,
+    /// One of these values, each with its label. An empty field means the first one.
+    Select(&'static [(&'static str, &'static str)]),
+    /// `true` or `false`. An empty field means `false`.
+    Toggle,
 }
 
 impl CloudFieldKind {
@@ -170,6 +174,7 @@ pub enum EngineOptionsKind {
     Databricks,
     Athena,
     MongoDb,
+    Redis,
 }
 
 /// Connection form shape: local database file, networked server, or declarative cloud form.
@@ -2243,6 +2248,62 @@ pub(crate) const MONGODB_SPEC: EngineSpec = EngineSpec {
     },
 };
 
+/// Which of them a form shows is up to `ConnectionForm::shows_extra_field` in `manta-app`.
+const REDIS_EXTRA_FIELDS: &[ExtraFieldSpec] = &[
+    ExtraFieldSpec {
+        id: "topology",
+        label: "Topology",
+        placeholder: "",
+        help: None,
+        kind: CloudFieldKind::Select(&[
+            ("standalone", "Standalone"),
+            ("cluster", "Cluster"),
+            ("sentinel", "Sentinel"),
+        ]),
+        required: false,
+        default_value: None,
+    },
+    ExtraFieldSpec {
+        id: "extra_nodes",
+        label: "Other nodes (optional)",
+        placeholder: "host2:port, host3:port",
+        help: Some("Separate them with commas. They are tried when the first one does not answer."),
+        kind: CloudFieldKind::Text,
+        required: false,
+        default_value: None,
+    },
+    ExtraFieldSpec {
+        id: "sentinel_master",
+        label: "Master name",
+        placeholder: "mymaster",
+        help: None,
+        kind: CloudFieldKind::Text,
+        required: false,
+        default_value: None,
+    },
+    ExtraFieldSpec {
+        id: "sentinel_uses_auth",
+        label: "Sign in to the Sentinels with the same user and password",
+        placeholder: "",
+        help: None,
+        kind: CloudFieldKind::Toggle,
+        required: false,
+        default_value: None,
+    },
+    ExtraFieldSpec {
+        id: "key_separator",
+        label: "Key separator (optional)",
+        placeholder: ":",
+        help: Some(
+            "Splits key names into folders. Key tabs that are open keep the separator they started \
+             with.",
+        ),
+        kind: CloudFieldKind::Text,
+        required: false,
+        default_value: None,
+    },
+];
+
 pub(crate) const REDIS_SPEC: EngineSpec = EngineSpec {
     kind: EngineKind::Redis,
     release_status: ReleaseStatus::ReleaseComplete,
@@ -2261,8 +2322,8 @@ pub(crate) const REDIS_SPEC: EngineSpec = EngineSpec {
     url_schemes: &["redis", "rediss"],
     filter_syntax: FilterSyntax::RedisGlob,
     sql: None,
-    server_extra_fields: &[],
-    options_kind: EngineOptionsKind::None,
+    server_extra_fields: REDIS_EXTRA_FIELDS,
+    options_kind: EngineOptionsKind::Redis,
     features: EngineFeatures {
         supports_sessions: true,
         supports_users_roles: true,

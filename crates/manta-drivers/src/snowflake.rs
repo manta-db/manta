@@ -3532,7 +3532,8 @@ fn extract_snowflake_options(cfg: &ConnectionConfig) -> Result<ExtractedSnowflak
             | EngineOptions::BigQuery { .. }
             | EngineOptions::Databricks { .. }
             | EngineOptions::Athena { .. }
-            | EngineOptions::MongoDb { .. },
+            | EngineOptions::MongoDb { .. }
+            | EngineOptions::Redis { .. },
         ) => Err(MantaError::Connection(
             "SnowflakeDriver requires Snowflake engine options".into(),
         )),

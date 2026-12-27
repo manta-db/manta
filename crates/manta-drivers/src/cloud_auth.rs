@@ -992,7 +992,8 @@ pub(crate) fn resolve_redshift_iam_params(cfg: &ConnectionConfig) -> Result<Reds
             | EngineOptions::BigQuery { .. }
             | EngineOptions::Databricks { .. }
             | EngineOptions::Athena { .. }
-            | EngineOptions::MongoDb { .. },
+            | EngineOptions::MongoDb { .. }
+            | EngineOptions::Redis { .. },
         ) => (None, None, None, None),
     };
 

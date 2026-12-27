@@ -12,6 +12,7 @@ A full workspace for Redis: browse and edit keys of every common type, without o
   - Create, rename and delete keys, set or remove their expiry, and copy a key as a command.
   - Delete every key that matches a pattern, with progress and a Stop button, or empty a whole database. On production you type the pattern or the database name first.
   - Export the keys that match a pattern to every export format except SQL.
+  - Choose what splits key names into folders, such as `/` or `::`, with Key separator in the connection settings.
 - **Redis in the query editor.** Command, option and key names complete as you type, with a short description of each command, and commands are highlighted. Hashes, scores, stream entries and INFO show as tables.
 - **Server dashboard for Redis.** Connected clients, memory and hit rate, the slow log, the memory doctor, background saves, and users with their rights.
 - **Backup and restore for Redis** with no extra tools. One file holds every key of a database with its expiry, and it is checked before a restore changes anything.
@@ -19,11 +20,13 @@ A full workspace for Redis: browse and edit keys of every common type, without o
 - Agents can run more Redis reads, such as XREAD, GEOSEARCH and JSON.GET. Passwords and password hashes in the replies to CONFIG GET and ACL commands are hidden, for agents and in query results.
 
 ### Changed
+- The copied URL of a Redis connection with TLS starts with `rediss://`.
 - Redis commands that block or change the session, such as BLPOP, MULTI and SELECT, are now refused in the query editor as well as for agents. Use the database CLI tab for them.
 
 ### Fixed
 - **Redis: editing a value could lose data.** Saving a large collection that was only partly loaded removed the items that were not shown, and an edit could drop a key's expiry or replace a key that already existed.
 - **Redis: after a cancelled command, the next one could get the wrong answer or write to the wrong database.**
+- Editing an engine's own settings, such as the MongoDB replica set or the ClickHouse native port, now reconnects right away. Before, the old connection stayed in use.
 - Parquet exports work out column types from all rows, for every engine. Before, an export could fail when a later row did not fit the first 256.
 - The database CLI tab uses SSH tunnel profiles, credential profiles and environment variables from the connection, for every engine.
 

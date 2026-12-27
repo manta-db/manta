@@ -315,13 +315,100 @@ pub struct KvRestoreOutcome {
     pub failed: Vec<(KvBytes, String)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KvTopology {
     #[default]
     Standalone,
     Cluster,
     Sentinel,
+}
+
+/// What Manta can connect to. The form offers these, and the driver refuses the others.
+pub const SUPPORTED_TOPOLOGIES: &[KvTopology] = &[KvTopology::Standalone];
+
+impl KvTopology {
+    /// The name in files, form fields and URLs.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Standalone => "standalone",
+            Self::Cluster => "cluster",
+            Self::Sentinel => "sentinel",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        [Self::Standalone, Self::Cluster, Self::Sentinel].into_iter().find(|t| t.id() == id)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Standalone => "Redis",
+            Self::Cluster => "Redis Cluster",
+            Self::Sentinel => "Redis Sentinel",
+        }
+    }
+
+    /// The port of a node that is given without one.
+    pub const fn default_port(self) -> u16 {
+        match self {
+            Self::Standalone | Self::Cluster => 6379,
+            Self::Sentinel => 26379,
+        }
+    }
+
+    /// Why Manta cannot connect to it.
+    pub fn unsupported(self) -> Option<&'static str> {
+        if SUPPORTED_TOPOLOGIES.contains(&self) {
+            return None;
+        }
+        match self {
+            Self::Standalone => None,
+            Self::Cluster => Some("Redis Cluster is not supported yet."),
+            Self::Sentinel => Some("Redis Sentinel is not supported yet."),
+        }
+    }
+}
+
+/// Splits `host`, `host:port`, `[ipv6]` or `[ipv6]:port`.
+pub fn parse_node(node: &str, default_port: u16) -> std::result::Result<(String, u16), String> {
+    if node.contains('@') {
+        return Err("A node cannot have its own user or password. Use host:port".into());
+    }
+    let parts = match node.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+        Some((host, port)) => host.contains(':').then_some((host, port)),
+        None => match node.split_once(':') {
+            Some((host, _)) => Some((host, &node[host.len()..])),
+            None => Some((node, "")),
+        },
+    };
+    let wrong_in_host =
+        |c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | ',' | '[' | ']');
+    parts
+        .filter(|(host, _)| !host.is_empty() && !host.contains(wrong_in_host))
+        .and_then(|(host, port)| {
+            let port = match port {
+                "" => default_port,
+                port => port.strip_prefix(':')?.parse().ok().filter(|port| *port != 0)?,
+            };
+            Some((host.to_string(), port))
+        })
+        .ok_or_else(|| {
+            format!(
+                "“{node}” is not a node. Use host:port with a port from 1 to 65535, and put an \
+                 IPv6 address in brackets"
+            )
+        })
+}
+
+/// Parses a Redis database label (`"db0"`, `"0"`, `""`) into its numeric DB index.
+pub fn parse_db_index(db: &str) -> u32 {
+    let trimmed = db.trim();
+    let num = trimmed
+        .strip_prefix("db")
+        .or_else(|| trimmed.strip_prefix("DB"))
+        .unwrap_or(trimmed);
+    num.parse::<u32>().unwrap_or(0)
 }
 
 #[derive(Debug, Clone, PartialEq)]

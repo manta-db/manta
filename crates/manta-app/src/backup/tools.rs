@@ -180,6 +180,9 @@ pub fn interactive_cli_launch_refusal(
     let Some(now) = now else {
         return Some("The connection was deleted.");
     };
+    if let Some(reason) = now.kv_topology().unsupported() {
+        return Some(reason);
+    }
     let change = classify_change(built, now, false);
     if now.access_mode == AccessMode::ReadOnly
         && let Some(reason) =
@@ -188,7 +191,7 @@ pub fn interactive_cli_launch_refusal(
         Some(reason)
     } else if change.became_read_only {
         Some("The connection is now read-only. Open the CLI again.")
-    } else if change.details || built.engine_options != now.engine_options {
+    } else if change.details {
         Some("The connection settings have changed. Open the CLI again.")
     } else {
         None
@@ -2662,6 +2665,18 @@ mod tests {
             c.engine_options = Some(EngineOptions::ClickHouse { native_port: Some(9001) })
         };
         assert!(refusal(&built, &port).unwrap().contains("changed"));
+
+        let mut redis = ConnectionConfig::new("c", EngineKind::Redis, EnvTag::Local);
+        let options = |json: &str| {
+            let options: EngineOptions = serde_json::from_str(json).unwrap();
+            move |c: &mut ConnectionConfig| c.engine_options = Some(options.clone())
+        };
+        let nodes = options(r#"{"kind":"redis","extra_nodes":["h2"]}"#);
+        assert!(refusal(&redis, &nodes).unwrap().contains("changed"));
+        assert_eq!(refusal(&redis, &options(r#"{"kind":"redis","key_separator":"/"}"#)), None);
+        // `redis-cli` would talk to one node only.
+        options(r#"{"kind":"redis","topology":"cluster"}"#)(&mut redis);
+        assert_eq!(refusal(&redis, &|_| {}), Some("Redis Cluster is not supported yet."));
 
         // Built as Read-Only: a CLI with its own read-only mode starts, `redis-cli` does not.
         let [mut postgres, mut redis] = [EngineKind::Postgres, EngineKind::Redis]

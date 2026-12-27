@@ -334,7 +334,12 @@ pub fn applicable_secrets(cfg: &ConnectionConfig, s: ResolvedSecrets) -> Resolve
     };
 
     match cfg.engine_options.as_ref() {
-        None | Some(EngineOptions::ClickHouse { .. } | EngineOptions::MongoDb { .. }) => {
+        None
+        | Some(
+            EngineOptions::ClickHouse { .. }
+            | EngineOptions::MongoDb { .. }
+            | EngineOptions::Redis { .. },
+        ) => {
             out.password = s.password;
         }
         Some(EngineOptions::Redshift { auth_mode, .. }) => match auth_mode {

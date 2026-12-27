@@ -693,7 +693,8 @@ fn extract_druid_auth_mode(cfg: &ConnectionConfig) -> HttpAuthMode {
             | EngineOptions::BigQuery { .. }
             | EngineOptions::Databricks { .. }
             | EngineOptions::Athena { .. }
-            | EngineOptions::MongoDb { .. },
+            | EngineOptions::MongoDb { .. }
+            | EngineOptions::Redis { .. },
         )
         | None => HttpAuthMode::None,
     }

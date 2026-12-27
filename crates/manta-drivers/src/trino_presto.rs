@@ -1556,7 +1556,8 @@ fn extract_trino_presto_options(
             | EngineOptions::BigQuery { .. }
             | EngineOptions::Databricks { .. }
             | EngineOptions::Athena { .. }
-            | EngineOptions::MongoDb { .. },
+            | EngineOptions::MongoDb { .. }
+            | EngineOptions::Redis { .. },
         )
         | None => (None, None, HttpAuthMode::None),
     }

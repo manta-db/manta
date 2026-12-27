@@ -3,7 +3,7 @@
 //! Exposes `DataModel::KeyValue` through `DriverAdapter`:
 //! - `list_databases`: `db0`..`dbN` (from `CONFIG GET databases`, fallback `db0..db15`).
 //! - `get_schema`: scans up to 5,000 keys and groups them into `*` (all keys) plus the 64 largest
-//!   `prefix:*` keyspaces.
+//!   `prefix:*` keyspaces. The connection can set another separator than `:`.
 //! - `fetch_page`: `SCAN` with glob/prefix filter + `TYPE` + `PTTL` + values of `string`, `hash`,
 //!   `list`, `set`, `zset`, with at most 200 items per collection.
 //! - `kv_scan` / `kv_read`: pages of keys and of one value. `stream_read`: all keys, whole values.
@@ -51,15 +51,7 @@ const SCAN_LIMIT: usize = 2_000;
 const SCHEMA_KEYS: usize = 5_000;
 const COLLECTION_ITEM_CAP: usize = 200;
 
-/// Parses a Redis database label (`"db0"`, `"0"`, `""`) into its numeric DB index.
-pub fn parse_db_index(db: &str) -> u32 {
-    let trimmed = db.trim();
-    let num = trimmed
-        .strip_prefix("db")
-        .or_else(|| trimmed.strip_prefix("DB"))
-        .unwrap_or(trimmed);
-    num.parse::<u32>().unwrap_or(0)
-}
+pub use manta_core::keyvalue::parse_db_index;
 
 /// Tokenizes a single Redis CLI command line respecting `'...'`, `"..."`, and backslash escapes.
 pub fn parse_cli_tokens(input: &str) -> Result<Vec<String>> {
@@ -82,6 +74,7 @@ fn default_db_index(cfg: &ConnectionConfig) -> u32 {
 pub struct RedisDriver {
     pool: Pool,
     default_db: u32,
+    key_separator: String,
     capabilities: OnceCell<KvCapabilities>,
 }
 
@@ -95,6 +88,7 @@ impl RedisDriver {
         let drv = Self {
             pool: Pool::new(Connector::new(cfg, secrets, &ssh).await?),
             default_db: default_db_index(cfg),
+            key_separator: cfg.key_separator().into(),
             capabilities: OnceCell::new(),
         };
         let ping = drv.pool.read(drv.default_db, &cmd("PING")).await;
@@ -235,12 +229,14 @@ impl DriverAdapter for RedisDriver {
         let (mut keys, _, _) = self.scan_names(db_idx, &scan).await?;
         keys.truncate(SCHEMA_KEYS);
         let mut prefixes: BTreeMap<String, usize> = BTreeMap::new();
+        let separator = self.key_separator.as_bytes();
         for key in &keys {
-            if let Some(end) = key.0.iter().position(|&b| b == b':')
+            if let Some(end) = key.0.windows(separator.len()).position(|part| part == separator)
                 && let Ok(prefix) = std::str::from_utf8(&key.0[..end])
                 && !prefix.is_empty()
             {
-                *prefixes.entry(format!("{}:*", glob_escape(prefix))).or_default() += 1;
+                let start = glob_escape(&format!("{prefix}{}", self.key_separator));
+                *prefixes.entry(start + "*").or_default() += 1;
             }
         }
 
@@ -521,7 +517,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use manta_core::connection::EnvTag;
+    use manta_core::connection::{EngineOptions, EnvTag};
     use manta_core::driver::{RowDelete, RowInsert};
 
     use super::mock::{HASH, Mock, spawn_mock_redis};
@@ -535,9 +531,18 @@ mod tests {
     }
 
     async fn connect_to(port: u16, secrets: ResolvedSecrets) -> Result<RedisDriver> {
+        connect_with(port, secrets, None).await
+    }
+
+    pub(super) async fn connect_with(
+        port: u16,
+        secrets: ResolvedSecrets,
+        options: Option<EngineOptions>,
+    ) -> Result<RedisDriver> {
         let mut cfg = ConnectionConfig::new("redis-test", EngineKind::Redis, EnvTag::Local);
         cfg.host = Some("127.0.0.1".into());
         cfg.port = Some(port);
+        cfg.engine_options = options;
         let ssh = Arc::new(SshTunnelManager::new(
             Vec::new(),
             std::env::temp_dir().join("manta-redis-test-kh"),
@@ -624,6 +629,25 @@ mod tests {
         assert_eq!(added.rows[0][0], Value::Text("carol".into()));
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn other_topologies_are_refused_before_a_connection() {
+        let (port, mock, _server) = spawn_mock_redis().await;
+        for (topology, name) in [("cluster", "Redis Cluster"), ("sentinel", "Redis Sentinel")] {
+            let options = serde_json::json!({
+                "kind": "redis", "topology": topology, "sentinel_master": "m",
+            });
+            let options = serde_json::from_value(options).unwrap();
+            let refused = connect_with(port, ResolvedSecrets::default(), Some(options)).await;
+            match refused.err() {
+                Some(MantaError::Unsupported(m)) => {
+                    assert_eq!(m, format!("{name} is not supported yet."))
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(mock.connections(), 0);
     }
 
     #[tokio::test]

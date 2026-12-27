@@ -9,16 +9,17 @@ use std::path::PathBuf;
 
 use manta_core::connection::{
     AccessMode, AwsAuthMode, AwsIamAuthConfig, BigQueryAuthMode, ConnectionConfig,
-    DEFAULT_AGENT_QUERY_TIMEOUT_SECS, DEFAULT_TUNNEL_READY_TIMEOUT_SECS, DatabricksAuthMode,
-    EngineKind, EngineOptions, EnvTag, HttpAuthMode, RedshiftAuthMode, ResolvedSecrets,
-    SnowflakeAuthMode, Socks5ProxyConfig, SshAuthMethod, SshConfig, SshJumpConfig, TlsConfig,
-    TunnelCommandConfig, normalize_group, parse_tags_csv,
+    DEFAULT_AGENT_QUERY_TIMEOUT_SECS, DEFAULT_KEY_SEPARATOR, DEFAULT_TUNNEL_READY_TIMEOUT_SECS,
+    DatabricksAuthMode, EngineKind, EngineOptions, EnvTag, HttpAuthMode, RedshiftAuthMode,
+    ResolvedSecrets, SnowflakeAuthMode, Socks5ProxyConfig, SshAuthMethod, SshConfig, SshJumpConfig,
+    TlsConfig, TunnelCommandConfig, normalize_group, parse_tags_csv,
 };
 use manta_core::driver::OAuthTokenSet;
 use manta_core::engine_spec::{
     CloudAuthModeSpec, CloudFieldKind, CloudFieldSpec, CloudFormSpec, ConnectionFormKind,
-    EngineCategory, EngineOptionsKind, EngineSpec,
+    EngineCategory, EngineOptionsKind, EngineSpec, ExtraFieldSpec,
 };
+use manta_core::keyvalue::{KvTopology, SUPPORTED_TOPOLOGIES, parse_node};
 use manta_drivers::oauth::{OAuthProviderConfig, SnowflakeExternalBrowserConfig};
 use manta_drivers::store::{SecretEdit, SecretEdits};
 
@@ -173,6 +174,7 @@ pub enum Field {
     Name,
     Host,
     Port,
+    Database,
     FilePath,
     SshHost,
     SshPort,
@@ -711,6 +713,18 @@ fn validate_declarative_field(
                     ));
                 }
             }
+            CloudFieldKind::Select(values) => {
+                if !values.iter().any(|(value, _)| *value == raw.trim()) {
+                    let labels: Vec<_> = values.iter().map(|(_, label)| *label).collect();
+                    let message = format!("{label} must be one of {}", labels.join(", "));
+                    errors.push(FieldError::new(field, message));
+                }
+            }
+            CloudFieldKind::Toggle => {
+                if parse_bool_extra(Some(raw)).is_err() {
+                    errors.push(FieldError::new(field, format!("{label} must be true or false")));
+                }
+            }
             CloudFieldKind::Text
             | CloudFieldKind::Secret
             | CloudFieldKind::MultilineSecret
@@ -1032,7 +1046,8 @@ impl ConnectionForm {
             | EngineOptionsKind::Druid
             | EngineOptionsKind::Pinot
             | EngineOptionsKind::Athena
-            | EngineOptionsKind::MongoDb => Err(manta_core::MantaError::Unsupported(
+            | EngineOptionsKind::MongoDb
+            | EngineOptionsKind::Redis => Err(manta_core::MantaError::Unsupported(
                 "This engine does not support interactive browser OAuth".into(),
             )),
         }
@@ -1070,6 +1085,54 @@ impl ConnectionForm {
         let mut probe = ConnectionConfig::new("", self.engine, self.env_tag);
         probe.access_mode = self.access_mode;
         probe.requires_prod_auto_approve_warning()
+    }
+
+    pub(crate) fn kv_topology(&self) -> KvTopology {
+        let id = self.extra_fields.get("topology").map_or("", |id| id.trim());
+        KvTopology::from_id(id).unwrap_or_default()
+    }
+
+    /// Whether the form shows `field`. A hidden field keeps its value.
+    pub fn shows_extra_field(&self, field: &ExtraFieldSpec) -> bool {
+        let topology = self.kv_topology();
+        let supported = topology.unsupported().is_none();
+        match field.id {
+            "topology" => SUPPORTED_TOPOLOGIES.len() > 1,
+            "extra_nodes" => supported && topology != KvTopology::Standalone,
+            "sentinel_master" | "sentinel_uses_auth" => {
+                supported && topology == KvTopology::Sentinel
+            }
+            _ => true,
+        }
+    }
+
+    /// The values of a `Select` field that the form offers.
+    pub fn offered_values(
+        id: &str,
+        values: &[(&'static str, &'static str)],
+    ) -> Vec<(&'static str, &'static str)> {
+        let offered = |value: &str| {
+            let topology = KvTopology::from_id(value).filter(|_| id == "topology");
+            topology.is_none_or(|topology| topology.unsupported().is_none())
+        };
+        values.iter().copied().filter(|(value, _)| offered(value)).collect()
+    }
+
+    /// Says that Manta cannot connect to this kind of server.
+    pub fn topology_notice(&self) -> Option<String> {
+        let why = self.kv_topology().unsupported()?;
+        Some(format!("{why} You can save the connection, and its settings are kept."))
+    }
+
+    /// [`ConnectionConfig::topology_problems`] of the config that this form makes.
+    pub(crate) fn topology_problems(&self, spec: &EngineSpec) -> Vec<(&'static str, String)> {
+        let mut cfg = ConnectionConfig::new("", self.engine, self.env_tag);
+        cfg.default_database = trimmed(&self.database);
+        cfg.engine_options = self.build_engine_options(spec, |id| {
+            self.extra_fields.get(id).and_then(|s| trimmed(s))
+        });
+        self.build_tunnel(&mut cfg, &mut ResolvedSecrets::default());
+        cfg.topology_problems()
     }
 
     /// All validation problems, in field order. Empty when the form can be saved.
@@ -1166,6 +1229,15 @@ impl ConnectionForm {
                             Field::ExtraField("additional_hosts"),
                             "Additional hosts cannot be combined with an SSH tunnel",
                         ));
+                    }
+                }
+                if spec.options_kind == EngineOptionsKind::Redis {
+                    for (id, message) in self.topology_problems(spec) {
+                        let field = match id {
+                            "database" => Field::Database,
+                            id => Field::ExtraField(id),
+                        };
+                        errors.push(FieldError::new(field, message));
                     }
                 }
                 for ef in spec.server_extra_fields {
@@ -1487,6 +1559,27 @@ impl ConnectionForm {
                     read_preference.as_deref(),
                 );
             }
+            (
+                Some(EngineOptions::Redis {
+                    topology,
+                    extra_nodes,
+                    sentinel_master,
+                    sentinel_uses_auth,
+                    key_separator,
+                }),
+                _,
+            ) => {
+                let fields = &mut f.extra_fields;
+                set_opt_field(fields, "topology", Some(topology.id()));
+                set_opt_field(fields, "extra_nodes", Some(&extra_nodes.join(", ")));
+                set_opt_field(fields, "sentinel_master", sentinel_master.as_deref());
+                set_opt_field(
+                    fields,
+                    "sentinel_uses_auth",
+                    sentinel_uses_auth.then_some("true"),
+                );
+                set_opt_field(fields, "key_separator", key_separator.as_deref());
+            }
         }
         if let Some(ssh) = &cfg.ssh {
             f.tunnel_mode = TunnelMode::Ssh;
@@ -1642,7 +1735,8 @@ impl ConnectionForm {
                     | EngineOptions::BigQuery { .. }
                     | EngineOptions::Databricks { .. }
                     | EngineOptions::Athena { .. }
-                    | EngineOptions::MongoDb { .. },
+                    | EngineOptions::MongoDb { .. }
+                    | EngineOptions::Redis { .. },
                 )
                 | None => None,
             };
@@ -2007,6 +2101,32 @@ impl ConnectionForm {
                         read_preference,
                     })
                 }
+            }
+            EngineOptionsKind::Redis => {
+                let topology = self.kv_topology();
+                let default_port = topology.default_port();
+                let host = self.host.trim().trim_start_matches('[').trim_end_matches(']');
+                let first_port = port(&self.port).unwrap_or(default_port);
+                let mut extra_nodes = parse_additional_hosts(get("extra_nodes").as_deref());
+                extra_nodes.retain(|node| {
+                    !parse_node(node, default_port).is_ok_and(|(name, port)| {
+                        name.eq_ignore_ascii_case(host) && port == first_port
+                    })
+                });
+                EngineOptions::Redis {
+                    topology,
+                    extra_nodes,
+                    sentinel_master: get("sentinel_master"),
+                    sentinel_uses_auth: parse_bool_extra(get("sentinel_uses_auth").as_deref())
+                        .unwrap_or(false),
+                    // Not trimmed: a space can be part of the separator.
+                    key_separator: self
+                        .extra_fields
+                        .get("key_separator")
+                        .filter(|text| !text.trim().is_empty() && *text != DEFAULT_KEY_SEPARATOR)
+                        .cloned(),
+                }
+                .unless_default()
             }
         }
     }
@@ -3885,5 +4005,160 @@ mod tests {
                 .any(|e| e.field == Field::ExtraField("additional_hosts")),
             "{errs:?}"
         );
+    }
+
+    fn redis_form(fields: &[(&str, &str)]) -> ConnectionForm {
+        let mut form = ConnectionForm::new(EngineKind::Redis);
+        form.name = "cache".into();
+        form.host = "h1".into();
+        for (id, value) in fields {
+            form.extra_fields.insert((*id).into(), (*value).into());
+        }
+        form
+    }
+
+    fn redis_options(form: &ConnectionForm) -> Option<EngineOptions> {
+        form.to_config_and_secrets().expect("a valid form").0.engine_options
+    }
+
+    #[test]
+    fn redis_form_validation() {
+        let cluster = redis_form(&[("topology", "cluster"), ("extra_nodes", "h2, h3:6380")]);
+        let sentinel = redis_form(&[("topology", "sentinel"), ("sentinel_master", "m")]);
+        assert_eq!(cluster.validate(), []);
+        assert_eq!(sentinel.validate(), []);
+        let one = |form: &ConnectionForm, change: &dyn Fn(&mut ConnectionForm)| {
+            let mut form = form.clone();
+            change(&mut form);
+            let mut errors = form.validate();
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            errors.remove(0)
+        };
+        let error = one(&cluster, &|f| f.database = "1".into());
+        assert_eq!(error.field, Field::Database);
+        assert!(error.message.contains("database 0"), "{}", error.message);
+        let error = one(&sentinel, &|f| {
+            f.extra_fields.remove("sentinel_master");
+        });
+        assert_eq!(error.field, Field::ExtraField("sentinel_master"));
+        assert!(error.message.contains("master name"), "{}", error.message);
+        let error = one(&cluster, &|f| {
+            f.extra_fields.insert("extra_nodes".into(), "h2, h3:x".into());
+        });
+        assert_eq!(error.field, Field::ExtraField("extra_nodes"));
+        assert!(error.message.contains("“h3:x”"), "{}", error.message);
+
+        type Change = fn(&mut ConnectionForm);
+        let tunnels: [(&str, Change); 4] = [
+            ("SSH tunnel", |f| {
+                f.tunnel_mode = TunnelMode::Ssh;
+                f.ssh_host = "bastion".into();
+                f.ssh_username = "ops".into();
+            }),
+            ("SSH tunnel", |f| f.ssh_profile_id = Some("p1".into())),
+            ("SOCKS5 proxy", |f| f.socks5_host = "proxy".into()),
+            ("tunnel command", |f| {
+                f.tunnel_mode = TunnelMode::Command;
+                f.tunnel_command = "fwd {local_port}".into();
+            }),
+        ];
+        for (name, set) in tunnels {
+            for form in [&cluster, &sentinel] {
+                let error = one(form, &set);
+                assert_eq!(error.field, Field::ExtraField("topology"));
+                assert!(error.message.contains(name), "{}", error.message);
+            }
+            let mut standalone = redis_form(&[]);
+            set(&mut standalone);
+            assert_eq!(standalone.validate(), []);
+        }
+    }
+
+    #[test]
+    fn redis_defaults_are_stored_as_no_options() {
+        assert_eq!(redis_options(&redis_form(&[])), None);
+        for separator in ["", "  ", ":"] {
+            assert_eq!(redis_options(&redis_form(&[("key_separator", separator)])), None);
+        }
+        let mut saved = redis_form(&[]).to_config_and_secrets().unwrap().0;
+        saved.engine_options = Some(serde_json::from_str(r#"{"kind":"redis"}"#).unwrap());
+        assert_eq!(redis_options(&ConnectionForm::from_config(&saved)), None);
+    }
+
+    #[test]
+    fn a_key_separator_is_kept_as_typed() {
+        for separator in ["/", "::", " | ", " :"] {
+            let form = redis_form(&[("key_separator", separator)]);
+            let cfg = form.to_config_and_secrets().unwrap().0;
+            assert_eq!(cfg.key_separator(), separator);
+            let again = ConnectionForm::from_config(&cfg);
+            assert_eq!(redis_options(&again), cfg.engine_options);
+        }
+    }
+
+    #[test]
+    fn an_edit_keeps_redis_settings_that_the_form_does_not_show() {
+        for topology in [KvTopology::Standalone, KvTopology::Cluster, KvTopology::Sentinel] {
+            let mut saved = redis_form(&[]).to_config_and_secrets().unwrap().0;
+            saved.engine_options = Some(EngineOptions::Redis {
+                topology,
+                extra_nodes: vec!["h2".into(), "$NODE".into(), "[::1]:7000".into()],
+                sentinel_master: Some("mymaster".into()),
+                sentinel_uses_auth: true,
+                key_separator: Some("/".into()),
+            });
+            let mut form = ConnectionForm::from_config(&saved);
+            form.name = "renamed".into();
+            let (edited, _) = form
+                .to_config_and_edits(&saved, &StoredSecrets::default())
+                .expect("it can still be saved");
+            assert_eq!(edited.engine_options, saved.engine_options);
+        }
+    }
+
+    #[test]
+    fn an_extra_node_that_is_the_first_node_is_dropped() {
+        let nodes = |topology: &str, port: &str, nodes: &str| {
+            let mut form = redis_form(&[
+                ("topology", topology),
+                ("sentinel_master", "m"),
+                ("extra_nodes", nodes),
+            ]);
+            form.port = port.into();
+            match redis_options(&form) {
+                Some(EngineOptions::Redis { extra_nodes, .. }) => extra_nodes,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(nodes("cluster", "6379", "H1:6379, h2,h1, ,h1:6380"), ["h2", "h1:6380"]);
+        assert_eq!(nodes("sentinel", "26379", "h1,h1:6379"), ["h1:6379"]);
+    }
+
+    #[test]
+    fn only_the_key_separator_is_shown_for_redis() {
+        let spec = EngineKind::Redis.spec();
+        for topology in ["standalone", "cluster", "sentinel"] {
+            let form = redis_form(&[("topology", topology)]);
+            let shown = spec.server_extra_fields.iter().filter(|f| form.shows_extra_field(f));
+            assert_eq!(shown.map(|f| f.id).collect::<Vec<_>>(), ["key_separator"]);
+            let notice = form.topology_notice();
+            assert_eq!(notice.is_some(), topology != "standalone", "{notice:?}");
+        }
+        let mongo = ConnectionForm::new(EngineKind::MongoDb);
+        let fields = EngineKind::MongoDb.spec().server_extra_fields;
+        assert!(fields.iter().all(|f| mongo.shows_extra_field(f)));
+    }
+
+    #[test]
+    fn a_select_takes_only_its_values_and_a_toggle_only_a_boolean() {
+        let error = |id: &'static str, value: &str| {
+            let errors = redis_form(&[(id, value)]).validate();
+            assert!(errors.iter().all(|e| e.field == Field::ExtraField(id)), "{errors:?}");
+            !errors.is_empty()
+        };
+        assert!(error("topology", "ring"));
+        assert!(!error("topology", ""));
+        assert!(error("sentinel_uses_auth", "maybe"));
+        assert!(!error("sentinel_uses_auth", "true"));
     }
 }

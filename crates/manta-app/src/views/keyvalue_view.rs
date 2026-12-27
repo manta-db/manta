@@ -49,8 +49,6 @@ use crate::views::keyvalue_dialogs::TabDialog;
 use crate::views::keyvalue_editor::{KeyValueEditor, KeyValueEditorEvent};
 
 const SEARCH_DELAY: Duration = Duration::from_millis(300);
-/// The separator of the sidebar's keyspaces.
-pub(super) const SEPARATOR: &str = ":";
 /// Widths at 100% UI scale.
 const LIST_WIDTH: f32 = 420.0;
 const LIST_MIN_WIDTH: f32 = 220.0;
@@ -177,7 +175,7 @@ impl KeyValueView {
             has_json: true,
             ask_capabilities: true,
             shown: false,
-            scan: KeyScan::new(SEPARATOR.into()),
+            scan: KeyScan::new(conn.key_separator().into()),
             scan_abort: None,
             scan_task: None,
             tree: true,

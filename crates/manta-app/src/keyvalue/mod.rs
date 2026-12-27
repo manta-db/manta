@@ -569,6 +569,52 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_delete_with_any_separator_stays_in_its_folder() {
+        let separators = [
+            "/", "::", "*", "**", "?", "[", "]", "[a-z]", "[^x]", r"\", r"\*", " ", "é", ".*", "aa",
+        ];
+        for separator in separators {
+            let parts = ["a", "b", "", "*", "[a", "x]", r"\", "é", ":", "aab"];
+            let mut names = Vec::new();
+            for first in parts {
+                for between in [separator, "", ":", "x", "-", r"\", "a"] {
+                    for second in parts {
+                        names.push(format!("{first}{between}{second}"));
+                        names.push(format!("{first}{between}{second}{separator}1"));
+                    }
+                }
+            }
+            names.sort();
+            names.dedup();
+            let mut list = KeyList::new(separator.into());
+            for name in &names {
+                list.add(info(name), Instant::now());
+            }
+            while let Some(path) = list.rows(true).iter().find_map(|row| match row {
+                KeyRow::Folder { path, open: false, .. } => Some(path.clone()),
+                _ => None,
+            }) {
+                list.toggle(&path);
+            }
+            let mut folders = 0;
+            for row in list.rows(true).iter() {
+                if let KeyRow::Folder { path, count, .. } = row {
+                    let pattern = folder_pattern(path, separator);
+                    assert!(!matches_all(&pattern), "{separator} {path}");
+                    let delete = delete(&pattern, EnvTag::Local);
+                    let start = format!("{path}{separator}");
+                    let gone: Vec<_> = names.iter().filter(|n| delete.matches(&bytes(n))).collect();
+                    let inside = gone.iter().all(|name| name.starts_with(&start));
+                    assert!(inside, "{pattern}: {gone:?}");
+                    assert_eq!(gone.len(), *count, "{pattern}: {gone:?}");
+                    folders += 1;
+                }
+            }
+            assert!(folders > 10, "{separator}: {folders}");
+        }
+    }
+
+    #[test]
     fn all_keys_are_a_flush() {
         assert!(["*", "**", ""].into_iter().all(matches_all));
         assert!(!["a*", r"\*", "?*", " *"].into_iter().any(matches_all));

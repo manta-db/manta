@@ -238,7 +238,8 @@ fn extract_pinot_options(cfg: &ConnectionConfig) -> (Option<&str>, HttpAuthMode)
             | EngineOptions::BigQuery { .. }
             | EngineOptions::Databricks { .. }
             | EngineOptions::Athena { .. }
-            | EngineOptions::MongoDb { .. },
+            | EngineOptions::MongoDb { .. }
+            | EngineOptions::Redis { .. },
         )
         | None => (None, HttpAuthMode::None),
     }

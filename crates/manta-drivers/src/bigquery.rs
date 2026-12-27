@@ -3423,7 +3423,8 @@ fn extract_bigquery_options(cfg: &ConnectionConfig) -> Result<ExtractedBigQueryO
             | EngineOptions::Snowflake { .. }
             | EngineOptions::Databricks { .. }
             | EngineOptions::Athena { .. }
-            | EngineOptions::MongoDb { .. },
+            | EngineOptions::MongoDb { .. }
+            | EngineOptions::Redis { .. },
         )
         | None => Err(MantaError::Connection(
             "BigQuery connection requires BigQuery engine options (`project_id`)".into(),

@@ -31,7 +31,7 @@ use manta_core::keyvalue::KvBytes;
 
 use crate::views::HoistedModalChanged;
 use crate::views::keyvalue_dialogs::TabDialog;
-use crate::views::keyvalue_view::{KeyValueView, KeyValueViewEvent, SEPARATOR};
+use crate::views::keyvalue_view::{KeyValueView, KeyValueViewEvent};
 
 const PROGRESS_TICK: Duration = Duration::from_millis(100);
 
@@ -91,8 +91,12 @@ pub(super) fn folder_menu(
     path: String,
 ) -> impl Fn(Menu, &mut Window, &mut Context<Menu>) -> Menu + 'static {
     move |menu, _, cx| {
-        let pattern = folder_pattern(&path, SEPARATOR);
-        let Ok(block) = view.read_with(cx, |view, cx| view.delete_block(&pattern, cx)) else {
+        // The separator that made the folders of this tab, also if the setting has changed since.
+        let Ok((pattern, block)) = view.read_with(cx, |view, cx| {
+            let pattern = folder_pattern(&path, view.scan.list.separator());
+            let block = view.delete_block(&pattern, cx);
+            (pattern, block)
+        }) else {
             return menu;
         };
         let menu = match block {
