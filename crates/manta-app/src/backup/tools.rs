@@ -503,7 +503,8 @@ pub fn build_pg_dump_command(
         BackupFormat::SqliteFile
         | BackupFormat::DuckDbFile
         | BackupFormat::MongoArchive
-        | BackupFormat::MongoArchiveGzip => {
+        | BackupFormat::MongoArchiveGzip
+        | BackupFormat::KeyValueDump => {
             return Err(format!(
                 "{} format is not valid for PostgreSQL",
                 opts.format.label()
@@ -588,7 +589,8 @@ pub fn build_pg_restore_command(
         RestoreFormat::SqliteFile
         | RestoreFormat::DuckDbFile
         | RestoreFormat::MongoArchive
-        | RestoreFormat::MongoArchiveGzip => {
+        | RestoreFormat::MongoArchiveGzip
+        | RestoreFormat::KeyValueDump => {
             return Err(format!(
                 "{} cannot be restored into PostgreSQL",
                 format.label()

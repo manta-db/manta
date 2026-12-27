@@ -1024,6 +1024,29 @@ async fn live_binary_dump_restore() {
     assert_eq!(drv.kv_delete(DB, &keys).await.unwrap(), 2);
 }
 
+/// A restore with "delete all keys" asks the server this way before it deletes them.
+#[tokio::test]
+#[ignore = "needs a live Redis"]
+async fn live_restore_with_a_time_that_is_over_checks_the_data_and_stores_nothing() {
+    let drv = connect().await;
+    let prefix = unique_prefix();
+    let key = bytes(&format!("{prefix}:source"));
+    run(&drv, &format!("RPUSH {} a b", key.to_token())).await;
+    let payload = drv.kv_dump(DB, std::slice::from_ref(&key)).await.unwrap().remove(0).payload;
+    let ask = async |payload: Vec<u8>| {
+        let command = format!("RESTORE {prefix}:new 1 {} ABSTTL", KvBytes(payload).to_token());
+        drv.execute_write(DB, &command).await
+    };
+    ask(payload.clone()).await.unwrap();
+    assert_eq!(one(&drv, &format!("EXISTS {prefix}:new")).await, Value::Int(0));
+
+    let mut damaged = payload;
+    *damaged.last_mut().unwrap() ^= 1;
+    let error = ask(damaged).await.unwrap_err().to_string();
+    assert!(error.contains("DUMP payload version or checksum are wrong"), "{error}");
+    assert_eq!(drv.kv_delete(DB, &[key]).await.unwrap(), 1);
+}
+
 /// Runs `test` as a new ACL user with `rules`, then deletes the user, also after a panic.
 async fn as_user<T>(admin: &RedisDriver, rules: &str, test: impl AsyncFnOnce(RedisDriver) -> T) -> T {
     let user = unique_prefix();

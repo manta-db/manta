@@ -162,6 +162,7 @@ use crate::views::confirm_dialog::{
 };
 use crate::views::document_view::{DocumentView, DocumentViewEvent};
 use crate::views::keyvalue_view::{KeyTabs, KeyValueView, KeyValueViewEvent};
+use crate::views::keyvalue_writer::Writer;
 use manta_app::document::DocumentSubTab;
 use crate::views::connection_form::{ConnectionFormView, FormEvent, FormServices};
 use crate::views::connection_import_dialog::{
@@ -7289,6 +7290,9 @@ impl Shell {
         }
         self.dismiss_explorer_popovers();
 
+        let history = self.run_history.clone();
+        let writer = Writer::new(&self.services, history, worktree.database.clone());
+        let conn = writer.with_current_tag(conn);
         let tables = self.available_tables(&worktree);
         let services = BackupDialogServices {
             store: self.services.store.clone(),
@@ -7307,7 +7311,12 @@ impl Shell {
                 BackupRestoreEvent::BackupFinished => {
                     cx.notify();
                 }
-                BackupRestoreEvent::RestoreFinished { worktree } => {
+                BackupRestoreEvent::RestoreFinished { worktree, connection }
+                    if connection.engine.spec().data_model == DataModel::KeyValue =>
+                {
+                    shell.show_all_changed(worktree, connection, cx);
+                }
+                BackupRestoreEvent::RestoreFinished { worktree, .. } => {
                     shell.load_objects(worktree.clone(), cx);
                     for ((wk, _), (view, _)) in &shell.tables {
                         if wk == worktree {

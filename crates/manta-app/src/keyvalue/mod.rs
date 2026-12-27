@@ -11,6 +11,7 @@ use manta_core::keyvalue::{KvBytes, KvScanRequest, KvType, MAYBE_SAVED, deleted_
 use crate::grid::thousands;
 
 pub mod action;
+pub mod backup;
 pub mod dialogs;
 pub mod json_tree;
 pub mod keys;

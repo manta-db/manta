@@ -181,12 +181,7 @@ impl Shell {
                 shell.finish_flush(id, keys, result.clone(), window, cx);
                 let sent = result.map_or_else(|error| error.contains(MAYBE_SAVED), |()| true);
                 if sent {
-                    let all = PatternDelete {
-                        pattern: "*".into(),
-                        database: key.database.clone(),
-                        env: connection.env_tag,
-                    };
-                    shell.show_deleted(&key, &connection, &all, cx);
+                    shell.show_all_changed(&key, &connection, cx);
                 }
             })
             .ok();
@@ -219,6 +214,21 @@ impl Shell {
             }
         }
         cx.notify();
+    }
+
+    /// Like [`Self::show_deleted`], when every key of the database can be another one now.
+    pub(super) fn show_all_changed(
+        &mut self,
+        key: &WorktreeKey,
+        connection: &ConnectionConfig,
+        cx: &mut Context<Self>,
+    ) {
+        let all = PatternDelete {
+            pattern: "*".into(),
+            database: key.database.clone(),
+            env: connection.env_tag,
+        };
+        self.show_deleted(key, connection, &all, cx);
     }
 
     /// Reads the key tabs and the sidebar of the database again after `delete` on `connection`.

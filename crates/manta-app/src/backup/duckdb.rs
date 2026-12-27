@@ -327,6 +327,7 @@ pub async fn run_duckdb_backup(
             output_path: out,
             bytes_written,
             elapsed_ms: started.elapsed().as_millis() as u64,
+            keys: None,
         })
     })
     .await
@@ -452,6 +453,7 @@ pub async fn run_duckdb_restore(
             bytes_read,
             elapsed_ms: started.elapsed().as_millis() as u64,
             pre_restore_backup,
+            keys: None,
         })
     })
     .await
@@ -778,6 +780,7 @@ mod tests {
             data_dir: dir.path().join("data"),
             progress: BackupProgress::new(),
             cancel: Arc::new(AtomicBool::new(false)),
+            connection: cfg.clone(),
         };
         let bk_sum = run_backup(
             bk_ctx,
@@ -805,6 +808,7 @@ mod tests {
             data_dir: dir.path().join("data"),
             progress: BackupProgress::new(),
             cancel: Arc::new(AtomicBool::new(false)),
+            connection: cfg.clone(),
         };
         let bad_err = run_restore(bad_ctx, text_file, RestoreOptions::default())
             .await
@@ -820,6 +824,7 @@ mod tests {
             data_dir: dir.path().join("data"),
             progress: BackupProgress::new(),
             cancel: Arc::new(AtomicBool::new(false)),
+            connection: cfg.clone(),
         };
         run_restore(rs_ctx, backup_path, RestoreOptions::default())
             .await

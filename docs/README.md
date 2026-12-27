@@ -31,7 +31,7 @@ Start with [architecture](features/architecture.md).
 ## Data movement
 - [compare-sync](features/compare-sync.md) — schema and row compare, sync script generation, presets.
 - [data-transfer](features/data-transfer.md) — copy tables between connections/engines.
-- [backup-restore](features/backup-restore.md) — pg_dump/mysqldump/mongodump and built-in SQLite/DuckDB backup and restore.
+- [backup-restore](features/backup-restore.md) — pg_dump/mysqldump/mongodump and built-in SQLite/DuckDB/Redis backup and restore.
 - [data-rewind](features/data-rewind.md) — encrypted undo snapshots for grid commits.
 - [import-export](features/import-export.md) — CSV/JSON/XLSX/SQL import, CSV/JSON/SQL/XLSX/Parquet export, `.manta` bundle.
 

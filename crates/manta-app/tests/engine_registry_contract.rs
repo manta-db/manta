@@ -140,6 +140,18 @@ fn spec_features_match_domain_dialect_resolvers() {
             backup.is_supported(),
             "{engine:?} supports_backup_restore drift"
         );
+        if let Some(backup) = backup.as_supported() {
+            assert_eq!(
+                backup.strategy().is_built_in(),
+                backup.backup_tool().is_none(),
+                "{engine:?} backup tool drift"
+            );
+            let format = backup.default_backup_format();
+            assert!(
+                backup.supported_backup_formats().contains(&format),
+                "{engine:?} cannot write its default format {format:?}"
+            );
+        }
 
         let cli = interactive_cli_dialect(engine);
         assert_eq!(

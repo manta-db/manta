@@ -16,6 +16,7 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use manta_core::connection::{
     AccessMode, ConnectionConfig, ResolvedSecrets, WorktreeKey,
 };
+use manta_core::driver::{DriverAdapter, DriverProvider as _};
 use manta_drivers::manager::ConnectionManager;
 use manta_drivers::ssh::{ActiveTunnel, SshTunnelManager};
 use manta_drivers::store::ConnectionStore;
@@ -32,6 +33,8 @@ use super::{
     RestoreOptions, RestoreSummary, probe_restore_file,
 };
 use crate::form::default_port;
+use crate::keyvalue::backup::{restore_end, restore_while, run_kv_backup};
+use crate::keyvalue::staged::refusal;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -44,6 +47,8 @@ pub struct BackupContext {
     pub data_dir: PathBuf,
     pub progress: BackupProgress,
     pub cancel: Arc<AtomicBool>,
+    /// As the user saw it when they asked. A restore is refused if it is not the same any more.
+    pub connection: ConnectionConfig,
 }
 
 fn secret_redactions(secrets: &ResolvedSecrets) -> Vec<String> {
@@ -125,6 +130,11 @@ async fn load_config_and_secrets(
     .map_err(|e| BackupError::Io(format!("config load task failed: {e}")))?
 }
 
+async fn key_value_driver(ctx: &BackupContext) -> Result<Arc<dyn DriverAdapter>, BackupError> {
+    let driver = ctx.manager.driver(&ctx.worktree.connection_id).await;
+    driver.map_err(|e| BackupError::SshOrAuth(e.to_string()))
+}
+
 /// Runs a database backup for `ctx.worktree` to `output_path`.
 pub async fn run_backup(
     ctx: BackupContext,
@@ -166,6 +176,19 @@ pub async fn run_backup(
                 &ctx.cancel,
             )
             .await;
+        }
+        BackupStrategy::BuiltInKeyValue => {
+            let started = Instant::now();
+            let driver = key_value_driver(&ctx).await?;
+            let database = &ctx.worktree.database;
+            let keys =
+                run_kv_backup(&*driver, database, &output_path, &ctx.progress, &ctx.cancel).await?;
+            return Ok(BackupSummary {
+                bytes_written: std::fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0),
+                output_path,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                keys: Some(keys),
+            });
         }
         BackupStrategy::ExternalCli => {}
     }
@@ -243,6 +266,9 @@ pub async fn run_restore(
     if cfg.access_mode == AccessMode::ReadOnly {
         return Err(BackupError::ReadOnlyConnection);
     }
+    if let Some(why) = refusal(&ctx.connection, Some(&cfg), true) {
+        return Err(BackupError::InvalidOptions(format!("{why} Nothing was restored.")));
+    }
 
     let dialect = backup_dialect(cfg.engine)
         .as_supported()
@@ -280,6 +306,31 @@ pub async fn run_restore(
                 &ctx.cancel,
             )
             .await;
+        }
+        BackupStrategy::BuiltInKeyValue => {
+            let started = Instant::now();
+            let driver = key_value_driver(&ctx).await?;
+            let check = || {
+                let now = ctx.store.get(&cfg.id).map_err(|e| e.to_string())?;
+                refusal(&ctx.connection, now.as_ref(), true).map_or(Ok(()), |why| Err(why.into()))
+            };
+            let outcome = restore_while(
+                &*driver,
+                &ctx.worktree.database,
+                &input_path,
+                &opts,
+                &ctx.progress,
+                &ctx.cancel,
+                check,
+            )
+            .await?;
+            return Ok(RestoreSummary {
+                input_path,
+                bytes_read: ctx.progress.bytes(),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                pre_restore_backup: None,
+                keys: Some(restore_end(&outcome)?),
+            });
         }
         BackupStrategy::ExternalCli => {}
     }
@@ -526,6 +577,7 @@ fn execute_backup_process(
         output_path: output_path.to_path_buf(),
         bytes_written,
         elapsed_ms: started.elapsed().as_millis() as u64,
+        keys: None,
     })
 }
 
@@ -652,6 +704,7 @@ fn execute_restore_process(
         bytes_read,
         elapsed_ms: started.elapsed().as_millis() as u64,
         pre_restore_backup: None,
+        keys: None,
     })
 }
 
@@ -676,13 +729,14 @@ mod tests {
         let manager = Arc::new(ConnectionManager::new(DriverRegistry::new(), store.clone()));
         let ssh = Arc::new(SshTunnelManager::with_default_paths(dir));
         BackupContext {
-            worktree: WorktreeKey::new(saved.id, db),
+            worktree: WorktreeKey::new(saved.id.clone(), db),
             store,
             manager,
             ssh,
             data_dir: dir.join("data"),
             progress: BackupProgress::new(),
             cancel: Arc::new(AtomicBool::new(false)),
+            connection: saved,
         }
     }
 
@@ -699,6 +753,28 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, BackupError::ReadOnlyConnection);
+    }
+
+    #[tokio::test]
+    async fn restore_reads_prod_and_settings_from_the_store() {
+        for engine in [EngineKind::Postgres, EngineKind::Sqlite, EngineKind::Redis] {
+            for (env_tag, host, says) in [
+                (EnvTag::Prod, None, "now Prod"),
+                (EnvTag::Local, Some("other"), "settings have changed"),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let cfg = ConnectionConfig::new("c", engine, EnvTag::Local);
+                let ctx = test_ctx(dir.path(), cfg, ResolvedSecrets::default(), "app");
+                let mut now = ctx.connection.clone();
+                now.env_tag = env_tag;
+                now.host = host.map(String::from).or(now.host);
+                ctx.store.save(now, ResolvedSecrets::default()).unwrap();
+                let err = run_restore(ctx, dir.path().join("in"), RestoreOptions::default())
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains(says), "{engine:?}: {err}");
+            }
+        }
     }
 
     #[cfg(unix)]

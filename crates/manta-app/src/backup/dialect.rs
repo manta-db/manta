@@ -19,6 +19,7 @@ use super::tools::{
     clickhouse_native_port, default_env_removals,
 };
 use crate::form::default_port;
+use crate::keyvalue::backup::{GZIP_MAGIC, NOT_A_BACKUP};
 use super::{BackupFormat, BackupOptions, RestoreFileProbe, RestoreFormat, RestoreOptions};
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
@@ -29,12 +30,13 @@ pub enum BackupStrategy {
     ExternalCli,
     BuiltInSqlite,
     BuiltInDuckDb,
+    BuiltInKeyValue,
 }
 
 impl BackupStrategy {
     /// True for built-in in-process backup/restore strategies (no external CLI required).
     pub fn is_built_in(self) -> bool {
-        matches!(self, Self::BuiltInSqlite | Self::BuiltInDuckDb)
+        matches!(self, Self::BuiltInSqlite | Self::BuiltInDuckDb | Self::BuiltInKeyValue)
     }
 }
 
@@ -118,6 +120,11 @@ pub trait BackupDialect: Send + Sync {
         false
     }
 
+    /// What the user should know about the backup before it starts.
+    fn backup_note(&self) -> Option<&'static str> {
+        None
+    }
+
     /// True when the backup dialog should display SQL-specific dump switches (`Include schema`,
     /// `Include data`, `Add DROP statements`). False for document archives like `mongodump`.
     fn supports_sql_dump_options(&self) -> bool {
@@ -126,6 +133,16 @@ pub trait BackupDialect: Send + Sync {
 
     fn restore_clean_label(&self, _format: RestoreFormat) -> Option<&'static str> {
         None
+    }
+
+    /// What the user should know when that switch is on.
+    fn restore_clean_note(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Whether a restore can replace or skip what exists.
+    fn supports_restore_replace(&self) -> bool {
+        false
     }
 
     fn supports_restore_stop_on_error(&self, format: RestoreFormat) -> bool {
@@ -550,6 +567,7 @@ pub struct MysqlBackup {
 pub struct SqliteBackup;
 pub struct DuckDbBackup;
 pub struct MongoBackup;
+pub struct KeyValueBackup;
 
 pub static POSTGRES_BACKUP: PostgresBackup = PostgresBackup;
 pub static MYSQL_BACKUP: MysqlBackup = MysqlBackup {
@@ -561,6 +579,7 @@ pub static MARIADB_BACKUP: MysqlBackup = MysqlBackup {
 pub static SQLITE_BACKUP: SqliteBackup = SqliteBackup;
 pub static DUCKDB_BACKUP: DuckDbBackup = DuckDbBackup;
 pub static MONGO_BACKUP: MongoBackup = MongoBackup;
+pub static KEY_VALUE_BACKUP: KeyValueBackup = KeyValueBackup;
 
 const PG_BACKUP_FORMATS: &[BackupFormat] = &[
     BackupFormat::SqlPlain,
@@ -584,6 +603,7 @@ const MONGO_BACKUP_FORMATS: &[BackupFormat] = &[
     BackupFormat::MongoArchiveGzip,
     BackupFormat::MongoArchive,
 ];
+const KEY_VALUE_BACKUP_FORMATS: &[BackupFormat] = &[BackupFormat::KeyValueDump];
 const MONGO_RESTORE_TOOLS: &[ToolKind] = &[ToolKind::MongoRestore];
 
 #[derive(Clone, Copy)]
@@ -1022,6 +1042,75 @@ impl BackupDialect for MongoBackup {
     }
 }
 
+impl BackupDialect for KeyValueBackup {
+    fn strategy(&self) -> BackupStrategy {
+        BackupStrategy::BuiltInKeyValue
+    }
+
+    fn backup_tool(&self) -> Option<ToolKind> {
+        None
+    }
+
+    fn restore_tools(&self, _probe: Option<&RestoreFileProbe>) -> &'static [ToolKind] {
+        &[]
+    }
+
+    fn supported_backup_formats(&self) -> &'static [BackupFormat] {
+        KEY_VALUE_BACKUP_FORMATS
+    }
+
+    fn default_backup_format(&self) -> BackupFormat {
+        BackupFormat::KeyValueDump
+    }
+
+    fn probe_restore_file(&self, header: &[u8], path: &Path) -> Result<RestoreFormat, String> {
+        if header.starts_with(&GZIP_MAGIC) {
+            return Ok(RestoreFormat::KeyValueDump);
+        }
+        // Names the engine that a binary file belongs to.
+        probe_restore_header(header, path, ProbeAccepts::SQL)?;
+        Err(NOT_A_BACKUP.into())
+    }
+
+    fn build_backup_command(&self, _ctx: &mut BackupCommandContext<'_>) -> Result<CommandSpec, String> {
+        Err("Key-value databases use built-in backup rather than external CLI commands".into())
+    }
+
+    fn build_restore_command(
+        &self,
+        _ctx: &mut RestoreCommandContext<'_>,
+    ) -> Result<CommandSpec, String> {
+        Err("Key-value databases use built-in restore rather than external CLI commands".into())
+    }
+
+    fn built_in_engine_label(&self) -> Option<&'static str> {
+        Some("Built-in backup of all keys (no external CLI required)")
+    }
+
+    fn backup_note(&self) -> Option<&'static str> {
+        Some("Keys that change during the backup may be saved at different moments.")
+    }
+
+    fn restore_clean_label(&self, _format: RestoreFormat) -> Option<&'static str> {
+        Some("Delete all keys of this database before the restore")
+    }
+
+    fn restore_clean_note(&self) -> Option<&'static str> {
+        Some(
+            "Manta first asks the server whether it can read the file. After that, all keys are \
+             deleted. They are gone even if the restore fails later.",
+        )
+    }
+
+    fn supports_restore_replace(&self) -> bool {
+        true
+    }
+
+    fn supports_restore_stop_on_error(&self, _format: RestoreFormat) -> bool {
+        false
+    }
+}
+
 /// Resolves the [`BackupDialect`] implementation or explicit gap state for `engine`.
 pub fn backup_dialect(engine: EngineKind) -> DialectSupport<dyn BackupDialect> {
     match engine {
@@ -1065,7 +1154,7 @@ pub fn backup_dialect(engine: EngineKind) -> DialectSupport<dyn BackupDialect> {
             "Amazon Athena is a serverless query engine over S3 and owns no local storage for client-side dumps",
         ),
         EngineKind::MongoDb => DialectSupport::Supported(&MONGO_BACKUP),
-        EngineKind::Redis => DialectSupport::Todo("Redis RDB/AOF backup & restore"),
+        EngineKind::Redis => DialectSupport::Supported(&KEY_VALUE_BACKUP),
     }
 }
 
@@ -1264,15 +1353,7 @@ mod tests {
             );
         }
 
-        for engine in [
-            EngineKind::MsSql,
-            EngineKind::Redis,
-        ] {
-            assert!(
-                matches!(backup_dialect(engine), DialectSupport::Todo(_)),
-                "{engine:?} backup should be Todo"
-            );
-        }
+        assert!(matches!(backup_dialect(EngineKind::MsSql), DialectSupport::Todo(_)));
 
         for &engine in EngineKind::ALL {
             assert_eq!(
@@ -1280,6 +1361,30 @@ mod tests {
                 engine.spec().features.supports_backup_restore,
                 "{engine:?} backup_restore parity mismatch"
             );
+        }
+    }
+
+    #[test]
+    fn key_value_backup_has_no_sql_options_and_names_wrong_files() {
+        let kv = backup_dialect(EngineKind::Redis).as_supported().unwrap();
+        assert_eq!(kv.strategy(), BackupStrategy::BuiltInKeyValue);
+        assert_eq!(kv.backup_tool(), None);
+        assert!(kv.default_backup_format().is_single_file_snapshot());
+        let format = RestoreFormat::KeyValueDump;
+        assert!(!kv.supports_restore_stop_on_error(format));
+        assert!(!kv.supports_restore_single_transaction(format));
+        assert!(kv.restore_clean_label(format).is_some() && kv.supports_restore_replace());
+
+        let probe = |header: &[u8], name: &str| kv.probe_restore_file(header, Path::new(name));
+        assert_eq!(probe(&[0x1f, 0x8b, 8], "db0.mkv.gz"), Ok(format));
+        for (header, name, says) in [
+            (&b"SELECT 1;"[..], "a.sql", "key-value backup"),
+            (b"PGDMP\x01", "a.dump", "PostgreSQL"),
+            (SQLITE_MAGIC, "a.db", "SQLite"),
+            (&0x8199_e26d_u32.to_le_bytes(), "a.archive", "MongoDB"),
+        ] {
+            let error = probe(header, name).unwrap_err();
+            assert!(error.contains(says), "{error}");
         }
     }
 
@@ -2106,6 +2211,7 @@ mod tests {
             stop_on_error: true,
             single_transaction: false,
             source_database: Some("prod".into()),
+            replace_existing: false,
             custom_tool_path: None,
         };
         let source_dbs = vec!["prod".to_string()];
