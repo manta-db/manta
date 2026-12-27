@@ -77,7 +77,7 @@ A connection is a persisted `ConnectionConfig`: JSON with no secrets, plus one s
 6. Delete: `store.delete(id)` removes the keyring blob first, then the JSON row. `delete_message(DeleteImpact)` gives the confirm text.
 
 ### Connect-time resolution
-`ConnectionManager::driver` and `test` call `profiles::resolve_effective_connection` in `spawn_blocking`, in this order:
+`ConnectionManager::driver` and `test`, and `Shell::launch_db_cli` for the DB CLI tab, call `profiles::resolve_effective_connection` in `spawn_blocking`, in this order:
 1. If `cfg.ssh` is `None` and `ssh_profile_id` is set, copy the `SshConfig` from `profiles.json`. A missing profile is an error.
 2. `expand_connection_env` substitutes `$VAR`, `${VAR}` and `${VAR:-fallback}` (`$$` is a literal `$`). It applies to host, username, default_database, file_path, SSH and jump host/user/key, the tunnel command, and SOCKS5 host/user. An unset variable without a fallback stays verbatim.
 3. If `aws_iam` is set: `secrets.password = generate_rds_iam_auth_token(...)`, then return. Credential sources are skipped.
@@ -101,6 +101,7 @@ Then the driver factory calls `SshTunnelManager::open_for_connection`:
 - TLS: `build_rustls_config(&cfg.tls, secrets.tls_client_key_pem)` builds on system roots plus `ca_cert_path`. mTLS needs both `client_cert_path` (config) and the key PEM (keyring); having only one is an `Auth` error. `danger_accept_invalid_certs` skips certificate validation but still checks handshake signatures.
   - Postgres keeps the real host for the TLS server name when tunnelled.
   - MySQL uses `mysql::build_ssl_opts`.
+  - Redis keeps the real host for the TLS server name when tunnelled. The CLI tab does the same (`append_redis_connection`, see backup-restore.md).
   - MSSQL and Mongo use their crates' own TLS options (see drivers.md).
 
 ### Cloud discovery (`views/cloud_discovery_dialog.rs`)

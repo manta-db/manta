@@ -403,7 +403,7 @@ pub fn session_block_reason(tokens: &[String]) -> Option<String> {
     let cmd = tokens.first()?.to_ascii_uppercase();
     (classify_tokens(tokens).kind == StatementKind::SessionSwitch).then(|| {
         format!(
-            "`{cmd}` changes the connection session or blocks it. Run it in redis-cli instead."
+            "`{cmd}` changes the connection session or blocks it. Use the database CLI tab for this command."
         )
     })
 }

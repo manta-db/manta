@@ -1195,7 +1195,7 @@ mod tests {
         let run = |access| run_query(&driver, EngineKind::Redis, access, "db0", "SELECT 3");
         let err = run(AccessMode::ApprovalRequired).await.unwrap_err();
         assert!(
-            matches!(&err, MantaError::SessionSwitchBlocked(m) if m.ends_with("Run it in redis-cli instead.")),
+            matches!(&err, MantaError::SessionSwitchBlocked(m) if m.ends_with("Use the database CLI tab for this command.")),
             "{err}"
         );
         let err = run(AccessMode::ReadOnly).await.unwrap_err();

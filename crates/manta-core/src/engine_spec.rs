@@ -2245,7 +2245,7 @@ pub(crate) const MONGODB_SPEC: EngineSpec = EngineSpec {
 
 pub(crate) const REDIS_SPEC: EngineSpec = EngineSpec {
     kind: EngineKind::Redis,
-    release_status: ReleaseStatus::InProgress,
+    release_status: ReleaseStatus::ReleaseComplete,
     label: "Redis",
     short_badge: "RD",
     category: EngineCategory::DocumentKeyValue,
@@ -2268,6 +2268,7 @@ pub(crate) const REDIS_SPEC: EngineSpec = EngineSpec {
         supports_users_roles: true,
         supports_maintenance: true,
         supports_backup_restore: true,
+        supports_interactive_cli: true,
         ..NON_SQL_SERVER_FEATURES
     },
 };
@@ -2504,12 +2505,11 @@ mod tests {
             EngineKind::Databricks,
             EngineKind::Athena,
             EngineKind::MongoDb,
+            EngineKind::Redis,
         ] {
             assert_eq!(e.spec().release_status, ReleaseStatus::ReleaseComplete);
         }
-        for e in [EngineKind::MsSql, EngineKind::Redis] {
-            assert_eq!(e.spec().release_status, ReleaseStatus::InProgress);
-        }
+        assert_eq!(EngineKind::MsSql.spec().release_status, ReleaseStatus::InProgress);
 
         // Categories, forms, ports, data models, filters
         let pg = EngineKind::Postgres.spec();
@@ -2667,6 +2667,7 @@ mod tests {
         assert!(EngineKind::Redis.spec().features.supports_users_roles);
         assert!(EngineKind::Redis.spec().features.supports_maintenance);
         assert!(EngineKind::Redis.spec().features.supports_backup_restore);
+        assert!(EngineKind::Redis.spec().features.supports_interactive_cli);
         assert!(!EngineKind::Redis.spec().features.supports_transfer);
 
         // ClickHouse native_port extra field and SQLite file encryption flag

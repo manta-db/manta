@@ -208,6 +208,7 @@ fn release_complete_engines_have_zero_todo_dialects() {
         EngineKind::Databricks,
         EngineKind::Athena,
         EngineKind::MongoDb,
+        EngineKind::Redis,
     ] {
         assert_eq!(
             expected_complete.spec().release_status,

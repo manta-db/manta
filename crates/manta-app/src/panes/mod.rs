@@ -2644,11 +2644,18 @@ impl Shell {
             .map_err(|e| format!("CLI detection task failed: {e}"))?
             .ok_or_else(|| format!("`{tool_display}` not found on PATH. {install_hint}"))?;
 
-            let conn_id = conn_for_job.id.clone();
-            let secrets = tokio::task::spawn_blocking(move || store.resolve_secrets(&conn_id))
-                .await
-                .map_err(|e| format!("Secret load task failed: {e}"))?
-                .map_err(|e| format!("Could not resolve secrets: {e}"))?;
+            let (conn_for_job, secrets) = tokio::task::spawn_blocking(move || {
+                let secrets = store.resolve_secrets(&conn_for_job.id)?;
+                // The same tunnel profile, `$VAR` values and password source as the driver.
+                manta_drivers::profiles::resolve_effective_connection(
+                    conn_for_job,
+                    secrets,
+                    manta_drivers::profiles::default_profiles_path().as_deref(),
+                )
+            })
+            .await
+            .map_err(|e| format!("Secret load task failed: {e}"))?
+            .map_err(|e| format!("Could not resolve secrets: {e}"))?;
 
             let tunnel = if conn_for_job.ssh.is_some()
                 || conn_for_job.tunnel_command.is_some()
@@ -5628,7 +5635,12 @@ impl Shell {
                     AppAction::OpenServerDashboard,
                 ));
             }
-            if active_features.is_none_or(|f| f.supports_interactive_cli) {
+            if active_features.is_none_or(|f| f.supports_interactive_cli)
+                && !(self.active_read_only()
+                    && self
+                        .active_engine()
+                        .is_some_and(manta_app::backup::tools::interactive_cli_refuses_read_only))
+            {
                 items.push(action(
                     "Open DB CLI Terminal",
                     active_location.clone(),

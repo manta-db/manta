@@ -12,7 +12,7 @@ use super::temp_secrets::TempSecretDir;
 use super::tools::{
     CommandSpec, MysqlFlavor, ToolInfo, ToolKind, append_bigquery_cli_connection,
     append_clickhouse_connection, append_databricks_cli_connection, append_mysql_connection,
-    append_pg_connection_with_user, append_snowflake_cli_connection,
+    append_pg_connection_with_user, append_redis_connection, append_snowflake_cli_connection,
     append_trino_presto_connection, build_mongo_dump_command, build_mongo_restore_command,
     build_mongosh_command, build_mysql_dump_command_with_flavor,
     build_mysql_restore_command_with_flavor, build_pg_dump_command, build_pg_restore_command,
@@ -60,6 +60,11 @@ pub trait InteractiveCliDialect: Send + Sync {
 
     /// MySQL/MariaDB client flavor hint when probing or choosing binary order.
     fn mysql_flavor(&self) -> Option<MysqlFlavor> {
+        None
+    }
+
+    /// Why this CLI cannot open a Read-Only connection, if its tool has no read-only mode.
+    fn read_only_refusal(&self) -> Option<&'static str> {
         None
     }
 
@@ -178,6 +183,7 @@ pub struct SnowCli;
 pub struct BigQueryCli;
 pub struct DatabricksCli;
 pub struct MongoCli;
+pub struct RedisCli;
 
 pub static POSTGRES_CLI: PostgresCli = PostgresCli {
     default_user: "postgres",
@@ -212,6 +218,7 @@ pub static SNOW_CLI: SnowCli = SnowCli;
 pub static BIGQUERY_CLI: BigQueryCli = BigQueryCli;
 pub static DATABRICKS_CLI: DatabricksCli = DatabricksCli;
 pub static MONGO_CLI: MongoCli = MongoCli;
+pub static REDIS_CLI: RedisCli = RedisCli;
 
 impl InteractiveCliDialect for PostgresCli {
     fn cli_tool(&self) -> ToolKind {
@@ -555,6 +562,50 @@ impl InteractiveCliDialect for MongoCli {
             ctx.tunnel_port,
             ctx.temp_dir,
         )
+    }
+}
+
+impl InteractiveCliDialect for RedisCli {
+    fn cli_tool(&self) -> ToolKind {
+        ToolKind::RedisCli
+    }
+
+    fn display_name(&self) -> &'static str {
+        ToolKind::RedisCli.display_name_for(false)
+    }
+
+    fn install_hint(&self) -> &'static str {
+        ToolKind::RedisCli.install_hint_for(false)
+    }
+
+    fn read_only_refusal(&self) -> Option<&'static str> {
+        Some("The Redis CLI has no read-only mode, so it is not available on a Read-Only connection.")
+    }
+
+    fn build_cli_command(&self, ctx: &mut CliCommandContext<'_>) -> Result<CommandSpec, String> {
+        if ctx.cfg.access_mode == AccessMode::ReadOnly
+            && let Some(reason) = self.read_only_refusal()
+        {
+            return Err(reason.into());
+        }
+        let mut args = Vec::new();
+        let mut env = Vec::new();
+        append_redis_connection(
+            ctx.tool,
+            ctx.cfg,
+            ctx.secrets,
+            ctx.database,
+            ctx.tunnel_port,
+            ctx.temp_dir,
+            &mut args,
+            &mut env,
+        )?;
+        Ok(CommandSpec {
+            program: ctx.tool.path.clone(),
+            args,
+            env_additions: env,
+            env_removals: default_env_removals(),
+        })
     }
 }
 
@@ -1186,7 +1237,7 @@ pub fn interactive_cli_dialect(engine: EngineKind) -> DialectSupport<dyn Interac
             "Amazon Athena is queried via AWS API and does not ship an interactive SQL shell CLI",
         ),
         EngineKind::MongoDb => DialectSupport::Supported(&MONGO_CLI),
-        EngineKind::Redis => DialectSupport::Todo("Redis redis-cli interactive CLI"),
+        EngineKind::Redis => DialectSupport::Supported(&REDIS_CLI),
     }
 }
 
@@ -1489,15 +1540,10 @@ mod tests {
             );
         }
 
-        for engine in [
-            EngineKind::MsSql,
-            EngineKind::Redis,
-        ] {
-            assert!(
-                matches!(interactive_cli_dialect(engine), DialectSupport::Todo(_)),
-                "{engine:?} interactive CLI should be Todo"
-            );
-        }
+        assert!(matches!(
+            interactive_cli_dialect(EngineKind::MsSql),
+            DialectSupport::Todo(_)
+        ));
 
         for &engine in EngineKind::ALL {
             assert_eq!(
@@ -2418,5 +2464,187 @@ mod tests {
             !srv_uri.contains("authSource="),
             "SRV URI should not force authSource=admin: {srv_uri}"
         );
+    }
+
+    fn redis_cli(
+        version: &str,
+        cfg: &ConnectionConfig,
+        secrets: &ResolvedSecrets,
+        database: &str,
+        tunnel_port: Option<u16>,
+        temp_dir: &mut TempSecretDir,
+    ) -> Result<CommandSpec, String> {
+        let tool = ToolInfo {
+            path: PathBuf::from("/usr/bin/redis-cli"),
+            version_line: Some(version.into()),
+            mysql_flavor: None,
+        };
+        let cli = interactive_cli_dialect(EngineKind::Redis).as_supported().unwrap();
+        cli.build_cli_command(&mut CliCommandContext {
+            tool: &tool,
+            cfg,
+            secrets,
+            database,
+            tunnel_port,
+            temp_dir,
+        })
+    }
+
+    /// The command without TLS, a tunnel or an open database.
+    fn plain_redis_cli(cfg: &ConnectionConfig, password: Option<&str>) -> Result<CommandSpec, String> {
+        let base = tempfile::tempdir().unwrap();
+        let secrets = ResolvedSecrets {
+            password: password.map(Into::into),
+            ..Default::default()
+        };
+        let mut tmp = TempSecretDir::new(base.path()).unwrap();
+        redis_cli("redis-cli 6.2.24", cfg, &secrets, "", None, &mut tmp)
+    }
+
+    fn redis_cfg() -> ConnectionConfig {
+        use manta_core::connection::EnvTag;
+        ConnectionConfig::new("kv", EngineKind::Redis, EnvTag::Local)
+    }
+
+    /// The value after option `name`.
+    fn option<'a>(spec: &'a CommandSpec, name: &str) -> Option<&'a str> {
+        let at = spec.args.iter().position(|a| a == name)?;
+        spec.args.get(at + 1).map(String::as_str)
+    }
+
+    #[test]
+    fn redis_cli_keeps_the_password_out_of_args() {
+        let mut cfg = redis_cfg();
+        cfg.host = Some("cache.internal".into());
+        cfg.port = Some(6380);
+        cfg.username = Some("bob".into());
+        cfg.default_database = Some("db3".into());
+        let spec = plain_redis_cli(&cfg, Some("p@ss")).unwrap();
+        assert_eq!(
+            spec.args,
+            ["-h", "cache.internal", "-p", "6380", "-n", "3", "--user", "bob"]
+        );
+        assert_eq!(spec.env_additions, [("REDISCLI_AUTH".into(), "p@ss".into())]);
+        assert!(!format!("{spec:?}").contains("p@ss"));
+    }
+
+    #[test]
+    fn redis_cli_connects_like_the_driver() {
+        let mut cfg = redis_cfg();
+        cfg.username = Some("bob".into());
+        cfg.default_database = Some("db3".into());
+        // Without a password the driver sends no user, and the user's own shell must not add one.
+        for password in [None, Some("")] {
+            let spec = plain_redis_cli(&cfg, password).unwrap();
+            assert_eq!(spec.args, ["-h", "127.0.0.1", "-p", "6379", "-n", "3"]);
+            assert!(spec.env_additions.is_empty());
+            for name in ["REDISCLI_AUTH", "VALKEYCLI_AUTH", "VALKEYCLI_USER"] {
+                assert!(spec.env_removals.contains(&name.into()), "{name}");
+            }
+        }
+        cfg.username = Some("  ".into());
+        let spec = plain_redis_cli(&cfg, Some("p@ss")).unwrap();
+        assert_eq!(option(&spec, "--user"), None);
+
+        cfg.host = Some("[::1]".into());
+        assert_eq!(option(&plain_redis_cli(&cfg, None).unwrap(), "-h"), Some("::1"));
+
+        // The open database wins over the default one.
+        let base = tempfile::tempdir().unwrap();
+        let mut tmp = TempSecretDir::new(base.path()).unwrap();
+        let secrets = ResolvedSecrets::default();
+        let spec = redis_cli("redis-cli 6.2.24", &cfg, &secrets, "db7", None, &mut tmp).unwrap();
+        assert_eq!(option(&spec, "-n"), Some("7"));
+    }
+
+    #[test]
+    fn redis_cli_tls_through_a_tunnel() {
+        let base = tempfile::tempdir().unwrap();
+        let mut tmp = TempSecretDir::new(base.path()).unwrap();
+        let mut cfg = redis_cfg();
+        cfg.host = Some("db.internal".into());
+        cfg.tls.enabled = true;
+        cfg.tls.ca_cert_path = Some("/etc/ca.pem".into());
+        cfg.tls.client_cert_path = Some("/etc/client.pem".into());
+        let secrets = ResolvedSecrets {
+            tls_client_key_pem: Some("CLIENT KEY".into()),
+            ..Default::default()
+        };
+        let mut build = |cfg: &ConnectionConfig, secrets: &ResolvedSecrets| {
+            redis_cli("redis-cli 8.12.2", cfg, secrets, "db0", Some(41000), &mut tmp)
+        };
+        let spec = build(&cfg, &secrets).unwrap();
+        assert!(spec.args.contains(&"--tls".into()));
+        assert!(!spec.args.contains(&"--insecure".into()));
+        assert_eq!(option(&spec, "-h"), Some("127.0.0.1"));
+        assert_eq!(option(&spec, "-p"), Some("41000"));
+        assert_eq!(option(&spec, "--sni"), Some("db.internal"));
+        assert_eq!(option(&spec, "--tls-expected-peer-name"), Some("db.internal"));
+        assert_eq!(option(&spec, "--cacert"), Some("/etc/ca.pem"));
+        assert_eq!(option(&spec, "--cert"), Some("/etc/client.pem"));
+        let key = PathBuf::from(option(&spec, "--key").unwrap());
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), "CLIENT KEY");
+        assert!(!format!("{spec:?}").contains("CLIENT KEY"));
+
+        assert!(build(&cfg, &ResolvedSecrets::default()).unwrap_err().contains("no client key"));
+        cfg.tls.client_cert_path = None;
+        assert!(build(&cfg, &secrets).unwrap_err().contains("no client certificate"));
+
+        // An IP address is checked too, but it cannot be a server name.
+        cfg.host = Some("10.0.0.5".into());
+        let spec = build(&cfg, &ResolvedSecrets::default()).unwrap();
+        assert_eq!(option(&spec, "--sni"), None);
+        assert_eq!(option(&spec, "--tls-expected-peer-name"), Some("10.0.0.5"));
+        assert_eq!(key.parent(), Some(tmp.path()));
+    }
+
+    #[test]
+    fn redis_cli_never_checks_less_than_the_connection_asks() {
+        let base = tempfile::tempdir().unwrap();
+        let mut cfg = redis_cfg();
+        cfg.host = Some("db.internal".into());
+        cfg.tls.enabled = true;
+        cfg.tls.ca_cert_path = Some("/missing/ca.pem".into());
+        let secrets = ResolvedSecrets::default();
+        let mut tmp = TempSecretDir::new(base.path()).unwrap();
+        let mut build = |version: &str, cfg: &ConnectionConfig| {
+            redis_cli(version, cfg, &secrets, "db0", None, &mut tmp)
+        };
+        for version in ["redis-cli 8.10.5", "redis-cli 7.2.17", "valkey-cli 9.1.0", "?"] {
+            let error = build(version, &cfg).unwrap_err();
+            assert!(error.contains(version) && error.contains("8.12"), "{error}");
+        }
+        for version in ["redis-cli 8.12.0", "redis-cli 8.14.1 (git:0a1b2c3d)", "redis-cli 9.0.0"] {
+            assert!(build(version, &cfg).is_ok(), "{version}");
+        }
+
+        // The connection accepts any certificate, so an older tool checks no less.
+        cfg.tls.danger_accept_invalid_certs = true;
+        let spec = build("valkey-cli 8.1.13", &cfg).unwrap();
+        assert!(spec.args.contains(&"--insecure".into()));
+        assert_eq!(option(&spec, "--sni"), Some("db.internal"));
+        assert_eq!(option(&spec, "--tls-expected-peer-name"), None);
+        assert_eq!(option(&spec, "--cacert"), None);
+    }
+
+    #[test]
+    fn redis_cli_refuses_read_only_connections() {
+        let mut cfg = redis_cfg();
+        cfg.access_mode = AccessMode::ReadOnly;
+        let error = plain_redis_cli(&cfg, None).unwrap_err();
+        assert!(error.contains("Read-Only"), "{error}");
+    }
+
+    #[test]
+    fn redis_cli_tool_is_redis_cli_or_valkey_cli() {
+        let cli = interactive_cli_dialect(EngineKind::Redis).as_supported().unwrap();
+        assert_eq!(cli.cli_tool().binary_names_for(false), &["redis-cli", "valkey-cli"]);
+        for name in ["redis-cli", "valkey-cli"] {
+            assert!(cli.install_hint().contains(name), "{}", cli.install_hint());
+        }
+        let mut cfg = redis_cfg();
+        assert_eq!(cli.remote_port(&cfg), Some(6379));
+        cfg.port = Some(6380);
+        assert_eq!(cli.remote_port(&cfg), Some(6380));
     }
 }

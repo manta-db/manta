@@ -64,7 +64,8 @@ Every agent statement is classified before it reaches a driver. The connection's
    - The first token is looked up in `READ_ONLY_COMMANDS`, `SESSION_SWITCH_COMMANDS` (`SELECT`, `AUTH`, `HELLO`, `SUBSCRIBE`, `MONITOR`, `QUIT`, `RESET`, ...), `WRITE_COMMANDS` and `DDL_ADMIN_COMMANDS`.
    - Subcommand-aware handling applies to `CONFIG`, `MEMORY`, `OBJECT`, `CLIENT`, `LATENCY`, `SLOWLOG`, `COMMAND`, `ACL`, `PUBSUB`, `FUNCTION` and `SCRIPT`.
    - Anything else -> `Unknown`.
-   - Commands that change the session or block (`MULTI`, `WATCH`, `BLPOP`, `XREAD BLOCK`, ...) are `SessionSwitch`. `session_block_reason` refuses exactly the `SessionSwitch` commands, so agents, scripts, `execute_write` and the Query editor share one list.
+   - Commands that change the session or block (`MULTI`, `WATCH`, `BLPOP`, `XREAD BLOCK`, ...) are `SessionSwitch`. `session_block_reason` refuses exactly the `SessionSwitch` commands, so agents, scripts, `execute_write` and the Query editor share one list. The message points to the DB CLI tab, whose commands are not classified; that tab is refused on Read-Only connections.
+   - The skill text (`skill.rs`) names the reads that agents may run. A test checks that each one is classified as `Read`.
 
 ### Policy (`check_execution`)
 
