@@ -13,6 +13,7 @@ use gpui_kit::*;
 use manta_app::db_tree::NavKey;
 use manta_app::grid::thousands;
 use manta_app::keyvalue::keys::{KeyRow, KeyTtl, MAX_LOADED_KEYS, RowId, RowNav};
+use manta_app::keyvalue::type_name;
 use manta_app::ui::button::ButtonSize;
 use manta_app::ui::chrome::{
     CornerExt as _, TypeStyleExt as _, empty_state, pane_footer_frame, ui_rem,
@@ -47,10 +48,6 @@ pub(super) fn type_badge(kv_type: &KvType, p: &Palette) -> Div {
         | KvType::Json => p.text,
         KvType::Other(_) => p.muted,
     };
-    let label = match kv_type {
-        KvType::Json => "json",
-        other => other.as_redis(),
-    };
     div()
         .min_w_0()
         .truncate()
@@ -60,7 +57,7 @@ pub(super) fn type_badge(kv_type: &KvType, p: &Palette) -> Div {
         .bg(with_alpha(color, 0.14))
         .type_role(TypeRole::Micro)
         .text_color(rgb(color))
-        .child(label.to_string())
+        .child(type_name(kv_type).to_string())
 }
 
 impl KeyValueView {

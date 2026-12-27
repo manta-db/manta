@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use crate::keyvalue::{
-    KvApplyOutcome, KvBytes, KvCapabilities, KvDumpEntry, KvKeyChange, KvReadRequest,
+    KvApplyOutcome, KvBytes, KvCapabilities, KvDumpEntry, KvKeyChange, KvKeyInfo, KvReadRequest,
     KvRestoreOutcome, KvScanPage, KvScanRequest, KvValuePage,
 };
 use crate::{MantaError, Result};
@@ -603,6 +603,17 @@ pub trait DriverAdapter: Send + Sync {
     /// Reads one page of a key's value.
     async fn kv_read(&self, database: &str, req: KvReadRequest) -> Result<KvValuePage> {
         let _ = (database, req);
+        Err(MantaError::Unsupported("key-value access".into()))
+    }
+
+    /// Reads the type, TTL and length of `key` without its value; `None` if the key does not exist.
+    /// The length is `None` where the server cannot tell it cheaply.
+    async fn kv_describe(
+        &self,
+        database: &str,
+        key: &KvBytes,
+    ) -> Result<Option<(KvKeyInfo, Option<u64>)>> {
+        let _ = (database, key);
         Err(MantaError::Unsupported("key-value access".into()))
     }
 

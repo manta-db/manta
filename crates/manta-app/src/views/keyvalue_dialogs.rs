@@ -7,18 +7,19 @@ use chrono::Local;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Paste, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::connection_edit::classify_change;
 use manta_app::keyvalue::action::{
     KeyAction, NewKey, TtlUnit, copied_name, expiry, failure, name_format, name_text, parse_name,
-    parse_ttl, read_command,
+    parse_ttl, paste_refusal, read_command,
 };
+use manta_app::keyvalue::dialogs::{DialogId, KeyFacts, KeyNow, Leave, refresh_after};
 use manta_app::keyvalue::keys::{KeyTtl, RowId};
 use manta_app::keyvalue::staged::{TextFormat, parse_text, show_text};
 use manta_app::keyvalue::type_filters;
-use manta_app::keyvalue::value::{cell_text, length};
+use manta_app::keyvalue::value::cell_text;
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use manta_app::ui::chrome::{
     ModalKind, ModalSize, TypeStyleExt as _, modal_shell, modal_spec, segmented_switch, ui_rem,
@@ -34,23 +35,19 @@ use manta_app::ui::tokens::{Palette, TypeRole};
 use manta_core::MantaError;
 use manta_core::connection::ConnectionConfig;
 use manta_core::driver::DriverProvider as _;
-use manta_core::keyvalue::{
-    KvApplyOutcome, KvBytes, KvKeyChange, KvKeyInfo, KvOp, KvReadRequest, KvType, KvValuePage,
-};
+use manta_core::keyvalue::{KvApplyOutcome, KvBytes, KvKeyChange, KvKeyInfo, KvOp, KvType};
 
 use crate::views::HoistedModalChanged;
 use crate::views::keyvalue_list::type_badge;
-use crate::views::keyvalue_view::{KeyValueView, KeyValueViewEvent, Leave};
+use crate::views::keyvalue_view::{KeyValueView, KeyValueViewEvent};
 
 /// The open dialog of an action.
 pub(super) struct KeyDialog {
     action: KeyAction,
     /// Empty for a new key.
     key: KvBytes,
-    /// The type that is shown, and that the key must still have. Of a new key, the chosen one.
-    kv_type: KvType,
-    /// Empty if it is not known.
-    length: String,
+    /// Of a new key, only the chosen type.
+    facts: KeyFacts,
     /// When the key expires now.
     expiry: Option<String>,
     /// As it was when the dialog opened: another server must not get the change.
@@ -69,13 +66,13 @@ pub(super) struct KeyDialog {
 
     pub(super) running: bool,
     error: Option<String>,
-    /// A try may have worked although its answer never came.
-    maybe_done: bool,
+    /// What trying again does, after a try that may have worked although its answer never came.
+    maybe_done: Option<&'static str>,
     /// A try was sent, so what the tab shows may be old.
     tried: bool,
     focus: FocusHandle,
     cancel_focus: FocusHandle,
-    /// Reads the length.
+    /// Asks the server for `facts`.
     _facts: Option<Task<()>>,
     _input_events: Vec<Subscription>,
 }
@@ -100,7 +97,7 @@ impl KeyDialog {
                 return NewKey {
                     name: &name,
                     name_format: self.name_format,
-                    kv_type: &self.kv_type,
+                    kv_type: &self.facts.kv_type,
                     field: &self.field.read(cx).value(),
                     score: &self.score.read(cx).value(),
                     id: &self.entry_id.read(cx).value(),
@@ -129,13 +126,14 @@ impl KeyDialog {
     fn on_key(&self, op: KvOp) -> KvKeyChange {
         KvKeyChange {
             key: self.key.clone(),
-            expected: Some(self.kv_type.clone()),
+            expected: Some(self.facts.kv_type.clone()),
             ops: vec![op],
         }
     }
 
-    fn fail(&mut self, outcome: Result<KvApplyOutcome, String>) {
-        self.error = failure(self.action, outcome, &mut self.maybe_done);
+    /// Shows why nothing was sent.
+    fn refuse(&mut self, error: String) {
+        self.error = failure(None, Err(error), &mut self.maybe_done);
     }
 
     fn set_name_format(&mut self, format: TextFormat, window: &mut Window, cx: &mut App) {
@@ -146,7 +144,7 @@ impl KeyDialog {
                 self.name_format = format;
                 self.name.update(cx, |s, cx| s.set_value(text, window, cx));
             }
-            Err(error) => self.fail(Err(error)),
+            Err(error) => self.refuse(error),
         }
     }
 
@@ -161,9 +159,14 @@ impl KeyDialog {
                 self.format = format;
                 self.text.update(cx, |s, cx| s.set_value(text, window, cx));
             }
-            Err(error) => self.fail(Err(error)),
+            Err(error) => self.refuse(error),
         }
     }
+}
+
+/// Why the clipboard cannot be pasted into a box with one line.
+pub(super) fn clipboard_refusal(cx: &App) -> Option<&'static str> {
+    paste_refusal(&cx.read_from_clipboard()?.text()?)
 }
 
 /// The actions on `key`, for the header and for a row. The menu asks the view when it opens.
@@ -273,7 +276,7 @@ impl KeyValueView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dialog.is_some() || self.action_block(key.as_ref(), cx).is_some() {
+        if self.has_dialog() || self.action_block(key.as_ref(), cx).is_some() {
             return;
         }
         match key {
@@ -331,13 +334,16 @@ impl KeyValueView {
 
         let selected = self.selected.as_ref() == Some(&info.key);
         let shown_length = selected.then(|| self.editor.read(cx).length()).flatten();
-        let facts = (action == KeyAction::Delete && shown_length.is_none())
-            .then(|| self.read_facts(info.key.clone(), cx));
+        let ask = action != KeyAction::New && shown_length.is_none();
+        let key = info.key.clone();
         let dialog = KeyDialog {
             action,
             key: info.key,
-            kv_type: info.kv_type,
-            length: shown_length.unwrap_or_default(),
+            facts: KeyFacts {
+                kv_type: info.kv_type,
+                length: shown_length.unwrap_or_default(),
+                now: KeyNow::Same,
+            },
             expiry: info.ttl_ms.map(|ms| expiry(ms, Local::now())),
             connection: self.connection.clone(),
             name,
@@ -351,53 +357,62 @@ impl KeyValueView {
             unit: TtlUnit::Seconds,
             running: false,
             error: None,
-            maybe_done: false,
+            maybe_done: None,
             tried: false,
             focus: cx.focus_handle(),
             cancel_focus: cx.focus_handle(),
-            _facts: facts,
+            _facts: None,
             _input_events: input_events,
         };
-        dialog.focus_first(window, cx);
-        self.dialog = Some(dialog);
+        let Some(id) = self.dialogs.open(dialog) else {
+            return;
+        };
+        let facts = ask.then(|| self.read_facts(id, key, cx));
+        if let Some(dialog) = self.dialogs.get_mut(id) {
+            dialog._facts = facts;
+            dialog.focus_first(window, cx);
+        }
         cx.emit(HoistedModalChanged);
     }
 
-    /// Reads the length of a key that is not open, with one item of it.
-    fn read_facts(&self, key: KvBytes, cx: &mut Context<Self>) -> Task<()> {
+    /// Asks the server whether `key` is still what the list shows.
+    fn read_facts(&self, dialog: DialogId, key: KvBytes, cx: &mut Context<Self>) -> Task<()> {
         let manager = self.manager.clone();
         let (id, database) = (self.key.connection_id.clone(), self.key.database.clone());
-        let request = KvReadRequest {
-            key,
-            cursor: None,
-            filter: None,
-            count: 1,
-        };
         let job = self.runtime.spawn(async move {
             let driver = manager.driver(&id).await?;
-            driver.kv_read(&database, request).await
+            driver.kv_describe(&database, &key).await
         });
         cx.spawn(async move |this, cx| {
-            let page = job.await.unwrap_or_else(|e| {
+            let read = job.await.unwrap_or_else(|e| {
                 Err(MantaError::Connection(format!(
                     "Background read failed: {e}"
                 )))
             });
-            this.update(cx, |this, cx| this.finish_facts(page, cx)).ok();
+            this.update(cx, |this, cx| this.finish_facts(dialog, read, cx))
+                .ok();
         })
     }
 
-    fn finish_facts(&mut self, page: Result<KvValuePage, MantaError>, cx: &mut Context<Self>) {
+    fn finish_facts(
+        &mut self,
+        id: DialogId,
+        read: Result<Option<(KvKeyInfo, Option<u64>)>, MantaError>,
+        cx: &mut Context<Self>,
+    ) {
         // What was sent stays on the screen.
-        let Some(dialog) = self.dialog.as_mut().filter(|dialog| !dialog.tried) else {
+        let Some(dialog) = self.dialogs.get_mut(id).filter(|dialog| !dialog.tried) else {
             return;
         };
-        match page {
-            Ok(page) => {
-                dialog.length = length(&page.kv_type, page.total_len);
-                dialog.kv_type = page.kv_type;
+        match read {
+            Ok(read) => {
+                let ttl_ms = read.as_ref().and_then(|(info, _)| info.ttl_ms);
+                dialog.facts.check(read);
+                if dialog.facts.now == KeyNow::Same {
+                    dialog.expiry = ttl_ms.map(|ms| expiry(ms, Local::now()));
+                }
             }
-            Err(error) => dialog.fail(Err(error.to_string())),
+            Err(error) => dialog.refuse(error.to_string()),
         }
         cx.emit(HoistedModalChanged);
     }
@@ -412,7 +427,7 @@ impl KeyValueView {
         match event {
             InputEvent::Change => self.dialog_changed(cx),
             InputEvent::PressEnter { .. } => {
-                let Some(dialog) = &self.dialog else {
+                let Some(dialog) = self.dialogs.current() else {
                     return;
                 };
                 // Elsewhere in the form for a new key, the value may not be typed yet.
@@ -426,7 +441,11 @@ impl KeyValueView {
 
     fn dialog_changed(&mut self, cx: &mut Context<Self>) {
         // The warning about an unknown result stays.
-        if let Some(dialog) = self.dialog.as_mut().filter(|dialog| !dialog.maybe_done) {
+        if let Some(dialog) = self
+            .dialogs
+            .current_mut()
+            .filter(|d| d.maybe_done.is_none())
+        {
             dialog.error = None;
         }
         cx.emit(HoistedModalChanged);
@@ -438,33 +457,64 @@ impl KeyValueView {
         change: impl FnOnce(&mut KeyDialog, &mut App),
     ) {
         self.dialog_changed(cx);
-        if let Some(dialog) = self.dialog.as_mut().filter(|dialog| !dialog.running) {
+        if let Some(dialog) = self.dialogs.current_mut().filter(|dialog| !dialog.running) {
             change(dialog, cx);
         }
     }
 
     /// Closes the dialog without a change, unless one is on its way.
     fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = self.dialog.take_if(|dialog| !dialog.running) else {
+        if self.dialogs.current().is_some_and(|dialog| dialog.running) {
+            return;
+        }
+        let Some(dialog) = self.dialogs.id().and_then(|id| self.dialogs.close(id)) else {
             return;
         };
         self.list_focus.focus(window, cx);
         cx.emit(HoistedModalChanged);
-        // The try failed because the key is not as shown, or it may have worked.
-        if dialog.tried && dialog.action != KeyAction::New && self.selected == Some(dialog.key) {
+        let refresh = refresh_after(dialog.action, dialog.tried, dialog.maybe_done.is_some());
+        if refresh.keys {
+            self.start_scan(cx);
+            cx.emit(KeyValueViewEvent::KeyspaceChanged);
+        }
+        if refresh.value && self.selected == Some(dialog.key) {
             self.leave(Leave::Refresh, window, cx);
         }
     }
 
+    /// Closes the dialog of a key that was replaced, and shows the key as it is now.
+    fn refresh_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.dialogs.current() else {
+            return;
+        };
+        let (key, now) = (dialog.key.clone(), dialog.facts.now.clone());
+        self.close_dialog(window, cx);
+        match now {
+            KeyNow::Same => return,
+            KeyNow::Replaced(info) => {
+                self.scan.list.update(info, Instant::now());
+            }
+            KeyNow::Gone => {
+                self.scan.list.remove(&key);
+                cx.emit(KeyValueViewEvent::KeyspaceChanged);
+            }
+        }
+        self.update_rows();
+        if self.selected == Some(key) {
+            self.leave(Leave::Refresh, window, cx);
+        }
+        cx.notify();
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(dialog) = self.dialog.as_ref() {
+        if let Some(dialog) = self.dialogs.current() {
             let change = dialog.change(cx);
             self.send_action(change, window, cx);
         }
     }
 
     fn remove_ttl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(dialog) = self.dialog.as_ref() {
+        if let Some(dialog) = self.dialogs.current() {
             let change = dialog.on_key(KvOp::SetTtl { ttl_ms: None });
             self.send_action(Ok(change), window, cx);
         }
@@ -477,20 +527,20 @@ impl KeyValueView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let key = match &self.dialog {
-            Some(dialog) if dialog.running => return,
+        let key = match self.dialogs.current() {
+            Some(dialog) if dialog.running || dialog.facts.now != KeyNow::Same => return,
             Some(dialog) => (dialog.action != KeyAction::New).then(|| dialog.key.clone()),
             None => return,
         };
         let block = self.action_block(key.as_ref(), cx);
         let writer = self.editor.read(cx).writer.clone();
-        let Some(dialog) = &mut self.dialog else {
+        let (Some(id), Some(dialog)) = (self.dialogs.id(), self.dialogs.current_mut()) else {
             return;
         };
         cx.emit(HoistedModalChanged);
         let change = match (block, change) {
-            (Some(why), _) => return dialog.fail(Err(why.into())),
-            (None, Err(error)) => return dialog.fail(Err(error)),
+            (Some(why), _) => return dialog.refuse(why.into()),
+            (None, Err(error)) => return dialog.refuse(error),
             (None, Ok(change)) => change,
         };
         (dialog.running, dialog.tried) = (true, true);
@@ -500,7 +550,7 @@ impl KeyValueView {
                 return;
             };
             this.update_in(cx, |this, window, cx| {
-                this.finish_action(change, outcome, window, cx);
+                this.finish_action(id, change, outcome, window, cx);
             })
             .ok();
         })
@@ -509,6 +559,7 @@ impl KeyValueView {
 
     fn finish_action(
         &mut self,
+        id: DialogId,
         change: KvKeyChange,
         outcome: Result<KvApplyOutcome, String>,
         window: &mut Window,
@@ -516,19 +567,19 @@ impl KeyValueView {
     ) {
         cx.emit(HoistedModalChanged);
         if outcome != Ok(KvApplyOutcome::Applied) {
-            if let Some(dialog) = &mut self.dialog {
+            if let Some(dialog) = self.dialogs.get_mut(id) {
                 dialog.running = false;
-                dialog.fail(outcome);
+                dialog.error = failure(Some(&change), outcome, &mut dialog.maybe_done);
             }
             return;
         }
-        let Some(dialog) = self.dialog.take() else {
+        let Some(dialog) = self.dialogs.close(id) else {
             return;
         };
         self.list_focus.focus(window, cx);
         // The key is on the old server, and the list is for the new one.
         if !classify_change(&dialog.connection, &self.connection, false).details {
-            self.show_change(change, dialog.kv_type, window, cx);
+            self.show_change(change, dialog.facts.kv_type, window, cx);
         }
     }
 
@@ -617,7 +668,7 @@ impl KeyValueView {
         window: &Window,
         cx: &App,
     ) -> Option<AnyElement> {
-        let dialog = self.dialog.as_ref()?;
+        let dialog = self.dialogs.current()?;
         let p = palette(cx);
         let (size, policy, allow_esc) = modal_spec(ModalKind::Confirm, dialog.running, false);
         let press = |act: fn(&mut Self, &mut Window, &mut Context<Self>)| {
@@ -632,13 +683,16 @@ impl KeyValueView {
             KeyAction::Ttl => ("Edit TTL", size),
             KeyAction::Delete => ("Delete this key?", size),
         };
+        let changed = dialog.facts.changed();
         let submit = match dialog.action {
+            _ if changed.is_some() => primary_button("kv-action-refresh", "Refresh", None),
             KeyAction::New => primary_button("kv-action-submit", "Create", None),
             KeyAction::Rename => primary_button("kv-action-submit", "Rename", None),
             KeyAction::Ttl => primary_button("kv-action-submit", "Set TTL", None),
             KeyAction::Delete => danger_button("kv-action-submit", "Delete", None),
         };
-        let can_remove = dialog.action == KeyAction::Ttl && dialog.expiry.is_some();
+        let can_remove =
+            dialog.action == KeyAction::Ttl && dialog.expiry.is_some() && changed.is_none();
         let remove = can_remove.then(|| {
             outline_button("kv-ttl-remove", "Remove TTL", None)
                 .size(ButtonSize::Dialog)
@@ -661,7 +715,10 @@ impl KeyValueView {
                 submit
                     .size(ButtonSize::Dialog)
                     .loading(dialog.running)
-                    .on_click(press(Self::submit)),
+                    .on_click(press(match changed {
+                        Some(_) => Self::refresh_key,
+                        None => Self::submit,
+                    })),
             );
         let body = div()
             .id("kv-action-body")
@@ -680,13 +737,14 @@ impl KeyValueView {
                 KeyAction::New => dialog.render_new(self.has_json, entity, &p, cx),
                 KeyAction::Rename => vec![dialog.render_name("New name", entity, &p, cx)],
                 KeyAction::Ttl => vec![dialog.render_ttl("Expire after", entity, &p, cx)],
+                KeyAction::Delete if changed.is_some() => vec![],
                 KeyAction::Delete => vec![
                     div()
                         .text_color(rgb(p.muted))
                         .child("This cannot be undone."),
                 ],
             })
-            .children(dialog.error.clone().map(|error| {
+            .children(changed.or_else(|| dialog.error.clone()).map(|error| {
                 div()
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.danger))
@@ -724,7 +782,7 @@ impl KeyValueView {
 impl KeyDialog {
     /// The key that the dialog is about.
     fn render_key(&self, p: &Palette, cx: &App) -> Div {
-        let mut facts = vec![self.length.clone()];
+        let mut facts = vec![self.facts.length.clone()];
         facts.push(self.expiry.clone().unwrap_or("No expiry".into()));
         facts.retain(|fact| !fact.is_empty());
         div()
@@ -744,7 +802,7 @@ impl KeyDialog {
                     .gap_2()
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
-                    .child(type_badge(&self.kv_type, p).flex_none())
+                    .child(type_badge(&self.facts.kv_type, p).flex_none())
                     .child(div().min_w_0().child(facts.join(" · "))),
             )
     }
@@ -783,6 +841,28 @@ impl KeyDialog {
         )
     }
 
+    /// An input for bytes that are typed as text. It refuses a paste that it would change.
+    fn text_input(
+        &self,
+        state: &Entity<InputState>,
+        label: &'static str,
+        view: &Entity<KeyValueView>,
+        cx: &App,
+    ) -> Div {
+        let view = view.downgrade();
+        self.input(state, label, cx)
+            .capture_action(move |_: &Paste, _, cx| {
+                let Some(why) = clipboard_refusal(cx) else {
+                    return;
+                };
+                cx.stop_propagation();
+                view.update(cx, |view, cx| {
+                    view.update_dialog(cx, |dialog, _| dialog.refuse(why.into()));
+                })
+                .ok();
+            })
+    }
+
     /// Buttons of which one is chosen.
     fn choice<T: Copy + PartialEq + 'static>(
         &self,
@@ -819,12 +899,12 @@ impl KeyDialog {
         let formats = [(TextFormat::Text, "Text"), (TextFormat::Hex, "Hex")];
         let formats = self.choice(formats, self.name_format, Self::set_name_format, view, p);
         let formats = div().id("kv-name-format").child(formats);
-        Self::labelled(
-            label,
-            Some(div().child(formats)),
-            self.input(&self.name, label, cx),
-            p,
-        )
+        // Line breaks between the bytes of a name in Hex mean nothing.
+        let input = match self.name_format {
+            TextFormat::Hex => self.input(&self.name, label, cx),
+            TextFormat::Text | TextFormat::Json => self.text_input(&self.name, label, view, cx),
+        };
+        Self::labelled(label, Some(div().child(formats)), input, p)
     }
 
     fn render_ttl(
@@ -871,12 +951,12 @@ impl KeyDialog {
             MantaButton::new(label)
                 .label(label)
                 .ghost()
-                .selected(self.kv_type == kv_type)
+                .selected(self.facts.kv_type == kv_type)
                 .disabled(self.running)
                 .on_click(move |_, _, cx| {
                     let kv_type = kv_type.clone();
                     view.update(cx, |view, cx| {
-                        view.update_dialog(cx, |dialog, _| dialog.kv_type = kv_type);
+                        view.update_dialog(cx, |dialog, _| dialog.facts.kv_type = kv_type);
                     })
                     .ok();
                 })
@@ -885,19 +965,23 @@ impl KeyDialog {
         let line = |label: &'static str, state| {
             Self::labelled(label, None, self.input(state, label, cx), p)
         };
-        let more = match self.kv_type {
-            KvType::Hash => vec![line("Field", &self.field)],
+        let field = || {
+            let input = self.text_input(&self.field, "Field", view, cx);
+            Self::labelled("Field", None, input, p)
+        };
+        let more = match self.facts.kv_type {
+            KvType::Hash => vec![field()],
             KvType::ZSet => vec![line("Score", &self.score)],
-            KvType::Stream => vec![line("Entry ID", &self.entry_id), line("Field", &self.field)],
+            KvType::Stream => vec![line("Entry ID", &self.entry_id), field()],
             KvType::String | KvType::List | KvType::Set | KvType::Json | KvType::Other(_) => vec![],
         };
-        let value = match self.kv_type {
+        let value = match self.facts.kv_type {
             KvType::List => "First item",
             KvType::Set | KvType::ZSet => "First member",
             KvType::Json => "Document",
             KvType::String | KvType::Hash | KvType::Stream | KvType::Other(_) => "Value",
         };
-        let formats = (self.kv_type != KvType::Json).then(|| {
+        let formats = (self.facts.kv_type != KvType::Json).then(|| {
             let formats = [
                 (TextFormat::Text, "Text"),
                 (TextFormat::Json, "JSON"),

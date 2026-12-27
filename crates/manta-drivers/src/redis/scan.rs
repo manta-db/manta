@@ -397,6 +397,26 @@ impl RedisDriver {
         Ok((found, total))
     }
 
+    /// The type, TTL and length of `key`, or `None` if it is gone. The length is `None` for a type
+    /// without a command for it, and if the server refuses the command.
+    pub(super) async fn describe_key(
+        &self,
+        db: u32,
+        key: &KvBytes,
+    ) -> Result<Option<(KvKeyInfo, Option<u64>)>> {
+        let (found, _) = self.describe(db, vec![key.clone()], true).await?;
+        let Some(info) = found.into_iter().next() else {
+            return Ok(None);
+        };
+        let Some(length) = length_command(&info.kv_type) else {
+            return Ok(Some((info, None)));
+        };
+        let mut pipe = pipe();
+        pipe.ignore_errors().cmd(length).arg(&key.0);
+        let reply = self.pool.read_pipe(db, &pipe).await?.pop();
+        Ok(Some((info, reply.and_then(|reply| parse(reply).ok()))))
+    }
+
     pub(super) async fn scan_page(&self, db: u32, req: &KvScanRequest) -> Result<KvScanPage> {
         let (keys, next_cursor, examined) = self.scan_names(db, req).await?;
         let (keys, total) = self.describe(db, keys, false).await?;
@@ -934,6 +954,27 @@ mod tests {
             "XREVRANGE events + - COUNT 100",
         ] {
             assert_eq!(mock.times(line), 1, "{line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_is_described_without_its_value() {
+        let (drv, mock, _server) = connect_mock().await;
+        // Above the limit for reading.
+        mock.insert("doc", "ReJSON-RL", &format!("\"{}\"", "x".repeat(10 * MIB)));
+        let describe = async |key: &str| {
+            let found = drv.kv_describe("db0", &bytes(key)).await.unwrap();
+            found.map(|(info, length)| (info.kv_type, info.ttl_ms, length))
+        };
+        assert_eq!(describe("user:1").await, Some((KvType::String, Some(120_000), Some(5))));
+        assert_eq!(describe("user:2").await, Some((KvType::Hash, None, Some(2))));
+        assert_eq!(describe("doc").await, Some((KvType::Json, None, None)));
+        assert_eq!(describe("missing").await, None);
+        for command in mock.commands() {
+            assert!(
+                !["JSON.GET", "GETRANGE", "GET", "HSCAN"].contains(&command[0].as_str()),
+                "{command:?}"
+            );
         }
     }
 

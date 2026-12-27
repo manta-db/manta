@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::input::{Input, InputEvent, InputState, Rope, Textarea, TextareaState};
+use gpui_kit::component::input::{
+    Input, InputEvent, InputState, Paste, Rope, Textarea, TextareaState,
+};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -51,7 +53,7 @@ use tokio::task::AbortHandle;
 
 use crate::Services;
 use crate::run_history::RunHistory;
-use crate::views::keyvalue_dialogs::key_menu;
+use crate::views::keyvalue_dialogs::{clipboard_refusal, key_menu};
 use crate::views::keyvalue_list::type_badge;
 use crate::views::keyvalue_view::KeyValueView;
 
@@ -1548,9 +1550,18 @@ impl KeyValueEditor {
                     .disabled(self.edit_block().is_some()),
             )
         };
+        let name = || {
+            input(&self.name).capture_action(cx.listener(|this, _: &Paste, _, cx| {
+                if let Some(why) = clipboard_refusal(cx) {
+                    cx.stop_propagation();
+                    this.input_error = Some(why.into());
+                    cx.notify();
+                }
+            }))
+        };
         let is_score_row = matches!(target, Target::Row(_)) && self.has_score();
         let fields = match (target, kv_type) {
-            (Target::New, Some(KvType::Hash)) => Some(line().child(input(&self.name))),
+            (Target::New, Some(KvType::Hash)) => Some(line().child(name())),
             (Target::New, Some(KvType::ZSet)) => Some(line().child(input(&self.score))),
             (Target::New, Some(KvType::List)) => Some(line().child(segmented_switch(
                 p,
@@ -1568,7 +1579,7 @@ impl KeyValueEditor {
             (Target::New, Some(KvType::Stream)) => Some(
                 line()
                     .child(input(&self.entry_id))
-                    .child(input(&self.name))
+                    .child(name())
                     .child(
                         outline_button("kv-entry-field", "Next field", None).on_click(
                             cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -1582,7 +1593,7 @@ impl KeyValueEditor {
                 .filter(|ix| {
                     matches!(&self.tree, Some(Ok(tree)) if tree.nodes()[*ix].kind == JsonKind::Object)
                 })
-                .map(|_| line().child(input(&self.name))),
+                .map(|_| line().child(name())),
             (Target::Row(element), Some(KvType::Stream)) => {
                 let fields = match self.value.current(element) {
                     Some(RowValue::Fields(fields)) => fields,

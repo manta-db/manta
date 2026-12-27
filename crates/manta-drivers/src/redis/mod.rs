@@ -27,7 +27,7 @@ use manta_core::driver::{
     QueryResult, ReadBatch, ReadSource, RowMutation, SchemaSummary, SortDirection, Value,
 };
 use manta_core::keyvalue::{
-    KvApplyOutcome, KvBytes, KvCapabilities, KvDumpEntry, KvKeyChange, KvReadRequest,
+    KvApplyOutcome, KvBytes, KvCapabilities, KvDumpEntry, KvKeyChange, KvKeyInfo, KvReadRequest,
     KvRestoreOutcome, KvScanPage, KvScanRequest, KvTopology, KvValuePage, missing_key,
 };
 use manta_core::{MantaError, Result};
@@ -475,6 +475,14 @@ impl DriverAdapter for RedisDriver {
 
     async fn kv_read(&self, database: &str, req: KvReadRequest) -> Result<KvValuePage> {
         self.read_page(self.db_index(database), &req).await
+    }
+
+    async fn kv_describe(
+        &self,
+        database: &str,
+        key: &KvBytes,
+    ) -> Result<Option<(KvKeyInfo, Option<u64>)>> {
+        self.describe_key(self.db_index(database), key).await
     }
 
     async fn kv_apply(&self, database: &str, change: KvKeyChange) -> Result<KvApplyOutcome> {

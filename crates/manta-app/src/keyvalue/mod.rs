@@ -6,11 +6,20 @@ use manta_core::driver::{QueryResult, Value};
 use manta_core::keyvalue::KvType;
 
 pub mod action;
+pub mod dialogs;
 pub mod json_tree;
 pub mod keys;
 pub mod scan;
 pub mod staged;
 pub mod value;
+
+/// The type as the user reads it.
+pub fn type_name(kv_type: &KvType) -> &str {
+    match kv_type {
+        KvType::Json => "json",
+        other => other.as_redis(),
+    }
+}
 
 /// The `SCAN` pattern for what the user typed. Text without a glob matches anywhere in a name.
 pub fn search_pattern(input: &str) -> String {

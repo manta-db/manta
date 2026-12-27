@@ -216,12 +216,40 @@ pub fn read_command(name: &KvBytes, kv_type: &KvType) -> String {
     format!("{command} {}{rest}", name.to_token())
 }
 
+/// Why text cannot be pasted into a box with one line, which would drop its line breaks and tabs.
+pub fn paste_refusal(text: &str) -> Option<&'static str> {
+    text.contains(['\n', '\r', '\t'])
+        .then_some("Not pasted: the text has a line break or a tab, and this box would drop it.")
+}
+
+/// What sending the same change again does, for a user who does not know whether it was saved.
+fn again(change: &KvKeyChange) -> &'static str {
+    match &change.ops[..] {
+        _ if change.expected.is_none() => {
+            "If the key was created, trying again is refused, but with another name it creates a \
+             second key."
+        }
+        [KvOp::Rename { .. }] => {
+            "If the key was renamed, it has the new name, and trying again changes nothing."
+        }
+        [KvOp::SetTtl { ttl_ms: Some(_) }] => "Trying again sets the same TTL, counted from then.",
+        [KvOp::SetTtl { ttl_ms: None }] => {
+            "Trying again removes the TTL, also one that someone has set since."
+        }
+        _ => {
+            "If the key was deleted, trying again deletes nothing, unless someone has created it \
+             again."
+        }
+    }
+}
+
 /// What to say about a try that changed nothing, or that may have. `None` if it was applied.
-/// `maybe_done` keeps that an earlier try may have worked.
+/// `sent` is the change, or `None` if the form refused it. `earlier` keeps what trying again does
+/// after a try that may have worked.
 pub fn failure(
-    action: KeyAction,
+    sent: Option<&KvKeyChange>,
     outcome: Result<KvApplyOutcome, String>,
-    maybe_done: &mut bool,
+    earlier: &mut Option<&'static str>,
 ) -> Option<String> {
     let error = match outcome {
         Ok(KvApplyOutcome::Applied) => return None,
@@ -231,27 +259,17 @@ pub fn failure(
         }
         Err(error) => error,
     };
-    let earlier = match error.contains(MAYBE_SAVED) {
+    let unknown = error.contains(MAYBE_SAVED);
+    let sent = sent.filter(|_| unknown || earlier.is_some());
+    let Some(again) = sent.map(again).or(*earlier) else {
+        return Some(error);
+    };
+    let before = match unknown {
         true => "",
-        false if *maybe_done => " An earlier try may have worked.",
-        false => return Some(error),
+        false => " An earlier try may have worked.",
     };
-    *maybe_done = true;
-    let again = match action {
-        KeyAction::New => {
-            "If the key was created, trying again is refused, but with another name it creates a \
-             second key."
-        }
-        KeyAction::Rename => {
-            "If the key was renamed, it has the new name, and trying again changes nothing."
-        }
-        KeyAction::Ttl => "Trying again sets the same TTL, counted from then.",
-        KeyAction::Delete => {
-            "If the key was deleted, trying again deletes nothing, unless someone has created it \
-             again."
-        }
-    };
-    Some(format!("{}.{earlier} {again}", error.trim_end_matches('.')))
+    *earlier = Some(again);
+    Some(format!("{}.{before} {again}", error.trim_end_matches('.')))
 }
 
 #[cfg(test)]
@@ -525,54 +543,94 @@ mod tests {
     }
 
     #[test]
+    fn a_paste_that_the_box_would_change_is_refused() {
+        for text in ["a\tb", "a\nb", "a\r\nb", "a\n", "\t"] {
+            assert!(paste_refusal(text).is_some(), "{text:?}");
+        }
+        for text in ["", "a b", " tên ", "\u{a0}", "\u{2028}"] {
+            assert_eq!(paste_refusal(text), None, "{text:?}");
+        }
+    }
+
+    fn sent(expected: Option<KvType>, op: KvOp) -> KvKeyChange {
+        KvKeyChange {
+            key: bytes("k"),
+            expected,
+            ops: vec![op],
+        }
+    }
+
+    #[test]
     fn a_refused_action_says_why() {
         let conflict = |reason: &str| {
             Ok(KvApplyOutcome::Conflict {
                 reason: reason.into(),
             })
         };
-        let mut maybe = false;
+        let new = sent(None, KvOp::SetAdd { member: bytes("m") });
+        let mut earlier = None;
         assert_eq!(
-            failure(KeyAction::New, Ok(KvApplyOutcome::Applied), &mut maybe),
+            failure(Some(&new), Ok(KvApplyOutcome::Applied), &mut earlier),
             None
         );
+        let exists = conflict("a key with this name already exists");
         assert_eq!(
-            failure(
-                KeyAction::New,
-                conflict("a key with this name already exists"),
-                &mut maybe
-            )
-            .unwrap(),
+            failure(Some(&new), exists, &mut earlier).unwrap(),
             "A key with this name already exists. Nothing was changed."
         );
         assert_eq!(
-            failure(KeyAction::Ttl, Err("Refused.".into()), &mut maybe).unwrap(),
+            failure(None, Err("Refused.".into()), &mut earlier).unwrap(),
             "Refused."
         );
-        assert!(!maybe);
+        assert_eq!(earlier, None);
     }
 
     #[test]
     fn after_an_unknown_result_every_answer_says_what_a_second_press_does() {
-        for (action, hint) in [
-            (KeyAction::New, "second key"),
-            (KeyAction::Rename, "new name"),
-            (KeyAction::Ttl, "from then"),
-            (KeyAction::Delete, "created it again"),
+        let string = || Some(KvType::String);
+        let new = KvOp::SetString {
+            old: None,
+            new: bytes("v"),
+        };
+        let ttl_ms = Some(1000);
+        for (change, hint) in [
+            (sent(None, new), "second key"),
+            (sent(string(), KvOp::Rename { to: bytes("b") }), "new name"),
+            (sent(string(), KvOp::SetTtl { ttl_ms }), "from then"),
+            (
+                sent(string(), KvOp::SetTtl { ttl_ms: None }),
+                "removes the TTL",
+            ),
+            (sent(string(), KvOp::DeleteKey), "created it again"),
         ] {
-            let mut maybe = false;
+            let mut earlier = None;
             let lost = format!("The result is unknown: the change {MAYBE_SAVED}");
-            let text = failure(action, Err(lost.clone()), &mut maybe).unwrap();
+            let text = failure(Some(&change), Err(lost.clone()), &mut earlier).unwrap();
             assert!(text.starts_with(&lost) && text.contains(hint), "{text}");
             assert!(!text.contains("earlier try"), "{text}");
             let conflict = KvApplyOutcome::Conflict {
                 reason: "the key no longer exists".into(),
             };
-            for outcome in [Err("Refused.".into()), Ok(conflict)] {
-                let text = failure(action, outcome, &mut maybe).unwrap();
+            for (sent, outcome) in [
+                (None, Err("Refused.".into())),
+                (Some(&change), Ok(conflict)),
+            ] {
+                let text = failure(sent, outcome, &mut earlier).unwrap();
                 assert!(text.contains("An earlier try"), "{text}");
                 assert!(text.contains(hint), "{text}");
             }
         }
+    }
+
+    #[test]
+    fn the_hint_is_about_the_last_try() {
+        let set = |ttl_ms| sent(Some(KvType::String), KvOp::SetTtl { ttl_ms });
+        let mut earlier = None;
+        let lost = Err(format!("The change {MAYBE_SAVED}"));
+        failure(Some(&set(None)), lost, &mut earlier);
+        let refused = || Err("Refused.".into());
+        let text = failure(Some(&set(Some(1000))), refused(), &mut earlier).unwrap();
+        assert!(text.contains("An earlier try"), "{text}");
+        assert!(text.contains("sets the same TTL"), "{text}");
     }
 }

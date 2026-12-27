@@ -14,6 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::connection_edit::classify_change;
 use manta_app::keyvalue::action::KeyAction;
+use manta_app::keyvalue::dialogs::{Dialogs, Leave};
 use manta_app::keyvalue::keys::{KeyRow, KeyTtl, RowId};
 use manta_app::keyvalue::scan::{KeyScan, Loaded, Press};
 use manta_app::keyvalue::value::cell_text;
@@ -60,15 +61,6 @@ pub enum KeyValueViewEvent {
     KeyspaceChanged,
 }
 
-/// What waits until the edits of the selected key are saved or dropped.
-#[derive(Clone)]
-pub(super) enum Leave {
-    Select(Option<KvBytes>),
-    Refresh,
-    /// Opens the dialog of an action on the selected key.
-    Act(KeyAction, KvBytes),
-}
-
 pub struct KeyValueView {
     pub(super) key: WorktreeKey,
     pub(super) connection: ConnectionConfig,
@@ -100,9 +92,9 @@ pub struct KeyValueView {
     /// The key on the right side.
     pub(super) selected: Option<KvBytes>,
     pub(super) editor: Entity<KeyValueEditor>,
-    pub(super) dialog: Option<KeyDialog>,
-    leave: Option<Leave>,
-    /// The dialog asks what to do before `leave`.
+    /// The dialog of an action, and what waits until the edits of the selected key are left.
+    pub(super) dialogs: Dialogs<KeyDialog>,
+    /// Whether to save the edits is asked before what waits.
     asking: bool,
     dialog_focus: FocusHandle,
     pub(super) split: Entity<ResizableState>,
@@ -191,8 +183,7 @@ impl KeyValueView {
             cursor_ix: None,
             selected,
             editor,
-            dialog: None,
-            leave: None,
+            dialogs: Dialogs::default(),
             asking: false,
             dialog_focus: cx.focus_handle(),
             split: cx.new(|_| ResizableState::default()),
@@ -283,7 +274,7 @@ impl KeyValueView {
     }
 
     /// Scans from the start for what the search box and the type filter say.
-    fn start_scan(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn start_scan(&mut self, cx: &mut Context<Self>) {
         self.search(self.scan.type_filter.clone(), cx);
     }
 
@@ -370,7 +361,7 @@ impl KeyValueView {
     pub(super) fn select_key(&mut self, key: KvBytes, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected.as_ref() == Some(&key) {
             // Back on the key that a running save keeps open.
-            self.leave = None;
+            self.dialogs.take_waiting();
         } else {
             self.leave(Leave::Select(Some(key)), window, cx);
         }
@@ -382,7 +373,7 @@ impl KeyValueView {
         self.editor.update(cx, |editor, cx| editor.input_left(cx));
         let editor = self.editor.read(cx);
         let (saving, has_edits) = (editor.saving(), editor.has_edits());
-        self.leave = Some(leave);
+        self.dialogs.wait(leave);
         if saving {
             // It goes on after the save, see `on_editor_event`.
         } else if has_edits {
@@ -396,7 +387,7 @@ impl KeyValueView {
 
     /// Leaves. Nothing asks again: the edits are saved, or the user drops them.
     fn go_on(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.leave.take() {
+        match self.dialogs.take_waiting() {
             Some(Leave::Select(key)) => {
                 let name = key.as_ref().map(KvBytes::display);
                 self.selected = key.clone();
@@ -419,7 +410,7 @@ impl KeyValueView {
 
     /// Stays with the selected key.
     fn stop_leaving(&mut self, cx: &mut Context<Self>) {
-        if let Some(Leave::Select(_)) = self.leave.take() {
+        if let Some(Leave::Select(_)) = self.dialogs.take_waiting() {
             self.cursor = self.selected.clone().map(RowId::Key);
             self.update_rows();
         }
@@ -469,8 +460,8 @@ impl KeyValueView {
                 }
             }
             // The save has read the value again.
-            KeyValueEditorEvent::Saved if matches!(self.leave, Some(Leave::Refresh)) => {
-                self.leave = None;
+            KeyValueEditorEvent::Saved if self.dialogs.waiting() == Some(&Leave::Refresh) => {
+                self.dialogs.take_waiting();
             }
             KeyValueEditorEvent::Saved | KeyValueEditorEvent::NothingToSave => {
                 self.go_on(window, cx);
@@ -486,15 +477,15 @@ impl KeyValueView {
     }
 
     pub fn saving(&self, cx: &App) -> bool {
-        self.editor.read(cx).saving() || self.dialog.as_ref().is_some_and(|d| d.running)
+        self.editor.read(cx).saving() || self.dialogs.current().is_some_and(|d| d.running)
     }
 
     pub fn has_dialog(&self) -> bool {
-        self.asking || self.dialog.is_some()
+        self.asking || self.dialogs.is_open()
     }
 
     pub fn focus_dialog(&self, window: &mut Window, cx: &mut App) {
-        match &self.dialog {
+        match self.dialogs.current() {
             Some(dialog) if !self.asking => dialog.focus_first(window, cx),
             _ => self.dialog_focus.focus(window, cx),
         }
@@ -526,7 +517,10 @@ impl KeyValueView {
             count => format!("{count} changes"),
         };
         // Nobody saves what is deleted next.
-        let deletes = matches!(self.leave, Some(Leave::Act(KeyAction::Delete, _)));
+        let deletes = matches!(
+            self.dialogs.waiting(),
+            Some(Leave::Act(KeyAction::Delete, _))
+        );
         let block = editor.save_block().filter(|_| !deletes);
         let answer = |save: Option<bool>| {
             let view = entity.downgrade();
