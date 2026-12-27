@@ -47,6 +47,8 @@ pub struct KeyScan {
     shown: bool,
     /// A scan that starts when the tab is shown.
     waiting: bool,
+    /// The last scan was stopped.
+    stopped: bool,
 }
 
 impl KeyScan {
@@ -65,6 +67,7 @@ impl KeyScan {
             ended: None,
             shown: false,
             waiting: false,
+            stopped: false,
         }
     }
 
@@ -100,6 +103,7 @@ impl KeyScan {
 
     pub fn stop(&mut self, now: Instant) {
         self.refresh = false;
+        self.stopped = true;
         self.end(now);
     }
 
@@ -109,8 +113,16 @@ impl KeyScan {
         self.next_cursor = None;
         self.error = None;
         self.refresh = false;
-        (self.running, self.waiting) = (false, false);
+        (self.running, self.waiting, self.stopped) = (false, false, false);
         self.ticket += 1;
+    }
+
+    /// Whether a new connection should scan: the list has no keys because no page came, not
+    /// because nothing matched or somebody stopped the scan.
+    pub fn wants_keys(&self) -> bool {
+        let status = self.list.status();
+        let answered = self.stopped || status.examined > 0 || status.complete;
+        status.loaded == 0 && (self.error.is_some() || !answered)
     }
 
     /// The tab is shown in a pane, or no longer. Hiding stops the scan. Showing starts one only if
@@ -201,6 +213,7 @@ impl KeyScan {
 
     fn run(&mut self) {
         self.error = None;
+        self.stopped = false;
         let more = self.refresh || self.list.status().next_target(self.goal).is_some();
         self.running = more && self.shown;
         self.waiting = more && !self.shown;
@@ -434,5 +447,46 @@ mod tests {
             assert_eq!(scan.press(after(300)), Press::Nothing);
             assert_eq!(scan.press(after(600)), Press::Start);
         }
+    }
+
+    #[test]
+    fn a_new_driver_loads_only_a_list_that_was_never_read() {
+        let now = Instant::now();
+        assert!(!loaded().wants_keys(), "it has keys");
+
+        // Stopped, or hidden, before a key matched.
+        for hide in [false, true] {
+            let mut scan = KeyScan::new(":".into());
+            scan.show(true, now);
+            scan.start("*x*".into(), None);
+            answer(&mut scan, Ok(page(0..0, Some("c1"))));
+            assert!(scan.running());
+            match hide {
+                true => _ = scan.show(false, now),
+                false => scan.stop(now),
+            }
+            assert!(!scan.wants_keys());
+            // Its keys may be on the server that the new settings name.
+            scan.clear();
+            assert!(scan.wants_keys());
+        }
+
+        // Stopped before the first page.
+        let mut scan = KeyScan::new(":".into());
+        scan.show(true, now);
+        scan.start("*".into(), None);
+        assert!(scan.wants_keys(), "the old driver may never answer");
+        scan.stop(now);
+        assert!(!scan.wants_keys());
+
+        // The server was away.
+        scan.start("*".into(), None);
+        answer(&mut scan, Err("refused".into()));
+        assert!(scan.wants_keys());
+
+        // There is nothing to find.
+        scan.start("*".into(), None);
+        answer(&mut scan, Ok(page(0..0, None)));
+        assert!(!scan.wants_keys());
     }
 }

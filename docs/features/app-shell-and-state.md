@@ -17,7 +17,7 @@
 - `crates/manta-app/src/panes/mod.rs`: `Shell` (about 11k lines). It holds all view entities, action handlers, palette items, workspace saving, update and license wiring.
 - `crates/manta-app/src/panes/workspace_pane.rs`: center rendering: tab row, layout tree, pane cards, drop overlays, approval sheet/toast, connect banners.
 - `crates/manta-app/src/panes/{sidebar.rs,explorer_pane.rs,db_tree_view.rs,database_panel.rs}`: Explorer sidebar pieces.
-- `crates/manta-app/src/views/{keyvalue_view.rs,keyvalue_list.rs}`: key browser of a `KeyValue` tab.
+- `crates/manta-app/src/views/{keyvalue_view.rs,keyvalue_list.rs,keyvalue_editor.rs,keyvalue_grid.rs}`: key browser of a `KeyValue` tab and the editors of the value.
 - `crates/manta-app/src/views/command_palette.rs`: palette view and `PaletteState`.
 - `crates/manta-app/src/views/plus_menu.rs`: "+" menu popover and `PlusMenuState`.
 - `crates/manta-app/src/views/shortcuts_dialog.rs`: Keyboard Shortcuts modal with search and click-to-rebind.
@@ -84,11 +84,23 @@ Key browser: `KeyValueView` (`views/keyvalue_view.rs` has the scan, the search a
 - For half a second after a scan ends, a click on Scan does nothing: it was meant for Stop.
 - The search box starts with the tab's pattern, or empty for `*`. An empty box searches `*`. Typing starts a scan after 300 ms, Enter at once. A typed search is not saved: the tab keeps its pattern and title.
 - Stop, hiding the tab, a new search, a refresh, another type, edited connection details and closing the tab abort the job, which drops the driver call. The ticket of a request drops an answer that comes too late. An edit of only the name or color stops nothing.
-- Edited connection details clear the list. It loads again after `KeyValueView::reconnected`, because only then the new driver is there. `apply_connection_change` calls it also when the databases of the connection were never loaded.
+- Edited connection details clear the list. It loads again after `KeyValueView::reconnected`, because only then the new driver is there. `apply_connection_change` calls it also when the databases of the connection were never loaded. A manual Reconnect without a change of the details does not repeat a finished or stopped scan (`KeyScan::wants_keys`). The capabilities of the server load only for a tab that is shown.
 - `cursor` is the row the arrow keys start from: a folder or a key. `selected` is the key on the right side. Both are names, not row numbers, so new pages do not move them.
 - `KeyList::rows` is not cheap for 100,000 keys. Call `update_rows` after a change of the list, and never while painting.
 - A TTL that counts down asks for one repaint a second later (`ttl_text`). A hidden tab is not painted, so it stops asking.
 - `SelectionChanged` is sent only when the user selects another key, not while the view starts or loads.
+
+Value editors: `KeyValueEditor` (`views/keyvalue_editor.rs`; `views/keyvalue_grid.rs` draws the rows and the JSON tree) shows the selected key. The model is `KeyValue` (`manta_app::keyvalue::value`) with `StagedValue` (`keyvalue::staged`). `KeyValueView` owns the editor and decides whether the user may leave the key.
+- One text box edits every value as Text, JSON or Hex. Another format stages nothing. `fill` compares the text of the box with the value and shows Hex if they differ, so an edit cannot change line ends. A string over the first page is read-only until Load all. Values over 10 MiB are not editable.
+- Typed text becomes a staged edit when the box loses focus, when another row opens, and before Preview and Save. Text that is not valid JSON or hex stays in the box, counts as a change and blocks Save.
+- `JsonTree` (`keyvalue::json_tree`) edits the text of a RedisJSON document, not a `serde_json::Value`, so large numbers and duplicate names stay as they are. The document is saved whole.
+- The field TTL column appears only when `KvCapabilities::hash_field_ttl` is known to be true.
+- Save: `KeyValue::start_save` checks `save_block`, and `send` reads the connection from the store again and checks `refusal` right before `kv_apply`: the connection must exist, allow writes and still point to the same server. Editing and a second save are blocked while a save runs.
+- `Applied` records `KvKeyChange::summary_lines` in the run history (names and sizes, no values or members), drops the edits, reads the value again and updates the row in the key list. A conflict or an error keeps the edits and offers only Discard and reload. A save is never sent again by itself, and failed saves are not recorded.
+- The save task is detached and holds the `RunHistory`. Another key, a hidden tab or a closed tab does not abort it.
+- Selecting another key or refreshing the value with edits asks Save, Discard or Stay. Save goes on only after `Applied`. Closing the tab asks through `CloseReason::Unsaved`, or `CloseReason::Saving` while a save runs. "Close others" keeps tabs with edits open. Another pattern or type and a refresh of the key list ask nothing: the key and its edits stay.
+- When the details of the connection change, the edits stay visible but cannot be saved (`SaveBlock::ConnectionChanged`).
+- Ctrl+S and Ctrl+Z use the actions `CommitStaged` and `UndoStaged` in the key context `KeyValue`. A focused text box handles Ctrl+Z itself.
 
 Command palette: `open_palette(filter)` gathers `palette_items` once (actions first, open tabs/agents, connections, databases, loaded tables/views/keyspaces, routines, saved queries). `search` ranks results: prefix, then word-start, then subsequence, then shorter title. Ctrl+O sets the filter to `PaletteKind::Table`.
 

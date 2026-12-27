@@ -174,6 +174,7 @@ pub enum CloseReason {
     Export,
     Agent,
     Terminal,
+    Saving,
     Unsaved,
 }
 
@@ -199,6 +200,12 @@ impl CloseReason {
                 "Keep open",
                 "Stop and close",
             ),
+            Self::Saving => (
+                "Close while saving?",
+                "The save goes on after closing. If it fails, the edits are lost.",
+                "Keep open",
+                "Close",
+            ),
             Self::Unsaved => (
                 "Discard unsaved changes?",
                 "This pane has unsaved changes. Closing discards them.",
@@ -214,6 +221,7 @@ impl CloseReason {
             Self::Export => "a running export",
             Self::Agent => "a running agent and its pending approvals",
             Self::Terminal => "a running terminal session",
+            Self::Saving => "the edits of a running save if it fails",
             Self::Unsaved => "unsaved changes",
         }
     }
@@ -912,6 +920,13 @@ mod close_reason_tests {
             "Closing loses a running agent and its pending approvals, unsaved changes."
         );
         assert_eq!(close, "Close anyway");
+    }
+
+    #[test]
+    fn a_running_save_is_not_called_discarded() {
+        let (title, body, ..) = close_copy(&[CloseReason::Saving]);
+        assert_eq!(title, "Close while saving?");
+        assert!(body.starts_with("The save goes on after closing."), "{body}");
     }
 }
 

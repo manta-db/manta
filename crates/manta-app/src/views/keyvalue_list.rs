@@ -102,7 +102,7 @@ impl KeyValueView {
     }
 
     /// Puts the cursor on row `ix`. A key is also selected; a folder leaves the selected key.
-    fn go_to_row(&mut self, ix: usize, cx: &mut Context<Self>) {
+    fn go_to_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.rows.get(ix).map(KeyRow::id) else {
             return;
         };
@@ -111,7 +111,7 @@ impl KeyValueView {
         self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
         cx.notify();
         if let RowId::Key(key) = id {
-            self.select_key(key, cx);
+            self.select_key(key, window, cx);
         }
     }
 
@@ -120,7 +120,7 @@ impl KeyValueView {
         let Some(ix) = self.rows.iter().position(|row| row.is(id)) else {
             return;
         };
-        self.go_to_row(ix, cx);
+        self.go_to_row(ix, window, cx);
         if let RowId::Folder(path) = id {
             self.toggle_folder(path, cx);
         }
@@ -151,7 +151,7 @@ impl KeyValueView {
             .list
             .navigate(&self.rows, self.cursor.as_ref(), key)
         {
-            RowNav::Select(ix) => self.go_to_row(ix, cx),
+            RowNav::Select(ix) => self.go_to_row(ix, window, cx),
             RowNav::Toggle(path) => self.toggle_folder(&path, cx),
             RowNav::Stay => {}
         }
@@ -399,7 +399,7 @@ impl KeyValueView {
 }
 
 /// The accent line around what the arrow keys act on, as in the sidebar tree.
-fn focus_ring(p: &Palette) -> Div {
+pub(super) fn focus_ring(p: &Palette) -> Div {
     div()
         .absolute()
         .inset_0()

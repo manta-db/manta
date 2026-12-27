@@ -1,8 +1,10 @@
 //! Edits of one key that are not saved yet, and the text forms in which values are edited.
 
-use manta_core::connection::AccessMode;
+use manta_core::connection::{AccessMode, ConnectionConfig};
 use manta_core::keyvalue::{KvBytes, KvKeyChange, KvOp, KvType};
 use serde::de::IgnoredAny;
+
+use crate::connection_edit::classify_change;
 
 /// The largest value that can be edited.
 pub const MAX_EDIT_BYTES: usize = 10 * 1024 * 1024;
@@ -16,6 +18,25 @@ pub enum SaveBlock {
     NothingStaged,
     PartlyLoaded,
     TooLarge,
+    /// An earlier save runs.
+    Saving,
+    /// The connection may now point to another server than the one the edits were made for.
+    ConnectionChanged,
+}
+
+impl SaveBlock {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "The connection is read-only.",
+            Self::NothingStaged => "There is nothing to save.",
+            Self::PartlyLoaded => "Load the whole value to save it.",
+            Self::TooLarge => "Values above 10 MiB cannot be saved.",
+            Self::Saving => "The changes are being saved.",
+            Self::ConnectionChanged => {
+                "The connection settings have changed, so these edits cannot be saved."
+            }
+        }
+    }
 }
 
 /// `loaded_fully` is about a value that is saved whole. `bytes` is the size of the largest new
@@ -34,6 +55,22 @@ pub fn save_block(
         Some(SaveBlock::PartlyLoaded)
     } else if bytes > MAX_EDIT_BYTES {
         Some(SaveBlock::TooLarge)
+    } else {
+        None
+    }
+}
+
+/// Why a save of edits that were made on `edited` must not start, when its settings are `now`.
+/// `None` for `now` means that the connection was deleted.
+pub fn refusal(edited: &ConnectionConfig, now: Option<&ConnectionConfig>) -> Option<&'static str> {
+    let Some(now) = now else {
+        return Some("The connection was deleted. Nothing was saved.");
+    };
+    let change = classify_change(edited, now, false);
+    if change.became_read_only {
+        Some("The connection is now read-only. Nothing was saved.")
+    } else if change.details {
+        Some("The connection settings have changed. Nothing was saved.")
     } else {
         None
     }
@@ -450,6 +487,8 @@ mod tests {
     use std::collections::{BTreeMap, HashSet};
 
     use manta_core::keyvalue::{KvBytes, KvOp, KvType};
+
+    use manta_core::connection::{EngineKind, EnvTag};
 
     use super::*;
 
@@ -1183,5 +1222,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_connection_that_changed_meanwhile_gets_no_save() {
+        let edited = ConnectionConfig::new("cache", EngineKind::Redis, EnvTag::Local);
+        let with = |change: &dyn Fn(&mut ConnectionConfig)| {
+            let mut now = edited.clone();
+            change(&mut now);
+            refusal(&edited, Some(&now)).is_some()
+        };
+        assert!(!with(&|_| {}));
+        assert!(!with(&|now| now.name = "sessions".into()));
+        assert!(with(&|now| now.access_mode = AccessMode::ReadOnly));
+        assert!(with(&|now| now.host = Some("other".into())));
+        assert!(refusal(&edited, None).is_some(), "it was deleted");
     }
 }

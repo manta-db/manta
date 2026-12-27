@@ -673,7 +673,7 @@ mod tests {
     use manta_core::driver::{DriverAdapter, PageRequest, ReadBatch, ReadSource, Value};
     use manta_core::keyvalue::{
         KvBytes, KvHashField, KvItems, KvReadRequest, KvScanRequest, KvStreamEntry, KvStreamGroup,
-        KvType, KvValuePage,
+        KvType, KvValuePage, is_missing_key,
     };
     use tokio::sync::mpsc;
 
@@ -981,7 +981,9 @@ mod tests {
             Err(MantaError::QueryRejected(m)) => assert!(m.contains("no longer exists"), "{m}"),
             other => panic!("{other:?}"),
         };
-        gone(drv.kv_read("db0", read("missing")).await);
+        let error = drv.kv_read("db0", read("missing")).await.unwrap_err();
+        assert!(is_missing_key(&error, &KvBytes("missing".into())), "{error}");
+        assert!(!is_missing_key(&error, &KvBytes("another".into())));
         // The key expires after its `TYPE`.
         for key in ["user:1", "user:2", "events", "doc"] {
             mock.answer_once(&format!("PTTL {key}"), ":-2");

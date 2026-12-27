@@ -439,7 +439,7 @@ pub struct Shell {
     /// inspector, density, and hoisted-modal subscriptions.
     pub(crate) documents: HashMap<(WorktreeKey, TabId), (Entity<DocumentView>, Vec<Subscription>)>,
     /// Views of KeyValue tabs (`TabKind::KeyValue`), with their event subscription.
-    keyvalues: HashMap<(WorktreeKey, TabId), (Entity<KeyValueView>, Subscription)>,
+    keyvalues: HashMap<(WorktreeKey, TabId), (Entity<KeyValueView>, [Subscription; 2])>,
     /// Sampled field names per `(WorktreeKey -> collection -> field_paths)` from `DocumentView`
     /// Schema Sampling, forwarded to `QueryView` for MQL autocomplete.
     sampled_fields: HashMap<WorktreeKey, HashMap<String, Vec<String>>>,
@@ -3507,7 +3507,9 @@ impl Shell {
                     KeyValueViewEvent::KeysLoaded(_) => {}
                 }
             });
-            self.keyvalues.insert((key.clone(), id), (view, sub));
+            let modal_sub = self.subscribe_hoisted_modal(&view, cx);
+            self.keyvalues
+                .insert((key.clone(), id), (view, [sub, modal_sub]));
         }
     }
 
@@ -4373,6 +4375,10 @@ impl Shell {
             _ => false,
         };
         let running_terminal = self.cli_tabs.get(&slot).is_some_and(|c| c.exit.is_none());
+        let keyvalue = self.keyvalues.get(&slot).map(|(v, _)| v.read(cx));
+        if keyvalue.is_some_and(|v| v.saving(cx)) {
+            return Some(CloseReason::Saving);
+        }
         let dirty = workspace_pane::schema_dirty(self, key, tab, cx)
             || self
                 .tables
@@ -4382,6 +4388,7 @@ impl Shell {
                 .documents
                 .get(&slot)
                 .is_some_and(|(v, _)| v.read(cx).has_staged_changes())
+            || keyvalue.is_some_and(|v| v.has_edits(cx))
             || self
                 .queries
                 .get(&slot)
@@ -4502,7 +4509,12 @@ impl Shell {
             .map(|wt| wt.other_tabs(tab))
             .unwrap_or_default();
         for other in others {
-            if !self.exporting(&(key.clone(), other), cx) {
+            let slot = (key.clone(), other);
+            let has_edits = self
+                .keyvalues
+                .get(&slot)
+                .is_some_and(|(v, _)| v.read(cx).has_edits(cx));
+            if !self.exporting(&slot, cx) && !has_edits {
                 self.close_tab(key, other, cx);
             }
         }
@@ -5952,6 +5964,10 @@ impl Shell {
             .iter()
             .any(|((key, _), (view, _))| key == active_key && view.read(cx).has_modal_open())
             || self
+                .keyvalues
+                .iter()
+                .any(|((key, _), (view, _))| key == active_key && view.read(cx).has_leave_dialog())
+            || self
                 .queries
                 .iter()
                 .any(|((key, _), (view, _))| key == active_key && view.read(cx).has_export_dialog())
@@ -6080,6 +6096,12 @@ impl Shell {
             for ((key, tab_id), (view, _)) in &self.compare_syncs {
                 if key == active_key && matches_tab(*tab_id) && view.read(cx).has_confirm_open() {
                     view.update(cx, |v, cx| v.focus_confirm_overlay(window, cx));
+                    return true;
+                }
+            }
+            for ((key, tab_id), (view, _)) in &self.keyvalues {
+                if key == active_key && matches_tab(*tab_id) && view.read(cx).has_leave_dialog() {
+                    view.update(cx, |v, cx| v.focus_leave_dialog(window, cx));
                     return true;
                 }
             }
@@ -11342,6 +11364,18 @@ impl Shell {
                 if let Some(insert_modal) = dv.render_insert_modal(view, window, cx) {
                     target.push(insert_modal);
                 }
+            }
+        }
+        for ((key, tab_id), (view, _)) in &self.keyvalues {
+            if key == active_key
+                && let Some(dialog) = view.read(cx).render_leave_dialog(view, window, cx)
+            {
+                let target = if Some(*tab_id) == active_tab {
+                    &mut active_out
+                } else {
+                    &mut out
+                };
+                target.push(dialog);
             }
         }
         for ((key, tab_id), (view, _)) in &self.queries {

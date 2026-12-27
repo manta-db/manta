@@ -76,6 +76,7 @@ Recording:
 3. Cancel records `Outcome::Error("Cancelled")`. A typed `EXPLAIN …` run through Run is `Source::Query`. Explain records `Outcome::Plan` or `Error`.
 4. `RunHistory::write` runs `store.record` + `prune_with_retention(now, retention_ms)` on the background executor. It then bumps `revision` and `cx.notify()`s. Errors are only logged.
 5. Schema Editor commits are recorded in `panes/mod.rs` with `Source::Schema`.
+6. `KeyValueEditor::save` (`views/keyvalue_editor.rs`) records a save that the server applied as `Source::Query`, with the names and sizes of `KvKeyChange::summary_lines` and no values or members.
 
 Storage (`HistoryStore`):
 - `insert` trims the SQL and skips it if blank. It also stores `sql_lower` for search. `outcome` is stored as `rows|affected|plan|error`, with `count` or `error` columns.

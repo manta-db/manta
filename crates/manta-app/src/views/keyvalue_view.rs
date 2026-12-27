@@ -1,10 +1,12 @@
 //! Key browser of a key-value connection (`DataModel::KeyValue`), one per `TabKind::KeyValue`
-//! tab: a search over the key names, the loaded keys (`keyvalue_list`) and the selected key.
+//! tab: a search over the key names, the loaded keys (`keyvalue_list`) and the value of the
+//! selected key (`keyvalue_editor`).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::Icon;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
@@ -12,14 +14,19 @@ use gpui_kit::*;
 use manta_app::connection_edit::classify_change;
 use manta_app::keyvalue::keys::{KeyRow, KeyTtl, RowId};
 use manta_app::keyvalue::scan::{KeyScan, Loaded, Press};
-use manta_app::keyvalue::{format_ttl, search_pattern, type_filters};
+use manta_app::keyvalue::value::cell_text;
+use manta_app::keyvalue::{search_pattern, type_filters};
 use manta_app::ui::button::{ButtonSize, MantaButton};
-use manta_app::ui::chrome::{TypeStyleExt as _, segmented_switch, ui_rem};
+use manta_app::ui::chrome::{
+    ModalKind, TypeStyleExt as _, modal_shell, modal_spec, segmented_switch, ui_rem,
+};
 use manta_app::ui::components::{
-    InputSize, MantaInputExt as _, empty_view, icon_button, outline_button,
+    InputSize, MantaInputExt as _, danger_button, ghost_button, icon_button, outline_button,
+    primary_button,
 };
 use manta_app::ui::menu::{DropdownMenuExt as _, MenuItem};
-use manta_app::ui::theme_runtime::{mono_font, mono_font_size, palette, ui_scale_factor};
+use manta_app::ui::shortcuts::{CommitStaged, KEY_VALUE, UndoStaged};
+use manta_app::ui::theme_runtime::{mono_font, palette, ui_scale_factor};
 use manta_app::ui::tokens::{Palette, TypeRole};
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
 use manta_core::driver::DriverProvider as _;
@@ -30,7 +37,8 @@ use tokio::task::AbortHandle;
 
 use crate::Services;
 use crate::run_history::RunHistory;
-use crate::views::keyvalue_list::type_badge;
+use crate::views::HoistedModalChanged;
+use crate::views::keyvalue_editor::{KeyValueEditor, KeyValueEditorEvent};
 
 const SEARCH_DELAY: Duration = Duration::from_millis(300);
 /// The separator of the sidebar's keyspaces.
@@ -42,13 +50,18 @@ const DETAIL_MIN_WIDTH: f32 = 160.0;
 
 /// Events emitted by [`KeyValueView`] to [`crate::panes::Shell`].
 pub enum KeyValueViewEvent {
-    #[expect(dead_code, reason = "sent by the key actions, which are not built yet")]
     OpenInQuery(String),
     /// The user selected another key. Not sent while the view starts or loads.
     SelectionChanged(Option<String>),
     KeysLoaded(#[expect(dead_code, reason = "for the completion of key names")] Vec<KvBytes>),
-    #[expect(dead_code, reason = "sent by the key actions, which are not built yet")]
     KeyspaceChanged,
+}
+
+/// What waits until the edits of the selected key are saved or dropped.
+#[derive(Clone)]
+enum Leave {
+    Select(KvBytes),
+    Refresh,
 }
 
 pub struct KeyValueView {
@@ -61,6 +74,9 @@ pub struct KeyValueView {
     /// Waits for the end of the typing.
     search_task: Option<Task<()>>,
     has_json: bool,
+    /// Whether to ask what the server can do when the tab is shown.
+    ask_capabilities: bool,
+    shown: bool,
 
     pub(super) scan: KeyScan,
     scan_abort: Option<AbortHandle>,
@@ -78,13 +94,20 @@ pub struct KeyValueView {
     pub(super) cursor_ix: Option<usize>,
     /// The key on the right side.
     pub(super) selected: Option<KvBytes>,
+    editor: Entity<KeyValueEditor>,
+    leave: Option<Leave>,
+    /// The dialog asks what to do before `leave`.
+    asking: bool,
+    dialog_focus: FocusHandle,
     pub(super) split: Entity<ResizableState>,
     /// Repaints a TTL that counts down.
     tick: Option<Task<()>>,
     _search_events: Subscription,
+    _editor_events: Subscription,
 }
 
 impl EventEmitter<KeyValueViewEvent> for KeyValueView {}
+impl EventEmitter<HoistedModalChanged> for KeyValueView {}
 
 impl Drop for KeyValueView {
     fn drop(&mut self) {
@@ -99,7 +122,7 @@ impl KeyValueView {
         conn: &ConnectionConfig,
         pattern: String,
         selected: Option<String>,
-        _history: Entity<RunHistory>,
+        history: Entity<RunHistory>,
         services: &Services,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -126,6 +149,18 @@ impl KeyValueView {
             InputEvent::Focus | InputEvent::Blur => {}
         });
         let selected = selected.and_then(|name| KvBytes::parse_display(&name).ok());
+        let editor = cx.new(|cx| {
+            KeyValueEditor::new(
+                key.clone(),
+                conn,
+                selected.clone(),
+                history,
+                services,
+                window,
+                cx,
+            )
+        });
+        let editor_events = cx.subscribe_in(&editor, window, Self::on_editor_event);
         let mut view = Self {
             key,
             connection: conn.clone(),
@@ -134,6 +169,8 @@ impl KeyValueView {
             search,
             search_task: None,
             has_json: true,
+            ask_capabilities: true,
+            shown: false,
             scan: KeyScan::new(SEPARATOR.into()),
             scan_abort: None,
             scan_task: None,
@@ -145,23 +182,33 @@ impl KeyValueView {
             cursor: selected.clone().map(RowId::Key),
             cursor_ix: None,
             selected,
+            editor,
+            leave: None,
+            asking: false,
+            dialog_focus: cx.focus_handle(),
             split: cx.new(|_| ResizableState::default()),
             tick: None,
             _search_events: search_events,
+            _editor_events: editor_events,
         };
         // It waits until `set_shown`.
         view.start_scan(cx);
         view
     }
 
-    /// Whether a pane shows the tab. A hidden tab does not scan.
+    /// Whether a pane shows the tab. A hidden tab reads nothing new.
     pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.shown = shown;
         let was_running = self.scan.running();
-        if self.scan.show(shown, Instant::now()) {
-            self.load_capabilities(cx);
-        }
+        self.scan.show(shown, Instant::now());
         if self.scan.running() != was_running {
             self.run(cx);
+        }
+        if shown {
+            if std::mem::take(&mut self.ask_capabilities) {
+                self.load_capabilities(cx);
+            }
+            self.editor.update(cx, |editor, cx| editor.load_first(cx));
         }
     }
 
@@ -172,7 +219,10 @@ impl KeyValueView {
             self.stop_job();
             self.scan.clear();
             self.update_rows();
+            self.stop_leaving(cx);
         }
+        self.editor
+            .update(cx, |editor, cx| editor.set_connection(conn, cx));
         self.connection = conn.clone();
         cx.notify();
     }
@@ -180,10 +230,14 @@ impl KeyValueView {
     /// The connection has a new driver. A list without keys, because the settings changed or the
     /// server was away, loads now, or when the tab is shown.
     pub fn reconnected(&mut self, cx: &mut Context<Self>) {
-        self.load_capabilities(cx);
-        if self.scan.list.status().loaded == 0 {
+        self.ask_capabilities = true;
+        if self.scan.wants_keys() {
             self.start_scan(cx);
         }
+        let shown = self.shown;
+        self.editor
+            .update(cx, |editor, cx| editor.reconnected(shown, cx));
+        self.set_shown(shown, cx);
     }
 
     fn load_capabilities(&mut self, cx: &mut Context<Self>) {
@@ -195,7 +249,12 @@ impl KeyValueView {
             let found = job.await;
             this.update(cx, |this, cx| {
                 // An unknown server may have it.
-                this.has_json = !matches!(found, Ok(Ok(features)) if !features.json);
+                this.has_json = !matches!(&found, Ok(Ok(features)) if !features.json);
+                let field_ttl = matches!(found, Ok(Ok(features)) if features.hash_field_ttl);
+                this.editor.update(cx, |editor, cx| {
+                    editor.field_ttl = field_ttl;
+                    cx.notify();
+                });
                 cx.notify();
             })
             .ok();
@@ -298,13 +357,214 @@ impl KeyValueView {
     // Selection
     // -------------------------------------------------------------------------
 
-    pub(super) fn select_key(&mut self, key: KvBytes, cx: &mut Context<Self>) {
-        if self.selected.as_ref() != Some(&key) {
-            let name = key.display();
-            self.selected = Some(key);
-            cx.emit(KeyValueViewEvent::SelectionChanged(Some(name)));
+    /// Shows the value of `key`. Edits of another key are saved or dropped first.
+    pub(super) fn select_key(&mut self, key: KvBytes, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected.as_ref() == Some(&key) {
+            // Back on the key that a running save keeps open.
+            self.leave = None;
+        } else {
+            self.leave(Leave::Select(key), window, cx);
         }
         cx.notify();
+    }
+
+    fn leave(&mut self, leave: Leave, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = self.editor.read(cx);
+        let (saving, has_edits) = (editor.saving(), editor.has_edits());
+        self.leave = Some(leave);
+        if saving {
+            // It goes on after the save, see `on_editor_event`.
+        } else if has_edits {
+            self.asking = true;
+            self.dialog_focus.focus(window, cx);
+            cx.emit(HoistedModalChanged);
+        } else {
+            self.go_on(cx);
+        }
+    }
+
+    /// Leaves. Nothing asks again: the edits are saved, or the user drops them.
+    fn go_on(&mut self, cx: &mut Context<Self>) {
+        match self.leave.take() {
+            Some(Leave::Select(key)) => {
+                let name = key.display();
+                self.selected = Some(key.clone());
+                self.editor.update(cx, |editor, cx| editor.set_key(key, cx));
+                cx.emit(KeyValueViewEvent::SelectionChanged(Some(name)));
+            }
+            Some(Leave::Refresh) => self.editor.update(cx, |editor, cx| editor.reload(cx)),
+            None => {}
+        }
+        cx.notify();
+    }
+
+    /// Stays with the selected key.
+    fn stop_leaving(&mut self, cx: &mut Context<Self>) {
+        if let Some(Leave::Select(_)) = self.leave.take() {
+            self.cursor = self.selected.clone().map(RowId::Key);
+            self.update_rows();
+        }
+        if std::mem::take(&mut self.asking) {
+            cx.emit(HoistedModalChanged);
+        }
+        cx.notify();
+    }
+
+    /// The answer of the dialog: `Some(true)` saves, `Some(false)` drops the edits, `None` stays.
+    fn answer(&mut self, save: Option<bool>, window: &mut Window, cx: &mut Context<Self>) {
+        self.list_focus.focus(window, cx);
+        if save.is_none() {
+            return self.stop_leaving(cx);
+        }
+        self.asking = false;
+        cx.emit(HoistedModalChanged);
+        if save == Some(true) {
+            self.editor.update(cx, |editor, cx| editor.save(cx));
+        } else {
+            self.go_on(cx);
+        }
+    }
+
+    fn on_editor_event(
+        &mut self,
+        _: &Entity<KeyValueEditor>,
+        event: &KeyValueEditorEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            KeyValueEditorEvent::OpenInQuery(command) => {
+                cx.emit(KeyValueViewEvent::OpenInQuery(command.clone()));
+            }
+            KeyValueEditorEvent::RefreshAsked => self.leave(Leave::Refresh, window, cx),
+            KeyValueEditorEvent::Loaded(info) => {
+                self.scan.list.update(info.clone(), Instant::now());
+                self.update_rows();
+            }
+            KeyValueEditorEvent::Gone(key) => {
+                if self.scan.list.get(key).is_some() {
+                    self.scan.list.remove(key);
+                    self.update_rows();
+                    cx.emit(KeyValueViewEvent::KeyspaceChanged);
+                }
+            }
+            KeyValueEditorEvent::SaveEnded(true) => match self.leave {
+                // The value was read again after the save.
+                Some(Leave::Refresh) => self.leave = None,
+                _ => self.go_on(cx),
+            },
+            KeyValueEditorEvent::SaveEnded(false) => self.stop_leaving(cx),
+        }
+        cx.notify();
+    }
+
+    /// Whether closing the tab would lose edits.
+    pub fn has_edits(&self, cx: &App) -> bool {
+        self.editor.read(cx).has_edits()
+    }
+
+    pub fn saving(&self, cx: &App) -> bool {
+        self.editor.read(cx).saving()
+    }
+
+    pub fn has_leave_dialog(&self) -> bool {
+        self.asking
+    }
+
+    pub fn focus_leave_dialog(&self, window: &mut Window, cx: &mut App) {
+        self.dialog_focus.focus(window, cx);
+    }
+
+    /// The question before the edits are left, for [`crate::panes::Shell`] to draw.
+    pub fn render_leave_dialog(
+        &self,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let key = self.selected.as_ref().filter(|_| self.asking)?;
+        let p = palette(cx);
+        let editor = self.editor.read(cx);
+        let changes = match editor.edit_count() {
+            1 => "1 change".into(),
+            count => format!("{count} changes"),
+        };
+        let answer = |save: Option<bool>| {
+            let view = entity.downgrade();
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                view.update(cx, |this, cx| this.answer(save, window, cx))
+                    .ok();
+            }
+        };
+        let body = div()
+            .p(ui_rem(18.))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .type_role(TypeRole::Body)
+            .child(
+                div()
+                    .font_family(mono_font(cx))
+                    .truncate()
+                    .child(cell_text(key)),
+            )
+            .child(
+                div()
+                    .text_color(rgb(p.muted))
+                    .child(format!("{changes} not saved.")),
+            )
+            .children(
+                editor
+                    .save_block()
+                    .map(|block| div().text_color(rgb(p.warning)).child(block.message())),
+            );
+        let buttons = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                ghost_button("kv-leave-stay", "Stay", None)
+                    .size(ButtonSize::Dialog)
+                    .on_click(answer(None)),
+            )
+            .child(
+                danger_button("kv-leave-discard", "Discard", None)
+                    .size(ButtonSize::Dialog)
+                    .on_click(answer(Some(false))),
+            )
+            .child(
+                primary_button("kv-leave-save", "Save", None)
+                    .size(ButtonSize::Dialog)
+                    .disabled(editor.save_block().is_some())
+                    .on_click(answer(Some(true))),
+            );
+        let (size, policy, allow_esc) = modal_spec(ModalKind::Confirm, false, false);
+        let close = entity.downgrade();
+        Some(
+            modal_shell(
+                "kv-leave-dialog",
+                size,
+                window.viewport_size(),
+                policy,
+                allow_esc,
+                move |window, cx| {
+                    close
+                        .update(cx, |this, cx| this.answer(None, window, cx))
+                        .ok();
+                },
+                "Save changes to this key?",
+                None,
+                body,
+                None,
+                buttons,
+                cx,
+            )
+            .on_action(|_: &CommitStaged, _, _| {})
+            .on_action(|_: &UndoStaged, _, _| {})
+            .track_focus(&self.dialog_focus)
+            .focus_trap("kv-leave-dialog-trap", &self.dialog_focus)
+            .into_any_element(),
+        )
     }
 
     fn set_type_filter(&mut self, kv_type: Option<KvType>, cx: &mut Context<Self>) {
@@ -314,23 +574,17 @@ impl KeyValueView {
     /// The TTL as text. One that counts down is painted again in a second: a hidden tab does not
     /// render, so it stops asking.
     pub(super) fn ttl_text(&mut self, ttl: KeyTtl, cx: &mut Context<Self>) -> String {
-        match ttl {
-            KeyTtl::Persistent => format_ttl(None),
-            KeyTtl::Expired => "expired".into(),
-            KeyTtl::Remaining(ms) => {
-                if self.tick.is_none() {
-                    self.tick = Some(cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(Duration::from_secs(1)).await;
-                        this.update(cx, |this, cx| {
-                            this.tick = None;
-                            cx.notify();
-                        })
-                        .ok();
-                    }));
-                }
-                format_ttl(Some(ms))
-            }
+        if matches!(ttl, KeyTtl::Remaining(_)) && self.tick.is_none() {
+            self.tick = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                this.update(cx, |this, cx| {
+                    this.tick = None;
+                    cx.notify();
+                })
+                .ok();
+            }));
         }
+        ttl.text()
     }
 
     // -------------------------------------------------------------------------
@@ -409,52 +663,6 @@ impl KeyValueView {
             )
             .child(segmented_switch(p, modes))
     }
-
-    /// The selected key. It may not be loaded: a saved tab restores it, a refresh drops it.
-    fn render_detail(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let Some(key) = self.selected.clone() else {
-            return empty_view(IconName::Key, "Select a key", cx).into_any_element();
-        };
-        let kv_type = self.scan.list.get(&key).map(|info| info.kv_type.clone());
-        let facts = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .min_h(ui_rem(18.))
-            .type_role(TypeRole::Secondary)
-            .text_color(rgb(p.muted));
-        let facts = match kv_type {
-            Some(kv_type) => {
-                let ttl = match self.scan.list.ttl_at(&key, Instant::now()) {
-                    KeyTtl::Persistent => "No expiry".into(),
-                    KeyTtl::Expired => "Expired".into(),
-                    left => format!("TTL {}", self.ttl_text(left, cx)),
-                };
-                facts.child(type_badge(&kv_type, p)).child(ttl)
-            }
-            None if self.scan.running() => facts,
-            None => facts.child("Not in the loaded keys"),
-        };
-        div()
-            .id("kv-detail")
-            .size_full()
-            .overflow_y_scroll()
-            .px_3()
-            .py_2()
-            .flex()
-            .flex_col()
-            .gap_1p5()
-            .child(
-                div()
-                    .font_family(mono_font(cx))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_size(px(mono_font_size(cx)))
-                    .text_color(rgb(p.text))
-                    .child(key.display()),
-            )
-            .child(facts)
-            .into_any_element()
-    }
 }
 
 impl Render for KeyValueView {
@@ -462,9 +670,15 @@ impl Render for KeyValueView {
         let p = palette(cx);
         let scale = ui_scale_factor(cx);
         let list = self.render_list(&p, window, cx);
-        let detail = self.render_detail(&p, cx);
         div()
             .size_full()
+            .key_context(KEY_VALUE)
+            .on_action(cx.listener(|this, _: &CommitStaged, _, cx| {
+                this.editor.update(cx, |editor, cx| editor.save(cx));
+            }))
+            .on_action(cx.listener(|this, _: &UndoStaged, _, cx| {
+                this.editor.update(cx, |editor, cx| editor.undo(cx));
+            }))
             .flex()
             .flex_col()
             .bg(rgb(p.panel))
@@ -482,7 +696,7 @@ impl Render for KeyValueView {
                         .child(
                             resizable_panel()
                                 .size_range(px(DETAIL_MIN_WIDTH * scale)..Pixels::MAX)
-                                .child(detail),
+                                .child(self.editor.clone()),
                         ),
                 ),
             )

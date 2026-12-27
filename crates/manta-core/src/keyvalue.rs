@@ -334,6 +334,22 @@ pub struct KvCapabilities {
     pub memory_usage: bool,
 }
 
+/// What a driver answers when it should read or change a key that is not there.
+pub fn missing_key(key: &KvBytes) -> MantaError {
+    MantaError::QueryRejected(missing_key_text(key))
+}
+
+pub fn is_missing_key(error: &MantaError, key: &KvBytes) -> bool {
+    matches!(error, MantaError::QueryRejected(text) if *text == missing_key_text(key))
+}
+
+fn missing_key_text(key: &KvBytes) -> String {
+    format!(
+        "key '{}' no longer exists: it may have expired",
+        key.display()
+    )
+}
+
 /// Stands for a list item between `LSET` and the `LREM` that removes it, in previews.
 pub const LIST_DELETE_MARKER: &str = "__manta_deleted__";
 

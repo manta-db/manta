@@ -28,7 +28,7 @@ use manta_core::driver::{
 };
 use manta_core::keyvalue::{
     KvApplyOutcome, KvBytes, KvCapabilities, KvDumpEntry, KvKeyChange, KvReadRequest,
-    KvRestoreOutcome, KvScanPage, KvScanRequest, KvTopology, KvValuePage,
+    KvRestoreOutcome, KvScanPage, KvScanRequest, KvTopology, KvValuePage, missing_key,
 };
 use manta_core::{MantaError, Result};
 use tokio::sync::OnceCell;
@@ -50,10 +50,6 @@ use scan::VALUE_BATCH;
 const SCAN_LIMIT: usize = 2_000;
 const SCHEMA_KEYS: usize = 5_000;
 const COLLECTION_ITEM_CAP: usize = 200;
-
-fn missing_key(key: &KvBytes) -> MantaError {
-    MantaError::QueryRejected(format!("key '{}' no longer exists: it may have expired", key.display()))
-}
 
 /// Parses a Redis database label (`"db0"`, `"0"`, `""`) into its numeric DB index.
 pub fn parse_db_index(db: &str) -> u32 {

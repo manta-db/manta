@@ -11,12 +11,14 @@ use manta_core::keyvalue::{
     KvValuePage, LIST_DELETE_MARKER,
 };
 
+use super::json_tree::JsonTree;
 use super::keys::{KeyTtl, ttl_left};
 use super::staged::{
     KvElement, MAX_EDIT_BYTES, SaveBlock, StagedKey, TextFormat, edited_bytes, element_of,
     save_block,
 };
 use super::{Glob, search_pattern};
+use crate::backup::format_bytes;
 use crate::grid::thousands;
 
 /// Items per "load more".
@@ -34,6 +36,25 @@ pub struct ValueMeta {
     pub memory_bytes: Option<u64>,
     ttl_ms: Option<u64>,
     loaded: Instant,
+}
+
+impl ValueMeta {
+    /// The length with its unit. Empty for a type whose length is not known.
+    pub fn length(&self) -> String {
+        let (one, many) = match self.kv_type {
+            KvType::String | KvType::Json if self.total_len >= 1024 => {
+                return format_bytes(self.total_len);
+            }
+            KvType::String | KvType::Json => ("byte", "bytes"),
+            KvType::Hash => ("field", "fields"),
+            KvType::List => ("item", "items"),
+            KvType::Set | KvType::ZSet => ("member", "members"),
+            KvType::Stream => ("entry", "entries"),
+            KvType::Other(_) => return String::new(),
+        };
+        let unit = if self.total_len == 1 { one } else { many };
+        format!("{} {unit}", thousands(self.total_len))
+    }
 }
 
 /// What a filter looks at.
@@ -74,15 +95,16 @@ pub struct ValueRow<'a> {
     /// What the server has, or `None` if this is not known to exist there.
     pub loaded: Option<RowValue<'a>>,
     ttl: Option<(u64, Instant)>,
+    ttl_known: bool,
 }
 
 impl ValueRow<'_> {
-    /// The TTL of a hash field.
-    pub fn ttl_at(&self, now: Instant) -> KeyTtl {
-        match self.ttl {
+    /// The TTL of a hash field. `None` if it is not known, because the filter hides the field.
+    pub fn ttl_at(&self, now: Instant) -> Option<KeyTtl> {
+        self.ttl_known.then(|| match self.ttl {
             Some((ttl_ms, loaded)) => ttl_left(Some(ttl_ms), loaded, now),
             None => KeyTtl::Persistent,
-        }
+        })
     }
 }
 
@@ -145,6 +167,9 @@ pub struct KeyValue {
     filter: String,
     /// `None` until the type of the key is known.
     staged: Option<StagedKey>,
+    saving: bool,
+    /// The connection settings changed after the value was loaded.
+    detached: bool,
     /// The rows. Built when the pages, the filter or the edits change, not when they are shown.
     slots: Vec<Slot>,
 }
@@ -166,6 +191,8 @@ impl KeyValue {
             ticket: None,
             filter: String::new(),
             staged: None,
+            saving: false,
+            detached: false,
             slots: Vec::new(),
         }
     }
@@ -175,8 +202,16 @@ impl KeyValue {
     pub fn reload(&mut self) -> (u64, KvReadRequest) {
         self.staged = None;
         self.restart = true;
+        self.detached = false;
         self.build_rows();
         self.request()
+    }
+
+    /// The connection may now point to another server. What is loaded and the edits stay to be
+    /// seen, but until [`Self::reload`] nothing is read into them and nothing is saved.
+    pub fn connection_changed(&mut self) {
+        self.detached = true;
+        self.ticket = None;
     }
 
     /// Reads the next page, or again the page that failed. `None` while a read runs, and if there
@@ -187,7 +222,8 @@ impl KeyValue {
 
     /// Whether there is a next page. A string is loaded up to the size that can be edited.
     pub fn can_load_more(&self) -> bool {
-        self.restart || (self.next_cursor.is_some() && self.text.0.len() < MAX_EDIT_BYTES)
+        !self.detached
+            && (self.restart || (self.next_cursor.is_some() && self.text.0.len() < MAX_EDIT_BYTES))
     }
 
     /// Whether the answer to a request is missing.
@@ -213,7 +249,7 @@ impl KeyValue {
     /// needs. The staged edits stay.
     pub fn set_filter(&mut self, input: &str) -> Option<(u64, KvReadRequest)> {
         let scope = self.filter_scope()?;
-        if input == self.filter {
+        if input == self.filter || self.detached {
             return None;
         }
         self.filter = input.into();
@@ -397,6 +433,11 @@ impl KeyValue {
         })
     }
 
+    /// What the row of `element` shows, or what a deleted one showed. `None` if it is not loaded.
+    pub fn current(&self, element: &KvElement) -> Option<RowValue<'_>> {
+        self.find(element).ok().map(|(_, current)| current)
+    }
+
     /// The number of rows of a hash, list, set, sorted set or stream.
     pub fn row_count(&self) -> usize {
         self.slots.len()
@@ -413,16 +454,19 @@ impl KeyValue {
                     value: op.and_then(new_value).unwrap_or(item.value()),
                     loaded: Some(item.value()),
                     ttl: item.ttl,
+                    ttl_known: true,
                 }
             }
             Slot::Staged { op, element } => {
                 let op = &self.ops()[*op];
+                let state = state_of(op).unwrap_or(RowState::Added);
                 ValueRow {
                     element: element.as_ref(),
-                    state: state_of(op).unwrap_or(RowState::Added),
+                    state,
                     value: new_value(op).unwrap_or(RowValue::Nothing),
                     loaded: old_value(op),
                     ttl: None,
+                    ttl_known: state == RowState::Added,
                 }
             }
         })
@@ -488,13 +532,19 @@ impl KeyValue {
     }
 
     pub fn undo(&mut self) -> bool {
+        if self.saving {
+            return false;
+        }
         let undone = self.staged.as_mut().is_some_and(StagedKey::undo);
         self.build_rows();
         undone
     }
 
-    /// Drops all staged edits.
+    /// Drops all staged edits, unless they are being saved.
     pub fn discard(&mut self) {
+        if self.saving {
+            return;
+        }
         if let (Some(staged), Some(meta)) = (&mut self.staged, &self.meta) {
             *staged = StagedKey::new(self.key.clone(), meta.kv_type.clone());
         }
@@ -503,6 +553,12 @@ impl KeyValue {
 
     /// Why the staged edits cannot be saved now.
     pub fn save_block(&self, access: AccessMode) -> Option<SaveBlock> {
+        if self.saving {
+            return Some(SaveBlock::Saving);
+        }
+        if self.detached {
+            return Some(SaveBlock::ConnectionChanged);
+        }
         let nothing = StagedKey::new(self.key.clone(), KvType::String);
         let largest = self.ops().iter().map(new_bytes).max().unwrap_or(0);
         save_block(
@@ -513,10 +569,43 @@ impl KeyValue {
         )
     }
 
+    /// The change to send. Nothing can be edited until [`Self::end_save`].
+    pub fn start_save(&mut self, access: AccessMode) -> Result<KvKeyChange, SaveBlock> {
+        if let Some(block) = self.save_block(access) {
+            return Err(block);
+        }
+        let staged = self.staged.as_ref().ok_or(SaveBlock::NothingStaged)?;
+        self.saving = true;
+        Ok(staged.change())
+    }
+
+    /// Drops the edits if they were `applied`.
+    pub fn end_save(&mut self, applied: bool) {
+        self.saving = false;
+        if applied {
+            self.discard();
+        }
+    }
+
+    /// Whether the connection settings changed since [`Self::reload`].
+    pub fn detached(&self) -> bool {
+        self.detached
+    }
+
+    pub fn saving(&self) -> bool {
+        self.saving
+    }
+
     /// Why nothing can be edited now.
     pub fn edit_block(&self, access: AccessMode) -> Option<&'static str> {
         if access == AccessMode::ReadOnly {
-            return Some("The connection is read-only.");
+            return Some(SaveBlock::ReadOnly.message());
+        }
+        if self.saving {
+            return Some(SaveBlock::Saving.message());
+        }
+        if self.detached {
+            return Some("The connection settings have changed. Refresh the value.");
         }
         let Some(meta) = self.meta.as_ref().filter(|_| !self.restart) else {
             return Some("The value is not loaded.");
@@ -566,6 +655,21 @@ impl KeyValue {
             }
         };
         self.stage(op)
+    }
+
+    /// Changes node `ix` of the JSON document, which `tree` shows with its staged edit.
+    pub fn edit_node(
+        &mut self,
+        access: AccessMode,
+        tree: &JsonTree,
+        ix: usize,
+        format: TextFormat,
+        input: &str,
+    ) -> Result<(), String> {
+        let old = KvBytes(tree.source(ix).into());
+        let new = edited_bytes(format, input, Some(&old), None)?;
+        let new = new.as_utf8().ok_or("A JSON document must be UTF-8 text.")?;
+        self.edit_whole(access, TextFormat::Text, &tree.replace(ix, new)?)
     }
 
     /// Changes the value of a hash field or a list item to what `input` stands for.
@@ -738,7 +842,11 @@ impl KeyValue {
             && let Some(at) = self.index.get(&element)
             && self.items[*at].value() != new
         {
-            return Err("Another client has changed this value. Undo your edit to see it.".into());
+            return Err(
+                "Another client has changed this value. Undo or discard your edits to \
+                        see it."
+                    .into(),
+            );
         }
         let staged = self.staged.as_mut().ok_or("The value is not loaded.")?;
         staged.stage(op);
@@ -938,6 +1046,23 @@ pub struct Preview {
     pub note: String,
 }
 
+/// The start of `value`, not cut inside a character.
+fn start(value: &KvBytes, max_bytes: usize) -> KvBytes {
+    let starts_one = |at: &usize| value.0[*at] & 0xc0 != 0x80;
+    let end = (max_bytes - 3..=max_bytes).rev().find(starts_one);
+    KvBytes(value.0[..end.unwrap_or(max_bytes)].into())
+}
+
+/// One line that shows `value` in a table.
+pub fn cell_text(value: &KvBytes) -> String {
+    const MAX_BYTES: usize = 400;
+    if value.0.len() <= MAX_BYTES {
+        value.display()
+    } else {
+        start(value, MAX_BYTES).display() + "…"
+    }
+}
+
 /// The start of a preview line, with the size of the command if the line is cut. Long values are
 /// cut before they are rendered, which is slow for megabytes. So a value may stand without quotes
 /// if only the part that is not shown needs them.
@@ -952,10 +1077,7 @@ fn preview_line(command: &[KvBytes]) -> String {
         if arg.0.len() <= MAX_BYTES {
             line += &arg.to_token();
         } else {
-            // Not inside a character.
-            let starts_one = |at: &usize| arg.0[*at] & 0xc0 != 0x80;
-            let end = (MAX_BYTES - 3..=MAX_BYTES).rev().find(starts_one);
-            line += &KvBytes(arg.0[..end.unwrap_or(MAX_BYTES)].into()).to_token();
+            line += &start(arg, MAX_BYTES).to_token();
         }
         if let Some((at, _)) = line.char_indices().nth(MAX_LINE_CHARS) {
             line.truncate(at);
@@ -998,7 +1120,7 @@ mod tests {
 
     use manta_core::keyvalue::KvHashField;
 
-    use super::super::staged::open_format;
+    use super::super::staged::{open_format, show_text};
     use super::*;
 
     const WRITE: AccessMode = AccessMode::ApprovalRequired;
@@ -1308,14 +1430,104 @@ mod tests {
         value.finish(ticket, Ok(second), after(2_000));
         assert_eq!(value.ttl_at(after(3_000)), KeyTtl::Remaining(8_000));
         let ttl = |ix: usize, now| value.row(ix).unwrap().ttl_at(now);
-        assert_eq!(ttl(0, after(2_500)), KeyTtl::Remaining(500));
-        assert_eq!(ttl(0, after(3_000)), KeyTtl::Expired);
-        assert_eq!(ttl(1, after(3_000)), KeyTtl::Remaining(2_000));
+        assert_eq!(ttl(0, after(2_500)), Some(KeyTtl::Remaining(500)));
+        assert_eq!(ttl(0, after(3_000)), Some(KeyTtl::Expired));
+        assert_eq!(ttl(1, after(3_000)), Some(KeyTtl::Remaining(2_000)));
         value.add_field(WRITE, bytes("c"), bytes("1")).unwrap();
         assert_eq!(
             value.row(0).unwrap().ttl_at(after(9_000)),
-            KeyTtl::Persistent
+            Some(KeyTtl::Persistent)
         );
+    }
+
+    #[test]
+    fn the_ttl_of_an_edited_field_that_the_filter_hides_is_unknown() {
+        let mut value = loaded(hash(&[("a", "1")], None));
+        edit(&mut value, &field("a"), "x");
+        value.add_field(WRITE, bytes("new"), bytes("3")).unwrap();
+        let (ticket, _) = value.set_filter("c").unwrap();
+        value.finish(ticket, Ok(hash(&[], None)), Instant::now());
+        assert_eq!(shown(&value), ["~a=x", "+new=3"]);
+        let ttl = |ix: usize| value.row(ix).unwrap().ttl_at(Instant::now());
+        assert_eq!((ttl(0), ttl(1)), (None, Some(KeyTtl::Persistent)));
+    }
+
+    #[test]
+    fn nothing_changes_while_a_save_runs() {
+        let mut value = loaded(hash(&[("a", "1")], None));
+        assert_eq!(value.start_save(WRITE), Err(SaveBlock::NothingStaged));
+        edit(&mut value, &field("a"), "x");
+        assert_eq!(
+            value.start_save(AccessMode::ReadOnly),
+            Err(SaveBlock::ReadOnly)
+        );
+        let change = value.start_save(WRITE).unwrap();
+        assert_eq!(change.ops, ops(&value));
+
+        assert_eq!(value.start_save(WRITE), Err(SaveBlock::Saving));
+        assert!(value.add_field(WRITE, bytes("b"), bytes("2")).is_err());
+        assert!(!value.undo());
+        value.discard();
+        assert_eq!(shown(&value), ["~a=x"]);
+
+        value.end_save(false);
+        assert_eq!(shown(&value), ["~a=x"]);
+        assert_eq!(value.start_save(WRITE), Ok(change));
+        value.end_save(true);
+        assert_eq!(shown(&value), ["a=1"]);
+        assert_eq!(value.save_block(WRITE), Some(SaveBlock::NothingStaged));
+    }
+
+    #[test]
+    fn edits_are_not_saved_to_another_server() {
+        let mut value = loaded(hash(&[("a", "1")], Some("7")));
+        edit(&mut value, &field("a"), "x");
+        let (late, _) = value.load_more().unwrap();
+        value.connection_changed();
+        assert!(!value.finish(late, Ok(hash(&[("b", "2")], None)), Instant::now()));
+        assert_eq!(shown(&value), ["~a=x"], "the edits stay");
+        assert_eq!(value.start_save(WRITE), Err(SaveBlock::ConnectionChanged));
+        assert!(value.edit_block(WRITE).is_some());
+        assert!(value.load_more().is_none() && value.set_filter("c").is_none());
+        assert_eq!(value.filter(), "");
+
+        let (ticket, _) = value.reload();
+        value.finish(ticket, Ok(hash(&[("a", "9")], None)), Instant::now());
+        assert_eq!(shown(&value), ["a=9"]);
+        assert_eq!(value.edit_block(WRITE), None);
+    }
+
+    #[test]
+    fn a_part_of_a_document_is_edited_in_place() {
+        let document = r#"{"id": 12345678901234567890, "tags": ["a", "b"]}"#;
+        let mut value = loaded(json(document));
+        let tree = JsonTree::parse(document.into()).unwrap();
+        let tags = tree.nodes().iter().position(|n| n.label == "tags").unwrap();
+        let shown = show_text(TextFormat::Json, &bytes(tree.source(tags))).unwrap();
+        value
+            .edit_node(WRITE, &tree, tags, TextFormat::Json, &shown)
+            .unwrap();
+        assert!(value.staged().unwrap().is_empty(), "nothing was changed");
+        value
+            .edit_node(WRITE, &tree, tags, TextFormat::Json, "[\n  \"a\",\n  1\n]")
+            .unwrap();
+        let new = r#"{"id": 12345678901234567890, "tags": ["a", 1]}"#;
+        assert_eq!(*value.whole().unwrap(), bytes(new));
+        assert!(
+            value
+                .edit_node(WRITE, &tree, tags, TextFormat::Text, "[")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_cell_shows_the_start_of_a_long_value() {
+        assert_eq!(cell_text(&bytes("a\nb")), r#""a\x0ab""#);
+        assert_eq!(cell_text(&bytes("ü".repeat(10).as_str())), "ü".repeat(10));
+        let long = cell_text(&bytes(&"ü".repeat(5 * MIB)));
+        assert!(long.len() < 1_000 && long.ends_with("ü…"), "{long}");
+        let binary = cell_text(&KvBytes(vec![0xff; MIB]));
+        assert!(binary.len() < 2_000 && binary.ends_with(r#"\xff"…"#));
     }
 
     #[test]
@@ -2103,5 +2315,34 @@ mod tests {
         };
         let shown = preview(&change(vec![delete]));
         assert!(shown.note.contains("still") && shown.note.contains(LIST_DELETE_MARKER));
+    }
+
+    #[test]
+    fn the_length_names_what_it_counts() {
+        let length = |page| loaded(page).meta().unwrap().length();
+        assert_eq!(length(hash(&[], None)), "1,000 fields");
+        assert_eq!(length(text(b"a", 1, None)), "1 byte");
+        assert_eq!(length(text(b"", 2_097_152, Some("0"))), "2.0 MiB");
+        let one = KvValuePage {
+            total_len: 1,
+            ..stream(&["1-0"], None)
+        };
+        assert_eq!(length(one), "1 entry");
+        assert_eq!(length(other()), "");
+    }
+
+    #[test]
+    fn an_element_is_found_without_its_row_number() {
+        let mut value = loaded(hash(&[("a", "1")], None));
+        assert_eq!(
+            value.current(&field("a")),
+            Some(RowValue::Bytes(&bytes("1")))
+        );
+        edit(&mut value, &field("a"), "2");
+        assert_eq!(
+            value.current(&field("a")),
+            Some(RowValue::Bytes(&bytes("2")))
+        );
+        assert_eq!(value.current(&field("b")), None);
     }
 }

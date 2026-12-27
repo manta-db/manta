@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use manta_core::keyvalue::{KvBytes, KvKeyInfo, KvScanPage};
 
+use super::format_ttl;
 use crate::db_tree::NavKey;
 use crate::grid::thousands;
 use crate::usage_state::format_compact_tokens;
@@ -77,6 +78,16 @@ pub enum KeyTtl {
     /// Milliseconds.
     Remaining(u64),
     Expired,
+}
+
+impl KeyTtl {
+    pub fn text(self) -> String {
+        match self {
+            Self::Persistent => format_ttl(None),
+            Self::Remaining(ms) => format_ttl(Some(ms)),
+            Self::Expired => "expired".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -322,6 +333,14 @@ impl KeyList {
 
     pub fn get(&self, key: &KvBytes) -> Option<&KvKeyInfo> {
         self.keys.get(key).map(|(info, _)| info)
+    }
+
+    /// Takes the newer type and TTL of a key. A key that is not in the list is not added.
+    pub fn update(&mut self, info: KvKeyInfo, now: Instant) {
+        if let Some(loaded) = self.keys.get_mut(&info.key) {
+            *loaded = (info, now);
+            self.cache = None;
+        }
     }
 
     /// A key that is not in the list counts as persistent.
@@ -872,5 +891,26 @@ mod tests {
             );
             assert!(build < Duration::from_millis(100), "{shape}: {build:?}");
         }
+    }
+
+    #[test]
+    fn one_key_is_brought_up_to_date() {
+        let start = Instant::now();
+        let mut list = loaded("*", &["a", "b"]);
+        let changed = KvKeyInfo {
+            kv_type: KvType::Hash,
+            ..info(bytes("a"), Some(5_000))
+        };
+        list.update(changed.clone(), start);
+        assert_eq!(list.get(&bytes("a")), Some(&changed));
+        assert_eq!(list.ttl_at(&bytes("a"), start), KeyTtl::Remaining(5_000));
+        assert!(
+            list.rows(true)
+                .iter()
+                .any(|row| matches!(row, KeyRow::Key { info, .. } if *info == changed))
+        );
+        // A key that the search did not find is not added.
+        list.update(info(bytes("c"), None), start);
+        assert_eq!(shown(&mut list, true), ["a", "b"]);
     }
 }
