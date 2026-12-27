@@ -27,11 +27,12 @@ use manta_app::server_dashboard::{
     Privilege, ServerMetrics, ServerRole, ServerSession, SessionAction, available_ops,
     available_privileges, build_grant_sql, build_maintenance_sql, build_session_action_sql,
     MAX_LISTED_SESSIONS, check_grant_access, check_maintenance_access, check_session_action,
-    default_sub_tab, fallback_roles_query, filter_sessions, format_duration,
-    format_maintenance_output, format_uptime, grant_note, grant_warning, metrics_query,
-    metrics_row_limit, optional_status_query, parse_metrics, parse_role_grants, parse_roles,
-    parse_sessions, preview_sql, prune_privileges_for_scope, role_grants_query, roles_query,
-    session_action_problem, sessions_note, sessions_query, users_error,
+    connected_user_query, default_sub_tab, fallback_roles_query, filter_sessions, format_duration,
+    format_maintenance_output, format_uptime, grant_note, grant_warning, grants_change_roles,
+    metrics_query, metrics_row_limit, optional_status_query, parse_connected_user, parse_metrics,
+    parse_role_grants, parse_roles, parse_sessions, preview_sql, prune_privileges_for_scope,
+    role_check_query, role_exists, role_grants_query, roles_query, session_action_problem,
+    sessions_note, sessions_query, users_error,
 };
 use manta_app::ui::chrome::{
     TypeStyleExt, empty_state, partition_toolbar_actions, segmented_switch, sub_strip_frame,
@@ -78,6 +79,7 @@ pub struct ServerDashboardView {
     engine: EngineKind,
     access_mode: AccessMode,
     connection_name: String,
+    /// What the server says about this connection. `None` if it is not known.
     connected_user: Option<String>,
     manager: Arc<ConnectionManager>,
     runtime: Handle,
@@ -206,7 +208,7 @@ impl ServerDashboardView {
             engine,
             access_mode,
             connection_name,
-            connected_user: conn.username.clone(),
+            connected_user: None,
             manager: services.manager.clone(),
             runtime: services.runtime.clone(),
             focus: cx.focus_handle(),
@@ -268,12 +270,12 @@ impl ServerDashboardView {
     pub fn set_connection_meta(
         &mut self,
         name: String,
-        username: Option<String>,
         access_mode: AccessMode,
         cx: &mut Context<Self>,
     ) {
         self.connection_name = name;
-        self.connected_user = username;
+        // The connection may have another user now. The next load of the users asks again.
+        self.connected_user = None;
         self.access_mode = access_mode;
         if access_mode == AccessMode::ReadOnly {
             self.pending_action = None;
@@ -761,11 +763,19 @@ impl ServerDashboardView {
     // --------------------------------------------------------- users & roles
 
     fn refresh_roles(&mut self, cx: &mut Context<Self>) {
+        self.load_roles(None, cx);
+    }
+
+    /// Reads the users again. `change` tells how a grant or revoke ended. It stays visible, and so
+    /// does the old list until the new one is there.
+    fn load_roles(&mut self, change: Option<(bool, String)>, cx: &mut Context<Self>) {
         let Some(sql) = roles_query(self.engine) else {
             return;
         };
         self.roles_loaded_once = true;
-        self.roles = Loadable::Loading;
+        if change.is_none() {
+            self.roles = Loadable::Loading;
+        }
         let manager = self.manager.clone();
         let (conn, db, engine) = (
             self.key.connection_id.clone(),
@@ -782,7 +792,13 @@ impl ServerDashboardView {
                     None => return Err(primary_err.into()),
                 },
             };
-            Ok::<_, LoadError>(parse_roles(engine, &res))
+            let connected = match connected_user_query(engine) {
+                // The server may refuse to tell.
+                Some(sql) => driver.execute_read(&db, sql, None).await.ok(),
+                None => None,
+            };
+            let connected = connected.and_then(|res| parse_connected_user(engine, &res));
+            Ok::<_, LoadError>((parse_roles(engine, &res), connected))
         });
         self.roles_task = cx.spawn(async move |this, cx| {
             let res = job
@@ -790,7 +806,8 @@ impl ServerDashboardView {
                 .unwrap_or_else(|e| Err(LoadError::Other(format!("background task failed: {e}"))));
             this.update(cx, |view, cx| {
                 match res {
-                    Ok(list) => {
+                    Ok((list, connected)) => {
+                        view.connected_user = connected;
                         let first_role = list.first().cloned();
                         let keep_selected = view
                             .selected_role
@@ -800,6 +817,7 @@ impl ServerDashboardView {
                         if !keep_selected {
                             if let Some(first) = first_role {
                                 view.select_role(first, cx);
+                                view.grant_status = change;
                             } else {
                                 view.selected_role = None;
                                 view.role_grants = Loadable::Ready(Vec::new());
@@ -808,7 +826,14 @@ impl ServerDashboardView {
                             view.refresh_role_grants(&role, cx);
                         }
                     }
-                    Err(e) => view.roles = Loadable::Failed(view.users_error(e)),
+                    Err(e) => {
+                        view.roles = Loadable::Failed(match (view.users_error(e), change) {
+                            (LoadError::Other(e), Some((_, change))) => {
+                                LoadError::Other(format!("{e} ({change})"))
+                            }
+                            (e, _) => e,
+                        });
+                    }
                 }
                 cx.notify();
             })
@@ -917,11 +942,19 @@ impl ServerDashboardView {
         self.grant_status = None;
         let manager = self.manager.clone();
         let (conn, db) = (self.key.connection_id.clone(), self.key.database.clone());
+        let engine = self.engine;
+        let role_name = self.active_role().map(|role| role.name).unwrap_or_default();
+        let check = self.active_role().and_then(|role| role_check_query(engine, &role));
         let sql_run = sql.clone();
         let job = self.runtime.spawn(async move {
             let driver = manager.driver(&conn).await?;
+            if let Some(check) = check
+                && !role_exists(engine, &driver.execute_read(&db, &check, None).await?)
+            {
+                return Ok(false);
+            }
             driver.execute_write(&db, &sql_run).await?;
-            Ok::<_, LoadError>(())
+            Ok::<_, LoadError>(true)
         });
         self.grant_exec_task = cx.spawn(async move |this, cx| {
             let res = job
@@ -930,9 +963,16 @@ impl ServerDashboardView {
             this.update(cx, |view, cx| {
                 view.grant_busy = false;
                 match res {
-                    Ok(()) => {
-                        view.grant_status = Some((true, format!("Executed: {sql}")));
-                        if let Some(role) = view.active_role() {
+                    Ok(changed) => {
+                        let status = if changed {
+                            (true, format!("Executed: {sql}"))
+                        } else {
+                            (false, format!("{role_name} no longer exists. Nothing was changed."))
+                        };
+                        view.grant_status = Some(status.clone());
+                        if !changed || grants_change_roles(engine) {
+                            view.load_roles(Some(status), cx);
+                        } else if let Some(role) = view.active_role() {
                             view.refresh_role_grants(&role, cx);
                         }
                     }

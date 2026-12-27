@@ -2463,8 +2463,8 @@ impl Shell {
         for ((key, _), (view, _)) in &self.server_dashboards {
             if let Some(conn) = connections.iter().find(|c| c.id == key.connection_id) {
                 let name = conn.name.clone();
-                let (user, access) = (conn.username.clone(), conn.access_mode);
-                view.update(cx, |view, cx| view.set_connection_meta(name, user, access, cx));
+                let access = conn.access_mode;
+                view.update(cx, |view, cx| view.set_connection_meta(name, access, cx));
             }
         }
     }

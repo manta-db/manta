@@ -796,12 +796,37 @@ pub fn check_grant_access(access: AccessMode) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Asks the server which user Manta is connected as.
+pub fn connected_user_query(engine: EngineKind) -> Option<&'static str> {
+    dashboard_dialect(engine).as_supported()?.connected_user_query()
+}
+
+/// The user in the reply to [`connected_user_query`], written as [`ServerRole::name`].
+pub fn parse_connected_user(engine: EngineKind, result: &QueryResult) -> Option<String> {
+    dashboard_dialect(engine).as_supported()?.parse_connected_user(result)
+}
+
+/// Finds out if `role` still exists, where [`build_grant_sql`] would create a missing one.
+pub fn role_check_query(engine: EngineKind, role: &ServerRole) -> Option<String> {
+    dashboard_dialect(engine).as_supported()?.role_check_query(role)
+}
+
+/// Reads the reply to [`role_check_query`].
+pub fn role_exists(engine: EngineKind, result: &QueryResult) -> bool {
+    dashboard_dialect(engine).as_supported().is_none_or(|d| d.role_exists(result))
+}
+
+/// Whether a grant or revoke can change what [`parse_roles`] returns.
+pub fn grants_change_roles(engine: EngineKind) -> bool {
+    dashboard_dialect(engine).as_supported().is_some_and(|d| d.grants_change_roles())
+}
+
 /// What to know about every change that [`build_grant_sql`] makes.
 pub fn grant_note(engine: EngineKind) -> Option<&'static str> {
     dashboard_dialect(engine).as_supported()?.grant_note()
 }
 
-/// Why this change could shut Manta out. `connected_user` is the user name of the connection.
+/// Why this change could shut Manta out. `connected_user` is `None` if it is not known.
 pub fn grant_warning(
     engine: EngineKind,
     action: GrantAction,

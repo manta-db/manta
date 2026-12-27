@@ -133,12 +133,16 @@ fn slow_log_entry(cell: &Value) -> Option<[String; 4]> {
     let text = |i: usize| entry.get(i).and_then(JsonValue::as_str).unwrap_or_default();
     let time = Local.timestamp_opt(entry.get(1)?.as_i64()?, 0).single()?;
     let token = |arg: &JsonValue| {
-        let arg = arg.as_str().unwrap_or_default();
+        let arg = arg.as_str()?;
         // The server's note about arguments that it left out.
         if arg.starts_with("... (") {
-            return arg.to_string();
+            return Some(arg.to_string());
         }
-        KvBytes::parse_display(arg).unwrap_or_else(|_| KvBytes(arg.into())).to_token()
+        // The driver sends text as it is, and only binary in the quoted form.
+        let binary = KvBytes::parse_display(arg)
+            .ok()
+            .filter(|bytes| bytes.as_utf8().is_none() && bytes.display() == arg);
+        Some(binary.unwrap_or_else(|| KvBytes(arg.into())).to_token())
     };
     Some([
         time.format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -147,22 +151,30 @@ fn slow_log_entry(cell: &Value) -> Option<[String; 4]> {
             "" => text(4).to_string(),
             name => format!("{} ({name})", text(4)),
         },
-        entry.get(3)?.as_array()?.iter().map(token).collect::<Vec<_>>().join(" "),
+        entry.get(3)?.as_array()?.iter().map(token).collect::<Option<Vec<_>>>()?.join(" "),
     ])
 }
 
 fn slow_log_lines(result: &QueryResult) -> Vec<String> {
-    let entries: Vec<_> =
-        result.rows.iter().filter_map(|row| slow_log_entry(row.get(1)?)).collect();
-    if entries.is_empty() {
+    if result.rows.is_empty() {
         return vec!["The slow log is empty.".into()];
     }
+    // An entry that cannot be read is shown as it came.
+    let raw = |row: &Vec<Value>| row.last().map(Value::to_string).unwrap_or_default();
+    let entries: Vec<_> = result
+        .rows
+        .iter()
+        .map(|row| row.get(1).and_then(slow_log_entry).ok_or_else(|| raw(row)))
+        .collect();
     let header = ["Time", "Duration", "Client", "Command"].map(String::from);
-    let client = entries.iter().map(|e| e[2].chars().count()).max().unwrap_or(0).max(6);
-    std::iter::once(header)
+    let client = entries.iter().flatten().map(|e| e[2].chars().count()).max().unwrap_or(0).max(6);
+    std::iter::once(Ok(header))
         .chain(entries)
-        .map(|[time, duration, addr, command]| {
-            format!("{time:<19}  {duration:>9}  {addr:<client$}  {command}")
+        .map(|entry| match entry {
+            Ok([time, duration, addr, command]) => {
+                format!("{time:<19}  {duration:>9}  {addr:<client$}  {command}")
+            }
+            Err(raw) => raw,
         })
         .collect()
 }
@@ -361,7 +373,7 @@ impl DashboardDialect for RedisDashboard {
                 other => Some(other.to_string().into()),
             })
             .collect();
-        if cells.is_empty() {
+        if !self.role_exists(result) {
             return vec!["This user no longer exists.".into()];
         }
         let or_none = |text: String| if text.is_empty() { "none".into() } else { text };
@@ -397,6 +409,32 @@ impl DashboardDialect for RedisDashboard {
         }
     }
 
+    fn connected_user_query(&self) -> Option<&'static str> {
+        Some("ACL WHOAMI")
+    }
+
+    fn parse_connected_user(&self, result: &QueryResult) -> Option<String> {
+        match result.rows.first()?.first()? {
+            Value::Text(name) => Some(KvBytes(name.clone().into_bytes()).display()),
+            Value::Bytes(name) => Some(KvBytes(name.clone()).display()),
+            _ => None,
+        }
+    }
+
+    /// `ACL SETUSER` creates a user that does not exist.
+    fn role_check_query(&self, role: &ServerRole) -> Option<String> {
+        self.role_grants_query(role)
+    }
+
+    /// `ACL GETUSER` answers nil for a user that does not exist.
+    fn role_exists(&self, result: &QueryResult) -> bool {
+        result.rows.iter().any(|row| row.len() > 1)
+    }
+
+    fn grants_change_roles(&self) -> bool {
+        true
+    }
+
     fn grant_note(&self) -> Option<&'static str> {
         Some(
             "These rights hold for the whole server, not for one database. Changes last until the \
@@ -410,13 +448,19 @@ impl DashboardDialect for RedisDashboard {
         role: &ServerRole,
         connected_user: Option<&str>,
     ) -> Option<String> {
-        let connected = connected_user.map(str::trim).filter(|u| !u.is_empty()).unwrap_or("default");
-        (action == GrantAction::Revoke && role.name == connected).then(|| {
-            format!(
-                "Manta is connected as \"{connected}\". Without these rights, this connection may \
-                 stop working, and you may not be able to grant them again from here."
-            )
-        })
+        let who = match connected_user {
+            _ if action == GrantAction::Grant => return None,
+            Some(connected) if connected != role.name => return None,
+            Some(connected) => format!("Manta is connected as {connected}."),
+            None => format!(
+                "Manta could not find out which user it is connected as. It may be {}.",
+                role.name
+            ),
+        };
+        Some(format!(
+            "{who} Without these rights, this connection may stop working, and you may not be able \
+             to grant them again from here."
+        ))
     }
 
     fn build_grant_sql(
@@ -456,7 +500,8 @@ mod tests {
     use super::*;
     use crate::server_dashboard::{
         build_grant_sql, build_maintenance_sql, build_session_action_sql, check_grant_access,
-        check_maintenance_access, check_session_action, grant_warning, metrics_row_limit,
+        check_maintenance_access, check_session_action, connected_user_query, grant_warning,
+        grants_change_roles, metrics_row_limit, parse_connected_user, role_check_query, role_exists,
         session_action_problem, users_error,
     };
 
@@ -685,11 +730,46 @@ Replication connected_slaves 2";
             grant_warning(ENGINE, action, &user(name), connected).is_some()
         };
         assert!(warns(GrantAction::Revoke, "bob", Some("bob")));
-        assert!(warns(GrantAction::Revoke, "default", None));
-        assert!(warns(GrantAction::Revoke, "default", Some(" ")));
+        assert!(warns(GrantAction::Revoke, "default", Some("default")));
         assert!(!warns(GrantAction::Revoke, "default", Some("bob")));
-        assert!(!warns(GrantAction::Revoke, "bob", None));
         assert!(!warns(GrantAction::Grant, "bob", Some("bob")));
+    }
+
+    #[test]
+    fn an_unknown_connected_user_warns_for_every_user() {
+        for name in ["bob", "default"] {
+            let warning = grant_warning(ENGINE, GrantAction::Revoke, &user(name), None).unwrap();
+            assert!(warning.contains("could not find out"), "{warning}");
+            assert!(warning.contains(&format!("It may be {name}.")), "{warning}");
+        }
+        assert_eq!(grant_warning(ENGINE, GrantAction::Grant, &user("bob"), None), None);
+        assert_eq!(grant_warning(EngineKind::Postgres, GrantAction::Revoke, &user("bob"), None), None);
+    }
+
+    #[test]
+    fn the_server_says_who_is_connected() {
+        assert_eq!(connected_user_query(ENGINE), Some("ACL WHOAMI"));
+        assert_eq!(connected_user_query(EngineKind::Postgres), None);
+        let connected = |cell| parse_connected_user(ENGINE, &reply(cell));
+        assert_eq!(connected(text("default")).as_deref(), Some("default"));
+        // The same form as in the list of users.
+        assert_eq!(connected(Value::Bytes(b"\xff".to_vec())).as_deref(), Some(r#""\xff""#));
+        assert_eq!(connected(Value::Null), None);
+    }
+
+    #[test]
+    fn a_change_is_only_for_a_user_that_exists() {
+        assert_eq!(role_check_query(ENGINE, &user("a b")).as_deref(), Some(r#"ACL GETUSER "a b""#));
+        assert!(!role_exists(ENGINE, &reply(Value::Null)));
+        assert!(role_exists(ENGINE, &list(vec![text("flags"), Value::Json(json!(["on"]))])));
+        assert_eq!(role_check_query(EngineKind::Postgres, &user("bob")), None);
+    }
+
+    #[test]
+    fn a_change_of_rights_can_change_the_list_of_users() {
+        assert!(grants_change_roles(ENGINE));
+        assert!(!grants_change_roles(EngineKind::Postgres));
+        assert!(!grants_change_roles(EngineKind::MongoDb));
     }
 
     #[test]
@@ -792,6 +872,36 @@ Replication connected_slaves 2";
     }
 
     #[test]
+    fn the_slow_log_keeps_quotes_that_belong_to_the_data() {
+        for (arg, shown) in [
+            (r#""hello""#, r#""\"hello\"""#),
+            (r#""""#, r#""\"\"""#),
+            (r#""a\nb""#, r#""\"a\\nb\"""#),
+            (r#""open"#, r#""\"open""#),
+            // Binary, which the driver sends in its quoted form.
+            (r#""\xff\"""#, r#""\xff\"""#),
+        ] {
+            let entry = Value::Json(json!([1, 1_798_385_367, 5, ["SET", "k", arg], "a:1", ""]));
+            let lines = REDIS_DASHBOARD.format_output(MaintenanceOp::RedisSlowLog, &list(vec![entry]));
+            assert!(lines[1].ends_with(&format!("  SET k {shown}")), "{}", lines[1]);
+        }
+    }
+
+    #[test]
+    fn a_slow_log_entry_that_cannot_be_read_is_shown_raw() {
+        let odd = |entry: JsonValue| Value::Json(entry);
+        let good = odd(json!([1, 1_798_385_367, 5, ["GET", "k"], "a:1", ""]));
+        let show = |entries| REDIS_DASHBOARD.format_output(MaintenanceOp::RedisSlowLog, &list(entries));
+        let mixed = show(vec![good, odd(json!([2, "soon", 5, ["GET", "x"]])), text("what")]);
+        assert_eq!(mixed.len(), 4, "{mixed:?}");
+        assert!(mixed[1].ends_with("GET k"), "{mixed:?}");
+        assert_eq!(mixed[2..], [r#"[2,"soon",5,["GET","x"]]"#, "what"]);
+        let only = show(vec![text("what")]);
+        assert_eq!(only.last().map(String::as_str), Some("what"), "{only:?}");
+        assert!(!only.iter().any(|line| line.contains("empty")), "{only:?}");
+    }
+
+    #[test]
     fn maintenance_commands_and_their_access() {
         for (op, command, reads) in [
             (MaintenanceOp::RedisSlowLog, "SLOWLOG GET 100", true),
@@ -815,7 +925,15 @@ Replication connected_slaves 2";
         let grants = REDIS_DASHBOARD.role_grants_query(&user("a b")).unwrap();
         assert_eq!(grants, r#"ACL GETUSER "a b""#);
         let kind = |command: &str| QueryClassifier::classify(ENGINE, command).kind;
-        for command in ["CLIENT LIST", "INFO", "ACL LIST", "SLOWLOG GET 100", "MEMORY DOCTOR", &grants] {
+        for command in [
+            "CLIENT LIST",
+            "INFO",
+            "ACL LIST",
+            "ACL WHOAMI",
+            "SLOWLOG GET 100",
+            "MEMORY DOCTOR",
+            &grants,
+        ] {
             assert_eq!(kind(command), StatementKind::Read, "{command}");
         }
         for command in [

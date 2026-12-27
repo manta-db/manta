@@ -137,12 +137,37 @@ pub trait DashboardDialect: Send + Sync {
         &[]
     }
 
+    /// Asks the server which user Manta is connected as.
+    fn connected_user_query(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// The user in the reply to [`Self::connected_user_query`], written as [`ServerRole::name`].
+    fn parse_connected_user(&self, _result: &QueryResult) -> Option<String> {
+        None
+    }
+
+    /// Finds out if `role` still exists, where a change would create a missing one.
+    fn role_check_query(&self, _role: &ServerRole) -> Option<String> {
+        None
+    }
+
+    /// Reads the reply to [`Self::role_check_query`].
+    fn role_exists(&self, _result: &QueryResult) -> bool {
+        true
+    }
+
+    /// Whether a grant or revoke can change what [`Self::parse_roles`] returns.
+    fn grants_change_roles(&self) -> bool {
+        false
+    }
+
     /// What to know about every change that [`Self::build_grant_sql`] makes.
     fn grant_note(&self) -> Option<&'static str> {
         None
     }
 
-    /// Why this change could shut Manta out.
+    /// Why this change could shut Manta out. `connected_user` is `None` if it is not known.
     fn grant_warning(
         &self,
         _action: GrantAction,
