@@ -361,7 +361,12 @@ impl DashboardDialect for MongoDashboard {
         match op {
             MaintenanceOp::MongoValidate
             | MaintenanceOp::MongoCollStats
-            | MaintenanceOp::MongoCompact => OpScopeKind::TableOnly,
+            | MaintenanceOp::MongoCompact
+            | MaintenanceOp::RedisSlowLog
+            | MaintenanceOp::RedisMemoryDoctor
+            | MaintenanceOp::RedisSlowLogReset
+            | MaintenanceOp::RedisBgSave
+            | MaintenanceOp::RedisRewriteAof => OpScopeKind::TableOnly,
             MaintenanceOp::Vacuum
             | MaintenanceOp::VacuumAnalyze
             | MaintenanceOp::Analyze
@@ -390,7 +395,12 @@ impl DashboardDialect for MongoDashboard {
             | MaintenanceOp::OptimizeTable
             | MaintenanceOp::CheckTable
             | MaintenanceOp::IntegrityCheck
-            | MaintenanceOp::Checkpoint => {
+            | MaintenanceOp::Checkpoint
+            | MaintenanceOp::RedisSlowLog
+            | MaintenanceOp::RedisMemoryDoctor
+            | MaintenanceOp::RedisSlowLogReset
+            | MaintenanceOp::RedisBgSave
+            | MaintenanceOp::RedisRewriteAof => {
                 Err(format!("{} is not supported on this engine.", op.label()))
             }
         }

@@ -37,7 +37,12 @@ impl DashboardDialect for SqliteDashboard {
             | MaintenanceOp::Checkpoint
             | MaintenanceOp::MongoValidate
             | MaintenanceOp::MongoCollStats
-            | MaintenanceOp::MongoCompact => {
+            | MaintenanceOp::MongoCompact
+            | MaintenanceOp::RedisSlowLog
+            | MaintenanceOp::RedisMemoryDoctor
+            | MaintenanceOp::RedisSlowLogReset
+            | MaintenanceOp::RedisBgSave
+            | MaintenanceOp::RedisRewriteAof => {
                 Err(format!("{} is not supported on this engine.", op.label()))
             }
         }

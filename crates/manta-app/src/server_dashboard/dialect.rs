@@ -1,7 +1,7 @@
 //! Domain dialect trait and exhaustive 3-state registration for Server Dashboard & Maintenance.
 
 use manta_core::connection::EngineKind;
-use manta_core::driver::QueryResult;
+use manta_core::driver::{QueryResult, Value};
 use manta_core::engine_spec::DialectSupport;
 
 use super::bigquery::BIGQUERY_DASHBOARD;
@@ -13,6 +13,7 @@ use super::mongo::MONGO_DASHBOARD;
 use super::mysql::{MARIADB_DASHBOARD, MYSQL_DASHBOARD};
 use super::olap_mysql::{DORIS_DASHBOARD, STARROCKS_DASHBOARD};
 use super::postgres::POSTGRES_DASHBOARD;
+use super::redis::REDIS_DASHBOARD;
 use super::redshift::REDSHIFT_DASHBOARD;
 use super::snowflake::SNOWFLAKE_DASHBOARD;
 use super::sqlite::SQLITE_DASHBOARD;
@@ -52,6 +53,11 @@ pub trait DashboardDialect: Send + Sync {
         None
     }
 
+    /// How many rows of [`Self::metrics_query`] to read. `None` reads all of them.
+    fn metrics_row_limit(&self) -> Option<usize> {
+        Some(1)
+    }
+
     fn optional_status_query(&self) -> Option<&'static str> {
         None
     }
@@ -73,6 +79,11 @@ pub trait DashboardDialect: Send + Sync {
         None
     }
 
+    /// Why the reply to a session action means that nothing happened.
+    fn session_action_problem(&self, _id: &str, _result: &QueryResult) -> Option<String> {
+        None
+    }
+
     fn available_ops(&self) -> &'static [MaintenanceOp];
 
     fn maintenance_scope_kind(&self, op: MaintenanceOp) -> OpScopeKind;
@@ -84,8 +95,20 @@ pub trait DashboardDialect: Send + Sync {
         database: &str,
     ) -> Result<String, String>;
 
+    fn format_output(&self, _op: MaintenanceOp, result: &QueryResult) -> Vec<String> {
+        let line = |row: &Vec<Value>| {
+            row.iter().map(Value::to_string).collect::<Vec<_>>().join(" | ")
+        };
+        result.rows.iter().map(line).collect()
+    }
+
     fn roles_query(&self) -> Option<&'static str> {
         None
+    }
+
+    /// The text for an error from a query for users or their rights.
+    fn users_error(&self, error: String) -> String {
+        error
     }
 
     /// Optional fallback query for listing roles/users if [`Self::roles_query`] fails.
@@ -112,6 +135,21 @@ pub trait DashboardDialect: Send + Sync {
 
     fn available_privileges(&self, _scope: GrantScopeKind) -> &'static [Privilege] {
         &[]
+    }
+
+    /// What to know about every change that [`Self::build_grant_sql`] makes.
+    fn grant_note(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Why this change could shut Manta out.
+    fn grant_warning(
+        &self,
+        _action: GrantAction,
+        _role: &ServerRole,
+        _connected_user: Option<&str>,
+    ) -> Option<String> {
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -157,7 +195,7 @@ pub fn dashboard_dialect(engine: EngineKind) -> DialectSupport<dyn DashboardDial
             "Amazon Athena does not expose SQL system tables for query sessions or cluster metrics",
         ),
         EngineKind::MongoDb => DialectSupport::Supported(&MONGO_DASHBOARD),
-        EngineKind::Redis => DialectSupport::Todo("Redis server dashboard and maintenance"),
+        EngineKind::Redis => DialectSupport::Supported(&REDIS_DASHBOARD),
     }
 }
 
@@ -347,15 +385,29 @@ mod tests {
             ]
         );
 
-        for engine in [
-            EngineKind::MsSql,
-            EngineKind::Redis,
-        ] {
-            assert!(
-                matches!(dashboard_dialect(engine), DialectSupport::Todo(_)),
-                "{engine:?} should be Todo"
-            );
-        }
+        let redis = dashboard_dialect(EngineKind::Redis)
+            .as_supported()
+            .expect("Redis dashboard supported");
+        assert!(redis.supports_sessions());
+        assert!(redis.supports_users_roles());
+        assert!(redis.sessions_query().is_some());
+        assert!(redis.metrics_query().is_some());
+        assert!(redis.roles_query().is_some());
+        assert_eq!(
+            redis.available_ops(),
+            &[
+                MaintenanceOp::RedisSlowLog,
+                MaintenanceOp::RedisMemoryDoctor,
+                MaintenanceOp::RedisSlowLogReset,
+                MaintenanceOp::RedisBgSave,
+                MaintenanceOp::RedisRewriteAof,
+            ]
+        );
+
+        assert!(
+            matches!(dashboard_dialect(EngineKind::MsSql), DialectSupport::Todo(_)),
+            "MsSql should be Todo"
+        );
 
         for &engine in EngineKind::ALL {
             let features = engine.spec().features;
@@ -394,7 +446,6 @@ mod tests {
             EngineKind::QuestDb,
             EngineKind::Pinot,
             EngineKind::Athena,
-            EngineKind::Redis,
         ] {
             assert!(!crate::server_dashboard::supports_sessions(engine));
             assert!(!crate::server_dashboard::supports_users_roles(engine));

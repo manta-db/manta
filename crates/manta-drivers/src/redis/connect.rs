@@ -38,6 +38,9 @@ const LOGIN_REFUSALS: [&str; 7] = [
     "DENIED Redis is running in protected mode",
 ];
 
+/// What a server that closes a new connection answers to its first command.
+const CLOSING_REFUSALS: [&str; 2] = ["ERR max number of clients reached", "DENIED "];
+
 /// Opens connections with the user's settings.
 pub(super) struct Connector {
     cfg: ConnectionConfig,
@@ -85,7 +88,7 @@ impl Connector {
             .map_err(|_| MantaError::Connection(format!("Redis connect timed out: {addr}")))?
     }
 
-    /// TCP (or TLS), `AUTH` and `SELECT`.
+    /// TCP (or TLS), `AUTH`, `SELECT` and `CLIENT SETNAME`.
     async fn handshake(&self, host: String, addr: &str, db: u32) -> Result<Driven> {
         let tcp = TcpStream::connect(addr)
             .await
@@ -127,11 +130,26 @@ impl Connector {
             drivers.retain(|d| !d.is_finished());
             drivers.push(driver.clone());
         }
-        if db != 0 {
-            let mut select = ::redis::cmd("SELECT");
-            let selected = select.arg(db).exec_async(&mut conn).await;
-            selected.map_err(|e| hide_password(redis_error(e), &self.secrets))?;
-        }
+        let mut naming = conn.clone();
+        let select = async {
+            match db {
+                0 => Ok(()),
+                _ => ::redis::cmd("SELECT").arg(db).exec_async(&mut conn).await,
+            }
+        };
+        // The dashboard finds Manta's own connections by this name.
+        let mut name = ::redis::cmd("CLIENT");
+        name.arg("SETNAME").arg("manta");
+        // Both are sent at once. `SELECT` goes first, so it gets the refusal of a server that
+        // closes the connection.
+        let (selected, named) = tokio::join!(select, name.exec_async(&mut naming));
+        let closed = |e: &RedisError| {
+            let reply = error_reply(e).unwrap_or_default();
+            connection_failed(e) || CLOSING_REFUSALS.iter().any(|r| reply.starts_with(r))
+        };
+        // A connection works without a name.
+        let named = named.or_else(|e| if closed(&e) { Err(e) } else { Ok(()) });
+        selected.and(named).map_err(|e| hide_password(redis_error(e), &self.secrets))?;
         Ok(Driven { conn, driver })
     }
 }

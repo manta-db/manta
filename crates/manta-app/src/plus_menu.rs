@@ -243,7 +243,7 @@ mod tests {
         assert!(!redis.contains(&PlusAction::OpenDbCli));
         assert!(!redis.contains(&PlusAction::OpenErDiagram));
         assert!(!redis.contains(&PlusAction::OpenCompareSync));
-        assert!(!redis.contains(&PlusAction::OpenServerDashboard));
+        assert!(redis.contains(&PlusAction::OpenServerDashboard));
 
         let mssql = actions(Some(EngineKind::MsSql));
         assert!(mssql.contains(&PlusAction::OpenErDiagram));

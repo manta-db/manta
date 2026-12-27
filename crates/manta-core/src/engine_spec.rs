@@ -2263,7 +2263,12 @@ pub(crate) const REDIS_SPEC: EngineSpec = EngineSpec {
     sql: None,
     server_extra_fields: &[],
     options_kind: EngineOptionsKind::None,
-    features: NON_SQL_SERVER_FEATURES,
+    features: EngineFeatures {
+        supports_sessions: true,
+        supports_users_roles: true,
+        supports_maintenance: true,
+        ..NON_SQL_SERVER_FEATURES
+    },
 };
 
 #[cfg(test)]
@@ -2657,6 +2662,9 @@ mod tests {
         assert!(EngineKind::MongoDb.spec().features.supports_maintenance);
         assert!(EngineKind::MongoDb.spec().features.supports_backup_restore);
         assert!(EngineKind::MongoDb.spec().features.supports_interactive_cli);
+        assert!(EngineKind::Redis.spec().features.supports_sessions);
+        assert!(EngineKind::Redis.spec().features.supports_users_roles);
+        assert!(EngineKind::Redis.spec().features.supports_maintenance);
         assert!(!EngineKind::Redis.spec().features.supports_transfer);
 
         // ClickHouse native_port extra field and SQLite file encryption flag

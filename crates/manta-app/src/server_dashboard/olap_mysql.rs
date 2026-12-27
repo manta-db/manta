@@ -321,7 +321,12 @@ impl DashboardDialect for OlapMySqlDashboard {
             | MaintenanceOp::Checkpoint
             | MaintenanceOp::MongoValidate
             | MaintenanceOp::MongoCollStats
-            | MaintenanceOp::MongoCompact => OpScopeKind::DatabaseOnly,
+            | MaintenanceOp::MongoCompact
+            | MaintenanceOp::RedisSlowLog
+            | MaintenanceOp::RedisMemoryDoctor
+            | MaintenanceOp::RedisSlowLogReset
+            | MaintenanceOp::RedisBgSave
+            | MaintenanceOp::RedisRewriteAof => OpScopeKind::DatabaseOnly,
         }
     }
 
@@ -345,7 +350,12 @@ impl DashboardDialect for OlapMySqlDashboard {
             | MaintenanceOp::Checkpoint
             | MaintenanceOp::MongoValidate
             | MaintenanceOp::MongoCollStats
-            | MaintenanceOp::MongoCompact => {
+            | MaintenanceOp::MongoCompact
+            | MaintenanceOp::RedisSlowLog
+            | MaintenanceOp::RedisMemoryDoctor
+            | MaintenanceOp::RedisSlowLogReset
+            | MaintenanceOp::RedisBgSave
+            | MaintenanceOp::RedisRewriteAof => {
                 Err(format!("{} is not supported on this engine.", op.label()))
             }
         }
@@ -496,7 +506,11 @@ impl DashboardDialect for OlapMySqlDashboard {
                             | Privilege::MongoReadWrite
                             | Privilege::MongoDbAdmin
                             | Privilege::MongoUserAdmin
-                            | Privilege::MongoDbOwner => None,
+                            | Privilege::MongoDbOwner
+                            | Privilege::RedisRead
+                            | Privilege::RedisWrite
+                            | Privilege::RedisAdmin
+                            | Privilege::RedisDangerous => None,
                         })
                         .collect::<Vec<_>>()
                         .join(", ")
@@ -536,7 +550,11 @@ impl DashboardDialect for OlapMySqlDashboard {
                                 | Privilege::MongoReadWrite
                                 | Privilege::MongoDbAdmin
                                 | Privilege::MongoUserAdmin
-                                | Privilege::MongoDbOwner => None,
+                                | Privilege::MongoDbOwner
+                                | Privilege::RedisRead
+                                | Privilege::RedisWrite
+                                | Privilege::RedisAdmin
+                                | Privilege::RedisDangerous => None,
                             })
                             .collect::<Vec<_>>()
                             .join(", ")

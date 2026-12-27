@@ -164,7 +164,7 @@ fn mock_reply(store: &mut Store, db: u32, toks: &[String]) -> Vec<u8> {
         "AUTH" if toks.last().is_some_and(|p| p == "wrong") => {
             b"-WRONGPASS invalid username-password pair or user is disabled.\r\n".to_vec()
         }
-        "SELECT" | "AUTH" | "WATCH" => b"+OK\r\n".to_vec(),
+        "SELECT" | "AUTH" | "WATCH" | "CLIENT" => b"+OK\r\n".to_vec(),
         "CONFIG" if arg(2) == "*" => bulk_array(&[
             b"requirepass",
             b"p1",

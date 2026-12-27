@@ -1009,6 +1009,7 @@ mod tests {
         assert_eq!(
             watching[0],
             &[
+                "CLIENT SETNAME manta",
                 "WATCH user:1",
                 "TYPE user:1",
                 "GET user:1",
@@ -1021,7 +1022,7 @@ mod tests {
         );
         // The second change found `bob`, and did not reuse the first connection.
         assert_eq!(watching.len(), 2);
-        assert_eq!(watching[1].len(), 4);
+        assert_eq!(watching[1].len(), 5);
         assert_eq!((mock.value("user:1").as_str(), mock.ttl("user:1")), ("bob", 120));
     }
 
@@ -1032,7 +1033,7 @@ mod tests {
         let outcome = apply(&drv, "user:1", Some(KvType::String), ops).await;
         assert_eq!(outcome.unwrap(), KvApplyOutcome::Applied);
         let commands = mock.sessions().pop().unwrap();
-        assert_eq!(commands[0], "WATCH user:1 new");
+        assert_eq!(commands[..2], ["CLIENT SETNAME manta", "WATCH user:1 new"]);
         let saved = commands.iter().skip_while(|c| *c != "MULTI").skip(1);
         assert_eq!(
             saved.collect::<Vec<_>>(),

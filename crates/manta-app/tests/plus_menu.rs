@@ -172,5 +172,5 @@ fn plus_menu_gates_actions_for_redis_and_postgres() {
     assert!(!redis_labels.contains(&"DB CLI Terminal"));
     assert!(!redis_labels.contains(&"ER Diagram"));
     assert!(!redis_labels.contains(&"Compare & Sync"));
-    assert!(!redis_labels.contains(&"Server Dashboard"));
+    assert!(redis_labels.contains(&"Server Dashboard"));
 }

@@ -11,6 +11,7 @@ mod mongo;
 mod mysql;
 mod olap_mysql;
 mod postgres;
+mod redis;
 mod redshift;
 mod snowflake;
 mod sqlite;
@@ -80,6 +81,8 @@ pub struct ServerMetrics {
     pub server_version: Option<String>,
     /// Engine-specific metric pairs rendered as summary cards (e.g., Cache Hit, DB Size, Slow Queries).
     pub extra: Vec<(String, String)>,
+    /// What is wrong on the server, one sentence each.
+    pub problems: Vec<String>,
 }
 
 /// Action that can be taken against an active backend session.
@@ -121,6 +124,15 @@ pub fn build_session_action_sql(
         .build_session_action_sql(action, id)
 }
 
+/// Why the server's reply to [`build_session_action_sql`] means that nothing happened.
+pub fn session_action_problem(
+    engine: EngineKind,
+    id: &str,
+    result: &QueryResult,
+) -> Option<String> {
+    dashboard_dialect(engine).as_supported()?.session_action_problem(id, result)
+}
+
 /// Checks whether a session action may run given the connection's `AccessMode` and `is_self`.
 pub fn check_session_action(access: AccessMode, is_self: bool) -> Result<(), &'static str> {
     if access == AccessMode::ReadOnly {
@@ -140,6 +152,11 @@ pub fn sessions_query(engine: EngineKind) -> Option<&'static str> {
 /// Returns the primary read-only SQL query fetching server metrics for `engine`.
 pub fn metrics_query(engine: EngineKind) -> Option<&'static str> {
     dashboard_dialect(engine).as_supported()?.metrics_query()
+}
+
+/// How many rows of [`metrics_query`] to read. `None` reads all of them.
+pub fn metrics_row_limit(engine: EngineKind) -> Option<usize> {
+    dashboard_dialect(engine).as_supported()?.metrics_row_limit()
 }
 
 /// Optional best-effort status query for MySQL/MariaDB (uptime, slow queries, questions).
@@ -247,6 +264,19 @@ pub fn filter_sessions<'a>(
         .collect()
 }
 
+/// How many sessions the table shows. Redis sends every client, and the table draws every row.
+pub const MAX_LISTED_SESSIONS: usize = 200;
+
+/// Says that the table shows only the first of `matching` sessions.
+pub fn sessions_note(matching: usize) -> Option<String> {
+    (matching > MAX_LISTED_SESSIONS).then(|| {
+        format!(
+            "The first {MAX_LISTED_SESSIONS} of {matching} sessions are listed. Use Find Sessions \
+             in the menu to narrow the list."
+        )
+    })
+}
+
 // ---------------------------------------------------------------- maintenance
 
 /// Maintenance operation available in the Maintenance sub-tab.
@@ -263,6 +293,11 @@ pub enum MaintenanceOp {
     MongoValidate,
     MongoCollStats,
     MongoCompact,
+    RedisSlowLog,
+    RedisMemoryDoctor,
+    RedisSlowLogReset,
+    RedisBgSave,
+    RedisRewriteAof,
 }
 
 /// Whether a maintenance operation targets the whole database, a single table, or either.
@@ -287,6 +322,11 @@ impl MaintenanceOp {
             Self::MongoValidate => "Validate Collection",
             Self::MongoCollStats => "Collection Stats",
             Self::MongoCompact => "Compact Collection",
+            Self::RedisSlowLog => "Slow log",
+            Self::RedisMemoryDoctor => "Memory doctor",
+            Self::RedisSlowLogReset => "Reset slow log",
+            Self::RedisBgSave => "Save to disk",
+            Self::RedisRewriteAof => "Rewrite AOF",
         }
     }
 
@@ -309,6 +349,13 @@ impl MaintenanceOp {
             Self::MongoCompact => {
                 "Rewrite and defragment collection data and indexes to reclaim disk space."
             }
+            Self::RedisSlowLog => "Show the 100 newest commands that took too long to run.",
+            Self::RedisMemoryDoctor => "Ask the server to look for problems with its memory use.",
+            Self::RedisSlowLogReset => "Delete every entry of the slow log.",
+            Self::RedisBgSave => "Start to write all databases to the RDB file in the background.",
+            Self::RedisRewriteAof => {
+                "Start to rewrite the append-only file in the background to make it smaller."
+            }
         }
     }
 
@@ -316,8 +363,17 @@ impl MaintenanceOp {
     pub fn is_read_only(self) -> bool {
         matches!(
             self,
-            Self::IntegrityCheck | Self::MongoValidate | Self::MongoCollStats
+            Self::IntegrityCheck
+                | Self::MongoValidate
+                | Self::MongoCollStats
+                | Self::RedisSlowLog
+                | Self::RedisMemoryDoctor
         )
+    }
+
+    /// True when the server only starts the work and answers before it is done.
+    pub fn runs_in_background(self) -> bool {
+        matches!(self, Self::RedisBgSave | Self::RedisRewriteAof)
     }
 
     /// Scope capability of `self` on `engine`.
@@ -369,6 +425,17 @@ pub fn build_maintenance_sql(
         return Err(format!("{} is not supported on this engine.", op.label()));
     }
     dialect.build_maintenance_sql(op, scope, database)
+}
+
+/// The lines to show for the output of a maintenance operation.
+pub fn format_maintenance_output(
+    engine: EngineKind,
+    op: MaintenanceOp,
+    result: &QueryResult,
+) -> Vec<String> {
+    dashboard_dialect(engine)
+        .as_supported()
+        .map_or_else(Vec::new, |d| d.format_output(op, result))
 }
 
 /// Checks whether a maintenance operation is permitted under `access`.
@@ -497,6 +564,14 @@ pub fn fallback_roles_query(engine: EngineKind) -> Option<&'static str> {
     dashboard_dialect(engine)
         .as_supported()?
         .fallback_roles_query()
+}
+
+/// The text for an error from [`roles_query`] or [`role_grants_query`].
+pub fn users_error(engine: EngineKind, error: String) -> String {
+    match dashboard_dialect(engine).as_supported() {
+        Some(d) => d.users_error(error),
+        None => error,
+    }
 }
 
 pub(super) fn parse_roles_with_default_login(
@@ -632,6 +707,10 @@ pub enum Privilege {
     MongoDbAdmin,
     MongoUserAdmin,
     MongoDbOwner,
+    RedisRead,
+    RedisWrite,
+    RedisAdmin,
+    RedisDangerous,
 }
 
 impl Privilege {
@@ -650,6 +729,10 @@ impl Privilege {
             Self::MongoDbAdmin => "dbAdmin",
             Self::MongoUserAdmin => "userAdmin",
             Self::MongoDbOwner => "dbOwner",
+            Self::RedisRead => "@read",
+            Self::RedisWrite => "@write",
+            Self::RedisAdmin => "@admin",
+            Self::RedisDangerous => "@dangerous",
         }
     }
 
@@ -711,6 +794,21 @@ pub fn check_grant_access(access: AccessMode) -> Result<(), &'static str> {
         return Err("Connection is read-only; modifying user privileges is disabled.");
     }
     Ok(())
+}
+
+/// What to know about every change that [`build_grant_sql`] makes.
+pub fn grant_note(engine: EngineKind) -> Option<&'static str> {
+    dashboard_dialect(engine).as_supported()?.grant_note()
+}
+
+/// Why this change could shut Manta out. `connected_user` is the user name of the connection.
+pub fn grant_warning(
+    engine: EngineKind,
+    action: GrantAction,
+    role: &ServerRole,
+    connected_user: Option<&str>,
+) -> Option<String> {
+    dashboard_dialect(engine).as_supported()?.grant_warning(action, role, connected_user)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -813,6 +911,12 @@ fn val_text(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_session_list_says_that_it_is_cut() {
+        assert_eq!(sessions_note(MAX_LISTED_SESSIONS), None);
+        assert!(sessions_note(3412).unwrap().contains("200 of 3412"));
+    }
 
     #[test]
     fn default_sub_tab_matches_engine_capabilities() {

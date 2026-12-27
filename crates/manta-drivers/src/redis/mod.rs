@@ -98,7 +98,11 @@ impl RedisDriver {
             capabilities: OnceCell::new(),
         };
         let ping = drv.pool.read(drv.default_db, &cmd("PING")).await;
-        ping.map_err(|e| hide_password(e, secrets))?;
+        match ping {
+            // After a failed save the server refuses `PING` and writes, but not reads.
+            Err(MantaError::Driver(m)) if m.starts_with("MISCONF") => {}
+            ping => drop(ping.map_err(|e| hide_password(e, secrets))?),
+        }
         Ok(drv)
     }
 
@@ -811,7 +815,7 @@ mod tests {
         let batch = [update("user:1", "value", "bob"), delete("user:2")];
         drv.apply_mutations("db0", "*", &batch).await.unwrap();
         let commands = mock.sessions().pop().unwrap();
-        assert_eq!(commands[0], "WATCH user:1 user:2");
+        assert_eq!(commands[..2], ["CLIENT SETNAME manta", "WATCH user:1 user:2"]);
         assert_eq!(mock.times("MULTI"), 1);
         assert_eq!(mock.times("EXEC"), 1);
     }
@@ -1268,6 +1272,49 @@ mod tests {
         mock.answer_once("SELECT 99", &format!("-ERR no {PASSWORD}"));
         let err = get(&drv, "db99", "k").await.unwrap_err();
         assert!(!err.to_string().contains(PASSWORD), "{err}");
+    }
+
+    #[tokio::test]
+    async fn every_connection_has_a_name() {
+        let (drv, mock, _server) = connect_mock().await;
+        get(&drv, "db3", "k").await.unwrap();
+        assert_eq!(
+            mock.sessions(),
+            [vec!["CLIENT SETNAME manta", "PING"], vec!["SELECT 3", "CLIENT SETNAME manta", "GET k"]]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_name_is_ignored_but_a_closed_connection_is_not() {
+        const NAME: &str = "CLIENT SETNAME manta";
+        let connect_after = async |plan: &dyn Fn(&Mock)| {
+            let (port, mock, _server) = spawn_mock_redis().await;
+            plan(&mock);
+            connect_to(port, ResolvedSecrets::default()).await.err().map(|e| e.to_string())
+        };
+        for refusal in ["-NOPERM User x has no permissions", "-ERR unknown command 'CLIENT'"] {
+            assert_eq!(connect_after(&|mock| mock.answer_once(NAME, refusal)).await, None);
+        }
+        // The server says this to a new connection, whatever it sends first, and closes it.
+        for refusal in ["ERR max number of clients reached", "DENIED Redis is running in protected mode"] {
+            let err = connect_after(&|mock| {
+                mock.answer_once(NAME, &format!("-{refusal}"));
+                mock.hang_up_after(NAME);
+            })
+            .await
+            .unwrap();
+            assert!(err.contains(refusal), "{err}");
+        }
+        let err = connect_after(&|mock| mock.hang_up_instead_of_replying(NAME)).await.unwrap();
+        assert!(err.contains("Redis connection failed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_cannot_save_can_still_be_opened() {
+        let (port, mock, _server) = spawn_mock_redis().await;
+        mock.answer_once("PING", "-MISCONF Redis is configured to save RDB snapshots, but");
+        let drv = connect_to(port, ResolvedSecrets::default()).await.unwrap();
+        assert_eq!(get(&drv, "db0", "k").await.unwrap(), Value::Text("from db0".into()));
     }
 
     #[tokio::test]

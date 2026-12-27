@@ -1,6 +1,6 @@
 # Server Dashboard
 
-The Server Dashboard is a per-worktree workspace tab (`TabKind::ServerDashboard`) with three sub-tabs. **Sessions** shows live sessions and summary metrics, with Cancel/Terminate actions (PostgreSQL, MySQL, MariaDB, ClickHouse, Redshift, Doris, StarRocks, Trino, Presto, Druid, Snowflake, BigQuery, Databricks, MongoDB). **Maintenance** runs engine-specific commands such as VACUUM, ANALYZE, REINDEX, OPTIMIZE/CHECK TABLE, PRAGMA integrity_check and CHECKPOINT, plus validate, collStats and compact on MongoDB (PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, ClickHouse, Redshift, Doris, StarRocks, MongoDB). **Users & Roles** lists roles and their grants and builds GRANT/REVOKE statements (PostgreSQL, MySQL, MariaDB, ClickHouse, Redshift, Doris, StarRocks, MongoDB). Per-engine behavior lives in a `DashboardDialect` resolved by `server_dashboard::dashboard_dialect`; the `EngineFeatures` flags `supports_sessions`, `supports_maintenance` and `supports_users_roles` must match it. The code has two layers. The domain layer has no GPUI and builds SQL strings, parses results and runs safety checks. The GPUI view runs those strings through the connection's driver on the tokio runtime.
+The Server Dashboard is a per-worktree workspace tab (`TabKind::ServerDashboard`) with three sub-tabs. **Sessions** shows live sessions and summary metrics, with Cancel/Terminate actions (PostgreSQL, MySQL, MariaDB, ClickHouse, Redshift, Doris, StarRocks, Trino, Presto, Druid, Snowflake, BigQuery, Databricks, MongoDB, Redis). **Maintenance** runs engine-specific commands such as VACUUM, ANALYZE, REINDEX, OPTIMIZE/CHECK TABLE, PRAGMA integrity_check and CHECKPOINT, plus validate, collStats and compact on MongoDB and the slow log, memory doctor, `BGSAVE` and `BGREWRITEAOF` on Redis (PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, ClickHouse, Redshift, Doris, StarRocks, MongoDB, Redis). **Users & Roles** lists roles and their grants and builds GRANT/REVOKE statements (PostgreSQL, MySQL, MariaDB, ClickHouse, Redshift, Doris, StarRocks, MongoDB, Redis). Per-engine behavior lives in a `DashboardDialect` resolved by `server_dashboard::dashboard_dialect`; the `EngineFeatures` flags `supports_sessions`, `supports_maintenance` and `supports_users_roles` must match it. The code has two layers. The domain layer has no GPUI and builds SQL strings, parses results and runs safety checks. The GPUI view runs those strings through the connection's driver on the tokio runtime.
 
 ## Key files
 - `crates/manta-app/src/server_dashboard/mod.rs`: GPUI-free domain logic: shared types, filters, access checks and formatters.
@@ -20,7 +20,7 @@ The Server Dashboard is a per-worktree workspace tab (`TabKind::ServerDashboard`
 - `supports_sessions(engine)` / `supports_users_roles(engine)`: read the engine's dashboard support; see the engine lists above.
 - `default_sub_tab(engine)`: returns Sessions if the engine supports sessions, otherwise Maintenance.
 - `ServerSession`: one session row with `id`, `user`, `database`, `state`, `command`, `duration_secs`, `wait_event`, `client_addr`, `query`, `is_self` and `is_active`.
-- `ServerMetrics`: `active_connections`, `total_connections`, `max_connections`, `uptime_secs`, `server_version`, and `extra: Vec<(String, String)>` for engine-specific cards.
+- `ServerMetrics`: `active_connections`, `total_connections`, `max_connections`, `uptime_secs`, `server_version`, `extra: Vec<(String, String)>` for engine-specific cards, and `problems: Vec<String>`, shown in red above the metrics.
 - `SessionAction { CancelQuery, TerminateSession }`, with `label()` and `verb()`.
 - `build_session_action_sql(engine, action, id)`: PG builds `pg_cancel_backend` / `pg_terminate_backend`. MySQL/MariaDB build `KILL QUERY n` / `KILL n`. Returns `None` if `id <= 0` or the engine is not supported.
 - `check_session_action(access, is_self)`: returns Err for `AccessMode::ReadOnly` or for Manta's own session.
@@ -69,7 +69,7 @@ The Server Dashboard is a per-worktree workspace tab (`TabKind::ServerDashboard`
 4. **Session and metrics load** (`refresh_sessions`). The work runs on `runtime.spawn` (tokio) and is awaited in `cx.spawn`:
    1. `manager.driver(conn)`.
    2. `execute_read(db, sessions_query, Some(200))`, then `parse_sessions`.
-   3. `execute_read(metrics_query, Some(1)).ok()` and `execute_read(optional_status_query, Some(16)).ok()`. Failures of these two queries are swallowed.
+   3. `execute_read(metrics_query, metrics_row_limit(engine)).ok()` (one row, or all rows on Redis) and `execute_read(optional_status_query, Some(16)).ok()`. Failures of these two queries are swallowed.
    4. `parse_metrics`.
 
    The result goes into `sessions: Loadable<(Vec<ServerSession>, ServerMetrics)>`, and the view emits `InspectorChanged`. The task is stored in `load_task`. Replacing a `Task` drops the old one, which cancels a superseded load.
@@ -84,16 +84,25 @@ The Server Dashboard is a per-worktree workspace tab (`TabKind::ServerDashboard`
 7. **Inspector.** `inspector_element` renders the selected session's full SQL in RightDock, with "Copy SQL" and "Open in Query" buttons. Open in Query emits `OpenInQuery`. It only renders on the Sessions sub-tab.
 8. **Maintenance.** The user picks an op and a scope table. The SQL preview comes from `current_maintenance_sql`. A confirm step sets `confirm_maintenance`, then `run_maintenance` runs:
    1. Calls `check_maintenance_access`, then builds the SQL.
-   2. Read-only ops call `execute_read(.., Some(100))`. Each output row becomes the cell values joined with `" | "`.
+   2. Read-only ops call `execute_read(.., Some(100))`. `format_maintenance_output` turns the rows into lines: the cell values joined with `" | "`, unless the dialect has its own form.
    3. All other ops call `execute_write`.
 
-   The result is stored in `maint_output` as `MaintenanceResult { sql, elapsed_ms, rows }` or as an error string. The SQL can also go to "Open in Query".
+   The result is stored in `maint_output` as `MaintenanceResult { sql, title, rows }` or as an error string. The SQL can also go to "Open in Query".
 9. **Users & Roles.** Roles load lazily the first time the sub-tab is opened (`roles_loaded_once`), or when Refresh is clicked. After a load, the view keeps the selection if its `key()` still exists, and otherwise selects the first role. Selecting a role loads its grants. The builder works as follows:
    - `current_grant_sql` falls back to `tables.first()` when no table is chosen.
    - A confirm step sets `confirm_grant`.
    - `run_grant_sql` calls `check_grant_access`, then `execute_write`, then reloads the role's grants.
-10. **Live connection changes.** When the connection list updates, `Shell` calls `set_connection_meta(name, access)` on every dashboard. Switching to ReadOnly clears `pending_action`, `confirm_maintenance` and `confirm_grant`.
+10. **Live connection changes.** When the connection list updates, `Shell` calls `set_connection_meta(name, username, access)` on every dashboard. Switching to ReadOnly clears `pending_action`, `confirm_maintenance` and `confirm_grant`.
 11. **Teardown.** `close_tab` removes the entry from `server_dashboards`, and removing a connection drops all of its dashboards. Dropping the view drops its tasks, which cancels them.
+
+## Redis
+`server_dashboard/redis.rs`. The view asks for `DataModel::KeyValue` where a label or control does not fit Redis (`Age`, `Client`, `COMMAND PREVIEW`, no Cancel button, no scope switch).
+- **Sessions** are the lines of `CLIENT LIST`, which arrives as one text cell. Every client is parsed, counted and searched. The table lists the first `MAX_LISTED_SESSIONS` (200) matches and `sessions_note` says so. `is_active` means that the client sent a command in the last second. `query` holds the other fields of the line, not a statement.
+- **`is_self`** is every client named `manta`. The driver sends `CLIENT SETNAME manta` on each new connection, so the connections of other Manta windows and of colleagues count as well and cannot be killed from here.
+- **Kill** runs `CLIENT KILL ID n`. The server answers `0` if nobody was disconnected, which `session_action_problem` turns into an error message.
+- **Metrics** come from `INFO`, a table of about 200 rows, so `metrics_row_limit` is `None`. A value that the server does not send is left out. A failed save or a lost link to the primary goes into `problems`. A server with a failed save answers `PING` with `MISCONF`; `RedisDriver::connect` accepts that, so that the dashboard can show the problem.
+- **Maintenance.** The slow log is one line per command (time, duration, client, command), newest first. Its arguments are user data: they stay in the view and never go to a log or the history. `BGSAVE` and `BGREWRITEAOF` only start the work (`runs_in_background`), so the title of the result is the server's own answer, such as "Background saving started".
+- **Users** come from `ACL LIST`, rights from `ACL GETUSER`. The driver removes password hashes, and the view shows only their number. A user name that is not text is kept in its `KvBytes::display` form. Grant and revoke are `ACL SETUSER name +@category` and `-@category`, for the whole server. `ACL SETUSER` creates a user that does not exist, so a user deleted meanwhile comes back, switched off. `grant_warning` warns about a revoke from the user of this connection. `users_error` says "This server does not support ACL users." only for an unknown command.
 
 ## Persistence & config
 - Only the tab itself persists, as `TabKind::ServerDashboard` in the workspace state. The fixture `tests/fixtures/workspace_v1.json` contains `"data": "ServerDashboard"`.
@@ -110,7 +119,7 @@ The Server Dashboard is a per-worktree workspace tab (`TabKind::ServerDashboard`
 - Identifiers must go through `quote_ident` or `quote_qualified` (from `manta_drivers::sql_util`). String literals such as MySQL user and host go through the private `quote_sql_string`, which doubles `'`. The tests assert the exact escaped output.
 - Metrics and status queries are best-effort and use `.ok()`. Only a failure of the sessions query fails the load. Do not make metrics failures fatal: `performance_schema` is often disabled.
 - For a `DatabaseOrTable` op with no table selected, `current_maintenance_scope` falls back to `Database`, which is a whole-database run. MySQL ops are `TableOnly` and return an error without a table.
-- Read-only maintenance ops must use `execute_read`. Only `IntegrityCheck` is read-only at present. A new read-only op needs `is_read_only` updated, or it becomes blocked on ReadOnly connections and runs through `execute_write`.
+- Read-only maintenance ops must use `execute_read`. `MaintenanceOp::is_read_only` lists them. A new read-only op needs `is_read_only` updated, or it becomes blocked on ReadOnly connections and runs through `execute_write`.
 - Auto-refresh skips ticks while `action_busy` is set or a different sub-tab is active. It turns itself off after an error and never restarts on its own.
 - Changing the GRANT scope must call `prune_privileges_for_scope`, so that invisible stale privileges are never emitted.
 - The dashboard is a singleton per worktree (`Worktree::open_server_dashboard`). Views are keyed by `(WorktreeKey, TabId)`.
