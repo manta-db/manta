@@ -7,7 +7,7 @@ use gpui_kit::*;
 use manta_app::connection_edit::classify_change;
 use manta_app::grid::thousands;
 use manta_app::keyvalue::dialogs::DialogId;
-use manta_app::keyvalue::{can_flush, flush_unknown};
+use manta_app::keyvalue::{PatternDelete, can_flush, flush_unknown};
 use manta_app::ui::button::ButtonSize;
 use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec, ui_rem};
 use manta_app::ui::components::{
@@ -179,7 +179,12 @@ impl Shell {
                 shell.finish_flush(id, keys, result.clone(), window, cx);
                 let sent = result.map_or_else(|error| error.contains(MAYBE_SAVED), |()| true);
                 if sent {
-                    shell.show_flushed(&key, &connection, cx);
+                    let all = PatternDelete {
+                        pattern: "*".into(),
+                        database: key.database.clone(),
+                        env: connection.env_tag,
+                    };
+                    shell.show_deleted(&key, &connection, &all, cx);
                 }
             })
             .ok();
@@ -214,23 +219,24 @@ impl Shell {
         cx.notify();
     }
 
-    /// Reads the key tabs and the sidebar of the database again.
-    fn show_flushed(
+    /// Reads the key tabs and the sidebar of the database again after `delete` on `connection`.
+    pub(super) fn show_deleted(
         &mut self,
         key: &WorktreeKey,
-        flushed: &ConnectionConfig,
+        connection: &ConnectionConfig,
+        delete: &PatternDelete,
         cx: &mut Context<Self>,
     ) {
         // Another server now: its keys are still there.
         if !self
             .connection(&key.connection_id)
-            .is_some_and(|now| !classify_change(flushed, now, false).details)
+            .is_some_and(|now| !classify_change(connection, now, false).details)
         {
             return;
         }
         for ((tab_key, _), (view, _)) in &self.keyvalues {
             if tab_key == key {
-                view.update(cx, |view, cx| view.keys_deleted(true, cx));
+                view.update(cx, |view, cx| view.keys_deleted(delete, cx));
             }
         }
         self.load_key_counts(&key.connection_id, cx);

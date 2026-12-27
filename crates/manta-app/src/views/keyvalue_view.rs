@@ -19,7 +19,7 @@ use manta_app::keyvalue::dialogs::{Dialogs, Leave};
 use manta_app::keyvalue::keys::{KeyRow, KeyTtl, RowId};
 use manta_app::keyvalue::scan::{KeyScan, Loaded, Press};
 use manta_app::keyvalue::value::cell_text;
-use manta_app::keyvalue::{search_pattern, type_filters};
+use manta_app::keyvalue::{PatternDelete, search_pattern, type_filters};
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use manta_app::ui::chrome::{
     ModalKind, TypeStyleExt as _, modal_shell, modal_spec, segmented_switch, ui_rem,
@@ -61,6 +61,8 @@ pub enum KeyValueViewEvent {
     SelectionChanged(Option<String>),
     KeysLoaded(#[expect(dead_code, reason = "for the completion of key names")] Vec<KvBytes>),
     KeyspaceChanged,
+    /// A delete by pattern on this connection ended, so other tabs can show deleted keys.
+    KeysDeleted(Box<ConnectionConfig>, PatternDelete),
 }
 
 pub struct KeyValueView {

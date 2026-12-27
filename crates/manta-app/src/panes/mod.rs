@@ -3508,6 +3508,9 @@ impl Shell {
                         this.load_key_counts(&wk.connection_id, cx);
                         this.load_objects(wk.clone(), cx);
                     }
+                    KeyValueViewEvent::KeysDeleted(connection, delete) => {
+                        this.show_deleted(&wk, connection, delete, cx);
+                    }
                     // Nothing in the shell uses key names yet.
                     KeyValueViewEvent::KeysLoaded(_) => {}
                 }

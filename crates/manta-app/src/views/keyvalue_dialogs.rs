@@ -532,7 +532,12 @@ impl KeyValueView {
             return;
         };
         let (key, now) = (dialog.key.clone(), dialog.facts.now.clone());
+        let changed = classify_change(&dialog.connection, &self.connection, false).details;
         self.close_dialog(window, cx);
+        // The key is on the old server, and the list is for the new one.
+        if changed {
+            return;
+        }
         match now {
             KeyNow::Same => return,
             KeyNow::Replaced(info) => {

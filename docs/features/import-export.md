@@ -80,7 +80,7 @@ Export:
    - `RowsChoice::Loaded` calls `write_loaded`, which writes the in-memory rows and shows indeterminate progress.
 3. `PartFile` writes `.<name>.<pid>-<n>.part` next to the target. `commit` flushes, fsyncs, checks cancel, then renames over the target. On drop without commit, the part file is removed.
 4. SQL INSERT with "Create table" (Table origin only) prepends `reconstruct_ddl` of the source structure, renamed to the user's target table.
-5. A key-value source (`ExportOrigin::Keys`) exports every key that matches the pattern, of every type and in no order: the type filter of the key list does not limit it. The dialog shows the pattern and notes (`keys_section`) in place of the preview and the Rows choice, because a scan gives no exact count. The notes say that keys that expire during the export are left out (the driver does not report how many) and how bytes that are not text are written. SQL is not offered, because the engine has no `spec().sql`.
+5. A key-value source (`ExportOrigin::Keys`) exports every key that matches the pattern, of every type and in no order: the type filter of the key list does not limit it. The dialog shows the pattern and notes (`keys_section`) in place of the preview and the Rows choice, because a scan gives no exact count. The notes say that keys that expire during the export are left out (the driver does not report how many), that a type Manta cannot read has only its name as the value (`<vectorset>`), and how bytes that are not text are written. SQL is not offered, because the engine has no `spec().sql`.
 
 Bundles:
 1. Plain export (`manta-bundle-v1`) is pretty JSON `{format, version, exported_at_ms, connections:[{config}]}`. `strip_secret_refs` removes the `secret_ref` keychain references.

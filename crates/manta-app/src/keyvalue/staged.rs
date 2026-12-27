@@ -1,6 +1,6 @@
 //! Edits of one key that are not saved yet, and the text forms in which values are edited.
 
-use manta_core::connection::{AccessMode, ConnectionConfig};
+use manta_core::connection::{AccessMode, ConnectionConfig, EnvTag};
 use manta_core::keyvalue::{KvBytes, KvKeyChange, KvOp, KvType};
 use serde::de::IgnoredAny;
 
@@ -71,6 +71,9 @@ pub fn refusal(edited: &ConnectionConfig, now: Option<&ConnectionConfig>) -> Opt
         Some("The connection is now read-only.")
     } else if change.details {
         Some("The connection settings have changed.")
+    } else if now.env_tag == EnvTag::Prod && edited.env_tag != EnvTag::Prod {
+        // Its dialog did not ask for what the user must type on Prod.
+        Some("The connection is now Prod.")
     } else {
         None
     }
@@ -488,7 +491,7 @@ mod tests {
 
     use manta_core::keyvalue::{KvBytes, KvOp, KvType};
 
-    use manta_core::connection::{EngineKind, EnvTag};
+    use manta_core::connection::EngineKind;
 
     use super::*;
 
@@ -1240,5 +1243,20 @@ mod tests {
         let mut read_only = edited.clone();
         read_only.access_mode = AccessMode::ReadOnly;
         assert!(refusal(&read_only, Some(&read_only)).is_some());
+    }
+
+    #[test]
+    fn a_connection_that_became_prod_gets_no_change_without_its_confirmation() {
+        let tagged = |env| {
+            let mut connection = ConnectionConfig::new("cache", EngineKind::Redis, EnvTag::Local);
+            connection.env_tag = env;
+            connection
+        };
+        let [local, staging, prod] = [EnvTag::Local, EnvTag::Staging, EnvTag::Prod].map(tagged);
+        assert!(refusal(&local, Some(&prod)).is_some());
+        assert!(refusal(&staging, Some(&prod)).is_some());
+        for (edited, now) in [(&prod, &prod), (&prod, &local), (&local, &staging)] {
+            assert_eq!(refusal(edited, Some(now)), None);
+        }
     }
 }

@@ -10,7 +10,6 @@ use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use manta_app::connection_edit::classify_change;
 use manta_app::keyvalue::dialogs::{DialogId, Leave};
 use manta_app::keyvalue::{
     DeleteJob, DeleteResult, PatternDelete, folder_pattern, matches_all, progress_text,
@@ -232,7 +231,7 @@ impl KeyValueView {
                 return;
             };
             this.update(cx, |this, cx| {
-                this.finish_delete_matching(id, &delete, &connection, result, cx);
+                this.finish_delete_matching(id, delete, connection, result, cx);
             })
             .ok();
         })
@@ -242,8 +241,8 @@ impl KeyValueView {
     fn finish_delete_matching(
         &mut self,
         id: DialogId,
-        delete: &PatternDelete,
-        connection: &ConnectionConfig,
+        delete: PatternDelete,
+        connection: ConnectionConfig,
         result: DeleteResult,
         cx: &mut Context<Self>,
     ) {
@@ -251,20 +250,15 @@ impl KeyValueView {
             dialog.step = Step::Ended(result);
         }
         cx.emit(HoistedModalChanged);
-        // The keys were on the old server, and the list is for the new one.
-        if !classify_change(connection, &self.connection, false).details {
-            let selected = self
-                .selected
-                .as_ref()
-                .is_some_and(|key| delete.matches(key));
-            self.keys_deleted(selected, cx);
-            cx.emit(KeyValueViewEvent::KeyspaceChanged);
-        }
+        cx.emit(KeyValueViewEvent::KeysDeleted(Box::new(connection), delete));
     }
 
-    /// Reads again what a delete of many keys changed. `selected`: the open key can be one of
-    /// them. Its edits stay.
-    pub fn keys_deleted(&mut self, selected: bool, cx: &mut Context<Self>) {
+    /// Reads again what a delete of many keys changed. Edits of the open key stay.
+    pub fn keys_deleted(&mut self, delete: &PatternDelete, cx: &mut Context<Self>) {
+        let selected = self
+            .selected
+            .as_ref()
+            .is_some_and(|key| delete.matches(key));
         self.start_scan(cx);
         if selected && !self.has_edits(cx) {
             self.editor.update(cx, |editor, cx| editor.reload(cx));

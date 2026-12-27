@@ -288,7 +288,8 @@ impl ExportDialogModel {
             }
         };
         let keys = "Every matching key of every type, in no order. Keys that expire during the \
-                    export are left out.";
+                    export are left out. For a type that Manta cannot read, the value is only the \
+                    name of the type.";
         Some((KvBytes(pattern.clone().into_bytes()).display(), [keys, loss]))
     }
 
@@ -562,7 +563,7 @@ mod tests {
         );
         let (pattern, notes) = m.keys_section().unwrap();
         assert_eq!(pattern, r#""a\x0ab:*""#);
-        assert!(notes[0].contains("expire"), "{notes:?}");
+        assert!(notes[0].contains("expire") && notes[0].contains("cannot read"), "{notes:?}");
         assert!(model(query(false)).keys_section().is_none());
     }
 
