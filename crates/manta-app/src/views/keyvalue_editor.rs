@@ -1006,7 +1006,7 @@ impl KeyValueEditor {
                 return cx.emit(KeyValueEditorEvent::NothingToSave);
             }
             Err(block) => {
-                self.save_error = Some(block.message().into());
+                self.save_error = Some(self.value.save_failure(block.message().into()));
                 cx.notify();
                 return cx.emit(KeyValueEditorEvent::NotSaved);
             }
@@ -1078,10 +1078,10 @@ impl KeyValueEditor {
             Ok(KvApplyOutcome::Conflict { reason }) => {
                 format!("Nothing was saved, because the key has changed: {reason}.")
             }
-            Err(error) => self.value.save_failure(error),
+            Err(error) => error,
         };
         self.value.end_save(false);
-        self.save_error = Some(error);
+        self.save_error = Some(self.value.save_failure(error));
         cx.emit(KeyValueEditorEvent::NotSaved);
     }
 
@@ -1629,14 +1629,17 @@ impl KeyValueEditor {
                 let grid = if self.value.row_count() > 0 {
                     self.render_grid(kv_type, p, window, cx)
                 } else if self.value.loading() {
-                    column()
+                    column().track_focus(&self.grid_focus)
                 } else {
                     let text = match self.value.filter() {
                         "" => "No entries",
                         _ if self.value.fully_loaded() => "Nothing matches",
                         _ => "Nothing matches so far",
                     };
-                    column().child(empty_state(p, text))
+                    // Ctrl+S needs a focus also without rows.
+                    column()
+                        .track_focus(&self.grid_focus)
+                        .child(empty_state(p, text))
                 };
                 column()
                     .child(self.render_tools(scope, p, cx))

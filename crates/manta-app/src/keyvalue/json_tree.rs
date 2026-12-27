@@ -412,9 +412,9 @@ mod tests {
     fn a_large_document_is_read_at_once() {
         let text = format!("[{}1]", r#"{"id":1,"name":"x"},"#.repeat(200_000));
         assert_eq!(tree(&text).nodes.len(), 600_002);
-        // `serde_json` stops at 128 levels.
         let same = format!("{{{}\"a\":1}}", r#""a":1,"#.repeat(200_000));
         assert_eq!(tree(&same).nodes.len(), 200_002);
+        // `serde_json` stops at 128 levels.
         let deep = "[".repeat(127) + &"]".repeat(127);
         assert_eq!(tree(&deep).nodes.len(), 127);
     }

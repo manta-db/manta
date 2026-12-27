@@ -183,6 +183,8 @@ pub struct KeyValue {
     /// `None` until the type of the key is known.
     staged: Option<StagedKey>,
     saving: bool,
+    /// An earlier save of the staged edits may have worked.
+    maybe_saved: bool,
     /// The connection settings changed after the value was loaded.
     detached: bool,
     /// The rows. Built when the pages, the filter or the edits change, not when they are shown.
@@ -207,6 +209,7 @@ impl KeyValue {
             filter: String::new(),
             staged: None,
             saving: false,
+            maybe_saved: false,
             detached: false,
             slots: Vec::new(),
         }
@@ -218,6 +221,7 @@ impl KeyValue {
         self.staged = None;
         self.restart = true;
         self.detached = false;
+        self.maybe_saved = false;
         self.build_rows();
         self.request()
     }
@@ -601,23 +605,44 @@ impl KeyValue {
     pub fn end_save(&mut self, applied: bool) {
         self.saving = false;
         if applied {
+            self.maybe_saved = false;
             self.discard();
         }
     }
 
-    /// What to tell the user about a save that ended with `error`.
-    pub fn save_failure(&self, error: String) -> String {
-        // The other ops depend on an old value or a name, so a second save of them is refused.
-        let adds_again =
-            |op: &KvOp| matches!(op, KvOp::ListPush { .. } | KvOp::StreamAdd { id: None, .. });
-        if !error.contains(MAYBE_SAVED) || !self.ops().iter().any(adds_again) {
+    /// What to tell the user about a save that ended with `error`. After one that may have worked,
+    /// every later failure says so too.
+    pub fn save_failure(&mut self, error: String) -> String {
+        let unknown = error.contains(MAYBE_SAVED);
+        let earlier = self.maybe_saved && !unknown;
+        self.maybe_saved |= unknown;
+        if !self.maybe_saved {
             return error;
         }
-        let what = match self.kv_type() {
-            Some(KvType::Stream) => "entries",
-            _ => "items",
+        // The other ops depend on an old value or a name, so a second save of them is refused. An
+        // item that moves to the index of a deleted one can have the same value.
+        let adds = |op: &KvOp| matches!(op, KvOp::ListPush { .. } | KvOp::StreamAdd { id: None, .. });
+        let deletes = |op: &KvOp| matches!(op, KvOp::ListDel { .. });
+        let again = match (self.ops().iter().any(adds), self.ops().iter().any(deletes)) {
+            (false, false) if !earlier => return error,
+            (false, false) => "",
+            (true, false) if self.kv_type() == Some(&KvType::Stream) => {
+                " If it was saved, saving again adds the new entries a second time."
+            }
+            (true, false) => " If it was saved, saving again adds the new items a second time.",
+            (false, true) => {
+                " If it was saved, saving again can delete other items with the same value."
+            }
+            (true, true) => {
+                " If it was saved, saving again adds the new items a second time and can delete \
+                 other items with the same value."
+            }
         };
-        format!("{error}. If it was saved, saving again adds the new {what} a second time.")
+        let earlier = match earlier {
+            true => " An earlier save of these edits may have worked.",
+            false => "",
+        };
+        format!("{}.{earlier}{again}", error.trim_end_matches('.'))
     }
 
     /// Whether the connection settings changed since [`Self::reload`].
@@ -1588,7 +1613,6 @@ mod tests {
             text.starts_with(&lost) && text.contains("a second time"),
             "{text}"
         );
-        assert_eq!(items.save_failure("refused".into()), "refused");
 
         // The server refuses the same ID a second time.
         let mut entries = loaded(stream(&["1-0"], None));
@@ -1596,6 +1620,51 @@ mod tests {
         assert_eq!(entries.save_failure(lost.clone()), lost);
         entries.add_entry(WRITE, "", fields()).unwrap();
         assert!(entries.save_failure(lost).contains("a second time"));
+    }
+
+    #[test]
+    fn a_second_save_can_delete_an_equal_item() {
+        let lost = format!("The result is unknown: the change {MAYBE_SAVED}");
+        let mut items = loaded(list(0, &["a", "a", "b"], None));
+        items.delete(WRITE, &KvElement::Index(0)).unwrap();
+        let text = items.save_failure(lost.clone());
+        assert!(text.contains("can delete other items"), "{text}");
+        assert!(!text.contains("a second time"), "{text}");
+        items.push_item(WRITE, bytes("c"), false).unwrap();
+        let text = items.save_failure(lost);
+        assert!(text.contains("can delete other items"), "{text}");
+        assert!(text.contains("a second time"), "{text}");
+    }
+
+    #[test]
+    fn the_warning_stays_until_the_edits_are_saved_or_dropped() {
+        let lost = || format!("The result is unknown: the change {MAYBE_SAVED}");
+        let failed = |items: &mut KeyValue| items.save_failure("Refused.".into());
+        let edited = || {
+            let mut items = loaded(list(0, &["a"], None));
+            items.push_item(WRITE, bytes("c"), false).unwrap();
+            assert_eq!(failed(&mut items), "Refused.");
+            items.save_failure(lost());
+            items
+        };
+        let mut items = edited();
+        for _ in 0..2 {
+            let text = failed(&mut items);
+            assert!(text.starts_with("Refused. An earlier save"), "{text}");
+            assert!(text.contains("a second time"), "{text}");
+        }
+        // The rows are still from before the save.
+        items.undo();
+        items.delete(WRITE, &KvElement::Index(0)).unwrap();
+        assert!(failed(&mut items).contains("An earlier save"));
+
+        let mut dropped = edited();
+        let (ticket, _) = dropped.reload();
+        assert!(dropped.finish(ticket, Ok(list(0, &["a"], None)), Instant::now()));
+        assert_eq!(failed(&mut dropped), "Refused.");
+        let mut saved = edited();
+        saved.end_save(true);
+        assert_eq!(failed(&mut saved), "Refused.");
     }
 
     /// Name, score, ID and text.
