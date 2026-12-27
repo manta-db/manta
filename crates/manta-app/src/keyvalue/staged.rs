@@ -6,7 +6,7 @@ use serde::de::IgnoredAny;
 
 /// The largest value that can be edited.
 pub const MAX_EDIT_BYTES: usize = 10 * 1024 * 1024;
-/// Indented JSON longer than this is not shown: every level of nesting makes the lines longer.
+/// The longest indented JSON that is shown.
 const MAX_INDENTED_BYTES: usize = 10 * MAX_EDIT_BYTES;
 
 /// Why the staged edits cannot be saved.
@@ -56,12 +56,15 @@ pub fn parse_text(format: TextFormat, input: &str) -> Result<KvBytes, String> {
 }
 
 /// The text to edit `value` in. [`TextFormat::Text`] and [`TextFormat::Hex`] read back to the same
-/// bytes, and [`TextFormat::Json`] to the same tokens.
+/// bytes, and [`TextFormat::Json`] to the same tokens. JSON on one line is indented.
 pub fn show_text(format: TextFormat, value: &KvBytes) -> Result<String, String> {
     let text = || value.as_utf8().ok_or("The value is not UTF-8 text.");
     match format {
         TextFormat::Text => Ok(text()?.into()),
-        TextFormat::Json => respace(text()?, true),
+        TextFormat::Json => match text()? {
+            text if is_one_line(text) => respace(text, Layout::Indented),
+            text => check_json(text).map(|()| text.into()),
+        },
         TextFormat::Hex => Ok(show_hex(&value.0)),
     }
 }
@@ -82,13 +85,8 @@ pub fn open_format(value: &KvBytes) -> TextFormat {
     }
 }
 
-/// JSON without the whitespace outside strings. Every token stays as it is written.
-pub fn compact_json(json: &str) -> Result<String, String> {
-    respace(json, false)
-}
-
-/// The value to stage for `input`, which the user typed over `current`. JSON that only got new
-/// spaces when it was shown gets the old ones back.
+/// The value to stage for `input`, which the user typed over `current`. JSON that was on one line
+/// is put on one line again, in the layout of the loaded value or else of the current one.
 pub(super) fn edited_bytes(
     format: TextFormat,
     input: &str,
@@ -101,12 +99,22 @@ pub(super) fn edited_bytes(
                 return Ok(value.clone());
             }
         }
-        let loaded = loaded.and_then(KvBytes::as_utf8);
-        if loaded.is_some_and(|loaded| compact_json(loaded).is_ok_and(|json| json == loaded)) {
-            return compact_json(input).map(|json| KvBytes(json.into()));
+        let stored = [loaded, current].into_iter().flatten();
+        let mut json = stored.filter_map(KvBytes::as_utf8);
+        if let Some(like) = json.find(|text| check_json(text).is_ok())
+            && is_one_line(like)
+        {
+            let mut new = respace(input, spacing(like))?;
+            new.push_str(&like[like.trim_end().len()..]);
+            return Ok(KvBytes(new.into()));
         }
     }
     parse_text(format, input)
+}
+
+/// Whether JSON has no line break, except at its end.
+fn is_one_line(json: &str) -> bool {
+    !json.trim_end().contains(['\n', '\r'])
 }
 
 fn check_json(text: &str) -> Result<(), String> {
@@ -115,13 +123,49 @@ fn check_json(text: &str) -> Result<(), String> {
         .map_err(|e| format!("This is not valid JSON: {e}."))
 }
 
+/// The whitespace outside strings.
+#[derive(Clone, Copy)]
+enum Layout {
+    Indented,
+    /// Whether a space follows each comma and each colon.
+    OneLine {
+        comma: bool,
+        colon: bool,
+    },
+}
+
+/// The layout of valid JSON on one line, read from its first comma and its first colon.
+fn spacing(json: &str) -> Layout {
+    let (mut comma, mut colon) = (None, None);
+    let (mut in_string, mut escaped) = (false, false);
+    for pair in json.as_bytes().windows(2) {
+        let has_space = pair[1] == b' ';
+        match pair[0] {
+            c if in_string => {
+                in_string = escaped || c != b'"';
+                escaped = !escaped && c == b'\\';
+            }
+            b'"' => in_string = true,
+            b',' => _ = comma.get_or_insert(has_space),
+            b':' => _ = colon.get_or_insert(has_space),
+            _ => {}
+        }
+    }
+    Layout::OneLine {
+        comma: comma.or(colon).unwrap_or(false),
+        colon: colon.or(comma).unwrap_or(false),
+    }
+}
+
 /// Changes only the whitespace outside strings. `serde_json::Value` would change numbers and drop
 /// duplicate keys.
-fn respace(json: &str, indent: bool) -> Result<String, String> {
+fn respace(json: &str, layout: Layout) -> Result<String, String> {
     check_json(json)?;
+    // Every level of nesting makes the lines longer, so a small text can become a huge one.
+    let limit = (16 * json.len() + 4096).min(MAX_INDENTED_BYTES);
     let is_space = |c: &char| matches!(c, ' ' | '\t' | '\n' | '\r');
     let new_line = |out: &mut String, depth: usize| {
-        if indent {
+        if matches!(layout, Layout::Indented) {
             out.push('\n');
             out.extend(std::iter::repeat_n("  ", depth));
         }
@@ -155,16 +199,25 @@ fn respace(json: &str, indent: bool) -> Result<String, String> {
             }
             ',' => {
                 out.push(c);
-                new_line(&mut out, depth);
+                match layout {
+                    Layout::Indented => new_line(&mut out, depth),
+                    Layout::OneLine { comma, .. } => out.extend(comma.then_some(' ')),
+                }
             }
-            ':' => out.push_str(if indent { ": " } else { ":" }),
+            ':' => {
+                out.push(c);
+                let space = !matches!(layout, Layout::OneLine { colon: false, .. });
+                out.extend(space.then_some(' '));
+            }
             c => {
                 in_string = c == '"';
                 out.push(c);
             }
         }
-        if out.len() > MAX_INDENTED_BYTES {
-            return Err("This JSON is too large to show with indentation.".into());
+        if out.len() > limit {
+            return Err(
+                "This JSON is too large or too deeply nested to show with indentation.".into(),
+            );
         }
     }
     Ok(out)
@@ -742,7 +795,6 @@ mod tests {
                 show_text(TextFormat::Json, &bytes(text)).is_err(),
                 "{text:?}"
             );
-            assert!(compact_json(text).is_err(), "{text:?}");
         }
         assert!(show_text(TextFormat::Json, &KvBytes(vec![b'"', 0xff, b'"'])).is_err());
         let typed = "{ \"a\" : 1 }\r\n";
@@ -765,19 +817,29 @@ mod tests {
             pretty
         );
         assert_eq!(show_text(TextFormat::Json, &bytes(pretty)).unwrap(), pretty);
-        assert_eq!(compact_json(pretty).unwrap(), compact);
-        assert_eq!(compact_json(compact).unwrap(), compact);
-        assert_eq!(compact_json(" [ ] ").unwrap(), "[]");
-        assert_eq!(show_text(TextFormat::Json, &bytes("[ \n ]")).unwrap(), "[]");
+        let changed = pretty.replace("1.10", "1.20");
+        let saved = edited_bytes(TextFormat::Json, &changed, Some(&bytes(compact)), None);
+        assert_eq!(saved.unwrap(), bytes(&compact.replace("1.10", "1.20")));
+        assert_eq!(show_text(TextFormat::Json, &bytes("[  ]")).unwrap(), "[]");
     }
 
     #[test]
     fn json_nested_too_deeply_to_indent_is_shown_as_text() {
         let deep = |levels: usize| bytes(&("[".repeat(levels) + &"]".repeat(levels)));
-        assert_eq!(open_format(&deep(1_000)), TextFormat::Json);
-        // Every level is a line, and the lines get longer: this would need terabytes.
-        assert!(show_text(TextFormat::Json, &deep(1_000_000)).is_err());
-        assert_eq!(open_format(&deep(1_000_000)), TextFormat::Text);
+        assert_eq!(open_format(&deep(40)), TextFormat::Json);
+        // Every level is a line, and the lines get longer: 14 KB would become 93 MiB.
+        for levels in [7_000, 1_000_000] {
+            assert!(show_text(TextFormat::Json, &deep(levels)).is_err());
+            assert_eq!(open_format(&deep(levels)), TextFormat::Text);
+        }
+        // Deep, but with content.
+        let point = format!(
+            "{0}{1}{2}",
+            "[".repeat(8),
+            "[1,2],".repeat(1_000) + "[1,2]",
+            "]".repeat(8)
+        );
+        assert_eq!(open_format(&bytes(&point)), TextFormat::Json);
     }
 
     #[test]
@@ -827,31 +889,73 @@ mod tests {
         }
     }
 
+    /// What is staged when the user edits `input` over `current` as JSON.
+    fn edit_json(input: &str, loaded: Option<&str>, current: Option<&str>) -> String {
+        let (loaded, current) = (loaded.map(bytes), current.map(bytes));
+        let new = edited_bytes(TextFormat::Json, input, loaded.as_ref(), current.as_ref());
+        new.unwrap().as_utf8().unwrap().into()
+    }
+
     #[test]
-    fn edited_json_keeps_the_spacing_of_the_loaded_value() {
-        let edit = |input: &str, loaded: Option<&str>, current: Option<&str>| {
-            let (loaded, current) = (loaded.map(bytes), current.map(bytes));
-            edited_bytes(TextFormat::Json, input, loaded.as_ref(), current.as_ref()).unwrap()
-        };
-        let compact = Some(r#"{"a":1}"#);
-        let spaced = Some(r#"{"a": 1}"#);
-        let changed = "{\n  \"a\": 2\n}";
-        assert_eq!(edit(changed, compact, compact), bytes(r#"{"a":2}"#));
-        assert_eq!(edit(changed, spaced, spaced), bytes(changed));
-        assert_eq!(edit(changed, None, None), bytes(changed));
-        // What was shown and not changed is what was there.
-        let shown = "{\n  \"a\": 1\n}";
-        for value in [compact, spaced] {
-            assert_eq!(Some(edit(shown, value, value)), value.map(bytes));
+    fn an_edit_of_one_token_changes_only_that_token() {
+        for loaded in [
+            // Compact, as most programs write it, and the default of Python.
+            r#"{"a":1,"b":[1,2,{"c":", : "}],"d":[],"e":{}}"#,
+            r#"{"a": 1, "b": [1, 2, {"c": ",:\\"}], "d": [], "e": {}}"#,
+            r#"{"a":1}"#,
+            r#"{"a": 1}"#,
+            "[1,2]",
+            "[1, 2]",
+            // Mixed.
+            r#"{"a": 1,"b": 2}"#,
+            r#"{"a":1, "b":2}"#,
+            "1",
+        ] {
+            for end in ["", "\n", "\r\n", " "] {
+                let loaded = format!("{loaded}{end}");
+                let shown = show_text(TextFormat::Json, &bytes(&loaded)).unwrap();
+                assert!(!loaded.contains('{') || shown.contains("\n  "), "{shown}");
+                assert_eq!(edit_json(&shown, Some(&loaded), Some(&loaded)), loaded);
+                let changed =
+                    edit_json(&shown.replacen('1', "77", 1), Some(&loaded), Some(&loaded));
+                assert_eq!(changed, loaded.replacen('1', "77", 1));
+            }
         }
+        // The other separator follows the one that is there.
+        let two = "{\n  \"a\": 1,\n  \"b\": 2\n}\n\n";
         assert_eq!(
-            edit(changed, compact, Some(r#"{"a": 2}"#)),
-            bytes(r#"{"a": 2}"#)
+            edit_json(two, Some(r#"{"a": 1}"#), None),
+            r#"{"a": 1, "b": 2}"#
         );
-        assert_eq!(edit(shown, spaced, Some("[]")), bytes(r#"{"a": 1}"#));
+        assert_eq!(edit_json(two, Some("[1, 2]"), None), r#"{"a": 1, "b": 2}"#);
+    }
+
+    #[test]
+    fn json_with_line_breaks_is_shown_and_saved_as_it_is() {
+        for loaded in ["{\n\t\"a\":1 }\n", "[1,\r\n 1]", "\n[1]"] {
+            assert_eq!(show_text(TextFormat::Json, &bytes(loaded)).unwrap(), loaded);
+            let changed = loaded.replacen('1', "77", 1);
+            assert_eq!(edit_json(&changed, Some(loaded), Some(loaded)), changed);
+        }
+        assert!(show_text(TextFormat::Json, &bytes("{\n")).is_err());
+    }
+
+    #[test]
+    fn the_layout_comes_from_the_loaded_value_or_else_from_the_current_one() {
+        let changed = "{\n  \"a\": 2\n}";
+        let compact = Some(r#"{"a":1}"#);
+        assert_eq!(edit_json(changed, compact, Some("[\n]")), r#"{"a":2}"#);
+        assert_eq!(edit_json(changed, None, compact), r#"{"a":2}"#);
+        assert_eq!(edit_json(changed, Some("text"), compact), r#"{"a":2}"#);
+        for no_json in [None, Some("text"), Some("")] {
+            assert_eq!(edit_json(changed, no_json, no_json), changed);
+        }
+        // What was shown and not changed is what was there.
+        let current = Some(r#"{ "a":2}"#);
+        assert_eq!(edit_json(changed, compact, current), r#"{ "a":2}"#);
         assert!(edited_bytes(TextFormat::Json, "{", None, None).is_err());
-        let text = edited_bytes(TextFormat::Text, shown, compact.map(bytes).as_ref(), None);
-        assert_eq!(text, Ok(bytes(shown)));
+        let text = edited_bytes(TextFormat::Text, changed, compact.map(bytes).as_ref(), None);
+        assert_eq!(text, Ok(bytes(changed)));
     }
 
     /// Field, member or list index to value or score. Set members have no value. A string or a

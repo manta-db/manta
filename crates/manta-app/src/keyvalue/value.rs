@@ -117,7 +117,8 @@ enum Slot {
         item: usize,
         op: Option<usize>,
     },
-    Added {
+    /// An added row, or an edited one that is not among the loaded items: the filter hides it.
+    Staged {
         op: usize,
         element: Option<KvElement>,
     },
@@ -414,13 +415,16 @@ impl KeyValue {
                     ttl: item.ttl,
                 }
             }
-            Slot::Added { op, element } => ValueRow {
-                element: element.as_ref(),
-                state: RowState::Added,
-                value: new_value(&self.ops()[*op]).unwrap_or(RowValue::Nothing),
-                loaded: None,
-                ttl: None,
-            },
+            Slot::Staged { op, element } => {
+                let op = &self.ops()[*op];
+                ValueRow {
+                    element: element.as_ref(),
+                    state: state_of(op).unwrap_or(RowState::Added),
+                    value: new_value(op).unwrap_or(RowValue::Nothing),
+                    loaded: old_value(op),
+                    ttl: None,
+                }
+            }
         })
     }
 
@@ -437,10 +441,10 @@ impl KeyValue {
             let item = element.as_ref().and_then(|element| self.index.get(element));
             if let Some(item) = item {
                 edits.insert(*item, op);
-            } else if state_of(staged) == Some(RowState::Added) {
+            } else if new_value(staged).is_some() {
                 let at_end = matches!(staged, KvOp::ListPush { front: false, .. });
                 let rows = if at_end { &mut last } else { &mut first };
-                rows.push(Slot::Added { op, element });
+                rows.push(Slot::Staged { op, element });
             }
         }
         if matches!(self.kv_type(), Some(KvType::List | KvType::Stream)) {
@@ -727,6 +731,15 @@ impl KeyValue {
     }
 
     fn stage(&mut self, op: KvOp) -> Result<(), String> {
+        // Going back to the first `old` would drop the edit and show what a later page brought.
+        if let Some(new) = new_value(&op)
+            && let Some(element) = element_of(&op)
+            && self.op_for(&element).and_then(old_value) == Some(new)
+            && let Some(at) = self.index.get(&element)
+            && self.items[*at].value() != new
+        {
+            return Err("Another client has changed this value. Undo your edit to see it.".into());
+        }
         let staged = self.staged.as_mut().ok_or("The value is not loaded.")?;
         staged.stage(op);
         self.build_rows();
@@ -787,14 +800,12 @@ impl KeyValue {
 
     /// What is loaded for an element, and what its row shows.
     fn find(&self, element: &KvElement) -> Result<(Option<RowValue<'_>>, RowValue<'_>), String> {
-        let loaded = self.index.get(element).map(|at| self.items[*at].value());
         let op = self.op_for(element);
-        // An op for a loaded row that the filter hides does not count: its row is not shown.
-        let new = op.filter(|op| loaded.is_some() || state_of(op) == Some(RowState::Added));
-        let current = new
-            .and_then(new_value)
-            .or(loaded)
-            .ok_or("This is not loaded.")?;
+        let new = op.and_then(new_value);
+        let item = self.index.get(element).map(|at| self.items[*at].value());
+        // An edited row that the filter hides is shown, a deleted one is not.
+        let loaded = item.or(op.filter(|_| new.is_some()).and_then(old_value));
+        let current = new.or(loaded).ok_or("This is not loaded.")?;
         Ok((loaded, current))
     }
 
@@ -843,6 +854,28 @@ fn new_value(op: &KvOp) -> Option<RowValue<'_>> {
         | KvOp::SetDel { .. }
         | KvOp::ZSetDel { .. }
         | KvOp::StreamDel { .. }
+        | KvOp::SetJson { .. }
+        | KvOp::SetTtl { .. }
+        | KvOp::Rename { .. }
+        | KvOp::DeleteKey => None,
+    }
+}
+
+/// The value or score that `op` relies on.
+fn old_value(op: &KvOp) -> Option<RowValue<'_>> {
+    match op {
+        KvOp::HashSet { old, .. } => old.as_ref().map(RowValue::Bytes),
+        KvOp::HashDel { old, .. } | KvOp::ListSet { old, .. } | KvOp::ListDel { old, .. } => {
+            Some(RowValue::Bytes(old))
+        }
+        KvOp::ZSetAdd { old_score, .. } => old_score.as_deref().map(RowValue::Score),
+        KvOp::ZSetDel { old_score, .. } => Some(RowValue::Score(old_score)),
+        KvOp::ListPush { .. }
+        | KvOp::SetAdd { .. }
+        | KvOp::SetDel { .. }
+        | KvOp::StreamAdd { .. }
+        | KvOp::StreamDel { .. }
+        | KvOp::SetString { .. }
         | KvOp::SetJson { .. }
         | KvOp::SetTtl { .. }
         | KvOp::Rename { .. }
@@ -905,14 +938,38 @@ pub struct Preview {
     pub note: String,
 }
 
-pub fn preview(change: &KvKeyChange) -> Preview {
-    let cut = |line: String| match line.char_indices().nth(MAX_LINE_CHARS) {
-        Some((at, _)) => {
-            let more = thousands(line[at..].chars().count() as u64);
-            format!("{}… ({more} more characters)", &line[..at])
+/// The start of a preview line, with the size of the command if the line is cut. Long values are
+/// cut before they are rendered, which is slow for megabytes. So a value may stand without quotes
+/// if only the part that is not shown needs them.
+fn preview_line(command: &[KvBytes]) -> String {
+    // No character has more than 4 bytes.
+    const MAX_BYTES: usize = 4 * MAX_LINE_CHARS;
+    let mut line = String::new();
+    for arg in command {
+        if !line.is_empty() {
+            line.push(' ');
         }
-        None => line,
-    };
+        if arg.0.len() <= MAX_BYTES {
+            line += &arg.to_token();
+        } else {
+            // Not inside a character.
+            let starts_one = |at: &usize| arg.0[*at] & 0xc0 != 0x80;
+            let end = (MAX_BYTES - 3..=MAX_BYTES).rev().find(starts_one);
+            line += &KvBytes(arg.0[..end.unwrap_or(MAX_BYTES)].into()).to_token();
+        }
+        if let Some((at, _)) = line.char_indices().nth(MAX_LINE_CHARS) {
+            line.truncate(at);
+            let size: usize = command.iter().map(|arg| arg.0.len()).sum();
+            line += &format!("… ({} bytes in all)", thousands(size as u64));
+            break;
+        }
+    }
+    line
+}
+
+/// The lines of [`KvKeyChange::preview_lines`], each cut to a length that the dialog can show.
+pub fn preview(change: &KvKeyChange) -> Preview {
+    let commands = change.commands(&KvBytes(LIST_DELETE_MARKER.into()));
     let mut note = "Before it saves, Manta checks that the key and every edited or deleted item \
                     are still as loaded. If not, it saves nothing."
         .to_string();
@@ -927,7 +984,10 @@ pub fn preview(change: &KvKeyChange) -> Preview {
         );
     }
     Preview {
-        lines: change.preview_lines().into_iter().map(cut).collect(),
+        lines: commands
+            .iter()
+            .map(|command| preview_line(command))
+            .collect(),
         note,
     }
 }
@@ -1206,7 +1266,7 @@ mod tests {
         let (ticket, _) = value.set_filter("x").unwrap();
         value.finish(ticket, Ok(list(0, &["x"], None)), Instant::now());
         assert!(value.error.is_some());
-        assert_eq!((value.row_count(), ops(&value).len()), (0, 1));
+        assert_eq!(shown(&value), ["~a=2"], "only the edit is left");
     }
 
     #[test]
@@ -1465,6 +1525,42 @@ mod tests {
         assert_eq!(shown(&value), ["a=9", "b=theirs"]);
         edit(&mut value, &field("a"), "z");
         assert_eq!(ops(&value), [set("a", Some("9"), "z")]);
+    }
+
+    #[test]
+    fn typing_the_first_value_back_does_not_hide_a_newer_one() {
+        let mut value = loaded(hash(&[("a", "1"), ("b", "1")], Some("7")));
+        edit(&mut value, &field("a"), "x");
+        value.delete(WRITE, &field("b")).unwrap();
+        more(&mut value, hash(&[("a", "9"), ("b", "9")], None));
+        let staged = ops(&value);
+        // As one edit this would be no change, and the row would show 9.
+        let back = value.edit_value(WRITE, &field("a"), TextFormat::Text, "1");
+        assert!(back.unwrap_err().contains("changed"));
+        assert!(value.add_field(WRITE, bytes("b"), bytes("1")).is_err());
+        assert_eq!(ops(&value), staged);
+        assert_eq!(shown(&value), ["~a=x", "-b=9"]);
+
+        let mut value = loaded(zset(&[("a", "1")], Some("7")));
+        value.edit_score(WRITE, &member("a"), "2").unwrap();
+        more(&mut value, zset(&[("a", "9")], None));
+        assert!(value.edit_score(WRITE, &member("a"), "1").is_err());
+        assert_eq!(shown(&value), ["~a=2"]);
+    }
+
+    #[test]
+    fn json_in_an_added_value_keeps_its_layout() {
+        let mut value = loaded(hash(&[], None));
+        value
+            .add_field(WRITE, bytes("a"), bytes(r#"{"n": 1}"#))
+            .unwrap();
+        value
+            .edit_value(WRITE, &field("a"), TextFormat::Json, "{\n  \"n\": 2\n}")
+            .unwrap();
+        assert!(matches!(
+            value.row(0).unwrap().value,
+            RowValue::Bytes(v) if *v == bytes(r#"{"n": 2}"#)
+        ));
     }
 
     #[test]
@@ -1793,13 +1889,35 @@ mod tests {
         value.delete(WRITE, &field("b")).unwrap();
         value.add_field(WRITE, bytes("new"), bytes("3")).unwrap();
         let (ticket, _) = value.set_filter("c").unwrap();
-        assert_eq!(shown(&value), ["+new=3"]);
+        assert_eq!(shown(&value), ["~a=x", "+new=3"]);
         value.finish(ticket, Ok(hash(&[("c", "4")], None)), Instant::now());
-        assert_eq!(shown(&value), ["+new=3", "c=4"]);
+        assert_eq!(shown(&value), ["~a=x", "+new=3", "c=4"]);
         assert_eq!(ops(&value).len(), 3);
-        // `a` is hidden, but its edit is not lost by adding it. `b` is staged as deleted.
+        // The filter does not match `a`, but its edit is shown. `b` is staged as deleted.
         assert!(value.add_field(WRITE, bytes("a"), bytes("y")).is_err());
         value.add_field(WRITE, bytes("b"), bytes("y")).unwrap();
+        assert_eq!(shown(&value), ["~a=x", "~b=y", "+new=3", "c=4"]);
+        // Such a row can be used like any other, and `old` is still what was loaded.
+        let row = value.row(1).unwrap();
+        assert!(matches!(row.loaded, Some(RowValue::Bytes(v)) if *v == bytes("2")));
+        edit(&mut value, &field("b"), "z");
+        value.delete(WRITE, &field("a")).unwrap();
+        assert_eq!(shown(&value), ["~b=z", "+new=3", "c=4"]);
+        assert_eq!(
+            ops(&value)[..2],
+            [
+                KvOp::HashDel {
+                    field: bytes("a"),
+                    old: bytes("1"),
+                },
+                KvOp::HashSet {
+                    field: bytes("b"),
+                    old: Some(bytes("2")),
+                    new: bytes("z"),
+                },
+            ]
+        );
+        assert!(value.undo() && value.undo());
         let (ticket, _) = value.set_filter("").unwrap();
         value.finish(
             ticket,
@@ -1807,6 +1925,25 @@ mod tests {
             Instant::now(),
         );
         assert_eq!(shown(&value), ["+new=3", "~a=x", "~b=y"]);
+    }
+
+    #[test]
+    fn a_member_added_again_under_a_filter_has_a_row() {
+        let mut value = loaded(zset(&[("a", "1")], None));
+        value.delete(WRITE, &member("a")).unwrap();
+        let (ticket, _) = value.set_filter("c").unwrap();
+        value.finish(ticket, Ok(zset(&[("c", "4")], None)), Instant::now());
+        assert_eq!(shown(&value), ["c=4"]);
+        value.add_scored(WRITE, bytes("a"), "2").unwrap();
+        assert_eq!(shown(&value), ["~a=2", "c=4"]);
+        value.edit_score(WRITE, &member("a"), "3").unwrap();
+        assert_eq!(shown(&value), ["~a=3", "c=4"]);
+        let op = KvOp::ZSetAdd {
+            member: bytes("a"),
+            old_score: Some("1".into()),
+            score: "3".into(),
+        };
+        assert_eq!(ops(&value), [op]);
     }
 
     #[test]
@@ -1925,15 +2062,39 @@ mod tests {
         };
         // `RPUSH k ` has 8 characters.
         let fits = "ê".repeat(492);
-        let shown = preview(&change(vec![
-            push(fits.clone()),
-            push("ê".repeat(10 * 1024 + 492)),
-        ]));
-        assert_eq!(shown.lines[0], format!("RPUSH k {fits}"));
-        assert_eq!(
-            shown.lines[1],
-            format!("RPUSH k {fits}… (10,240 more characters)")
-        );
+        let lines = |ops| preview(&change(ops)).lines;
+        assert_eq!(lines(vec![push(fits.clone())]), [format!("RPUSH k {fits}")]);
+        // Whatever the offset of the cut in a character, and also right after the limit.
+        for (first, more) in [
+            ("", 1),
+            ("", 10_240),
+            ("a", 10_240),
+            ("ab", 10_240),
+            ("abc", 10_240),
+        ] {
+            for c in ["ê", "ệ", "😀"] {
+                let long = format!("{first}{}", c.repeat(492 + more));
+                let start: String = long.chars().take(492).collect();
+                let size = thousands((5 + 1 + long.len()) as u64);
+                assert_eq!(
+                    lines(vec![push(long)]),
+                    [format!("RPUSH k {start}… ({size} bytes in all)")]
+                );
+            }
+        }
+        let binary = KvOp::ListPush {
+            value: KvBytes(vec![0x80; 10 * MIB]),
+            front: false,
+        };
+        let line = lines(vec![binary]).remove(0);
+        assert!(line.starts_with(r#"RPUSH k "\x80\x80"#), "{line}");
+        assert!(line.ends_with("… (10,485,766 bytes in all)"), "{line}");
+        let fields = vec![(bytes("f"), bytes("v")); 1_000];
+        let entry = lines(vec![KvOp::StreamAdd { id: None, fields }]).remove(0);
+        assert!(entry.starts_with("XADD k * f v f v "), "{entry}");
+        assert_eq!(entry.chars().filter(|c| *c == 'v').count(), 123, "{entry}");
+        let shown = preview(&change(vec![push("a b".into())]));
+        assert_eq!(shown.lines, [r#"RPUSH k "a b""#]);
         assert!(shown.note.contains("still"));
         assert!(!shown.note.contains(LIST_DELETE_MARKER));
         let delete = KvOp::ListDel {
