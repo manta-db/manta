@@ -210,7 +210,17 @@ async fn one(drv: &RedisDriver, command: &str) -> Value {
 async fn fill_hash(drv: &RedisDriver, key: &str, from: usize, to: usize) {
     let script = "for i = ARGV[1], ARGV[2] do \
                   redis.call('HSET', KEYS[1], 'f' .. i, string.rep('x', 100)) end";
-    run(drv, &format!("EVAL \"{script}\" 1 {key} {from} {to}")).await;
+    run_in_chunks(drv, script, key, from, to).await;
+}
+
+/// Runs `script` for the numbers from `from` to `to`, some at a time. After a script of 5 s, Redis
+/// answers `BUSY` to all other tests.
+async fn run_in_chunks(drv: &RedisDriver, script: &str, key: &str, from: usize, to: usize) {
+    const CHUNK: usize = 2_000;
+    for start in (from..=to).step_by(CHUNK) {
+        let end = to.min(start + CHUNK - 1);
+        run(drv, &format!("EVAL \"{script}\" 1 {key} {start} {end}")).await;
+    }
 }
 
 fn update(key: &str, column: &str, value: &str) -> RowMutation {
@@ -269,8 +279,8 @@ async fn live_edits_do_not_lose_data() {
     // The table of this hash stays large for a while after the deletes. `HSCAN` then returns only
     // some of the 150 fields at first, and saving a value with only those would drop the rest.
     fill_hash(&drv, &sparse, 1, 200_000).await;
-    let delete = "for i = 151, 200000 do redis.call('HDEL', KEYS[1], 'f' .. i) end";
-    run(&drv, &format!("EVAL \"{delete}\" 1 {sparse}")).await;
+    let delete = "for i = ARGV[1], ARGV[2] do redis.call('HDEL', KEYS[1], 'f' .. i) end";
+    run_in_chunks(&drv, delete, &sparse, 151, 200_000).await;
     let first = drv.execute_read(DB, &format!("HSCAN {sparse} 0 COUNT 200"), None).await.unwrap();
     let Value::Json(first) = &first.rows[1][1] else {
         panic!("not an HSCAN reply: {first:?}");
@@ -625,8 +635,8 @@ async fn live_listed_prefixes_match_their_own_keys() {
 async fn live_list_edit_touches_one_item() {
     let drv = connect().await;
     let key = format!("{}:list", unique_prefix());
-    let script = "for i = 0, 9999 do redis.call('RPUSH', KEYS[1], 'item' .. i) end";
-    run(&drv, &format!("EVAL \"{script}\" 1 {key}")).await;
+    let script = "for i = ARGV[1], ARGV[2] do redis.call('RPUSH', KEYS[1], 'item' .. i) end";
+    run_in_chunks(&drv, script, &key, 0, 9_999).await;
     run(&drv, &format!("PEXPIRE {key} 600000")).await;
     let ttl = timed_pttl(&drv, &key).await;
 
