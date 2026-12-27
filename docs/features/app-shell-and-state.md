@@ -17,7 +17,7 @@
 - `crates/manta-app/src/panes/mod.rs`: `Shell` (about 11k lines). It holds all view entities, action handlers, palette items, workspace saving, update and license wiring.
 - `crates/manta-app/src/panes/workspace_pane.rs`: center rendering: tab row, layout tree, pane cards, drop overlays, approval sheet/toast, connect banners.
 - `crates/manta-app/src/panes/{sidebar.rs,explorer_pane.rs,db_tree_view.rs,database_panel.rs}`: Explorer sidebar pieces.
-- `crates/manta-app/src/views/{keyvalue_view.rs,keyvalue_list.rs,keyvalue_editor.rs,keyvalue_grid.rs}`: key browser of a `KeyValue` tab and the editors of the value.
+- `crates/manta-app/src/views/{keyvalue_view.rs,keyvalue_list.rs,keyvalue_editor.rs,keyvalue_grid.rs,keyvalue_dialogs.rs}`: key browser of a `KeyValue` tab, the editors of the value and the actions on a key.
 - `crates/manta-app/src/views/command_palette.rs`: palette view and `PaletteState`.
 - `crates/manta-app/src/views/plus_menu.rs`: "+" menu popover and `PlusMenuState`.
 - `crates/manta-app/src/views/shortcuts_dialog.rs`: Keyboard Shortcuts modal with search and click-to-rebind.
@@ -96,12 +96,21 @@ Value editors: `KeyValueEditor` (`views/keyvalue_editor.rs`; `views/keyvalue_gri
 - The form for a new element is staged by Add. Preview and Save stage it only if it is complete (`KeyValue::add_new`): an empty value needs Add. Until then the form stays open, counts as a change, and refuses to make room for another row (`leave_input`). Enter goes to the next input.
 - `JsonTree` (`keyvalue::json_tree`) edits the text of a RedisJSON document, not a `serde_json::Value`, so large numbers and duplicate names stay as they are. The id of a node is its path, with a number for members that share a name. The document is saved whole.
 - The field TTL column appears only when `KvCapabilities::hash_field_ttl` is known to be true.
-- Save: `KeyValue::start_save` checks `save_block`, and `send` reads the connection from the store again and checks `refusal` right before `kv_apply`: the connection must exist, allow writes and still point to the same server. Editing and a second save are blocked while a save runs.
+- Save: `KeyValue::start_save` checks `save_block`. `Writer::apply` is the one way in which the tab changes a key. Its `send` reads the connection from the store again and checks `refusal` right before `kv_apply`: the connection must exist, allow writes and still point to the same server. Editing and a second save are blocked while a save runs.
 - `Applied` records `KvKeyChange::summary_lines` in the run history (names and sizes, no values or members), drops the edits, reads the value again and updates the row in the key list. A conflict or an error keeps the edits and offers only Discard and reload. A save is never sent again by itself, and failed saves are not recorded. If the save may have worked (`MAYBE_SAVED`), the notice warns about new list items and stream entries with an automatic ID, which a second save would add twice, and about deleted list items, because an equal item can have moved to their index (`KeyValue::save_failure`). That warning stays with later errors until the edits are saved or dropped.
-- The save task is detached and holds the `RunHistory`. Another key, a hidden tab or a closed tab does not abort it.
-- Selecting another key or refreshing the value with edits asks Save, Discard or Stay. Save goes on only after `Applied`. Closing the tab asks through `CloseReason::Unsaved`, or `CloseReason::Saving` while a save runs. "Close others" keeps tabs with edits open. Another pattern or type and a refresh of the key list ask nothing: the key and its edits stay.
+- The task of `Writer::apply` is detached and holds the `RunHistory`. Another key, a hidden tab or a closed tab does not abort it.
+- Selecting another key or refreshing the value with edits asks Save, Discard or Stay. Save goes on only after `Applied`. Closing the tab asks through `CloseReason::Unsaved`, or `CloseReason::Saving` while a save or an action runs. "Close others" keeps tabs with edits open. Another pattern or type and a refresh of the key list ask nothing: the key and its edits stay.
 - When the details of the connection change, the value and its edits stay visible under a notice, but cannot be saved (`SaveBlock::ConnectionChanged`). `KeyValueEditor::reconnected` reads the value again if it has no edits. With edits, the notice stays until Discard or Reload. A save that is applied after that also reads it again.
 - Ctrl+S and Ctrl+Z use the actions `CommitStaged` and `UndoStaged` in the key context `KeyValue`. A focused text box handles Ctrl+Z itself.
+
+Key actions: `views/keyvalue_dialogs.rs` has the menu of a key (`key_menu`, for the `⋯` button and the context menu of a row) and the dialogs for New key, Rename, TTL and Delete. What the forms send, the commands of Copy as command and Open in Query, and the error texts are in `manta_app::keyvalue::action`.
+
+- A menu acts on the key it was opened for, not on the selected key. `KeyValueView::action_block` says why a change is not possible. The menu, the click and `send_action` each check it. Copy and Open in Query always work.
+- Each action is one `KvKeyChange` through `Writer::apply`. A new key has `expected: None`, so an existing key is a conflict. The others expect the type that the dialog shows. A rename uses `RENAMENX`.
+- `KeyDialog` keeps the connection of the moment it opened, so a change of the server refuses the action. While it runs, the dialog cannot be closed or sent again. After a conflict or an error it stays open with the typed text. After an unknown result it says what a second press does (`action::failure`).
+- Edits of the key come first: `Leave::Act` asks Save, Discard or Stay before the dialog opens. Delete offers only Discard and Stay.
+- Names are edited as Text or Hex. A name opens as Hex if it is not UTF-8 or has control characters, because the one-line box drops line breaks and tabs. Names are never trimmed.
+- After `Applied` the view changes the key list without a new scan (`show_change`). A new or renamed key is listed also when the pattern does not match it. `KeyScan::key_changed` drops a page that was read before the change. `KeyspaceChanged` updates the counts of the sidebar. Another open tab can stay old.
 
 Command palette: `open_palette(filter)` gathers `palette_items` once (actions first, open tabs/agents, connections, databases, loaded tables/views/keyspaces, routines, saved queries). `search` ranks results: prefix, then word-start, then subsequence, then shorter title. Ctrl+O sets the filter to `PaletteKind::Table`.
 

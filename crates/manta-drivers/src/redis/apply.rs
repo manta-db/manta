@@ -7,16 +7,14 @@ use ::redis::aio::MultiplexedConnection;
 use ::redis::{Cmd, Value as Reply, cmd, pipe};
 use manta_core::driver::{RowMutation, Value};
 use manta_core::keyvalue::{
-    KvApplyOutcome, KvBytes, KvDumpEntry, KvKeyChange, KvOp, KvRestoreOutcome, KvType, MAYBE_SAVED,
+    KvApplyOutcome, KvBytes, KvDumpEntry, KvKeyChange, KvOp, KvRestoreOutcome, KvType,
+    MAX_TTL_SECS, MAYBE_SAVED,
 };
 use manta_core::{MantaError, Result};
 
 use super::connect::{command, redis_error, run, server_message, write_error};
 use super::scan::{GONE, length_command, parse};
 use super::{RedisDriver, missing_key};
-
-/// Redis refuses a TTL that is not much larger than this.
-const MAX_TTL_SECS: u64 = 9_000_000_000_000_000;
 
 type Commands = Vec<Vec<KvBytes>>;
 

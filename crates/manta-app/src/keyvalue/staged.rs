@@ -67,7 +67,7 @@ pub fn refusal(edited: &ConnectionConfig, now: Option<&ConnectionConfig>) -> Opt
         return Some("The connection was deleted. Nothing was saved.");
     };
     let change = classify_change(edited, now, false);
-    if change.became_read_only {
+    if now.access_mode == AccessMode::ReadOnly {
         Some("The connection is now read-only. Nothing was saved.")
     } else if change.details {
         Some("The connection settings have changed. Nothing was saved.")
@@ -1237,5 +1237,8 @@ mod tests {
         assert!(with(&|now| now.access_mode = AccessMode::ReadOnly));
         assert!(with(&|now| now.host = Some("other".into())));
         assert!(refusal(&edited, None).is_some(), "it was deleted");
+        let mut read_only = edited.clone();
+        read_only.access_mode = AccessMode::ReadOnly;
+        assert!(refusal(&read_only, Some(&read_only)).is_some());
     }
 }

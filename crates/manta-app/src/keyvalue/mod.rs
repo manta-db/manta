@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use manta_core::driver::{QueryResult, Value};
 use manta_core::keyvalue::KvType;
 
+pub mod action;
 pub mod json_tree;
 pub mod keys;
 pub mod scan;

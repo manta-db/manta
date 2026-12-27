@@ -41,20 +41,23 @@ pub struct ValueMeta {
 impl ValueMeta {
     /// The length with its unit. Empty for a type whose length is not known.
     pub fn length(&self) -> String {
-        let (one, many) = match self.kv_type {
-            KvType::String | KvType::Json if self.total_len >= 1024 => {
-                return format_bytes(self.total_len);
-            }
-            KvType::String | KvType::Json => ("byte", "bytes"),
-            KvType::Hash => ("field", "fields"),
-            KvType::List => ("item", "items"),
-            KvType::Set | KvType::ZSet => ("member", "members"),
-            KvType::Stream => ("entry", "entries"),
-            KvType::Other(_) => return String::new(),
-        };
-        let unit = if self.total_len == 1 { one } else { many };
-        format!("{} {unit}", thousands(self.total_len))
+        length(&self.kv_type, self.total_len)
     }
+}
+
+/// See [`ValueMeta::length`].
+pub fn length(kv_type: &KvType, total_len: u64) -> String {
+    let (one, many) = match kv_type {
+        KvType::String | KvType::Json if total_len >= 1024 => return format_bytes(total_len),
+        KvType::String | KvType::Json => ("byte", "bytes"),
+        KvType::Hash => ("field", "fields"),
+        KvType::List => ("item", "items"),
+        KvType::Set | KvType::ZSet => ("member", "members"),
+        KvType::Stream => ("entry", "entries"),
+        KvType::Other(_) => return String::new(),
+    };
+    let unit = if total_len == 1 { one } else { many };
+    format!("{} {unit}", thousands(total_len))
 }
 
 /// What a filter looks at.
@@ -621,7 +624,8 @@ impl KeyValue {
         }
         // The other ops depend on an old value or a name, so a second save of them is refused. An
         // item that moves to the index of a deleted one can have the same value.
-        let adds = |op: &KvOp| matches!(op, KvOp::ListPush { .. } | KvOp::StreamAdd { id: None, .. });
+        let adds =
+            |op: &KvOp| matches!(op, KvOp::ListPush { .. } | KvOp::StreamAdd { id: None, .. });
         let deletes = |op: &KvOp| matches!(op, KvOp::ListDel { .. });
         let again = match (self.ops().iter().any(adds), self.ops().iter().any(deletes)) {
             (false, false) if !earlier => return error,
@@ -977,9 +981,7 @@ impl KeyValue {
 
     /// Refuses an ID that the server would refuse because of an entry that is shown.
     fn check_new_id(&self, id: &str) -> Result<(), String> {
-        let new = entry_id(id)
-            .filter(|new| *new > (0, 0))
-            .ok_or("An ID has the form 1700000000000-0 and is larger than 0-0.")?;
+        let new = new_entry_id(id)?;
         // The last one that is added has the largest ID, and before that the newest entry, which
         // comes first.
         let added = self.ops().iter().rev().find_map(|op| match op {
@@ -1123,7 +1125,7 @@ fn new_bytes(op: &KvOp) -> usize {
 }
 
 /// The same rule as `is_score` of the Redis driver, which refuses the whole save.
-fn check_score(text: &str) -> Result<(), String> {
+pub(super) fn check_score(text: &str) -> Result<(), String> {
     let digits = text.split(['e', 'E']).next().unwrap_or_default();
     let fits = text.parse::<f64>().is_ok_and(|number| {
         if number.is_infinite() {
@@ -1146,6 +1148,13 @@ fn entry_id(id: &str) -> Option<(u64, u64)> {
         digits.then(|| s.parse().ok()).flatten()
     };
     number(ms).zip(number(seq))
+}
+
+/// The ID of a new entry.
+pub(super) fn new_entry_id(id: &str) -> Result<(u64, u64), &'static str> {
+    entry_id(id)
+        .filter(|new| *new > (0, 0))
+        .ok_or("An ID has the form 1700000000000-0 and is larger than 0-0.")
 }
 
 /// What the user sees before a save.

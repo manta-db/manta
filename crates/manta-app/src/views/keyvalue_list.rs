@@ -18,12 +18,14 @@ use manta_app::ui::chrome::{
     CornerExt as _, TypeStyleExt as _, empty_state, pane_footer_frame, ui_rem,
 };
 use manta_app::ui::components::{error_state, ghost_button, tooltip_sized};
+use manta_app::ui::menu::ContextMenuExt as _;
 use manta_app::ui::theme_runtime::{
     current_ui_prefs, mono_font, mono_font_size, palette, ui_scale_factor, with_alpha,
 };
 use manta_app::ui::tokens::{GridMetrics, Palette, TypeRole};
 use manta_core::keyvalue::KvType;
 
+use crate::views::keyvalue_dialogs::key_menu;
 use crate::views::keyvalue_view::KeyValueView;
 
 const LOAD_MORE_KEYS: usize = 5_000;
@@ -264,21 +266,15 @@ impl KeyValueView {
         )
         .size_full()
         .track_scroll(&self.scroll);
-        div()
-            .size_full()
-            .relative()
-            .font_family(mono_font(cx))
-            .text_size(px(metrics.mono_px))
-            .child(rows)
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .right_0()
-                    .bottom_0()
-                    .w(Scrollbar::width())
-                    .child(Scrollbar::vertical(&self.scroll).viewport_from_layout()),
-            )
+        div().size_full().relative().child(rows).child(
+            div()
+                .absolute()
+                .top_0()
+                .right_0()
+                .bottom_0()
+                .w(Scrollbar::width())
+                .child(Scrollbar::vertical(&self.scroll).viewport_from_layout()),
+        )
     }
 
     fn render_row(
@@ -327,8 +323,11 @@ impl KeyValueView {
             .when(focused && self.cursor_ix == Some(ix), |d| {
                 d.child(focus_ring(p))
             });
+        // Not around the row: its menu would get this font too.
         let line = div()
             .size_full()
+            .font_family(mono_font(cx))
+            .text_size(px(metrics.mono_px))
             .flex()
             .items_center()
             .gap_1p5()
@@ -392,6 +391,7 @@ impl KeyValueView {
                                     .child(self.ttl_text(ttl, cx)),
                             ),
                     )
+                    .context_menu(key_menu(cx.weak_entity(), info.key))
                     .into_any_element()
             }
         }

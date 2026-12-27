@@ -5966,7 +5966,7 @@ impl Shell {
             || self
                 .keyvalues
                 .iter()
-                .any(|((key, _), (view, _))| key == active_key && view.read(cx).has_leave_dialog())
+                .any(|((key, _), (view, _))| key == active_key && view.read(cx).has_dialog())
             || self
                 .queries
                 .iter()
@@ -6100,8 +6100,8 @@ impl Shell {
                 }
             }
             for ((key, tab_id), (view, _)) in &self.keyvalues {
-                if key == active_key && matches_tab(*tab_id) && view.read(cx).has_leave_dialog() {
-                    view.update(cx, |v, cx| v.focus_leave_dialog(window, cx));
+                if key == active_key && matches_tab(*tab_id) && view.read(cx).has_dialog() {
+                    view.update(cx, |v, cx| v.focus_dialog(window, cx));
                     return true;
                 }
             }
@@ -11368,7 +11368,7 @@ impl Shell {
         }
         for ((key, tab_id), (view, _)) in &self.keyvalues {
             if key == active_key
-                && let Some(dialog) = view.read(cx).render_leave_dialog(view, window, cx)
+                && let Some(dialog) = view.read(cx).render_dialog(view, window, cx)
             {
                 let target = if Some(*tab_id) == active_tab {
                     &mut active_out

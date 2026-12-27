@@ -15,6 +15,7 @@ use gpui_kit::*;
 use manta_app::backup::format_bytes;
 use manta_app::connection_edit::classify_change;
 use manta_app::history::{NewRun, Outcome, Source};
+use manta_app::keyvalue::action::{KeyAction, read_command};
 use manta_app::keyvalue::json_tree::{JsonKind, JsonTree};
 use manta_app::keyvalue::keys::KeyTtl;
 use manta_app::keyvalue::staged::{
@@ -32,6 +33,7 @@ use manta_app::ui::components::{
     InputSize, MantaInputExt as _, empty_view, ghost_button, icon_button, outline_button,
     primary_button, tooltip_sized,
 };
+use manta_app::ui::menu::DropdownMenuExt as _;
 use manta_app::ui::theme_runtime::{mono_font, mono_font_size, palette, with_alpha};
 use manta_app::ui::tokens::{Palette, TypeRole};
 use manta_core::MantaError;
@@ -44,11 +46,14 @@ use manta_core::keyvalue::{
 use manta_drivers::manager::ConnectionManager;
 use manta_drivers::store::ConnectionStore;
 use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 
 use crate::Services;
 use crate::run_history::RunHistory;
+use crate::views::keyvalue_dialogs::key_menu;
 use crate::views::keyvalue_list::type_badge;
+use crate::views::keyvalue_view::KeyValueView;
 
 const FILTER_DELAY: Duration = Duration::from_millis(300);
 /// Commands that the preview shows.
@@ -90,13 +95,74 @@ impl Target {
     }
 }
 
-pub struct KeyValueEditor {
-    worktree: WorktreeKey,
-    connection: ConnectionConfig,
+/// The one way in which a tab changes a key.
+#[derive(Clone)]
+pub(super) struct Writer {
     runtime: Handle,
     manager: Arc<ConnectionManager>,
     store: Arc<ConnectionStore>,
     history: Entity<RunHistory>,
+    database: String,
+}
+
+impl Writer {
+    /// Sends `change` once. `edited` is the connection that the user made it on. It goes on, and
+    /// is recorded, also when the tab is closed.
+    pub(super) fn apply(
+        &self,
+        edited: ConnectionConfig,
+        change: KvKeyChange,
+        cx: &mut App,
+    ) -> oneshot::Receiver<Result<KvApplyOutcome, String>> {
+        let run = NewRun {
+            connection_id: edited.id.clone(),
+            connection_name: edited.name.clone(),
+            database: self.database.clone(),
+            source: Source::Query,
+            sql: change.summary_lines().join("\n"),
+            at_ms: now_ms(),
+            duration_ms: 0,
+            outcome: Outcome::Affected(change.ops.len() as u64),
+        };
+        let started = Instant::now();
+        let job = self.runtime.spawn(send(
+            self.manager.clone(),
+            self.store.clone(),
+            edited,
+            self.database.clone(),
+            change,
+        ));
+        let history = self.history.clone();
+        let (answer, receiver) = oneshot::channel();
+        cx.spawn(async move |cx| {
+            let outcome = job.await.unwrap_or_else(|e| {
+                Err(format!(
+                    "Background save failed: {e}. The change {MAYBE_SAVED}"
+                ))
+            });
+            if outcome == Ok(KvApplyOutcome::Applied) {
+                let run = NewRun {
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    ..run
+                };
+                history.update(cx, |history, cx| history.record(run, cx));
+            }
+            // Nobody waits for it when the tab is closed.
+            answer.send(outcome).ok();
+        })
+        .detach();
+        receiver
+    }
+}
+
+pub struct KeyValueEditor {
+    /// The tab, for the actions on the key.
+    view: WeakEntity<KeyValueView>,
+    worktree: WorktreeKey,
+    connection: ConnectionConfig,
+    runtime: Handle,
+    manager: Arc<ConnectionManager>,
+    pub(super) writer: Writer,
     /// Whether the server has TTLs for hash fields.
     pub(super) field_ttl: bool,
 
@@ -173,10 +239,12 @@ impl Drop for KeyValueEditor {
 }
 
 impl KeyValueEditor {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         worktree: WorktreeKey,
         connection: &ConnectionConfig,
         key: Option<KvBytes>,
+        view: WeakEntity<KeyValueView>,
         history: Entity<RunHistory>,
         services: &Services,
         window: &mut Window,
@@ -224,13 +292,20 @@ impl KeyValueEditor {
                 InputEvent::Focus | InputEvent::Blur => {}
             }),
         );
-        Self {
-            worktree,
-            connection: connection.clone(),
+        let writer = Writer {
             runtime: services.runtime.clone(),
             manager: services.manager.clone(),
             store: services.store.clone(),
             history,
+            database: worktree.database.clone(),
+        };
+        Self {
+            view,
+            worktree,
+            connection: connection.clone(),
+            runtime: services.runtime.clone(),
+            manager: services.manager.clone(),
+            writer,
             field_ttl: false,
             value: KeyValue::new(key.clone().unwrap_or(KvBytes(Vec::new()))),
             key,
@@ -276,16 +351,17 @@ impl KeyValueEditor {
     // The key and its connection
     // -------------------------------------------------------------------------
 
-    /// Shows another key. This drops the edits, so ask the user first.
-    pub fn set_key(&mut self, key: KvBytes, cx: &mut Context<Self>) {
+    /// Shows another key, or none. This drops the edits, so ask the user first.
+    pub fn set_key(&mut self, key: Option<KvBytes>, cx: &mut Context<Self>) {
         self.stop_read();
         self.epoch += 1;
-        self.value = KeyValue::new(key.clone());
-        self.key = Some(key);
+        self.value = KeyValue::new(key.clone().unwrap_or(KvBytes(Vec::new())));
+        self.key = key;
         self.target = None;
         self.closed.clear();
         self.scroll = UniformListScrollHandle::new();
         self.reload(cx);
+        cx.notify();
     }
 
     /// Reads the value from the start. This drops the edits, so ask the user first.
@@ -486,6 +562,41 @@ impl KeyValueEditor {
 
     pub(super) fn edit_block(&self) -> Option<&'static str> {
         self.value.edit_block(self.access())
+    }
+
+    /// Why no key of this tab can be changed.
+    pub(super) fn write_block(&self) -> Option<&'static str> {
+        if self.access() == AccessMode::ReadOnly {
+            Some(SaveBlock::ReadOnly.message())
+        } else if self.old_driver {
+            Some("The connection settings have changed. Wait for the new connection.")
+        } else {
+            None
+        }
+    }
+
+    /// Why nothing can be done with the open key now.
+    pub(super) fn action_block(&self) -> Option<&'static str> {
+        self.write_block().or(if self.saving() {
+            Some(SaveBlock::Saving.message())
+        } else if self.gone {
+            Some("This key no longer exists.")
+        } else if self.value.detached() {
+            Some("The connection settings have changed. Refresh the value.")
+        } else {
+            None
+        })
+    }
+
+    /// The type and the TTL of the open key, if they are known.
+    pub(super) fn shown_type(&self, now: Instant) -> Option<(KvType, KeyTtl)> {
+        let meta = self.value.meta().filter(|_| !self.gone)?;
+        Some((meta.kv_type.clone(), self.value.ttl_at(now)))
+    }
+
+    /// The length of the open key, if it is known.
+    pub(super) fn length(&self) -> Option<String> {
+        self.value.meta().map(|meta| meta.length())
     }
 
     fn kv_type(&self) -> Option<&KvType> {
@@ -1014,39 +1125,12 @@ impl KeyValueEditor {
         self.save_error = None;
         cx.notify();
 
-        let run = NewRun {
-            connection_id: self.worktree.connection_id.clone(),
-            connection_name: self.connection.name.clone(),
-            database: self.worktree.database.clone(),
-            source: Source::Query,
-            sql: change.summary_lines().join("\n"),
-            at_ms: now_ms(),
-            duration_ms: 0,
-            outcome: Outcome::Affected(change.ops.len() as u64),
-        };
-        let started = Instant::now();
-        let job = self.runtime.spawn(send(
-            self.manager.clone(),
-            self.store.clone(),
-            self.connection.clone(),
-            self.worktree.database.clone(),
-            change,
-        ));
-        let (history, epoch) = (self.history.clone(), self.epoch);
-        // Detached: it records the save also when the tab is closed.
+        let answer = self.writer.apply(self.connection.clone(), change, cx);
+        let epoch = self.epoch;
         cx.spawn(async move |this, cx| {
-            let outcome = job.await.unwrap_or_else(|e| {
-                Err(format!(
-                    "Background save failed: {e}. The change {MAYBE_SAVED}"
-                ))
-            });
-            if outcome == Ok(KvApplyOutcome::Applied) {
-                let run = NewRun {
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    ..run
-                };
-                history.update(cx, |history, cx| history.record(run, cx));
-            }
+            let Ok(outcome) = answer.await else {
+                return;
+            };
             this.update(cx, |this, cx| this.finish_save(epoch, outcome, cx))
                 .ok();
         })
@@ -1105,7 +1189,8 @@ impl KeyValueEditor {
     }
 
     fn render_header(&mut self, key: &KvBytes, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let mut facts = Vec::new();
+        // The Edit button stands behind the TTL, between the two.
+        let (mut facts, mut more) = (Vec::new(), Vec::new());
         if let Some(meta) = self.value.meta().filter(|_| !self.gone).cloned() {
             facts.push(meta.length());
             facts.push(match self.value.ttl_at(Instant::now()) {
@@ -1113,13 +1198,27 @@ impl KeyValueEditor {
                 KeyTtl::Expired => "Expired".into(),
                 left => format!("TTL {}", self.ttl_text(left, cx)),
             });
-            facts.extend(meta.encoding);
-            facts.extend(
+            facts.retain(|fact| !fact.is_empty());
+            more.extend(meta.encoding);
+            more.extend(
                 meta.memory_bytes
                     .map(|n| format!("{} in memory", format_bytes(n))),
             );
-            facts.retain(|fact| !fact.is_empty());
         }
+        let edit_ttl = (!facts.is_empty()).then(|| {
+            let (view, key, block) = (self.view.clone(), key.clone(), self.action_block());
+            ghost_button("kv-ttl-edit", "Edit", None)
+                .size(ButtonSize::Compact)
+                .accessibility_label("Edit TTL")
+                .tooltip(block.unwrap_or("Edit TTL"))
+                .disabled(block.is_some())
+                .on_click(move |_, window, cx| {
+                    view.update(cx, |view, cx| {
+                        view.start_action(KeyAction::Ttl, Some(key.clone()), window, cx);
+                    })
+                    .ok();
+                })
+        });
         let badge = self.kv_type().filter(|_| !self.gone);
         let name = cell_text(key);
         let full_name = name.clone();
@@ -1161,7 +1260,9 @@ impl KeyValueEditor {
                             .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .children(badge.map(|kv_type| type_badge(kv_type, p).flex_none()))
-                            .child(div().min_w_0().truncate().child(facts.join(" · "))),
+                            .child(div().min_w_0().truncate().child(facts.join(" · ")))
+                            .children(edit_ttl)
+                            .child(div().min_w_0().truncate().child(more.join(" · "))),
                     ),
             )
             .child(
@@ -1171,6 +1272,14 @@ impl KeyValueEditor {
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                         cx.emit(KeyValueEditorEvent::RefreshAsked);
                     })),
+            )
+            .child(
+                icon_button("kv-key-actions", IconName::Ellipsis, "Key actions")
+                    .size(ButtonSize::IconSm)
+                    .dropdown_menu_with_anchor(
+                        Anchor::TopRight,
+                        key_menu(self.view.clone(), key.clone()),
+                    ),
             )
     }
 
@@ -1593,7 +1702,7 @@ impl KeyValueEditor {
                     outline_button("kv-open-query", "Open in Query", None).on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
                             if let Some(key) = &this.key {
-                                let command = format!("TYPE {}", key.to_token());
+                                let command = read_command(key, &KvType::Other(String::new()));
                                 cx.emit(KeyValueEditorEvent::OpenInQuery(command));
                             }
                         },

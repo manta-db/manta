@@ -334,6 +334,9 @@ pub struct KvCapabilities {
     pub memory_usage: bool,
 }
 
+/// The longest TTL that can be set. Redis refuses one that is not much larger.
+pub const MAX_TTL_SECS: u64 = 9_000_000_000_000_000;
+
 /// Part of the error of a save that may have worked: then the screen warns before a second one.
 pub const MAYBE_SAVED: &str = "may have been saved";
 

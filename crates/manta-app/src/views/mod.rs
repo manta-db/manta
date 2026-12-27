@@ -36,6 +36,7 @@ pub mod import_dialog;
 pub mod import_sql_dialog;
 pub mod import_status;
 pub mod inline_picker;
+pub mod keyvalue_dialogs;
 pub mod keyvalue_editor;
 pub mod keyvalue_grid;
 pub mod keyvalue_list;

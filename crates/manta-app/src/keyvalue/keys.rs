@@ -350,6 +350,26 @@ impl KeyList {
         !same_type
     }
 
+    /// Adds a key that the user has made, also one that the pattern does not match, and opens its
+    /// folders.
+    pub fn add(&mut self, info: KvKeyInfo, now: Instant) {
+        if let Some(name) = info.key.as_utf8().filter(|_| !self.separator.is_empty()) {
+            for (end, _) in name.match_indices(&self.separator).take(MAX_DEPTH) {
+                let folder = &name[..end];
+                if self.pattern != "*" {
+                    self.toggled.remove(folder);
+                } else if !self.toggled.contains(folder) {
+                    self.toggled.insert(folder.into());
+                }
+            }
+        }
+        self.keys.insert(info.key.clone(), (info, now));
+        if self.total > 0 {
+            self.total = self.total.max(self.keys.len() as u64);
+        }
+        self.cache = None;
+    }
+
     /// A key that is not in the list counts as persistent.
     pub fn ttl_at(&self, key: &KvBytes, now: Instant) -> KeyTtl {
         match self.keys.get(key) {
@@ -510,6 +530,43 @@ mod tests {
         // As whole keys, `a-b:x` sorts before `a:x`.
         let mut list = loaded("*", &["a-b:x", "a:x", "0"]);
         assert_eq!(shown(&mut list, true), ["+a 1", "+a-b 1", "0"]);
+    }
+
+    #[test]
+    fn an_added_key_is_visible_in_its_folders() {
+        for (pattern, open) in [("*", false), ("a*", true)] {
+            let mut list = loaded(pattern, &["a:b:1", "x:1"]);
+            if open {
+                list.toggle("a");
+                list.toggle("a:b");
+            }
+            assert_eq!(shown(&mut list, true)[0], "+a 1");
+            list.add(info(bytes("a:b:2"), None), Instant::now());
+            let rows = shown(&mut list, true);
+            assert_eq!(rows[..4], ["-a 2", "  -b 2", "    1", "    2"]);
+            // Again, for a folder that is open.
+            list.add(info(bytes("a:b:3"), None), Instant::now());
+            assert_eq!(shown(&mut list, true)[..2], ["-a 3", "  -b 3"]);
+        }
+        // Also names that have no folder, or an empty one.
+        let mut list = loaded("*", &[]);
+        for name in ["plain", ":x"] {
+            list.add(info(bytes(name), None), Instant::now());
+        }
+        list.add(info(KvBytes(vec![0xff]), None), Instant::now());
+        assert_eq!(shown(&mut list, true), ["- 1", "  x", "plain", r#""\xff""#]);
+    }
+
+    #[test]
+    fn the_footer_never_shows_more_keys_than_were_scanned() {
+        let mut list = KeyList::new(":".into());
+        let generation = list.begin("*");
+        let mut all = page(&["a", "b"], None);
+        all.total_keys = 2;
+        list.push(generation, all, Instant::now());
+        list.add(info(bytes("c"), None), Instant::now());
+        assert_eq!(list.status().footer(), "3 keys · 3 scanned");
+        assert!(list.status().complete);
     }
 
     #[test]

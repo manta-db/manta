@@ -211,6 +211,15 @@ impl KeyScan {
         }
     }
 
+    /// The user has changed a key of the list. The page that is on its way may be older, so it does
+    /// not count: a [`Self::request`] must follow.
+    pub fn key_changed(&mut self, now: Instant) {
+        self.ticket += 1;
+        if !self.refresh && self.list.status().next_target(self.goal).is_none() && self.running {
+            self.end(now);
+        }
+    }
+
     fn run(&mut self) {
         self.error = None;
         self.stopped = false;
@@ -488,5 +497,40 @@ mod tests {
         scan.start("*".into(), None);
         answer(&mut scan, Ok(page(0..0, None)));
         assert!(!scan.wants_keys());
+    }
+
+    #[test]
+    fn a_page_from_before_a_change_does_not_count() {
+        let now = Instant::now();
+        let mut scan = KeyScan::new(":".into());
+        scan.show(true, now);
+        scan.start("*".into(), None);
+        let (first, _) = scan.request().unwrap();
+        scan.finish(first, Ok(page(0..499, Some("7"))), now);
+        let (stale, request) = scan.request().unwrap();
+        // One key is missing, and the user adds it.
+        assert_eq!(request.target, 1);
+        scan.list.add(page(900..901, None).keys.remove(0), now);
+        scan.key_changed(now);
+        assert!(!scan.running());
+        assert_eq!(
+            scan.finish(stale, Ok(page(499..500, None)), now),
+            Loaded::Nothing
+        );
+
+        // A page that is still needed is asked for again, from the same place.
+        scan.load_more(10);
+        let (stale, before) = scan.request().unwrap();
+        scan.key_changed(now);
+        let (again, after) = scan.request().unwrap();
+        assert_eq!(before, after);
+        assert_eq!(
+            scan.finish(stale, Ok(page(0..1, None)), now),
+            Loaded::Nothing
+        );
+        assert_eq!(
+            scan.finish(again, Ok(page(499..500, None)), now),
+            Loaded::Added
+        );
     }
 }
