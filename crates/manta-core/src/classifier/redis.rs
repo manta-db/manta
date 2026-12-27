@@ -497,6 +497,9 @@ fn classify_tokens(tokens: &[String]) -> Classification {
             _ => unknown("unclassified Redis `COMMAND` subcommand"),
         },
         "ACL" => match sub.as_deref() {
+            Some("LOG") if tokens.get(2).is_some_and(|t| t.eq_ignore_ascii_case("RESET")) => {
+                ddl("Redis `ACL LOG RESET` clears server log")
+            }
             Some("WHOAMI" | "LIST" | "GETUSER" | "USERS" | "CAT" | "LOG") => {
                 read("read-only Redis `ACL` inspection")
             }
@@ -677,6 +680,16 @@ mod tests {
             }
         }
         assert_eq!(classify_redis("LATENCY RESET").kind, StatementKind::Unknown);
+    }
+
+    #[test]
+    fn acl_log_is_a_read_unless_it_clears_the_log() {
+        for cmd in ["ACL LOG", "ACL LOG 10", "acl log 1"] {
+            assert_eq!(classify_redis(cmd).kind, StatementKind::Read, "{cmd}");
+        }
+        for cmd in ["ACL LOG RESET", "acl log reset", "ACL LOG \"Reset\"", "'ACL' \"LOG\" 'RESET'"] {
+            assert_eq!(classify_redis(cmd).kind, StatementKind::Ddl, "{cmd}");
+        }
     }
 
     #[test]
