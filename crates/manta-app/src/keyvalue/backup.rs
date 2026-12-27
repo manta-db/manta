@@ -23,7 +23,7 @@ use manta_core::driver::{DriverAdapter, Value};
 use manta_core::keyvalue::{KvBytes, KvDumpEntry, KvRestoreOutcome, KvScanRequest, MAYBE_SAVED};
 use serde::{Deserialize, Serialize};
 
-use super::key_count;
+use super::{check_primary, key_count};
 use crate::backup::{BackupError, BackupProgress, RestoreOptions, sibling_temp_path};
 use crate::grid::thousands;
 
@@ -266,6 +266,9 @@ pub(crate) async fn back_up(
             .server_version,
         database: database.into(),
     };
+    // Reading works without this answer.
+    let primary = async || driver.kv_primary(database).await.ok().flatten();
+    let before = primary().await;
     let target = out.to_path_buf();
     let mut file = blocking(move || NewFile::create(target, &header)).await?;
     progress.push_log("Reading keys…", &[]);
@@ -306,6 +309,14 @@ pub(crate) async fn back_up(
         file = blocking(move || file.add(&entries).map(|()| file)).await?;
     }
     stopped()?;
+    // The later scans fail at a new primary, but not the values after the last scan.
+    if before.is_some() && primary().await.is_some_and(|now| Some(now) != before) {
+        return Err(BackupError::Io(
+            "another server has become the primary during the backup, so keys may be missing. \
+             Start the backup again"
+                .into(),
+        ));
+    }
     let keys = blocking(move || file.finish()).await?;
     Ok((keys, too_large))
 }
@@ -623,6 +634,20 @@ impl Restore {
             message: lines.join("\n"),
         }
     }
+
+    /// Like [`Self::stop`], when another server may have become the primary since the first change.
+    fn stop_at_new_primary(mut self, why: &MantaError) -> BackupError {
+        self.cleared = self.cleared.map(|_| {
+            "The keys that the database had before were deleted, but the new primary may not know \
+             that: they may still be there."
+        });
+        let why = why.to_string();
+        let mut text = format!("{}.", why.trim_end_matches('.'));
+        if !text.contains("may be lost") {
+            text += " Changes from the seconds before may be lost.";
+        }
+        self.stop(false, text)
+    }
 }
 
 fn restore_text(outcome: &KvRestoreOutcome, total: Option<u64>) -> String {
@@ -784,6 +809,11 @@ pub(crate) async fn restore_while(
         e => Restore::new(None).stop(false, e.to_string()),
     })?;
     let mut run = Restore::new(Some(keys));
+    let ask_primary = async || {
+        let primary = driver.kv_primary(database).await;
+        primary.map_err(|e| format!("{}.", e.to_string().trim_end_matches('.')))
+    };
+    let primary;
     let mut file = match blocking(move || file.rewind()).await {
         Ok(file) => file,
         Err(e) => return Err(run.stop(false, e.to_string())),
@@ -825,6 +855,10 @@ pub(crate) async fn restore_while(
         if let Err(why) = check() {
             return Err(run.stop(false, why));
         }
+        primary = match ask_primary().await {
+            Ok(primary) => primary,
+            Err(why) => return Err(run.stop(false, format!("{why} No key was deleted."))),
+        };
         progress.push_log("Deleting all keys…", &[]);
         if let Err(e) = driver.execute_write(database, "FLUSHDB ASYNC").await {
             let why = e.to_string();
@@ -835,9 +869,16 @@ pub(crate) async fn restore_while(
             return Err(run.stop(false, format!("The keys could not be deleted: {why}.")));
         }
         run.cleared = Some("The keys that the database had before were deleted.");
+        if let Err(e) = check_primary(driver, database, &primary).await {
+            return Err(run.stop_at_new_primary(&e));
+        }
     } else {
         // They can be large, and nothing asks about them.
         drop(samples);
+        primary = match ask_primary().await {
+            Ok(primary) => primary,
+            Err(why) => return Err(run.stop(false, why)),
+        };
     }
 
     progress.push_log("Restoring keys…", &[]);
@@ -866,6 +907,9 @@ pub(crate) async fn restore_while(
                 if why.contains(MAYBE_SAVED) {
                     run.unknown = entries.len() as u64;
                 }
+                if check_primary(driver, database, &primary).await.is_err() {
+                    return Err(run.stop_at_new_primary(&e));
+                }
                 return Err(run.stop(false, format!("{}.", why.trim_end_matches('.'))));
             }
         };
@@ -879,6 +923,9 @@ pub(crate) async fn restore_while(
             .find(|why| refuses_all(why))
             .cloned();
         run.outcome.failed.extend(part.failed);
+        if let Err(e) = check_primary(driver, database, &primary).await {
+            return Err(run.stop_at_new_primary(&e));
+        }
         if let Some(why) = fatal {
             let why = explain(driver, &header, &why).await;
             return Err(run.stop(false, why));
@@ -935,6 +982,8 @@ mod tests {
         /// The answer to `TIME`, in milliseconds.
         now: u64,
         refuses_time: bool,
+        /// The answers to `kv_primary`, one by one. The last one stays.
+        primaries: Mutex<Vec<&'static str>>,
     }
 
     impl Server {
@@ -988,6 +1037,23 @@ mod tests {
                     memory_usage: true,
                 })
             })
+        }
+        fn kv_primary<'a, 'b, 'c>(&'a self, _: &'b str) -> Answer<'c, Option<String>>
+        where
+            'a: 'c,
+            'b: 'c,
+            Self: 'c,
+        {
+            let mut left = self.primaries.lock().unwrap();
+            let now = match left.len() {
+                0 | 1 => left.first().copied(),
+                _ => Some(left.remove(0)),
+            };
+            let now = match now {
+                Some("") => Err(MantaError::Connection("No Sentinel answers".into())),
+                now => Ok(now.map(String::from)),
+            };
+            Box::pin(async { now })
         }
         fn kv_scan<'a, 'b, 'c>(&'a self, _: &'b str, req: KvScanRequest) -> Answer<'c, KvScanPage>
         where
@@ -1937,6 +2003,83 @@ mod tests {
                 "nothing after it"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_backup_does_not_mix_two_servers() {
+        let folder = Folder::new();
+        for (primaries, fails) in [
+            (vec!["old", "new"], true),
+            (vec!["old", "old"], false),
+            // Reads work without Sentinel.
+            (vec!["old", ""], false),
+            (vec!["", "new"], false),
+        ] {
+            let server = Server {
+                primaries: Mutex::new(primaries.clone()),
+                ..Server::many(5)
+            };
+            let result = folder.backup(&server).await;
+            assert_eq!(result.is_err(), fails, "{primaries:?}");
+            if fails {
+                assert!(result.unwrap_err().to_string().contains("may be missing"));
+                assert_eq!(folder.names(), [""; 0]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_primary_ends_the_restore() {
+        let folder = Folder::new();
+        folder.backup(&Server::many(600)).await.unwrap();
+        let restore = async |primaries: &[&'static str], opts: &RestoreOptions| {
+            let target = Server {
+                primaries: Mutex::new(primaries.to_vec()),
+                ..Server::many(0)
+            };
+            let result = folder.restore(&target, opts).await;
+            (result, target.writes().len())
+        };
+        let keep = RestoreOptions::default();
+        assert_eq!(restore(&["old"], &keep).await.0.unwrap().restored, 600);
+
+        // It changes during the first, the second and the last of three batches.
+        for batches in 1..=3 {
+            let mut primaries = vec!["old"; batches];
+            primaries.push("new");
+            let (result, writes) = restore(&primaries, &keep).await;
+            let (text, cancelled) = message(result);
+            assert!(!cancelled && text.contains("may be lost"), "{text}");
+            let restored = format!("Restored {} of 600 keys.", batches * 200);
+            assert!(text.contains(&restored), "{text}");
+            assert!(!text.contains("deleted"), "{text}");
+            assert_eq!(writes, batches);
+        }
+
+        // During the delete, and during the first batch after it. One question comes before both.
+        for (primaries, restored, batches) in
+            [(["old", "new", "new"], 0, 0), (["old", "old", "new"], 200, 1)]
+        {
+            let (result, writes) = restore(&primaries, &clean()).await;
+            let (text, _) = message(result);
+            assert!(text.contains("may be lost"), "{text}");
+            assert!(
+                text.contains(&format!("Restored {restored} of 600 keys.")),
+                "{text}"
+            );
+            assert!(text.contains("may still be there"), "{text}");
+            assert_eq!(writes, 2 + batches, "{text}");
+        }
+
+        // Nobody can say whether the last batch is safe.
+        let (text, _) = message(restore(&["old", ""], &keep).await.0);
+        assert!(text.contains("may be lost") && text.contains("No Sentinel answers"));
+        assert!(text.contains("Restored 200 of 600 keys."), "{text}");
+        // Nothing is deleted if this is not known at the start.
+        let (result, writes) = restore(&[""], &clean()).await;
+        let (text, _) = message(result);
+        assert!(text.contains("No key was deleted."), "{text}");
+        assert_eq!(writes, 1);
     }
 
     #[tokio::test]

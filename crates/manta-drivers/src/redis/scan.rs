@@ -45,6 +45,8 @@ struct Cursor {
     /// Where the commands go, and where they went when the scan began.
     primary: Primary,
     server: Option<String>,
+    /// Whether nothing was scanned yet.
+    fresh: bool,
 }
 
 fn server_name(primary: &Primary) -> Option<String> {
@@ -54,6 +56,7 @@ fn server_name(primary: &Primary) -> Option<String> {
 impl Cursor {
     fn new(cursor: Option<&str>, count: usize, primary: &Primary) -> Result<Self> {
         let server = server_name(primary);
+        let fresh = cursor.is_none();
         let mut at = cursor.unwrap_or("0");
         if let Some((position, began_at)) = at.split_once('@') {
             if server.as_deref() != Some(began_at) {
@@ -72,7 +75,19 @@ impl Cursor {
             seen: HashSet::new(),
             primary: primary.clone(),
             server,
+            fresh,
         })
+    }
+
+    /// Whether the first command has to be sent again, because another server became the primary
+    /// meanwhile. The reply may come from the old one.
+    fn begins_again(&mut self) -> bool {
+        let now = server_name(&self.primary);
+        let again = self.fresh && self.server != now;
+        if again {
+            self.server = now;
+        }
+        again
     }
 
     /// The position for a later scan. With Sentinel, it also names the server that it belongs to.
@@ -102,7 +117,7 @@ impl Cursor {
         if self.server.is_some() && self.server != now {
             return Err(other_server());
         }
-        self.server = now;
+        (self.server, self.fresh) = (now, false);
         let (next, mut items): (u64, Vec<T>) = parse(reply)?;
         self.at = next;
         if items.len() < FEW_MATCHES && self.count < MAX_SCAN_COUNT {
@@ -394,8 +409,11 @@ impl RedisDriver {
             if let Some(kv_type) = &req.type_filter {
                 scan.arg("TYPE").arg(kv_type.as_redis());
             }
-            examined += cursor.count as u64;
             let reply = self.pool.read(db, &scan).await?;
+            if cursor.begins_again() {
+                continue;
+            }
+            examined += cursor.count as u64;
             keys.extend(cursor.scanned(reply, |key| key)?.into_iter().map(KvBytes));
             if cursor.at == 0 || keys.len() >= req.target || start.elapsed() >= TIME_BUDGET {
                 let next = (cursor.at != 0).then(|| cursor.text());
@@ -697,7 +715,7 @@ impl RedisDriver {
             cursor: None,
             target: SCAN_COUNT,
         };
-        let mut sent = 0;
+        let (mut sent, mut server) = (0, None);
         loop {
             let scan = async {
                 let (names, next, _) = self.scan_names(db, &req).await?;
@@ -707,6 +725,7 @@ impl RedisDriver {
                 _ = tx.closed() => return Ok(sent),
                 page = scan => page?,
             };
+            server = server.or_else(|| server_name(&self.pool.primary));
             for keys in keys.chunks(batch.clamp(1, VALUE_BATCH)) {
                 let rows = tokio::select! {
                     _ = tx.closed() => return Ok(sent),
@@ -719,6 +738,11 @@ impl RedisDriver {
                 sent += count;
             }
             req.cursor = next;
+            // Without a cursor, no later scan notices that the last values came from a new primary,
+            // which may lack some of the keys.
+            if server != server_name(&self.pool.primary) {
+                return Err(other_server());
+            }
             if req.cursor.is_none() {
                 return Ok(sent);
             }

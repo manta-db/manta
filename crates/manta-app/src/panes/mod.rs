@@ -2649,7 +2649,7 @@ impl Shell {
         let uses_sentinel = conn.kv_topology() == KvTopology::Sentinel;
         // The pane of an asleep tab already says that it starts.
         let shows_wait = uses_sentinel && into.is_none();
-        self.finding_primary += usize::from(shows_wait);
+        let (asks, asked) = tokio::sync::oneshot::channel();
 
         let job = self.services.runtime.spawn(async move {
             let tool = tokio::task::spawn_blocking(move || {
@@ -2673,6 +2673,7 @@ impl Shell {
             .map_err(|e| format!("Could not prepare the connection: {e}"))?;
 
             if uses_sentinel {
+                let _ = asks.send(());
                 let (host, port) = manta_drivers::redis::resolve_primary(&conn_for_job, &secrets)
                     .await
                     .map_err(|e| format!("Could not find the primary: {e}"))?;
@@ -2714,6 +2715,14 @@ impl Shell {
 
         let handle = window.window_handle();
         cx.spawn(async move |this, cx| {
+            // An error means that the job ended before it asked.
+            let shows_wait = shows_wait && asked.await.is_ok();
+            if shows_wait {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.finding_primary += 1;
+                    cx.notify();
+                });
+            }
             let prepared = match job.await {
                 Ok(res) => res,
                 Err(e) => Err(format!("CLI launch task failed: {e}")),

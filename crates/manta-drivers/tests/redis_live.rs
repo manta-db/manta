@@ -1375,6 +1375,7 @@ async fn live_sentinel_failover() {
     // A restore ends when the primary changes. Only the last keys that it counted can be lost: the
     // old primary accepts them for a second while the new one no longer copies from it.
     let dump = drv.kv_dump(DB, &[bytes(&key)]).await.unwrap().remove(0);
+    let primary = drv.kv_primary(DB).await.unwrap();
     let restore = async {
         let mut restored = Vec::new();
         loop {
@@ -1390,6 +1391,8 @@ async fn live_sentinel_failover() {
     };
     let (old, (restored, error)) = tokio::join!(fail_over(), restore);
     assert!(error.contains("was not written"), "{error}");
+    assert_eq!(primary, Some(format!("{}:{}", old.0, old.1)));
+    assert_ne!(drv.kv_primary(DB).await.unwrap(), primary);
     becomes_replica(&old).await;
     let Value::Int(found) = one(&drv, &format!("EXISTS {}", restored.join(" "))).await else {
         panic!("EXISTS gives no number");

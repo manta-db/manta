@@ -19,14 +19,13 @@ use rustls::pki_types::ServerName;
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpStream;
 use tokio::task::{AbortHandle, Id};
+use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 
 use crate::ssh::{ActiveTunnel, SshTunnelManager};
 use crate::tls::build_rustls_config;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// For the whole exchange with one Sentinel.
-const SENTINEL_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long to wait for a failover before every Sentinel is asked once more.
 const FAILOVER_WAIT: Duration = Duration::from_secs(1);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -48,6 +47,25 @@ const SENTINEL_LOGIN: &str = "Sign in to the Sentinels with the same user and pa
 /// What a server that closes a new connection answers to its first command.
 const CLOSING_REFUSALS: [&str; 2] = ["ERR max number of clients reached", "DENIED "];
 
+/// How long the search for the primary may take.
+struct Limits {
+    /// For the whole exchange with one Sentinel.
+    sentinel: Duration,
+    /// For the connection to a server that Sentinel named.
+    primary: Duration,
+    /// For everything. The full error must come before `manager::TEST_TIMEOUT`.
+    total: Duration,
+    /// All Sentinels are asked again only if the first round took less than this.
+    first_round: Duration,
+}
+
+const LIMITS: Limits = Limits {
+    sentinel: Duration::from_secs(5),
+    primary: Duration::from_secs(10),
+    total: Duration::from_secs(17),
+    first_round: Duration::from_secs(3),
+};
+
 /// Opens connections with the user's settings.
 pub(super) struct Connector {
     cfg: ConnectionConfig,
@@ -55,6 +73,7 @@ pub(super) struct Connector {
     tunnel: Option<ActiveTunnel>,
     /// The tasks that drive the open connections.
     drivers: Mutex<Vec<AbortHandle>>,
+    limits: Limits,
 }
 
 type Address = (String, u16);
@@ -102,6 +121,7 @@ impl Connector {
             cfg: cfg.clone(),
             secrets: secrets.clone(),
             drivers: Mutex::default(),
+            limits: LIMITS,
         })
     }
 
@@ -123,8 +143,10 @@ impl Connector {
     }
 
     /// Asks one Sentinel after the other, and connects to the primary it names. During a failover
-    /// none of them may lead to one, so all are asked twice.
+    /// none of them may lead to one, so all are asked twice, unless that would take too long.
     async fn open_primary(&self, db: u32) -> Result<(Address, Driven)> {
+        let started = Instant::now();
+        let deadline = started + self.limits.total;
         let mut waited = false;
         loop {
             let mut failures = Vec::new();
@@ -132,7 +154,7 @@ impl Connector {
             // The servers that were named, and why each cannot be used.
             let mut unusable: HashMap<Address, String> = HashMap::new();
             for sentinel in self.sentinels() {
-                let why = match self.ask(&sentinel).await {
+                let why = match self.ask(&sentinel, deadline).await {
                     Err(e) => error_text(e),
                     Ok(None) => {
                         unknown = true;
@@ -140,7 +162,7 @@ impl Connector {
                     }
                     Ok(Some(primary)) => {
                         if !unusable.contains_key(&primary) {
-                            match self.open_if_primary(&primary, db).await {
+                            match self.open_if_primary(&primary, db, deadline).await {
                                 Ok(opened) => {
                                     let named = Named { primary: primary.clone(), sentinel };
                                     return Ok((primary, Driven { named: Some(named), ..opened }));
@@ -156,7 +178,7 @@ impl Connector {
                 };
                 failures.push(format!("{}:{}: {why}", sentinel.0, sentinel.1));
             }
-            if waited || unusable.is_empty() {
+            if waited || unusable.is_empty() || started.elapsed() > self.limits.first_round {
                 let name = self.master_name();
                 let what = match unknown && unusable.is_empty() {
                     true => format!("Unknown master name “{name}”"),
@@ -189,7 +211,11 @@ impl Connector {
     }
 
     /// The primary that `sentinel` names, or `None` if it does not know the master name.
-    async fn ask(&self, sentinel: &Address) -> Result<Option<Address>> {
+    async fn ask(&self, sentinel: &Address, deadline: Instant) -> Result<Option<Address>> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(MantaError::Connection("not asked, because the time was up".into()));
+        }
         let login = matches!(
             self.cfg.engine_options,
             Some(EngineOptions::Redis { sentinel_uses_auth: true, .. })
@@ -202,7 +228,7 @@ impl Connector {
             let reply = run(conn, &question).await;
             reply.map_err(|e| hide_password(redis_error(e), &self.secrets))
         };
-        match within(SENTINEL_TIMEOUT, &addr, exchange).await {
+        match within(self.limits.sentinel.min(left), &addr, exchange).await {
             Err(MantaError::Auth(m)) if !login && m.starts_with("NOAUTH") => {
                 Err(MantaError::Auth(format!("{m} Turn on “{SENTINEL_LOGIN}”")))
             }
@@ -211,7 +237,12 @@ impl Connector {
     }
 
     /// Opens a connection to `primary`, unless the server says that it is none.
-    async fn open_if_primary(&self, primary: &Address, db: u32) -> Result<Driven> {
+    async fn open_if_primary(
+        &self,
+        primary: &Address,
+        db: u32,
+        deadline: Instant,
+    ) -> Result<Driven> {
         let (host, port) = primary;
         let addr = format!("{host}:{port}");
         let connect = async {
@@ -229,15 +260,39 @@ impl Connector {
                 _ => Err(MantaError::Connection(format!("its role is {role}, not master"))),
             }
         };
-        within(CONNECT_TIMEOUT, &addr, connect).await
+        let left = deadline.saturating_duration_since(Instant::now());
+        within(self.limits.primary.min(left), &addr, connect).await.map_err(|e| match e {
+            // Sentinel often names an address that only its own network knows.
+            MantaError::Connection(m) if m.starts_with("Redis connect ") => {
+                MantaError::Connection(format!(
+                    "{m}. This computer may not reach the address that Sentinel gave, for example \
+                     one of a private or container network"
+                ))
+            }
+            e => e,
+        })
     }
 
-    /// Whether the Sentinel that named the server of `conn` still does. True without Sentinel.
-    async fn is_still_primary(&self, conn: &Driven) -> bool {
-        let Some(named) = &conn.named else {
-            return true;
-        };
-        matches!(self.ask(&named.sentinel).await, Ok(Some(now)) if now == named.primary)
+    /// The Sentinel that says that `named` is still the primary: the one that named it, or another
+    /// one if that one is gone. `None` if the first that answers names another server.
+    async fn confirm(&self, named: &Named) -> Result<Option<Address>> {
+        let deadline = Instant::now() + self.limits.total;
+        let others = self.sentinels().into_iter().filter(|s| *s != named.sentinel);
+        let mut failures = Vec::new();
+        for sentinel in std::iter::once(named.sentinel.clone()).chain(others) {
+            let why = match self.ask(&sentinel, deadline).await {
+                Ok(Some(now)) => return Ok((now == named.primary).then_some(sentinel)),
+                Ok(None) => "it does not know the master name".into(),
+                Err(e) => error_text(e),
+            };
+            failures.push(format!("{}:{}: {why}", sentinel.0, sentinel.1));
+        }
+        Err(MantaError::Connection(format!(
+            "Sentinel did not confirm that {}:{} is still the primary. {}",
+            named.primary.0,
+            named.primary.1,
+            failures.join(". ")
+        )))
     }
 
     /// TCP (or TLS), `AUTH` if `login`, `SELECT` and `CLIENT SETNAME`.
@@ -401,9 +456,73 @@ impl Pool {
         }
     }
 
-    /// A new connection that nothing else uses. It closes when dropped.
+    /// A new connection that nothing else uses, for a save. It closes when dropped.
     pub async fn dedicated(&self, db: u32) -> Result<MultiplexedConnection> {
-        Ok(self.open(db).await?.conn)
+        Ok(self.open(db).await.map_err(|e| self.nothing_written(e))?.conn)
+    }
+
+    /// The server that writes to `db` go to now, or `None` without Sentinel.
+    pub async fn current_primary(&self, db: u32) -> Result<Option<String>> {
+        if !self.connector.uses_sentinel() {
+            return Ok(None);
+        }
+        let named = self.at_primary(db).await?.0.named;
+        Ok(named.map(|Named { primary: (host, port), .. }| format!("{host}:{port}")))
+    }
+
+    /// The error of a write that was not sent, because Sentinel led to no primary.
+    fn nothing_written(&self, e: MantaError) -> MantaError {
+        match e {
+            MantaError::Connection(m) if self.connector.uses_sentinel() => {
+                MantaError::Connection(format!("nothing was written, because {m}"))
+            }
+            e => e,
+        }
+    }
+
+    fn live(&self, db: u32) -> Option<Driven> {
+        lock(&self.shared).get(&db).filter(|c| !c.driver.is_finished()).cloned()
+    }
+
+    /// Two first users may both dial. The map keeps the last connection, and the other one closes
+    /// after its command.
+    async fn open_shared(&self, db: u32) -> Result<Driven> {
+        let opened = self.open(db).await?;
+        lock(&self.shared).insert(db, opened.clone());
+        Ok(opened)
+    }
+
+    /// The connection for a write, and whether it goes to another server than the one before.
+    /// Sentinel is asked each time: after a failover, the old primary accepts writes for about 10 s
+    /// more, and then drops them.
+    async fn at_primary(&self, db: u32) -> Result<(Driven, bool)> {
+        let Some(mut live) = self.live(db) else {
+            return Ok((self.open_shared(db).await?, false));
+        };
+        let Some(named) = &mut live.named else {
+            return Ok((live, false));
+        };
+        named.sentinel = match self.connector.confirm(named).await? {
+            Some(sentinel) => sentinel,
+            None => {
+                let opened = self.open(db).await?;
+                match &opened.named {
+                    // The Sentinels do not agree yet. The connection stays: on a new one, the write
+                    // could overtake an earlier one.
+                    Some(now) if now.primary == named.primary => now.sentinel.clone(),
+                    _ => {
+                        lock(&self.shared).insert(db, opened.clone());
+                        return Ok((opened, true));
+                    }
+                }
+            }
+        };
+        if let Some(shared) = lock(&self.shared).get_mut(&db)
+            && shared.driver.id() == live.driver.id()
+        {
+            shared.named = live.named.clone();
+        }
+        Ok((live, false))
     }
 
     /// Opens a connection, and forgets the shared ones to a server that is no longer the primary.
@@ -442,9 +561,6 @@ impl Pool {
     /// Calls `send` with the connection of `db`, and forgets that connection if it fails. A read
     /// forgets it also if the caller stops waiting: the connection may be dead, and later commands
     /// would wait behind this one. The outer error means that nothing was sent.
-    ///
-    /// Before a write, Sentinel is asked whether the server is still the primary. After a failover
-    /// the old one accepts writes for about 10 s more, and then drops them.
     async fn attempt<T, F>(
         &self,
         db: u32,
@@ -454,20 +570,17 @@ impl Pool {
     where
         F: Future<Output = RedisResult<T>>,
     {
-        let live = lock(&self.shared).get(&db).filter(|c| !c.driver.is_finished()).cloned();
-        let used = match live {
-            Some(live) if is_read || self.connector.is_still_primary(&live).await => live,
-            // Two first users may both dial. The map keeps the last connection, and the other
-            // one closes after its command.
-            old => {
-                let opened = self.open(db).await?;
-                lock(&self.shared).insert(db, opened.clone());
-                let primary = |c: &Driven| c.named.as_ref().map(|n| n.primary.clone());
-                if old.is_some_and(|old| primary(&old) != primary(&opened)) {
-                    return Err(not_primary());
-                }
-                opened
+        let used = if is_read {
+            match self.live(db) {
+                Some(live) => live,
+                None => self.open_shared(db).await?,
             }
+        } else {
+            let (used, moved) = self.at_primary(db).await.map_err(|e| self.nothing_written(e))?;
+            if moved {
+                return Err(not_primary());
+            }
+            used
         };
         let mut forget = Forget {
             shared: &self.shared,
@@ -893,16 +1006,209 @@ mod tests {
         assert_eq!(get(&drv, "user:1").await, "bob");
     }
 
-    /// A Sentinel that is gone does not mean that the primary has changed.
+    /// A Sentinel that is gone does not mean that the primary has changed. On another connection,
+    /// the write could overtake one that its caller dropped.
     #[tokio::test]
-    async fn a_write_goes_on_when_another_sentinel_names_the_same_primary() {
+    async fn a_write_keeps_its_connection_when_another_sentinel_names_the_same_primary() {
         let (server_port, server, _) = spawn_mock_redis().await;
-        let (first, sentinel) = sentinel_for(server_port).await;
-        let (second, _) = sentinel_for(server_port).await;
+        let (first, gone) = sentinel_for(server_port).await;
+        let (second, alive) = sentinel_for(server_port).await;
         let drv = connect(&[first, second]).await.unwrap();
-        always(&sentinel, "SENTINEL", "-ERR broken\r\n");
         drv.execute_write("db0", "SET a 1").await.unwrap();
-        assert_eq!(sent(&server, "SET"), 1);
+        always(&gone, "SENTINEL", "-ERR broken\r\n");
+        drv.execute_write("db0", "SET a 2").await.unwrap();
+        let asked = (sent(&gone, "SENTINEL"), sent(&alive, "SENTINEL"));
+        drv.execute_write("db0", "SET a 3").await.unwrap();
+        let writes = |s: &Vec<String>| s.iter().filter(|c| c.starts_with("SET a")).count();
+        let used: Vec<usize> = server.sessions().iter().map(writes).filter(|n| *n > 0).collect();
+        assert_eq!(used, [3], "all on one connection");
+        // From now on, the Sentinel that answered is asked.
+        let now = (sent(&gone, "SENTINEL"), sent(&alive, "SENTINEL"));
+        assert_eq!(now, (asked.0, asked.1 + 1));
+    }
+
+    #[tokio::test]
+    async fn without_any_sentinel_a_write_says_that_nothing_was_written() {
+        let (server_port, server, _) = spawn_mock_redis().await;
+        let (port, sentinel) = sentinel_for(server_port).await;
+        let drv = connect(&[port]).await.unwrap();
+        always(&sentinel, "SENTINEL", "-ERR broken\r\n");
+        for result in [
+            drv.execute_write("db0", "SET a 1").await.map(drop),
+            drv.kv_delete("db0", &[bytes("a")]).await.map(drop),
+            save(&drv).await.map(drop),
+        ] {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("nothing was written, because Sentinel"), "{error}");
+            assert!(error.contains(&format!("127.0.0.1:{port}: ERR broken")), "{error}");
+        }
+        assert_eq!((sent(&server, "SET"), sent(&server, "UNLINK")), (0, 0));
+        assert_eq!(get(&drv, "user:1").await, "alice");
+    }
+
+    /// The old primary hangs up on the `TIME` in front of a batch. That read is sent again to the
+    /// new one, so the write after it finds nothing wrong.
+    #[tokio::test]
+    async fn a_new_primary_between_two_steps_of_a_restore_can_be_seen() {
+        let (old_port, old, _) = spawn_mock_redis().await;
+        let (new_port, new, _) = spawn_mock_redis().await;
+        let (port, sentinel) = sentinel_for(old_port).await;
+        let drv = connect(&[port]).await.unwrap();
+        let (third_port, third, _) = spawn_mock_redis().await;
+        for server in [&old, &new, &third] {
+            server.script(|c| {
+                matches!(&*c[0], "RESTORE" | "FLUSHDB").then(|| ("+OK\r\n".into(), NO_DELAY))
+            });
+        }
+        let batch = [KvDumpEntry { key: bytes("a"), expire_at_ms: None, payload: vec![0] }];
+        let primary = |port| Some(format!("127.0.0.1:{port}"));
+        assert_eq!(drv.kv_restore("db0", &batch, false).await.unwrap().restored, 1);
+        assert_eq!(drv.kv_primary("db0").await.unwrap(), primary(old_port));
+
+        name_primary(&sentinel, "127.0.0.1", new_port);
+        old.hang_up_instead_of_replying("TIME");
+        assert_eq!(drv.kv_restore("db0", &batch, false).await.unwrap().restored, 1);
+        assert_eq!((sent(&old, "RESTORE"), sent(&new, "RESTORE")), (1, 1));
+        assert_eq!(drv.kv_primary("db0").await.unwrap(), primary(new_port));
+
+        // The same between the delete of a restore and its first batch.
+        drv.execute_write("db0", "FLUSHDB ASYNC").await.unwrap();
+        assert_eq!(drv.kv_primary("db0").await.unwrap(), primary(new_port));
+        name_primary(&sentinel, "127.0.0.1", third_port);
+        new.hang_up_instead_of_replying("TIME");
+        assert_eq!(drv.kv_restore("db0", &batch, false).await.unwrap().restored, 1);
+        assert_eq!((sent(&new, "FLUSHDB"), sent(&third, "FLUSHDB")), (1, 0));
+        assert_eq!(drv.kv_primary("db0").await.unwrap(), primary(third_port));
+
+        // Also before anything else uses the new one.
+        name_primary(&sentinel, "127.0.0.1", old_port);
+        assert_eq!(drv.kv_primary("db0").await.unwrap(), primary(old_port));
+
+        let (drv, _mock, _server) = crate::redis::tests::connect_mock().await;
+        assert_eq!(drv.kv_primary("db0").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn the_first_scan_after_a_failover_starts_at_the_new_primary() {
+        let (old_port, old, _) = spawn_mock_redis().await;
+        let (new_port, new, _) = spawn_mock_redis().await;
+        let (port, sentinel) = sentinel_for(old_port).await;
+        let drv = connect(&[port]).await.unwrap();
+        let all = || KvScanRequest {
+            pattern: bytes("*"),
+            type_filter: None,
+            cursor: None,
+            target: 1000,
+        };
+        new.insert("only:new", "string", "x");
+        let has = |page: &manta_core::keyvalue::KvScanPage, key: &str| {
+            page.keys.iter().any(|info| info.key == bytes(key))
+        };
+        assert!(!has(&drv.kv_scan("db0", all()).await.unwrap(), "only:new"));
+        let scan = old.commands().into_iter().find(|c| c[0] == "SCAN").unwrap().join(" ");
+
+        // The connection was idle, and the old primary has closed it.
+        name_primary(&sentinel, "127.0.0.1", new_port);
+        old.hang_up_instead_of_replying(&scan);
+        assert!(has(&drv.kv_scan("db0", all()).await.unwrap(), "only:new"));
+
+        // A save finds the new primary while the old one still works on the scan.
+        name_primary(&sentinel, "127.0.0.1", old_port);
+        save(&drv).await.unwrap();
+        name_primary(&sentinel, "127.0.0.1", new_port);
+        new.insert("user:1", "string", "alice");
+        old.insert("only:old", "string", "x");
+        old.delay(&scan, Duration::from_millis(200));
+        let saved = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            save(&drv).await.unwrap();
+        };
+        let (page, ()) = tokio::join!(drv.kv_scan("db0", all()), saved);
+        let page = page.unwrap();
+        assert!(has(&page, "only:new") && !has(&page, "only:old"));
+    }
+
+    /// The scan is complete, but the values come from another server, which may lack some keys.
+    #[tokio::test]
+    async fn an_export_does_not_mix_two_servers() {
+        use manta_core::driver::ReadSource;
+        let (old_port, old, _) = spawn_mock_redis().await;
+        let (new_port, _new, _) = spawn_mock_redis().await;
+        let (port, sentinel) = sentinel_for(old_port).await;
+        let drv = connect(&[port]).await.unwrap();
+        let export = async || {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let source =
+                ReadSource::Object { object: "user:1".into(), filter: None, sort: Vec::new() };
+            let read = drv.stream_read("db0", source, 10, tx);
+            tokio::join!(read, async { while rx.recv().await.is_some() {} }).0
+        };
+        assert_eq!(export().await.unwrap(), 1);
+        name_primary(&sentinel, "127.0.0.1", new_port);
+        old.hang_up_instead_of_replying("GET user:1");
+        let error = export().await.unwrap_err().to_string();
+        assert!(error.contains("another server has become the primary"), "{error}");
+        assert_eq!(export().await.unwrap(), 1);
+    }
+
+    /// A port that accepts connections and never answers.
+    async fn silent() -> (u16, tokio::net::TcpListener) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        (listener.local_addr().unwrap().port(), listener)
+    }
+
+    #[tokio::test]
+    async fn the_search_ends_in_time_and_names_what_it_tried() {
+        // The real limits, 20 times shorter.
+        let short = |d: Duration| d / 20;
+        let search = async |sentinels: &[u16]| {
+            let mut cfg = ConnectionConfig::new("s", EngineKind::Redis, EnvTag::Local);
+            cfg.port = Some(sentinels[0]);
+            cfg.engine_options = Some(sentinel_options(&sentinels[1..], false));
+            let mut connector =
+                Connector::without_tunnel(&cfg, &ResolvedSecrets::default()).unwrap();
+            connector.limits = Limits {
+                sentinel: short(LIMITS.sentinel),
+                primary: short(LIMITS.primary),
+                total: short(LIMITS.total),
+                first_round: short(LIMITS.first_round),
+            };
+            let started = std::time::Instant::now();
+            let error = connector.open_primary(0).await.err().map(|e| e.to_string());
+            let limit = short(crate::manager::TEST_TIMEOUT);
+            assert!(started.elapsed() < limit, "{:?}: {error:?}", started.elapsed());
+            error
+        };
+        assert!(LIMITS.total + Duration::from_secs(3) <= crate::manager::TEST_TIMEOUT);
+
+        let (address, _primary) = silent().await;
+        let (good, sentinel) = sentinel_for(address).await;
+        let error = search(&[good]).await.unwrap();
+        for text in [&format!("names 127.0.0.1:{address}"), "This computer may not reach"] {
+            assert!(error.contains(text), "{error}");
+        }
+        assert_eq!(sent(&sentinel, "SENTINEL"), 1, "no second round");
+
+        let mut quiet = Vec::new();
+        for _ in 0..5 {
+            quiet.push(silent().await);
+        }
+        let ports: Vec<u16> = quiet.iter().map(|(port, _)| *port).collect();
+        for count in [2, 3] {
+            let error = search(&[&ports[..count], &[good]].concat()).await.unwrap();
+            assert!(error.contains(&format!("names 127.0.0.1:{address}")), "{error}");
+            assert!(error.contains("This computer may not reach"), "{error}");
+        }
+        // Three silent ones leave time for a good one.
+        let (server, _mock, _) = spawn_mock_redis().await;
+        let (works, _) = sentinel_for(server).await;
+        assert_eq!(search(&[&ports[..3], &[works]].concat()).await, None);
+
+        let error = search(&ports).await.unwrap();
+        for port in &ports {
+            assert!(error.contains(&format!("127.0.0.1:{port}: ")), "{error}");
+        }
+        assert!(error.contains(&format!("127.0.0.1:{}: not asked", ports[4])), "{error}");
     }
 
     /// The cursors of one server mean nothing on another: keys would be left out.

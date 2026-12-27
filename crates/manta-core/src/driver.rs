@@ -646,6 +646,13 @@ pub trait DriverAdapter: Send + Sync {
         Err(MantaError::Unsupported("key-value access".into()))
     }
 
+    /// The server that changes go to now, if Sentinel chooses it. A job of several steps compares
+    /// this: after a failover, the new server may lack the last changes.
+    async fn kv_primary(&self, database: &str) -> Result<Option<String>> {
+        let _ = database;
+        Ok(None)
+    }
+
     /// Topology and optional server features.
     async fn kv_capabilities(&self) -> Result<KvCapabilities> {
         Err(MantaError::Unsupported("key-value access".into()))

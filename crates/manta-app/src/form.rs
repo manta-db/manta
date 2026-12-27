@@ -4188,7 +4188,7 @@ mod tests {
     }
 
     #[test]
-    fn another_topology_changes_only_a_port_that_was_not_typed() {
+    fn another_topology_moves_a_port_that_is_the_old_default() {
         let switched = |from: &str, port: &str, to: &str| {
             let mut form = redis_form(&[("topology", from), ("extra_nodes", "h2")]);
             form.port = port.into();

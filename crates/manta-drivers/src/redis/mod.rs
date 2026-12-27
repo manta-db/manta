@@ -509,6 +509,10 @@ impl DriverAdapter for RedisDriver {
         self.restore_keys(self.db_index(database), entries, replace).await
     }
 
+    async fn kv_primary(&self, database: &str) -> Result<Option<String>> {
+        self.pool.current_primary(self.db_index(database)).await
+    }
+
     async fn close(&self) -> Result<()> {
         self.pool.close();
         Ok(())

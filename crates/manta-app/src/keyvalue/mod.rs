@@ -3,10 +3,10 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use manta_core::Result;
 use manta_core::connection::EnvTag;
 use manta_core::driver::{DriverAdapter, QueryResult, Value};
 use manta_core::keyvalue::{KvBytes, KvScanRequest, KvType, MAYBE_SAVED, deleted_despite};
+use manta_core::{MantaError, Result};
 
 use crate::grid::thousands;
 
@@ -111,6 +111,23 @@ impl PatternDelete {
     }
 }
 
+/// Fails if the server that changes go to is no longer `before`, a reply of `kv_primary`. The new
+/// primary may lack the last changes, although the old one confirmed them.
+pub(crate) async fn check_primary(
+    driver: &dyn DriverAdapter,
+    database: &str,
+    before: &Option<String>,
+) -> Result<()> {
+    let why = match driver.kv_primary(database).await {
+        Ok(now) if now == *before => return Ok(()),
+        Ok(_) => "another server has become the primary".into(),
+        Err(e) => format!("it is not known which server is the primary now ({e})"),
+    };
+    Err(MantaError::Connection(format!(
+        "{why}, so changes from the seconds before may be lost. Refresh, then try again"
+    )))
+}
+
 /// Deletes every key that matches `pattern`, page by page, and returns how many. Calls `progress`
 /// with the number so far before each request to the server and at the end, also before an error.
 /// `progress` may set `stop`, so the caller can check there whether the job may go on.
@@ -127,6 +144,7 @@ pub async fn delete_matching(
         progress(deleted);
         stop.load(Ordering::SeqCst)
     };
+    let primary = driver.kv_primary(database).await?;
     loop {
         if stopped(deleted) {
             return Ok(deleted);
@@ -149,6 +167,10 @@ pub async fn delete_matching(
                     stopped(deleted + deleted_despite(&error));
                     return Err(error);
                 }
+            }
+            if let Err(error) = check_primary(driver, database, &primary).await {
+                stopped(deleted);
+                return Err(error);
             }
         }
         cursor = page.next_cursor;
@@ -665,6 +687,8 @@ mod tests {
         deleted: Mutex<Vec<Vec<KvBytes>>>,
         /// The answer to the last delete.
         fails: Option<fn() -> MantaError>,
+        /// After how many deletes another server is the primary.
+        moves_after: Option<usize>,
     }
 
     type Answer<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
@@ -686,6 +710,7 @@ mod tests {
                 cursors: Mutex::default(),
                 deleted: Mutex::default(),
                 fails: None,
+                moves_after: None,
             }
         }
 
@@ -713,6 +738,19 @@ mod tests {
         }
         fn capabilities(&self) -> DriverCapabilities {
             unimplemented!()
+        }
+        fn kv_primary<'a, 'b, 'c>(&'a self, _: &'b str) -> Answer<'c, Option<String>>
+        where
+            'a: 'c,
+            'b: 'c,
+            Self: 'c,
+        {
+            let deletes = self.deleted.lock().unwrap().len();
+            let now = self.moves_after.map(|after| match deletes >= after {
+                true => "new".to_string(),
+                false => "old".to_string(),
+            });
+            Box::pin(async { Ok(now) })
         }
         fn kv_scan<'a, 'b, 'c>(&'a self, database: &'b str, req: KvScanRequest) -> Answer<'c, KvScanPage>
         where
@@ -874,6 +912,22 @@ mod tests {
         let mut driver = Pages::new(&[&["k1", "k2"], &["k3", "k4"]]);
         driver.fails = Some(|| MantaError::Connection("lost".into()));
         assert_eq!(driver.run(|_| false).await.1, [0, 2]);
+    }
+
+    #[tokio::test]
+    async fn delete_matching_ends_when_another_server_becomes_the_primary() {
+        for (after, deleted) in [(1, 2), (2, 3)] {
+            let mut driver = Pages::new(&[&["k1", "k2"], &["k3"]]);
+            driver.moves_after = Some(after);
+            let (result, numbers) = driver.run(|_| false).await;
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("may be lost"), "{error}");
+            assert_eq!(numbers.last(), Some(&deleted));
+            assert_eq!(driver.deleted().len() as u64, deleted);
+        }
+        let mut driver = Pages::new(&[&["k1", "k2"], &["k3"]]);
+        driver.moves_after = Some(9);
+        assert_eq!(driver.run(|_| false).await.0.unwrap(), 3);
     }
 
     #[tokio::test]
