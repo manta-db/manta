@@ -712,8 +712,9 @@ async fn explain(driver: &dyn DriverAdapter, header: &BackupHeader, why: &str) -
 }
 
 /// Asks the server whether it can read `sample`: it checks the data first and then stores no key
-/// whose time is over. Only a replica that accepts writes keeps the new key, hidden as expired, and
-/// the delete that follows removes it. `REPLACE` would delete the key.
+/// whose time is over. Only a replica that accepts writes keeps the new key, hidden as expired. The
+/// delete removes it, but the key stays there if no delete follows, because a later question is
+/// refused or the restore is cancelled. `REPLACE` would delete the key.
 ///
 /// The error says why no key may be deleted.
 async fn try_sample(
@@ -794,28 +795,27 @@ pub(crate) async fn restore_while(
 
     if opts.clean_before_restore {
         progress.push_log("Asking the server whether it can read the file…", &[]);
+        // `kv_restore` needs the time too, so a user who may not read it must keep their keys.
+        let why = match server_time(driver, database).await {
+            Ok(now) if keys == 0 || last_expiry > now => None,
+            Ok(_) => {
+                Some("All keys of the file have expired, so there is nothing to restore.".into())
+            }
+            Err(why) => {
+                let why = why.trim_end_matches('.');
+                Some(format!(
+                    "The server could not be asked for its time: {why}."
+                ))
+            }
+        };
+        if let Some(why) = why {
+            return Err(run.stop(false, format!("{why} No key was deleted.")));
+        }
         for sample in samples {
             if let Err(why) = check() {
                 return Err(run.stop(false, why));
             }
             if let Err(why) = try_sample(driver, database, &header, sample).await {
-                return Err(run.stop(false, format!("{why} No key was deleted.")));
-            }
-        }
-        if keys > 0 && last_expiry < u64::MAX {
-            let why = match server_time(driver, database).await {
-                Ok(now) if last_expiry > now => None,
-                Ok(_) => Some(
-                    "All keys of the file have expired, so there is nothing to restore.".into(),
-                ),
-                Err(why) => {
-                    let why = why.trim_end_matches('.');
-                    Some(format!(
-                        "The server could not be asked for its time: {why}."
-                    ))
-                }
-            };
-            if let Some(why) = why {
                 return Err(run.stop(false, format!("{why} No key was deleted.")));
             }
         }
@@ -835,6 +835,9 @@ pub(crate) async fn restore_while(
             return Err(run.stop(false, format!("The keys could not be deleted: {why}.")));
         }
         run.cleared = Some("The keys that the database had before were deleted.");
+    } else {
+        // They can be large, and nothing asks about them.
+        drop(samples);
     }
 
     progress.push_log("Restoring keys…", &[]);
@@ -931,6 +934,7 @@ mod tests {
         on_command: Option<Hook<String, QueryResult>>,
         /// The answer to `TIME`, in milliseconds.
         now: u64,
+        refuses_time: bool,
     }
 
     impl Server {
@@ -1132,6 +1136,10 @@ mod tests {
             Self: 'c,
         {
             assert_eq!(command, "TIME");
+            if self.refuses_time {
+                let error = "NOPERM User x has no permissions to run the 'time' command";
+                return Box::pin(async { Err(MantaError::Auth(error.into())) });
+            }
             let row = |index, value: u64| vec![Value::Int(index), Value::Text(value.to_string())];
             let rows = vec![row(0, self.now / 1000), row(1, self.now % 1000 * 1000)];
             Box::pin(async {
@@ -1822,10 +1830,22 @@ mod tests {
                 let (text, _) = message(result);
                 assert!(text.contains("have expired"), "{text}");
                 assert!(text.contains("No key was deleted."), "{text}");
-                assert!(!target.writes().iter().any(|w| w == "FLUSHDB ASYNC"));
-                assert_eq!(target.entries().len(), 3);
+                assert_eq!(target.writes(), [""; 0]);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn clean_needs_the_time_of_the_server_as_the_restore_does() {
+        let folder = Folder::new();
+        // No key of the file has an expiry.
+        folder.backup(&Server::many(5)).await.unwrap();
+        let mut target = Server::many(3);
+        target.refuses_time = true;
+        let (text, _) = message(folder.restore(&target, &clean()).await);
+        assert!(text.contains("NOPERM"), "{text}");
+        assert!(text.contains("No key was deleted."), "{text}");
+        assert_eq!(target.writes(), [""; 0]);
     }
 
     #[tokio::test]
