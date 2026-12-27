@@ -2,6 +2,7 @@
 //! must still load it. The fixture was generated once from `WorkspaceState::capture` and is
 //! frozen; never regenerate it.
 
+use manta_app::keyvalue::{search_pattern, search_text};
 use manta_app::state::{
     SavedTabKind, SavedWorkspace, SplitAxis, SplitNode, SplitSide, TabId, TabKind, Wake,
     WorkspaceState, WorktreeState,
@@ -163,6 +164,30 @@ fn keyvalue_tab_round_trips_in_workspace_json() {
     let bare: TabKind = serde_json::from_str(r#"{"KeyValue":{"pattern":"*"}}"#).unwrap();
     assert_eq!(bare, restored.tabs[1].kind);
     assert_eq!(serde_json::to_string(&bare).unwrap(), r#"{"KeyValue":{"pattern":"*"}}"#);
+}
+
+#[test]
+fn a_pattern_with_a_tab_keeps_its_own_tab_after_a_restart() {
+    let key = WorktreeKey::new("redis-1", "db0");
+    let patterns = ["tab\there:*", "tabhere:*", "tab here:*", "line\nbreak:*"];
+    let mut ws = WorkspaceState::default();
+    for pattern in patterns {
+        ws.worktree_mut(&key).open_keyvalue(pattern.into());
+    }
+    let json = serde_json::to_string(&ws.capture(|_, _, _| None, &Default::default())).unwrap();
+    let (mut back, _) = WorkspaceState::restore(serde_json::from_str(&json).unwrap());
+    let tabs = &back.worktree(&key).unwrap().tabs;
+    for (tab, saved) in tabs.iter().zip(patterns) {
+        let TabKind::KeyValue { pattern, .. } = &tab.kind else {
+            panic!("{:?}", tab.kind);
+        };
+        assert_eq!(search_pattern(&search_text(pattern)), saved);
+    }
+    let titles: Vec<_> = tabs.iter().map(|tab| tab.title.as_str()).collect();
+    let shown = [r#""tab\x09here:*""#, "tabhere:*", "tab here:*", r#""line\x0abreak:*""#];
+    assert_eq!(titles, shown);
+    let first = tabs[0].id;
+    assert_eq!(back.worktree_mut(&key).open_keyvalue(patterns[0].into()), first);
 }
 
 #[test]

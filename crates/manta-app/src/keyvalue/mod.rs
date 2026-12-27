@@ -26,9 +26,40 @@ pub fn type_name(kv_type: &KvType) -> &str {
     }
 }
 
+/// What a box with one line drops from its text.
+pub(crate) const DROPPED_BY_INPUT: [char; 3] = ['\n', '\r', '\t'];
+
+/// `pattern` as the search box and the tab title show it: quoted like a key in the list if it has
+/// a character that the box drops.
+pub fn shown_pattern(pattern: &str) -> String {
+    if pattern.contains(DROPPED_BY_INPUT) {
+        KvBytes(pattern.into()).display()
+    } else {
+        pattern.into()
+    }
+}
+
+/// The pattern that [`shown_pattern`] had to quote to get `text`. Other text in quotes is `None`.
+fn quoted_pattern(text: &str) -> Option<String> {
+    let pattern = String::from_utf8(KvBytes::parse_display(text).ok()?.0).ok()?;
+    (pattern.contains(DROPPED_BY_INPUT) && shown_pattern(&pattern) == text).then_some(pattern)
+}
+
+/// The text of the search box for `pattern`, which [`search_pattern`] reads back. An empty box
+/// searches `*`, so typing into it does not add to the `*`.
+pub fn search_text(pattern: &str) -> String {
+    if pattern == "*" {
+        String::new()
+    } else {
+        shown_pattern(pattern)
+    }
+}
+
 /// The `SCAN` pattern for what the user typed. Text without a glob matches anywhere in a name.
 pub fn search_pattern(input: &str) -> String {
-    if input.is_empty() {
+    if let Some(pattern) = quoted_pattern(input) {
+        pattern
+    } else if input.is_empty() {
         "*".into()
     } else if input.contains(['*', '?', '[']) {
         input.into()
@@ -416,6 +447,46 @@ mod tests {
             (r"a\b", r"*a\\b*"),
         ] {
             assert_eq!(search_pattern(input), pattern, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn the_search_box_keeps_a_pattern_exactly() {
+        let names = [
+            "tab\there", "line\nbreak", "a\rb", "a\r\nb", r"a\b", "a*b", "a[1]", "a\"b", "\"a", "tên",
+            "\"a\tb\"", "\t", "a\\\tb*c", "tên\n\"người\"\t\\x09", r"a\x09b", "bell\x07\t",
+        ];
+        for name in names {
+            let pattern = folder_pattern(name, ":");
+            let text = search_text(&pattern);
+            assert!(!text.contains(['\n', '\r', '\t']), "the box drops it: {text:?}");
+            assert_eq!(search_pattern(&text), pattern, "{text:?}");
+        }
+        for (pattern, text) in [
+            ("*", ""),
+            ("tab\there:*", r#""tab\x09here:*""#),
+            ("tab here:*", "tab here:*"),
+            (r"a\*b:*", r"a\*b:*"),
+            ("\"a:*", "\"a:*"),
+        ] {
+            assert_eq!(search_text(pattern), text);
+        }
+        assert_eq!(search_pattern(r#""a\x09b""#), "a\tb", "also without a glob");
+    }
+
+    #[test]
+    fn other_text_with_quotes_is_searched_as_it_is() {
+        for (input, pattern) in [
+            (r#""foo""#, r#"*"foo"*"#),
+            (r#""foo"#, r#"*"foo*"#),
+            (r#""a\x41""#, r#"*"a\\x41"*"#),
+            (r#""\x09"x"#, r#"*"\\x09"x*"#),
+            (r#""\x09"#, r#"*"\\x09*"#),
+            (r#""\t""#, r#"*"\\t"*"#),
+            (r#""a\x07:*""#, r#""a\x07:*""#),
+            (r#""\xff\x09:*""#, r#""\xff\x09:*""#),
+        ] {
+            assert_eq!(search_pattern(input), pattern, "{input}");
         }
     }
 

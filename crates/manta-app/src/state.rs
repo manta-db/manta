@@ -28,6 +28,8 @@ use manta_core::driver::{CellEdit, DataModel, QueryResult, RoutineInfo, Value};
 use manta_core::ipc::UiEvent;
 use manta_drivers::sql_util::{build_edit_sql, build_edit_sql_in};
 
+use crate::keyvalue::shown_pattern;
+
 /// How long a finished card shows its outcome before only the history keeps it.
 pub const RESULT_FLASH_MS: u64 = 3_000;
 
@@ -127,10 +129,8 @@ impl TabKind {
         match self {
             Self::Table { object, .. }
             | Self::Schema { object }
-            | Self::Document { object, .. }
-            | Self::KeyValue {
-                pattern: object, ..
-            } => object.clone(),
+            | Self::Document { object, .. } => object.clone(),
+            Self::KeyValue { pattern, .. } => shown_pattern(pattern),
             Self::NewTable { .. } => "New Table".into(),
             Self::Query { .. } => "Query".into(),
             Self::Agent { .. } => "Agent".into(),

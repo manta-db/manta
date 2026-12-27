@@ -5,6 +5,7 @@ use manta_core::keyvalue::{
     KvApplyOutcome, KvBytes, KvKeyChange, KvOp, KvType, MAX_TTL_SECS, MAYBE_SAVED,
 };
 
+use super::DROPPED_BY_INPUT;
 use super::staged::{MAX_EDIT_BYTES, SaveBlock, TextFormat, parse_text, show_text};
 use super::value::{check_score, new_entry_id};
 use crate::grid::thousands;
@@ -218,7 +219,7 @@ pub fn read_command(name: &KvBytes, kv_type: &KvType) -> String {
 
 /// Why text cannot be pasted into a box with one line, which would drop its line breaks and tabs.
 pub fn paste_refusal(text: &str) -> Option<&'static str> {
-    text.contains(['\n', '\r', '\t'])
+    text.contains(DROPPED_BY_INPUT)
         .then_some("Not pasted: the text has a line break or a tab, and this box would drop it.")
 }
 

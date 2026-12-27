@@ -19,7 +19,7 @@ use manta_app::keyvalue::dialogs::{Dialogs, Leave};
 use manta_app::keyvalue::keys::{KeyRow, KeyTtl, RowId};
 use manta_app::keyvalue::scan::{KeyScan, Loaded, Press};
 use manta_app::keyvalue::value::cell_text;
-use manta_app::keyvalue::{PatternDelete, search_pattern, type_filters};
+use manta_app::keyvalue::{PatternDelete, search_pattern, search_text, type_filters};
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use manta_app::ui::chrome::{
     ModalKind, TypeStyleExt as _, modal_shell, modal_spec, segmented_switch, ui_rem,
@@ -132,16 +132,10 @@ impl KeyValueView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        // An empty box searches `*`, and typing into it does not add to the `*`.
-        let text = if pattern == "*" {
-            String::new()
-        } else {
-            pattern
-        };
         let search = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Type text or a pattern, e.g. user:*")
-                .default_value(text)
+                .default_value(search_text(&pattern))
         });
         let search_events = cx.subscribe(&search, |this, _, event: &InputEvent, cx| match event {
             InputEvent::Change => {
