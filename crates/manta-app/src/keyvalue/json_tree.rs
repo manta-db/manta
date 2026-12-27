@@ -1,7 +1,8 @@
 //! The parts of a JSON document, for a tree that is edited in place. An edit replaces only the
 //! text of its part: `serde_json::Value` would also change numbers elsewhere in the document.
 
-use std::collections::HashSet;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::ops::Range;
 
@@ -19,7 +20,8 @@ pub enum JsonKind {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct JsonNode {
-    /// Names the node by its path, so that it stays the same when other parts change.
+    /// Names the node by its path, so that it stays the same when other parts change. Of members
+    /// with the same name, the path has the position among them.
     pub id: u64,
     pub depth: usize,
     pub kind: JsonKind,
@@ -46,6 +48,8 @@ impl JsonNode {
 pub struct JsonTree {
     text: String,
     nodes: Vec<JsonNode>,
+    /// What `find` found last: the open node is looked up at every repaint.
+    found: Cell<usize>,
 }
 
 impl JsonTree {
@@ -54,6 +58,7 @@ impl JsonTree {
         let mut tree = Self {
             text,
             nodes: Vec::new(),
+            found: Cell::new(0),
         };
         tree.read();
         Ok(tree)
@@ -61,6 +66,17 @@ impl JsonTree {
 
     pub fn nodes(&self) -> &[JsonNode] {
         &self.nodes
+    }
+
+    /// The position of the node with this id.
+    pub fn find(&self, id: u64) -> Option<usize> {
+        let last = self.found.get();
+        if self.nodes.get(last).is_some_and(|node| node.id == id) {
+            return Some(last);
+        }
+        let ix = self.nodes.iter().position(|node| node.id == id)?;
+        self.found.set(ix);
+        Some(ix)
     }
 
     /// The text of a node as it is in the document.
@@ -151,12 +167,15 @@ impl JsonTree {
         let mut open: Vec<usize> = Vec::new();
         // The key that waits for its value, and where it starts.
         let mut key: Option<(String, usize)> = None;
+        // How many members each open object has per name.
+        let mut names: Vec<HashMap<u64, usize>> = Vec::new();
         let mut at = 0;
         while at < bytes.len() {
             let start = at;
             let kind = match bytes[at] {
                 b'}' | b']' => {
                     at += 1;
+                    names.pop();
                     if let Some(ix) = open.pop() {
                         let end = self.nodes.len();
                         let node = &mut self.nodes[ix];
@@ -212,12 +231,20 @@ impl JsonTree {
             let mut hasher = DefaultHasher::new();
             if let Some(parent) = open.last() {
                 let parent = &mut self.nodes[*parent];
+                let is_member = key.is_some();
                 match key.take() {
                     Some((name, key_start)) => (label, item_start) = (name, key_start),
                     None => label = parent.children.to_string(),
                 }
                 parent.children += 1;
                 (parent.id, &label).hash(&mut hasher);
+                if is_member {
+                    let earlier = names[open.len() - 1].entry(hasher.finish()).or_default();
+                    if *earlier > 0 {
+                        earlier.hash(&mut hasher);
+                    }
+                    *earlier += 1;
+                }
             }
             self.nodes.push(JsonNode {
                 id: hasher.finish(),
@@ -231,6 +258,7 @@ impl JsonTree {
             });
             if matches!(kind, JsonKind::Object | JsonKind::Array) {
                 open.push(ix);
+                names.push(HashMap::new());
             }
         }
     }
@@ -300,6 +328,40 @@ mod tests {
     }
 
     #[test]
+    fn members_with_the_same_name_are_different_nodes() {
+        let doc = r#"{"a":{"x":1},"b":0,"a":{"x":2},"a":3}"#;
+        let tree = tree(doc);
+        let ids: HashSet<u64> = tree.nodes.iter().map(|node| node.id).collect();
+        assert_eq!(ids.len(), tree.nodes.len());
+        let (second, inside) = (4, 5);
+        assert_eq!(tree.source(second), r#"{"x":2}"#);
+        for ix in [second, inside, 1] {
+            assert_eq!(tree.find(tree.nodes[ix].id), Some(ix));
+        }
+        assert_eq!(
+            tree.visible(&HashSet::from([tree.nodes[second].id])),
+            [0, 1, 2, 3, 4, 6]
+        );
+        // Its id does not count the members with other names.
+        let after = self::tree(&tree.remove(3));
+        assert_eq!(after.find(tree.nodes[second].id), Some(3));
+        assert_eq!(after.find(tree.nodes[3].id), None);
+    }
+
+    #[test]
+    fn the_open_node_is_not_searched_again() {
+        let text = format!("[{}1]", r#"{"id":1,"name":"x"},"#.repeat(200_000));
+        let tree = tree(&text);
+        let last = tree.nodes.len() - 1;
+        let start = std::time::Instant::now();
+        for _ in 0..10_000 {
+            assert_eq!(tree.find(tree.nodes[last].id), Some(last));
+        }
+        let time = start.elapsed();
+        assert!(time < std::time::Duration::from_millis(500), "{time:?}");
+    }
+
+    #[test]
     fn an_edit_changes_only_its_part() {
         let tree = tree(DOC);
         assert_eq!(
@@ -351,6 +413,8 @@ mod tests {
         let text = format!("[{}1]", r#"{"id":1,"name":"x"},"#.repeat(200_000));
         assert_eq!(tree(&text).nodes.len(), 600_002);
         // `serde_json` stops at 128 levels.
+        let same = format!("{{{}\"a\":1}}", r#""a":1,"#.repeat(200_000));
+        assert_eq!(tree(&same).nodes.len(), 200_002);
         let deep = "[".repeat(127) + &"]".repeat(127);
         assert_eq!(tree(&deep).nodes.len(), 127);
     }

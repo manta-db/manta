@@ -334,6 +334,9 @@ pub struct KvCapabilities {
     pub memory_usage: bool,
 }
 
+/// Part of the error of a save that may have worked: then the screen warns before a second one.
+pub const MAYBE_SAVED: &str = "may have been saved";
+
 /// What a driver answers when it should read or change a key that is not there.
 pub fn missing_key(key: &KvBytes) -> MantaError {
     MantaError::QueryRejected(missing_key_text(key))

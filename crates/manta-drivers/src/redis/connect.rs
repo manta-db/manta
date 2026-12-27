@@ -12,7 +12,7 @@ use ::redis::{
     ServerError, Value,
 };
 use manta_core::connection::{ConnectionConfig, ResolvedSecrets};
-use manta_core::keyvalue::KvBytes;
+use manta_core::keyvalue::{KvBytes, MAYBE_SAVED};
 use manta_core::{MantaError, Result};
 use rustls::pki_types::ServerName;
 use socket2::{SockRef, TcpKeepalive};
@@ -367,8 +367,8 @@ pub(super) fn redis_error(e: RedisError) -> MantaError {
 pub(super) fn write_error(e: RedisError) -> MantaError {
     if connection_failed(&e) {
         return MantaError::Connection(format!(
-            "Redis connection failed: {e}. The result is unknown: the change may have been \
-             saved. Refresh to check before you try again"
+            "Redis connection failed: {e}. The result is unknown: the change {MAYBE_SAVED}. \
+             Refresh to check before you try again"
         ));
     }
     redis_error(e)

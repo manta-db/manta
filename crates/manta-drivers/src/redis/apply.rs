@@ -7,7 +7,7 @@ use ::redis::aio::MultiplexedConnection;
 use ::redis::{Cmd, Value as Reply, cmd, pipe};
 use manta_core::driver::{RowMutation, Value};
 use manta_core::keyvalue::{
-    KvApplyOutcome, KvBytes, KvDumpEntry, KvKeyChange, KvOp, KvRestoreOutcome, KvType,
+    KvApplyOutcome, KvBytes, KvDumpEntry, KvKeyChange, KvOp, KvRestoreOutcome, KvType, MAYBE_SAVED,
 };
 use manta_core::{MantaError, Result};
 
@@ -530,7 +530,7 @@ async fn commit(mut conn: MultiplexedConnection, commands: &Commands) -> Result<
     match failure {
         None => Ok(true),
         Some(why) => Err(MantaError::Driver(format!(
-            "{why}. Some of the change may have been saved. Refresh to check before you try again"
+            "{why}. Some of the change {MAYBE_SAVED}. Refresh to check before you try again"
         ))),
     }
 }

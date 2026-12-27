@@ -9,7 +9,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::keyvalue::json_tree::JsonKind;
 use manta_app::keyvalue::staged::KvElement;
-use manta_app::keyvalue::value::{RowState, RowValue, cell_text};
+use manta_app::keyvalue::value::{RowState, RowValue, cell_text, next_row};
 use manta_app::ui::button::ButtonSize;
 use manta_app::ui::chrome::ui_rem;
 use manta_app::ui::components::icon_button;
@@ -62,8 +62,9 @@ impl KeyValueEditor {
         };
         let now = (0..count).find(|ix| self.target.is_some() && self.target_at(*ix) == self.target);
         let next = match event.keystroke.key.as_str() {
-            "up" => now.and_then(|ix| ix.checked_sub(1)),
-            "down" => Some(now.map_or(0, |ix| ix + 1)).filter(|ix| *ix < count),
+            key @ ("up" | "down") => next_row(now, key == "down", count, |ix| {
+                self.target_at(*ix).is_some()
+            }),
             "left" | "right" | "enter" if is_tree => {
                 if let Some(Target::Node(id)) = self.target {
                     self.toggle_node(id, cx);
@@ -251,8 +252,9 @@ impl KeyValueEditor {
                 element.filter(|_| can_delete).map(|element| {
                     icon_button(("kv-row-delete", ix), IconName::Trash, "Delete")
                         .size(ButtonSize::IconSm)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             cx.stop_propagation();
+                            this.grid_focus.focus(window, cx);
                             this.delete_row(&element, cx);
                         }))
                 }),
@@ -380,8 +382,9 @@ impl KeyValueEditor {
                         d.child(
                             icon_button(("kv-node-delete", row), IconName::Trash, "Delete")
                                 .size(ButtonSize::IconSm)
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     cx.stop_propagation();
+                                    this.grid_focus.focus(window, cx);
                                     this.delete_node(id, cx);
                                 })),
                         )

@@ -26,6 +26,7 @@ pub enum KeyRow {
         open: bool,
     },
     Key {
+        /// The TTL may be an older one: [`KeyList::ttl_at`] has the newest.
         info: KvKeyInfo,
         label: String,
         depth: usize,
@@ -335,12 +336,18 @@ impl KeyList {
         self.keys.get(key).map(|(info, _)| info)
     }
 
-    /// Takes the newer type and TTL of a key. A key that is not in the list is not added.
-    pub fn update(&mut self, info: KvKeyInfo, now: Instant) {
-        if let Some(loaded) = self.keys.get_mut(&info.key) {
-            *loaded = (info, now);
+    /// Takes the newer type and TTL of a key. A key that is not in the list is not added. Returns
+    /// whether `rows` changed.
+    pub fn update(&mut self, info: KvKeyInfo, now: Instant) -> bool {
+        let Some(loaded) = self.keys.get_mut(&info.key) else {
+            return false;
+        };
+        let same_type = loaded.0.kv_type == info.kv_type;
+        *loaded = (info, now);
+        if !same_type {
             self.cache = None;
         }
+        !same_type
     }
 
     /// A key that is not in the list counts as persistent.
@@ -910,7 +917,25 @@ mod tests {
                 .any(|row| matches!(row, KeyRow::Key { info, .. } if *info == changed))
         );
         // A key that the search did not find is not added.
-        list.update(info(bytes("c"), None), start);
+        assert!(!list.update(info(bytes("c"), None), start));
         assert_eq!(shown(&mut list, true), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_newer_ttl_does_not_rebuild_the_rows() {
+        let start = Instant::now();
+        let mut list = loaded("*", &["a", "b"]);
+        let rows = list.rows(true);
+        for ttl_ms in [None, Some(5_000), Some(4_000)] {
+            assert!(!list.update(info(bytes("a"), ttl_ms), start));
+            assert!(Arc::ptr_eq(&list.rows(true), &rows));
+        }
+        assert_eq!(list.ttl_at(&bytes("a"), start), KeyTtl::Remaining(4_000));
+        let hash = KvKeyInfo {
+            kv_type: KvType::Hash,
+            ..info(bytes("a"), None)
+        };
+        assert!(list.update(hash, start));
+        assert!(!Arc::ptr_eq(&list.rows(true), &rows));
     }
 }

@@ -369,6 +369,8 @@ impl KeyValueView {
     }
 
     fn leave(&mut self, leave: Leave, window: &mut Window, cx: &mut Context<Self>) {
+        // Typed text that changes nothing needs no question.
+        self.editor.update(cx, |editor, cx| editor.input_left(cx));
         let editor = self.editor.read(cx);
         let (saving, has_edits) = (editor.saving(), editor.has_edits());
         self.leave = Some(leave);
@@ -438,8 +440,9 @@ impl KeyValueView {
             }
             KeyValueEditorEvent::RefreshAsked => self.leave(Leave::Refresh, window, cx),
             KeyValueEditorEvent::Loaded(info) => {
-                self.scan.list.update(info.clone(), Instant::now());
-                self.update_rows();
+                if self.scan.list.update(info.clone(), Instant::now()) {
+                    self.update_rows();
+                }
             }
             KeyValueEditorEvent::Gone(key) => {
                 if self.scan.list.get(key).is_some() {
@@ -448,12 +451,12 @@ impl KeyValueView {
                     cx.emit(KeyValueViewEvent::KeyspaceChanged);
                 }
             }
-            KeyValueEditorEvent::SaveEnded(true) => match self.leave {
-                // The value was read again after the save.
-                Some(Leave::Refresh) => self.leave = None,
-                _ => self.go_on(cx),
-            },
-            KeyValueEditorEvent::SaveEnded(false) => self.stop_leaving(cx),
+            // The save has read the value again.
+            KeyValueEditorEvent::Saved if matches!(self.leave, Some(Leave::Refresh)) => {
+                self.leave = None;
+            }
+            KeyValueEditorEvent::Saved | KeyValueEditorEvent::NothingToSave => self.go_on(cx),
+            KeyValueEditorEvent::NotSaved => self.stop_leaving(cx),
         }
         cx.notify();
     }

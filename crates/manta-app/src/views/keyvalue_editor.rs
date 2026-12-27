@@ -20,7 +20,9 @@ use manta_app::keyvalue::keys::KeyTtl;
 use manta_app::keyvalue::staged::{
     KvElement, SaveBlock, TextFormat, open_format, parse_text, refusal, show_text,
 };
-use manta_app::keyvalue::value::{FilterScope, KeyValue, Preview, RowValue, cell_text, preview};
+use manta_app::keyvalue::value::{
+    FilterScope, KeyValue, NewElement, Preview, RowValue, cell_text, preview,
+};
 use manta_app::state::now_ms;
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use manta_app::ui::chrome::{
@@ -37,7 +39,7 @@ use manta_core::connection::{AccessMode, ConnectionConfig, WorktreeKey};
 use manta_core::driver::DriverProvider as _;
 use manta_core::keyvalue::{
     KvApplyOutcome, KvBytes, KvKeyChange, KvKeyInfo, KvReadRequest, KvType, KvValuePage,
-    is_missing_key,
+    MAYBE_SAVED, is_missing_key,
 };
 use manta_drivers::manager::ConnectionManager;
 use manta_drivers::store::ConnectionStore;
@@ -60,8 +62,12 @@ pub enum KeyValueEditorEvent {
     Loaded(KvKeyInfo),
     /// The key does not exist any more.
     Gone(KvBytes),
-    /// With `true`, no edits are left: they are saved, or there were none.
-    SaveEnded(bool),
+    /// The edits are saved, and the value is read again.
+    Saved,
+    /// There were no edits to save.
+    NothingToSave,
+    /// The edits are still there.
+    NotSaved,
 }
 
 /// What the text box is for.
@@ -103,6 +109,8 @@ pub struct KeyValueEditor {
     read_task: Option<Task<()>>,
     /// The running read replaces what is loaded.
     reloading: bool,
+    /// The connection settings changed, and a read may still use the old driver.
+    old_driver: bool,
 
     /// Names the save whose answer counts: another key gets another number.
     epoch: u64,
@@ -185,12 +193,16 @@ impl KeyValueEditor {
         let mut input_events: Vec<_> = [&name, &score, &entry_id]
             .into_iter()
             .map(|input| {
-                cx.subscribe(input, |this, _, event: &InputEvent, cx| match event {
-                    InputEvent::Change => this.input_changed(cx),
-                    InputEvent::PressEnter { .. } => _ = this.stage_typed(cx),
-                    InputEvent::Blur => this.input_left(cx),
-                    InputEvent::Focus => {}
-                })
+                cx.subscribe_in(
+                    input,
+                    window,
+                    |this, input, event, window, cx| match event {
+                        InputEvent::Change => this.input_changed(cx),
+                        InputEvent::PressEnter { .. } => this.input_entered(input, window, cx),
+                        InputEvent::Blur => this.input_left(cx),
+                        InputEvent::Focus => {}
+                    },
+                )
             })
             .collect();
         input_events.push(
@@ -226,6 +238,7 @@ impl KeyValueEditor {
             read_abort: None,
             read_task: None,
             reloading: false,
+            old_driver: false,
             epoch: 0,
             saved: false,
             save_error: None,
@@ -284,7 +297,7 @@ impl KeyValueEditor {
         self.typed = false;
         self.gone = false;
         (self.save_error, self.input_error, self.preview) = (None, None, None);
-        if self.target.as_ref().is_some_and(Target::is_new) {
+        if self.is_new() {
             self.target = None;
         }
         self.reloading = true;
@@ -306,6 +319,7 @@ impl KeyValueEditor {
             self.stop_read();
             self.filter_task = None;
             self.value.connection_changed();
+            self.old_driver = true;
         }
         self.connection = connection.clone();
         cx.notify();
@@ -314,6 +328,11 @@ impl KeyValueEditor {
     /// The connection has a new driver. A value that could not be read, or that came from other
     /// settings, is read again, unless it has edits: those stay until the user drops them.
     pub fn reconnected(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.old_driver) {
+            // Also a value that was read since the change.
+            self.stop_read();
+            self.value.connection_changed();
+        }
         let stale = self.value.detached() || self.value.error.is_some();
         let Some(key) = self.key.clone().filter(|_| stale && !self.has_edits()) else {
             return;
@@ -323,6 +342,7 @@ impl KeyValueEditor {
         } else {
             self.stop_read();
             self.value = KeyValue::new(key);
+            self.gone = false;
             cx.notify();
         }
     }
@@ -401,7 +421,7 @@ impl KeyValueEditor {
             cx.emit(KeyValueEditorEvent::Gone(key));
         }
         if std::mem::take(&mut self.saved) {
-            cx.emit(KeyValueEditorEvent::SaveEnded(true));
+            cx.emit(KeyValueEditorEvent::Saved);
         }
     }
 
@@ -413,8 +433,8 @@ impl KeyValueEditor {
 
     fn apply_filter(&mut self, cx: &mut Context<Self>) {
         self.filter_task = None;
-        // The filter may hide the open row.
-        if !self.stage_typed(cx) {
+        // The filter may hide the open row, but not the form for something new.
+        if !self.is_new() && !self.stage_typed(cx) {
             return;
         }
         let input = self.filter.read(cx).value();
@@ -504,7 +524,7 @@ impl KeyValueEditor {
             (_, Some(KvType::String)) => false,
             (Some(Target::Row(element)), _) => self.value.current(element).is_some(),
             (Some(Target::Node(id)), _) => self.node(*id).is_some(),
-            (Some(Target::NewIn(id)), _) => self.node(*id).is_some() && editable,
+            (Some(Target::NewIn(id)), _) => self.typed || (self.node(*id).is_some() && editable),
             (Some(Target::New), _) => !is_json,
             (Some(Target::Whole) | None, _) => false,
         };
@@ -533,13 +553,17 @@ impl KeyValueEditor {
 
     /// The position in the document of the node with this id.
     pub(super) fn node(&self, id: u64) -> Option<usize> {
-        let tree = self.tree.as_ref()?.as_ref().ok()?;
-        tree.nodes().iter().position(|node| node.id == id)
+        self.tree.as_ref()?.as_ref().ok()?.find(id)
+    }
+
+    /// Whether the form for something new is open.
+    fn is_new(&self) -> bool {
+        self.target.as_ref().is_some_and(Target::is_new)
     }
 
     /// The inputs show the value again. A form for something new keeps its text.
     fn fill_again(&mut self) {
-        if !self.target.as_ref().is_some_and(Target::is_new) {
+        if !self.is_new() {
             self.typed = false;
             self.refill = true;
         }
@@ -567,18 +591,45 @@ impl KeyValueEditor {
     }
 
     /// The user leaves an input. Something new is added only when the user says so.
-    fn input_left(&mut self, cx: &mut Context<Self>) {
-        if !self.target.as_ref().is_some_and(Target::is_new) {
+    pub(super) fn input_left(&mut self, cx: &mut Context<Self>) {
+        if !self.is_new() {
             self.stage_typed(cx);
         }
     }
 
-    /// Stages what is typed. Returns `false`, and says why, if that is not possible.
-    fn stage_typed(&mut self, cx: &mut Context<Self>) -> bool {
-        !self.typed || self.stage_input(cx)
+    /// Enter in an input above the text box. In a form it goes to the next input.
+    fn input_entered(
+        &mut self,
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_new() {
+            self.stage_typed(cx);
+        } else if *input == self.entry_id {
+            self.name.update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            self.text.update(cx, |s, cx| s.focus(window, cx));
+        }
     }
 
-    fn stage_input(&mut self, cx: &mut Context<Self>) -> bool {
+    /// Makes the text box free for something else, or returns `false` and says why not. A form with
+    /// text stays: the user did not say whether to add it.
+    fn leave_input(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.typed && self.is_new() {
+            self.input_error = Some("Add the new value first, or cancel it.".into());
+            cx.notify();
+            return false;
+        }
+        self.stage_typed(cx)
+    }
+
+    /// Stages what is typed. Returns `false`, and says why, if that is not possible.
+    fn stage_typed(&mut self, cx: &mut Context<Self>) -> bool {
+        !self.typed || self.stage_input(false, cx)
+    }
+
+    fn stage_input(&mut self, pressed_add: bool, cx: &mut Context<Self>) -> bool {
         let Some(target) = self.target.clone() else {
             return true;
         };
@@ -597,7 +648,7 @@ impl KeyValueEditor {
                 }
                 _ => Err("This part of the document is gone.".into()),
             },
-            Target::New => self.add(&input, cx),
+            Target::New => self.add(&input, pressed_add, cx),
             Target::NewIn(id) => self.add_in(*id, &input, cx),
         };
         if let Err(error) = result {
@@ -617,33 +668,18 @@ impl KeyValueEditor {
     }
 
     /// Stages the new element in the form.
-    fn add(&mut self, input: &str, cx: &App) -> Result<(), String> {
-        let access = self.access();
-        let name = self.name.read(cx).value();
-        let new = parse_text(self.format, input)?;
-        match self.kv_type() {
-            Some(KvType::Hash) if name.is_empty() => Err("A field needs a name.".into()),
-            Some(KvType::Hash) => self.value.add_field(access, text_bytes(&name), new),
-            Some(KvType::List) => self.value.push_item(access, new, self.at_front),
-            Some(KvType::Set) => self.value.add_member(access, new),
-            Some(KvType::ZSet) => {
-                let score = self.score.read(cx).value();
-                self.value.add_scored(access, new, score.trim())
-            }
-            Some(KvType::Stream) => {
-                let mut fields = self.entry_fields.clone();
-                if !name.is_empty() {
-                    fields.push((text_bytes(&name), new));
-                } else if !new.0.is_empty() {
-                    return Err("A field needs a name.".into());
-                }
-                let id = self.entry_id.read(cx).value();
-                self.value.add_entry(access, id.trim(), fields)
-            }
-            Some(KvType::String | KvType::Json | KvType::Other(_)) | None => {
-                Err("Nothing can be added to this value.".into())
-            }
-        }
+    fn add(&mut self, text: &str, pressed_add: bool, cx: &App) -> Result<(), String> {
+        let new = NewElement {
+            name: &self.name.read(cx).value(),
+            score: &self.score.read(cx).value(),
+            id: &self.entry_id.read(cx).value(),
+            fields: self.entry_fields.clone(),
+            front: self.at_front,
+            format: self.format,
+            text,
+        };
+        self.value
+            .add_new(self.connection.access_mode, new, pressed_add)
     }
 
     /// Stages the document with a new part inside the node `id`.
@@ -688,13 +724,13 @@ impl KeyValueEditor {
         }
     }
 
-    /// Opens another part of the value. What is typed is staged first; if that is not possible,
-    /// it stays open.
+    /// Opens another part of the value. What is typed over a value is staged first. If that is not
+    /// possible, or if a form has text, that stays open.
     pub(super) fn open(&mut self, target: Option<Target>, cx: &mut Context<Self>) -> bool {
         if self.target == target {
             return true;
         }
-        if !self.stage_typed(cx) {
+        if !self.leave_input(cx) {
             return false;
         }
         self.target = target;
@@ -721,9 +757,12 @@ impl KeyValueEditor {
             (_, Some(KvType::Hash | KvType::Stream)) => true,
             _ => false,
         };
+        let is_open = self.target.as_ref() == Some(&target);
         if self.edit_block().is_none() && self.open(Some(target), cx) {
-            // Before the focus: a paint in between would clear what is typed.
-            self.fill(window, cx);
+            if !is_open {
+                // Before the focus: a paint in between would clear what is typed.
+                self.fill(window, cx);
+            }
             if has_name {
                 self.name.update(cx, |s, cx| s.focus(window, cx));
             } else {
@@ -740,7 +779,7 @@ impl KeyValueEditor {
         if self.target == Some(Target::Row(element.clone())) {
             self.typed = false;
             self.input_error = None;
-        } else if !self.stage_typed(cx) {
+        } else if !self.leave_input(cx) {
             return;
         }
         let result = self.value.delete(self.access(), element);
@@ -752,9 +791,10 @@ impl KeyValueEditor {
     pub(super) fn delete_node(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.target == Some(Target::Node(id)) {
             self.typed = false;
-        } else if !self.stage_typed(cx) {
+        } else if !self.leave_input(cx) {
             return;
         }
+        self.close_node_form();
         // Staging changed the tree.
         if let (Some(ix), Some(Ok(tree))) = (self.node(id), &self.tree) {
             let document = tree.remove(ix);
@@ -764,6 +804,14 @@ impl KeyValueEditor {
             self.input_error = result.err();
             self.fill_again();
             self.value_changed(cx);
+        }
+    }
+
+    /// Closes an empty form for a part of the document. Another version of the document can have
+    /// another node with the same id.
+    fn close_node_form(&mut self) {
+        if matches!(self.target, Some(Target::NewIn(_))) {
+            self.target = None;
         }
     }
 
@@ -780,26 +828,30 @@ impl KeyValueEditor {
         if self.saving() {
             return;
         }
-        let is_new = self.target.as_ref().is_some_and(Target::is_new);
-        if self.typed && !is_new {
+        if matches!(self.target, Some(Target::NewIn(_))) && !self.leave_input(cx) {
+            return;
+        }
+        self.close_node_form();
+        if self.typed && !self.is_new() {
             self.input_error = None;
         } else if !self.value.undo() {
-            return;
+            return cx.notify();
         }
         self.fill_again();
         self.value_changed(cx);
     }
 
-    /// Drops all edits. After a conflict, the value is also read again.
+    /// Drops all edits. After a conflict, or if it came from other connection settings, the value
+    /// is also read again.
     pub fn discard(&mut self, cx: &mut Context<Self>) {
         if self.saving() {
             return;
         }
-        if self.save_error.is_some() {
+        if self.save_error.is_some() || self.value.detached() {
             return self.reload(cx);
         }
         self.value.discard();
-        if self.target.as_ref().is_some_and(Target::is_new) {
+        if self.is_new() {
             self.target = None;
         }
         (self.typed, self.input_error, self.preview) = (false, None, None);
@@ -808,7 +860,7 @@ impl KeyValueEditor {
     }
 
     fn set_raw_json(&mut self, raw: bool, cx: &mut Context<Self>) {
-        if self.raw_json != raw && self.stage_typed(cx) {
+        if self.raw_json != raw && self.leave_input(cx) {
             self.raw_json = raw;
             self.target = None;
             self.value_changed(cx);
@@ -820,7 +872,7 @@ impl KeyValueEditor {
         if format == self.format {
             return;
         }
-        let is_new = self.target.as_ref().is_some_and(Target::is_new);
+        let is_new = self.is_new();
         if !is_new && !self.stage_typed(cx) {
             return;
         }
@@ -882,8 +934,8 @@ impl KeyValueEditor {
 
     /// Fills the inputs from the value.
     fn fill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.refill = false;
-        let is_new = self.target.as_ref().is_some_and(Target::is_new);
+        (self.refill, self.typed) = (false, false);
+        let is_new = self.is_new();
         let (bytes, score) = self.shown_value();
         let (bytes, score) = (
             bytes.unwrap_or(KvBytes(Vec::new())),
@@ -940,23 +992,23 @@ impl KeyValueEditor {
         cx.notify();
     }
 
-    /// Saves the edits. Ends with [`KeyValueEditorEvent::SaveEnded`], unless a save runs already.
+    /// Saves the edits. Ends with one of the events for it, unless a save runs already.
     pub fn save(&mut self, cx: &mut Context<Self>) {
         if self.saving() {
             return;
         }
         if !self.stage_typed(cx) {
-            return cx.emit(KeyValueEditorEvent::SaveEnded(false));
+            return cx.emit(KeyValueEditorEvent::NotSaved);
         }
         let change = match self.value.start_save(self.access()) {
             Ok(change) => change,
             Err(SaveBlock::NothingStaged) => {
-                return cx.emit(KeyValueEditorEvent::SaveEnded(true));
+                return cx.emit(KeyValueEditorEvent::NothingToSave);
             }
             Err(block) => {
                 self.save_error = Some(block.message().into());
                 cx.notify();
-                return cx.emit(KeyValueEditorEvent::SaveEnded(false));
+                return cx.emit(KeyValueEditorEvent::NotSaved);
             }
         };
         self.save_error = None;
@@ -983,9 +1035,11 @@ impl KeyValueEditor {
         let (history, epoch) = (self.history.clone(), self.epoch);
         // Detached: it records the save also when the tab is closed.
         cx.spawn(async move |this, cx| {
-            let outcome = job
-                .await
-                .unwrap_or_else(|e| Err(format!("Background save failed: {e}")));
+            let outcome = job.await.unwrap_or_else(|e| {
+                Err(format!(
+                    "Background save failed: {e}. The change {MAYBE_SAVED}"
+                ))
+            });
             if outcome == Ok(KvApplyOutcome::Applied) {
                 let run = NewRun {
                     duration_ms: started.elapsed().as_millis() as u64,
@@ -1013,10 +1067,10 @@ impl KeyValueEditor {
             Ok(KvApplyOutcome::Applied) => {
                 self.value.end_save(true);
                 self.preview = None;
-                if self.value.detached() {
+                if self.old_driver {
                     // The next driver reads it: see `reconnected`.
                     self.value_changed(cx);
-                    return cx.emit(KeyValueEditorEvent::SaveEnded(true));
+                    return cx.emit(KeyValueEditorEvent::Saved);
                 }
                 self.saved = true;
                 return self.reload(cx);
@@ -1024,11 +1078,11 @@ impl KeyValueEditor {
             Ok(KvApplyOutcome::Conflict { reason }) => {
                 format!("Nothing was saved, because the key has changed: {reason}.")
             }
-            Err(error) => error,
+            Err(error) => self.value.save_failure(error),
         };
         self.value.end_save(false);
         self.save_error = Some(error);
-        cx.emit(KeyValueEditorEvent::SaveEnded(false));
+        cx.emit(KeyValueEditorEvent::NotSaved);
     }
 
     // -------------------------------------------------------------------------
@@ -1122,15 +1176,22 @@ impl KeyValueEditor {
 
     /// What went wrong, with the way out of it.
     fn render_notice(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let label = match self.has_edits() {
+            true => "Discard and reload",
+            false => "Reload",
+        };
         let discard = || {
-            outline_button("kv-discard-reload", "Discard and reload", None)
+            outline_button("kv-discard-reload", label, None)
                 .size(ButtonSize::Compact)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reload(cx)))
         };
         let (color, text, button) = if let Some(error) = &self.save_error {
             (p.danger, error.clone(), discard())
-        } else if self.value.detached() && self.has_edits() {
-            let text = SaveBlock::ConnectionChanged.message();
+        } else if self.value.detached() && !self.saving() {
+            let text = match self.has_edits() {
+                true => SaveBlock::ConnectionChanged.message(),
+                false => "The connection settings have changed since this value was read.",
+            };
             (p.warning, text.into(), discard())
         } else {
             let error = self.value.error.as_ref().filter(|_| !self.gone)?;
@@ -1492,7 +1553,8 @@ impl KeyValueEditor {
                         .justify_end()
                         .child(
                             ghost_button("kv-new-cancel", "Cancel", None).on_click(cx.listener(
-                                |this, _: &ClickEvent, _, cx| {
+                                |this, _: &ClickEvent, window, cx| {
+                                    this.grid_focus.focus(window, cx);
                                     this.cancel_new(cx);
                                 },
                             )),
@@ -1500,8 +1562,11 @@ impl KeyValueEditor {
                         .child(
                             outline_button("kv-new-add", "Add", None)
                                 .disabled(self.edit_block().is_some())
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.stage_input(cx);
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    if this.stage_input(true, cx) {
+                                        // This button is gone now, and Ctrl+S needs a focus.
+                                        this.grid_focus.focus(window, cx);
+                                    }
                                 })),
                         ),
                 )
@@ -1768,10 +1833,10 @@ async fn send(
 mod tests {
     use super::Rope;
 
-    /// The text box keeps its text in a `Rope`. `fill` compares it with the value, and shows Hex if
-    /// they differ.
+    /// Only the `Rope` in which the text box keeps its text. `fill` compares the text of the box
+    /// itself with the value, and shows Hex if they differ.
     #[test]
-    fn the_text_of_the_text_box_keeps_every_line_end() {
+    fn a_rope_keeps_every_line_end() {
         for text in [
             "a\r\nb\rc\td\n\n \t\r\n\n",
             "\r",

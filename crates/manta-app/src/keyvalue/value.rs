@@ -8,14 +8,14 @@ use std::time::Instant;
 use manta_core::connection::AccessMode;
 use manta_core::keyvalue::{
     KvBytes, KvItems, KvKeyChange, KvOp, KvReadRequest, KvStreamEntry, KvStreamGroup, KvType,
-    KvValuePage, LIST_DELETE_MARKER,
+    KvValuePage, LIST_DELETE_MARKER, MAYBE_SAVED,
 };
 
 use super::json_tree::JsonTree;
 use super::keys::{KeyTtl, ttl_left};
 use super::staged::{
     KvElement, MAX_EDIT_BYTES, SaveBlock, StagedKey, TextFormat, edited_bytes, element_of,
-    save_block,
+    parse_text, save_block,
 };
 use super::{Glob, search_pattern};
 use crate::backup::format_bytes;
@@ -144,6 +144,21 @@ enum Slot {
         op: usize,
         element: Option<KvElement>,
     },
+}
+
+/// What is typed in the form for a new field, item, member or entry.
+pub struct NewElement<'a> {
+    /// Of a hash field or a stream field.
+    pub name: &'a str,
+    pub score: &'a str,
+    /// Of a stream entry.
+    pub id: &'a str,
+    /// The fields of a stream entry before the one in `name` and `text`.
+    pub fields: Vec<(KvBytes, KvBytes)>,
+    /// A list item goes to the front.
+    pub front: bool,
+    pub format: TextFormat,
+    pub text: &'a str,
 }
 
 /// The value of one key as far as it is loaded, with its staged edits.
@@ -571,6 +586,9 @@ impl KeyValue {
 
     /// The change to send. Nothing can be edited until [`Self::end_save`].
     pub fn start_save(&mut self, access: AccessMode) -> Result<KvKeyChange, SaveBlock> {
+        if self.ops().is_empty() {
+            return Err(SaveBlock::NothingStaged);
+        }
         if let Some(block) = self.save_block(access) {
             return Err(block);
         }
@@ -585,6 +603,21 @@ impl KeyValue {
         if applied {
             self.discard();
         }
+    }
+
+    /// What to tell the user about a save that ended with `error`.
+    pub fn save_failure(&self, error: String) -> String {
+        // The other ops depend on an old value or a name, so a second save of them is refused.
+        let adds_again =
+            |op: &KvOp| matches!(op, KvOp::ListPush { .. } | KvOp::StreamAdd { id: None, .. });
+        if !error.contains(MAYBE_SAVED) || !self.ops().iter().any(adds_again) {
+            return error;
+        }
+        let what = match self.kv_type() {
+            Some(KvType::Stream) => "entries",
+            _ => "items",
+        };
+        format!("{error}. If it was saved, saving again adds the new {what} a second time.")
     }
 
     /// Whether the connection settings changed since [`Self::reload`].
@@ -763,6 +796,44 @@ impl KeyValue {
         self.stage(op)
     }
 
+    /// Stages the element in the form. Without `pressed_add`, as for Save, only what is complete:
+    /// an empty text may be one that is not typed yet.
+    pub fn add_new(
+        &mut self,
+        access: AccessMode,
+        new: NewElement,
+        pressed_add: bool,
+    ) -> Result<(), String> {
+        let value = parse_text(new.format, new.text)?;
+        let name = KvBytes(new.name.into());
+        // The last field of a stream entry may stay empty: the others are the entry.
+        let no_field = new.name.is_empty() && value.0.is_empty();
+        let is_stream = self.kv_type() == Some(&KvType::Stream);
+        if value.0.is_empty() && !pressed_add && !(is_stream && no_field) {
+            return Err("The value is empty. Press Add if it is meant to be.".into());
+        }
+        match self.kv_type() {
+            Some(KvType::Hash) if new.name.is_empty() => Err("A field needs a name.".into()),
+            Some(KvType::Hash) => self.add_field(access, name, value),
+            Some(KvType::List) => self.push_item(access, value, new.front),
+            Some(KvType::Set) => self.add_member(access, value),
+            Some(KvType::ZSet) => self.add_scored(access, value, new.score.trim()),
+            Some(KvType::Stream) => {
+                let mut fields = new.fields;
+                if !no_field {
+                    if new.name.is_empty() {
+                        return Err("A field needs a name.".into());
+                    }
+                    fields.push((name, value));
+                }
+                self.add_entry(access, new.id.trim(), fields)
+            }
+            Some(KvType::String | KvType::Json | KvType::Other(_)) | None => {
+                Err("Nothing can be added to this value.".into())
+            }
+        }
+    }
+
     pub fn add_field(
         &mut self,
         access: AccessMode,
@@ -919,6 +990,20 @@ impl KeyValue {
 
     fn is_deleted(&self, element: &KvElement) -> bool {
         self.op_for(element).and_then(state_of) == Some(RowState::Deleted)
+    }
+}
+
+/// The row that an arrow key goes to from row `now` of `count`. `opens` tells whether a row can be
+/// opened.
+pub fn next_row(
+    now: Option<usize>,
+    down: bool,
+    count: usize,
+    opens: impl Fn(&usize) -> bool,
+) -> Option<usize> {
+    match down {
+        true => (now.map_or(0, |ix| ix + 1)..count).find(opens),
+        false => (0..now?).rfind(opens),
     }
 }
 
@@ -1476,6 +1561,122 @@ mod tests {
         value.end_save(true);
         assert_eq!(shown(&value), ["a=1"]);
         assert_eq!(value.save_block(WRITE), Some(SaveBlock::NothingStaged));
+    }
+
+    #[test]
+    fn a_save_without_edits_has_no_error_to_show() {
+        let mut value = loaded(hash(&[("a", "1")], None));
+        assert_eq!(
+            value.start_save(AccessMode::ReadOnly),
+            Err(SaveBlock::NothingStaged)
+        );
+        value.connection_changed();
+        assert_eq!(value.start_save(WRITE), Err(SaveBlock::NothingStaged));
+    }
+
+    #[test]
+    fn a_save_that_may_have_worked_warns_about_what_it_would_add_twice() {
+        let lost = format!("The result is unknown: the change {MAYBE_SAVED}");
+        let fields = || vec![(bytes("f"), bytes("v"))];
+
+        let mut items = loaded(list(0, &["a"], None));
+        edit(&mut items, &KvElement::Index(0), "b");
+        assert_eq!(items.save_failure(lost.clone()), lost);
+        items.push_item(WRITE, bytes("c"), false).unwrap();
+        let text = items.save_failure(lost.clone());
+        assert!(
+            text.starts_with(&lost) && text.contains("a second time"),
+            "{text}"
+        );
+        assert_eq!(items.save_failure("refused".into()), "refused");
+
+        // The server refuses the same ID a second time.
+        let mut entries = loaded(stream(&["1-0"], None));
+        entries.add_entry(WRITE, "2-0", fields()).unwrap();
+        assert_eq!(entries.save_failure(lost.clone()), lost);
+        entries.add_entry(WRITE, "", fields()).unwrap();
+        assert!(entries.save_failure(lost).contains("a second time"));
+    }
+
+    /// Name, score, ID and text.
+    fn form<'a>([name, score, id, text]: [&'a str; 4]) -> NewElement<'a> {
+        NewElement {
+            name,
+            score,
+            id,
+            fields: Vec::new(),
+            front: false,
+            format: TextFormat::Text,
+            text,
+        }
+    }
+
+    #[test]
+    fn save_adds_only_a_complete_form() {
+        // Whether Save adds it, and whether Add does.
+        for (page, typed, save, add) in [
+            (hash(&[], None), ["n", "", "", "v"], true, true),
+            (hash(&[], None), ["n", "", "", ""], false, true),
+            (hash(&[], None), ["", "", "", "v"], false, false),
+            (list(0, &[], None), ["", "", "", "v"], true, true),
+            (list(0, &[], None), ["", "", "", ""], false, true),
+            (set(&[], None), ["", "", "", "v"], true, true),
+            (set(&[], None), ["", "", "", ""], false, true),
+            (zset(&[], None), ["", "1", "", "v"], true, true),
+            (zset(&[], None), ["", "1", "", ""], false, true),
+            (zset(&[], None), ["", "", "", "v"], false, false),
+            (stream(&[], None), ["n", "", "", "v"], true, true),
+            (stream(&[], None), ["n", "", "", ""], false, true),
+            (stream(&[], None), ["", "", "", "v"], false, false),
+            (stream(&[], None), ["", "", "5-0", ""], false, false),
+        ] {
+            for (pressed_add, added) in [(false, save), (true, add)] {
+                let mut value = loaded(page.clone());
+                let result = value.add_new(WRITE, form(typed), pressed_add);
+                let case = format!("{:?} {typed:?} {pressed_add}", page.kv_type);
+                assert_eq!(result.is_ok(), added, "{case}: {result:?}");
+                assert_eq!(ops(&value).len(), usize::from(added), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn save_adds_an_entry_whose_last_field_is_not_begun() {
+        let mut value = loaded(stream(&[], None));
+        let entry = |last| NewElement {
+            fields: vec![(bytes("f"), bytes("v"))],
+            ..form([last, "", "", ""])
+        };
+        assert!(value.add_new(WRITE, entry("n"), false).is_err());
+        value.add_new(WRITE, entry(""), false).unwrap();
+        assert_eq!(ops(&value).len(), 1);
+        // Digits are missing in this text, although it has characters.
+        let mut value = loaded(list(0, &[], None));
+        let blank = NewElement {
+            format: TextFormat::Hex,
+            ..form(["", "", "", "\n"])
+        };
+        assert!(value.add_new(WRITE, blank, false).is_err());
+    }
+
+    #[test]
+    fn the_arrow_keys_pass_over_rows_that_cannot_be_opened() {
+        let mut value = loaded(list(0, &["a", "b"], None));
+        value.push_item(WRITE, bytes("first"), true).unwrap();
+        value.push_item(WRITE, bytes("last"), false).unwrap();
+        let count = value.row_count();
+        assert_eq!(count, 4);
+        let opens = |ix: &usize| value.row(*ix).is_some_and(|row| row.element.is_some());
+        for (now, down, next) in [
+            (None, true, Some(1)),
+            (None, false, None),
+            (Some(1), true, Some(2)),
+            (Some(2), true, None),
+            (Some(2), false, Some(1)),
+            (Some(1), false, None),
+        ] {
+            assert_eq!(next_row(now, down, count, opens), next, "{now:?} {down}");
+        }
     }
 
     #[test]
