@@ -6,6 +6,7 @@ use std::path::{Component, Path, PathBuf};
 
 use manta_core::connection::{ConnectionConfig, EngineKind, EngineOptions, EnvTag, normalize_group};
 use manta_core::engine_spec::{ConnectionFormKind, EngineSpec};
+use manta_core::keyvalue::KvTopology;
 use serde::{Deserialize, Serialize};
 
 use crate::form::engine_label;
@@ -536,6 +537,9 @@ pub enum ConnectionFingerprint {
         port: u16,
         database: String,
         username: String,
+        topology: KvTopology,
+        /// Empty without Sentinel. One Sentinel can watch several masters.
+        sentinel_master: String,
     },
     Cloud {
         engine: EngineKind,
@@ -743,6 +747,17 @@ pub fn fingerprint_for_spec(cfg: &ConnectionConfig, spec: &EngineSpec) -> Connec
                 .unwrap_or_default()
                 .trim()
                 .to_string(),
+            topology: cfg.kv_topology(),
+            sentinel_master: if let Some(EngineOptions::Redis {
+                topology: KvTopology::Sentinel,
+                sentinel_master: Some(name),
+                ..
+            }) = &cfg.engine_options
+            {
+                name.trim().to_string()
+            } else {
+                String::new()
+            },
         },
         ConnectionFormKind::Cloud(_) => {
             let (endpoint_key, namespace, identity) = cloud_fingerprint_parts(cfg);
@@ -759,6 +774,7 @@ pub fn fingerprint_for_spec(cfg: &ConnectionConfig, spec: &EngineSpec) -> Connec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     fn pg(name: &str, host: &str, group: Option<&str>, tags: &[&str], fav: bool) -> ConnectionConfig {
         let mut c = ConnectionConfig::new(name, EngineKind::Postgres, EnvTag::Local);
@@ -1386,5 +1402,26 @@ mod tests {
             fingerprint_for_spec(&ath1, &cloud_spec),
             fingerprint_for_spec(&ath2, &cloud_spec)
         );
+    }
+
+    #[test]
+    fn redis_fingerprints_differ_by_topology_and_master() {
+        let of = |options: &str| {
+            let mut cfg = ConnectionConfig::new("cache", EngineKind::Redis, EnvTag::Local);
+            cfg.host = Some("h1".into());
+            cfg.engine_options = serde_json::from_str(options).unwrap();
+            fingerprint(&cfg)
+        };
+        let different = [
+            of("null"),
+            of(r#"{"kind":"redis","topology":"cluster"}"#),
+            of(r#"{"kind":"redis","topology":"sentinel","sentinel_master":"a"}"#),
+            of(r#"{"kind":"redis","topology":"sentinel","sentinel_master":"b"}"#),
+        ];
+        assert_eq!(different.iter().collect::<HashSet<_>>().len(), 4);
+        // The same server with other names of folders, or found through another node.
+        assert_eq!(of(r#"{"kind":"redis","key_separator":"/"}"#), different[0]);
+        let nodes = of(r#"{"kind":"redis","topology":"cluster","extra_nodes":["h2"]}"#);
+        assert_eq!(nodes, different[1]);
     }
 }

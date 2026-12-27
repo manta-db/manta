@@ -450,17 +450,12 @@ pub enum EngineOptions {
 }
 
 impl EngineOptions {
-    /// `None` for Redis options that are all the default. An older Manta cannot read a file with
-    /// a kind of options that it does not know.
+    /// `None` for options that are all the default, which is what a missing setting means. Options
+    /// of an engine that needs some, such as a project, always stay.
     pub fn unless_default(self) -> Option<Self> {
-        let default = Self::Redis {
-            topology: KvTopology::default(),
-            extra_nodes: Vec::new(),
-            sentinel_master: None,
-            sentinel_uses_auth: false,
-            key_separator: None,
-        };
-        (self != default).then_some(self)
+        let default = serde_json::to_value(&self)
+            .and_then(|json| serde_json::from_value(serde_json::json!({ "kind": json["kind"] })));
+        (default.ok().as_ref() != Some(&self)).then_some(self)
     }
 }
 
@@ -661,8 +656,8 @@ impl ConnectionConfig {
         if let Some(tunnel) = tunnel {
             problems.push(("topology", format!("{label} cannot be used with {tunnel}")));
         }
-        // A variable has its value only when connecting.
-        let known = extra_nodes.iter().filter(|node| !node.contains('$'));
+        // A variable has its value only when connecting. A password never belongs here.
+        let known = extra_nodes.iter().filter(|node| node.contains('@') || !node.contains('$'));
         if let Some(problem) =
             known.filter_map(|node| parse_node(node, topology.default_port()).err()).next()
         {
@@ -1010,6 +1005,24 @@ mod tests {
         let json = serde_json::to_string(&full).unwrap();
         assert_eq!(serde_json::from_str::<EngineOptions>(&json).unwrap(), full);
         assert_eq!(full.clone().unless_default(), Some(full));
+        for json in [
+            r#"{"kind":"click_house"}"#,
+            r#"{"kind":"redshift","auth_mode":"password"}"#,
+            r#"{"kind":"trino_presto","auth_mode":"none"}"#,
+            r#"{"kind":"druid","auth_mode":"none"}"#,
+            r#"{"kind":"pinot","auth_mode":"none"}"#,
+            r#"{"kind":"mongo_db"}"#,
+        ] {
+            let options: EngineOptions = serde_json::from_str(json).unwrap();
+            assert_eq!(options.unless_default(), None, "{json}");
+        }
+        for json in [
+            r#"{"kind":"druid","auth_mode":"basic"}"#,
+            r#"{"kind":"big_query","project_id":""}"#,
+        ] {
+            let options: EngineOptions = serde_json::from_str(json).unwrap();
+            assert_eq!(options.clone().unless_default(), Some(options), "{json}");
+        }
     }
 
     #[test]
@@ -1103,8 +1116,11 @@ mod tests {
             assert_eq!((found.len(), found[0].0), (1, "extra_nodes"), "{node}");
             assert!(found[0].1.contains(&format!("“{node}”")), "{}", found[0].1);
         }
-        let found = problems("user:secret@h3:1");
-        assert!(found[0].0 == "extra_nodes" && !found[0].1.contains("secret"), "{found:?}");
+        for node in ["user:secret@h3:1", "user:$secret@h3", "$USER:secret@h3"] {
+            let found = problems(node);
+            assert_eq!((found.len(), found[0].0), (1, "extra_nodes"), "{node}");
+            assert!(!found[0].1.contains("secret"), "{found:?}");
+        }
         assert_eq!(parse_node("h3", 26379), Ok(("h3".into(), 26379)));
         assert_eq!(parse_node("[::1]:7", 26379), Ok(("::1".into(), 7)));
     }

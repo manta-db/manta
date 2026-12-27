@@ -244,6 +244,7 @@ pub fn parse_bytes_with_credentials(
         };
 
         cfg.host = Some(host);
+        cfg.engine_options = parsed_url.as_ref().and_then(|u| u.redis_options.clone());
         cfg.port = if use_url_primary {
             parsed_url
                 .as_ref()
@@ -751,5 +752,26 @@ mod tests {
         assert_eq!(warn_report.candidates[0].config.username, None);
         assert!(warn_report.candidates[0].needs_password);
         assert_eq!(warn_report.warnings.len(), 1);
+    }
+
+    #[test]
+    fn a_redis_sentinel_url_stays_a_sentinel() {
+        for mode in ["URL", "MANUAL"] {
+            let json = serde_json::json!({"connections": {"r1": {
+                "provider": "redis", "driver": "redis_jedis", "name": "Cache",
+                "configuration": {
+                    "configurationType": mode,
+                    "url": "jdbc:redis://h1:26379/0?topology=sentinel&master=m",
+                },
+            }}});
+            let report = parse_bytes(json.to_string().as_bytes()).unwrap();
+            assert_eq!(
+                report.candidates[0].config.engine_options,
+                serde_json::from_str(
+                    r#"{"kind":"redis","topology":"sentinel","sentinel_master":"m"}"#
+                )
+                .unwrap()
+            );
+        }
     }
 }

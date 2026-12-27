@@ -120,7 +120,7 @@ pub fn render_skill(engine: EngineKind, database: &str, access_mode: AccessMode)
         }
         EngineKind::Redis => {
             "- **Not SQL!** Pass single Redis CLI commands (one command per call; never send `SELECT <db>` — the session is already bound to the target database).\n\
-             - `manta schema` summarizes key prefixes (`prefix:*`) and key counts.\n\
+             - `manta schema` summarizes key prefixes (`prefix:*`, or with the separator set for the connection) and key counts.\n\
              - Read (`manta query`): `SCAN 0 MATCH prefix:* COUNT 100`, `TYPE key`, `TTL key`, `GET key`, `HGETALL key`, `LRANGE key 0 50`, `SMEMBERS key`, `ZRANGE key 0 50 WITHSCORES`, `XRANGE key - + COUNT 50`, `XREAD COUNT 50 STREAMS key 0`, `HTTL key FIELDS 1 field`, `HPTTL key FIELDS 1 field`, `JSON.GET key`, `JSON.TYPE key`, `JSON.OBJKEYS key`, `JSON.ARRLEN key $.items`, `GEOSEARCH key FROMLONLAT 2.35 48.85 BYRADIUS 5 km COUNT 10`, `SORT_RO key LIMIT 0 50`, `BITFIELD_RO key GET u8 0`, `LCS key1 key2`. An older server may not know all of them.\n\
              - Read server state (`manta query`): `INFO memory`, `DBSIZE`, `MEMORY USAGE key`, `SLOWLOG GET 10`, `CLIENT LIST`, `CONFIG GET maxmemory*`, `ACL WHOAMI`, `ACL LIST`.\n\
              - Passwords and password hashes in the replies to `CONFIG GET`, `ACL LIST` and `ACL GETUSER` are replaced with `<redacted>`.\n\

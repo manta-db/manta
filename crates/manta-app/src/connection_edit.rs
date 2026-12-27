@@ -20,26 +20,19 @@ pub struct ConnectionChange {
 
 /// The options that affect how the connection is made, without the ones that say nothing new.
 fn connect_options(cfg: &ConnectionConfig) -> Option<EngineOptions> {
-    let options = cfg.engine_options.clone()?;
+    let mut options = cfg.engine_options.clone()?;
     // Each field by name, so that a new one has to be sorted in here.
-    let EngineOptions::Redis {
-        topology,
-        extra_nodes,
-        sentinel_master,
-        sentinel_uses_auth,
-        key_separator: _,
-    } = options
-    else {
-        return Some(options);
-    };
-    EngineOptions::Redis {
-        topology,
-        extra_nodes,
-        sentinel_master,
-        sentinel_uses_auth,
-        key_separator: None,
+    if let EngineOptions::Redis {
+        topology: _,
+        extra_nodes: _,
+        sentinel_master: _,
+        sentinel_uses_auth: _,
+        key_separator,
+    } = &mut options
+    {
+        *key_separator = None;
     }
-    .unless_default()
+    options.unless_default()
 }
 
 /// Compares `old` and `new`; `secrets_edited` is true when any secret was set or cleared.
@@ -164,6 +157,7 @@ pub fn delete_outcome(store_result: Result<(), String>) -> DeleteOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::form::{ConnectionForm, StoredSecrets};
     use manta_core::connection::{
         AwsIamAuthConfig, CredentialSource, EngineKind, EnvTag, Socks5ProxyConfig, TlsConfig,
     };
@@ -291,5 +285,26 @@ mod tests {
         assert!(!change.details && change.key_separator);
         assert_eq!(apply_steps(change), [ApplyStep::RetireDriver]);
         assert_eq!(changed(&redis, separator(":")), ConnectionChange::default());
+    }
+
+    #[test]
+    fn a_rename_that_writes_default_options_is_no_changed_connection() {
+        for engine in [
+            EngineKind::Redshift,
+            EngineKind::Trino,
+            EngineKind::Presto,
+            EngineKind::Druid,
+            EngineKind::Pinot,
+        ] {
+            let mut old = sample_cfg();
+            old.engine = engine;
+            let mut form = ConnectionForm::from_config(&old);
+            form.name = "renamed".into();
+            let (new, _) = form.to_config_and_edits(&old, &StoredSecrets::default()).unwrap();
+            assert!(new.engine_options.is_some(), "{engine:?}");
+            let change = classify_change(&old, &new, false);
+            let renamed = ConnectionChange { scope: true, ..Default::default() };
+            assert_eq!(change, renamed, "{engine:?}");
+        }
     }
 }

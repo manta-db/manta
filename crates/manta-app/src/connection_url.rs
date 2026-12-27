@@ -567,7 +567,8 @@ pub fn connection_url(form: &ConnectionForm) -> Option<String> {
             url.push_str("&master=");
             url.extend(utf8_percent_encode(master, PATH_KEEP));
         }
-        let nodes = parse_additional_hosts(field("extra_nodes"));
+        let mut nodes = parse_additional_hosts(field("extra_nodes"));
+        nodes.retain(|node| !node.contains('@')); // It can hold a password.
         if !nodes.is_empty() {
             url.push_str("&nodes=");
             url.extend(utf8_percent_encode(&nodes.join(","), NODES_KEEP));
@@ -985,8 +986,18 @@ mod tests {
             let error = parse_connection_url(url).err().expect(url).to_string();
             assert!(error.contains(part), "{error}");
         }
-        let secret = parse_connection_url("redis://h1?topology=cluster&nodes=u:secret@h2");
-        assert!(!secret.err().unwrap().to_string().contains("secret"));
+        for node in ["u:secret@h2", "u:$secret@h2"] {
+            let url = format!("redis://h1?topology=cluster&nodes={node}");
+            let error = parse_connection_url(&url).err().expect(&url).to_string();
+            assert!(!error.contains("secret"), "{error}");
+        }
+        // From a file that somebody edited.
+        let mut form = ConnectionForm::new(EngineKind::Redis);
+        form.host = "h1".into();
+        form.extra_fields.insert("topology".into(), "cluster".into());
+        form.extra_fields.insert("extra_nodes".into(), "u:secret@h2, h3".into());
+        let url = connection_url(&form).unwrap();
+        assert!(url.ends_with("?topology=cluster&nodes=h3"), "{url}");
         // Not a setting of another engine.
         assert!(parse_connection_url("postgres://h1/app?topology=foo").is_ok());
     }

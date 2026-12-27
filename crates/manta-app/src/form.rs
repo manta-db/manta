@@ -2126,6 +2126,7 @@ impl ConnectionForm {
                         .filter(|text| !text.trim().is_empty() && *text != DEFAULT_KEY_SEPARATOR)
                         .cloned(),
                 }
+                // An older Manta cannot read a file with a kind of options that it does not know.
                 .unless_default()
             }
         }
