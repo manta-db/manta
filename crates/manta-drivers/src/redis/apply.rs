@@ -8,7 +8,7 @@ use ::redis::{Cmd, Value as Reply, cmd, pipe};
 use manta_core::driver::{RowMutation, Value};
 use manta_core::keyvalue::{
     KvApplyOutcome, KvBytes, KvDumpEntry, KvKeyChange, KvOp, KvRestoreOutcome, KvType,
-    MAX_TTL_SECS, MAYBE_SAVED,
+    MAX_TTL_SECS, MAYBE_SAVED, partly_deleted,
 };
 use manta_core::{MantaError, Result};
 
@@ -850,11 +850,7 @@ impl RedisDriver {
         }
         match failed {
             None => Ok(deleted),
-            Some((key, why)) => Err(MantaError::Driver(format!(
-                "{deleted} of {} keys were deleted. '{}' was not: {why}",
-                keys.len(),
-                key.display()
-            ))),
+            Some((key, why)) => Err(partly_deleted(deleted, keys.len(), key, &why)),
         }
     }
 
@@ -946,7 +942,9 @@ mod tests {
     use std::time::Duration;
 
     use manta_core::driver::DriverAdapter;
-    use manta_core::keyvalue::{KvApplyOutcome, KvBytes, KvDumpEntry, KvKeyChange, KvOp, KvType};
+    use manta_core::keyvalue::{
+        KvApplyOutcome, KvBytes, KvDumpEntry, KvKeyChange, KvOp, KvType, deleted_despite,
+    };
     use manta_core::{MantaError, Result};
 
     use crate::redis::RedisDriver;
@@ -1300,8 +1298,10 @@ mod tests {
         mock.answer_once("UNLINK big", "-NOPERM No permissions to access a key");
         mock.answer_once("UNLINK board", "-NOPERM something else");
         let keys = ["big", "board", "cfg", "doc"].map(bytes);
-        let err = drv.kv_delete("db0", &keys).await.unwrap_err().to_string();
-        assert!(err.contains("2 of 4") && err.contains("'big'"), "{err}");
+        let err = drv.kv_delete("db0", &keys).await.unwrap_err();
+        assert_eq!(deleted_despite(&err), 2);
+        let err = err.to_string();
+        assert!(err.contains("of 4") && err.contains("'big'"), "{err}");
         assert!(err.contains("NOPERM No permissions to access a key"), "{err}");
 
         mock.hang_up_instead_of_replying("UNLINK events");

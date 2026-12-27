@@ -16,17 +16,15 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::backup::format_bytes;
 use manta_app::connection_edit::classify_change;
-use manta_app::history::{NewRun, Outcome, Source};
 use manta_app::keyvalue::action::{KeyAction, read_command};
 use manta_app::keyvalue::json_tree::{JsonKind, JsonTree};
 use manta_app::keyvalue::keys::KeyTtl;
 use manta_app::keyvalue::staged::{
-    KvElement, SaveBlock, TextFormat, open_format, parse_text, refusal, show_text,
+    KvElement, SaveBlock, TextFormat, open_format, parse_text, show_text,
 };
 use manta_app::keyvalue::value::{
     FilterScope, KeyValue, NewElement, Preview, RowValue, cell_text, preview,
 };
-use manta_app::state::now_ms;
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use manta_app::ui::chrome::{
     TypeStyleExt as _, empty_state, pane_footer_frame, segmented_switch, sub_strip_frame, ui_rem,
@@ -42,13 +40,10 @@ use manta_core::MantaError;
 use manta_core::connection::{AccessMode, ConnectionConfig, WorktreeKey};
 use manta_core::driver::DriverProvider as _;
 use manta_core::keyvalue::{
-    KvApplyOutcome, KvBytes, KvKeyChange, KvKeyInfo, KvReadRequest, KvType, KvValuePage,
-    MAYBE_SAVED, is_missing_key,
+    KvApplyOutcome, KvBytes, KvKeyInfo, KvReadRequest, KvType, KvValuePage, is_missing_key,
 };
 use manta_drivers::manager::ConnectionManager;
-use manta_drivers::store::ConnectionStore;
 use tokio::runtime::Handle;
-use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 
 use crate::Services;
@@ -56,6 +51,7 @@ use crate::run_history::RunHistory;
 use crate::views::keyvalue_dialogs::{clipboard_refusal, key_menu};
 use crate::views::keyvalue_list::type_badge;
 use crate::views::keyvalue_view::KeyValueView;
+use crate::views::keyvalue_writer::Writer;
 
 const FILTER_DELAY: Duration = Duration::from_millis(300);
 /// Commands that the preview shows.
@@ -94,66 +90,6 @@ pub(super) enum Target {
 impl Target {
     fn is_new(&self) -> bool {
         matches!(self, Self::New | Self::NewIn(_))
-    }
-}
-
-/// The one way in which a tab changes a key.
-#[derive(Clone)]
-pub(super) struct Writer {
-    runtime: Handle,
-    manager: Arc<ConnectionManager>,
-    store: Arc<ConnectionStore>,
-    history: Entity<RunHistory>,
-    database: String,
-}
-
-impl Writer {
-    /// Sends `change` once. `edited` is the connection that the user made it on. It goes on, and
-    /// is recorded, also when the tab is closed.
-    pub(super) fn apply(
-        &self,
-        edited: ConnectionConfig,
-        change: KvKeyChange,
-        cx: &mut App,
-    ) -> oneshot::Receiver<Result<KvApplyOutcome, String>> {
-        let run = NewRun {
-            connection_id: edited.id.clone(),
-            connection_name: edited.name.clone(),
-            database: self.database.clone(),
-            source: Source::Query,
-            sql: change.summary_lines().join("\n"),
-            at_ms: now_ms(),
-            duration_ms: 0,
-            outcome: Outcome::Affected(change.ops.len() as u64),
-        };
-        let started = Instant::now();
-        let job = self.runtime.spawn(send(
-            self.manager.clone(),
-            self.store.clone(),
-            edited,
-            self.database.clone(),
-            change,
-        ));
-        let history = self.history.clone();
-        let (answer, receiver) = oneshot::channel();
-        cx.spawn(async move |cx| {
-            let outcome = job.await.unwrap_or_else(|e| {
-                Err(format!(
-                    "Background save failed: {e}. The change {MAYBE_SAVED}"
-                ))
-            });
-            if outcome == Ok(KvApplyOutcome::Applied) {
-                let run = NewRun {
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    ..run
-                };
-                history.update(cx, |history, cx| history.record(run, cx));
-            }
-            // Nobody waits for it when the tab is closed.
-            answer.send(outcome).ok();
-        })
-        .detach();
-        receiver
     }
 }
 
@@ -294,13 +230,7 @@ impl KeyValueEditor {
                 InputEvent::Focus | InputEvent::Blur => {}
             }),
         );
-        let writer = Writer {
-            runtime: services.runtime.clone(),
-            manager: services.manager.clone(),
-            store: services.store.clone(),
-            history,
-            database: worktree.database.clone(),
-        };
+        let writer = Writer::new(services, history, worktree.database.clone());
         Self {
             view,
             worktree,
@@ -1927,29 +1857,6 @@ impl Render for KeyValueEditor {
 
 fn text_bytes(text: &str) -> KvBytes {
     KvBytes(text.into())
-}
-
-/// Sends a save. `edited` is the connection that the edits were made on: connecting can take so
-/// long that its settings change meanwhile.
-async fn send(
-    manager: Arc<ConnectionManager>,
-    store: Arc<ConnectionStore>,
-    edited: ConnectionConfig,
-    database: String,
-    change: KvKeyChange,
-) -> Result<KvApplyOutcome, String> {
-    let driver = manager
-        .driver(&edited.id)
-        .await
-        .map_err(|e| e.to_string())?;
-    let now = store.get(&edited.id).map_err(|e| e.to_string())?;
-    if let Some(why) = refusal(&edited, now.as_ref()) {
-        return Err(why.into());
-    }
-    driver
-        .kv_apply(&database, change)
-        .await
-        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 pub(crate) mod database_panel;
 mod db_tree_view;
 mod explorer_pane;
+mod flush;
 mod sidebar;
 pub(crate) mod workspace_pane;
 
@@ -56,6 +57,7 @@ use manta_app::mcp::{
 };
 use manta_app::sql_complete::CompletionSchema;
 use manta_app::query_library::QueryLibrary;
+use manta_app::keyvalue::dialogs::Dialogs;
 use manta_app::keyvalue::keyspace_counts;
 use manta_app::layout::{SplitAxis, SplitNode};
 use manta_app::state::{
@@ -189,6 +191,7 @@ use crate::views::tabular_grid::{
 };
 use crate::views::window_frame;
 use explorer_pane::{ConnDropTarget, DraggedConnection, DraggedGroup};
+use flush::FlushConfirm;
 use workspace_pane::{DraggedLayout, DraggedObject, DraggedTab, TabDrag};
 
 /// Size of a new agent PTY until the terminal view lays out and resizes it.
@@ -401,6 +404,7 @@ pub struct Shell {
     update_restart_confirm: Option<UpdateRestartConfirm>,
     /// The open table lifecycle confirm dialog (`Rename`, `Truncate`, `Drop`).
     table_confirm: Option<TableOpConfirm>,
+    flush: Dialogs<FlushConfirm>,
     /// The open "New Collection…" modal (`DataModel::Document`).
     new_collection_dialog: Option<NewCollectionDialog>,
     /// Abort handle for an in-flight `db.createCollection(...)` job.
@@ -749,6 +753,7 @@ impl Shell {
             close_export_confirm: None,
             update_restart_confirm: None,
             table_confirm: None,
+            flush: Dialogs::default(),
             new_collection_dialog: None,
             new_collection_abort: None,
             table_op_generation: 0,
@@ -4448,6 +4453,7 @@ impl Shell {
         if self.close_export_confirm.is_some()
             || self.delete_confirm.is_some()
             || self.table_confirm.is_some()
+            || self.flush.is_open()
         {
             return;
         }
@@ -4466,13 +4472,17 @@ impl Shell {
         cx.notify();
     }
 
-    /// Whether the Table, Document, Query, or Result tab at `slot` is running an export.
+    /// Whether the Table, Document, KeyValue, Query, or Result tab at `slot` is running an export.
     fn exporting(&self, slot: &(WorktreeKey, TabId), cx: &App) -> bool {
         self.tables
             .get(slot)
             .is_some_and(|(v, _)| v.read(cx).exporting())
             || self
                 .documents
+                .get(slot)
+                .is_some_and(|(v, _)| v.read(cx).exporting())
+            || self
+                .keyvalues
                 .get(slot)
                 .is_some_and(|(v, _)| v.read(cx).exporting())
             || self
@@ -4696,7 +4706,7 @@ impl Shell {
         }
     }
 
-    /// Opens the Export dialog of the active Table, Document, Query, or Result tab, when its Export is enabled.
+    /// Opens the Export dialog of the active Table, Document, KeyValue, Query, or Result tab, when its Export is enabled.
     fn export_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(slot) = self.active_export_slot(cx) else {
             return;
@@ -4705,6 +4715,8 @@ impl Shell {
             view.update(cx, |v, cx| v.open_export(window, cx));
         } else if let Some((view, _)) = self.documents.get(&slot) {
             view.update(cx, |v, cx| v.request_export(window, cx));
+        } else if let Some((view, _)) = self.keyvalues.get(&slot) {
+            view.update(cx, |v, cx| v.request_export(None, window, cx));
         } else if let Some((view, _)) = self.queries.get(&slot) {
             view.update(cx, |v, cx| v.open_export(window, cx));
         } else if let Some((view, _)) = self.results.get(&slot) {
@@ -4712,8 +4724,8 @@ impl Shell {
         }
     }
 
-    /// Opens the Export dialog for `object` in `key` (activating or opening its Table or Document
-    /// tab). Does nothing on a key-value connection, which has no key export yet.
+    /// Opens the Export dialog for `object` in `key` (activating or opening its Table, Document or
+    /// KeyValue tab).
     pub(crate) fn export_table(
         &mut self,
         key: WorktreeKey,
@@ -4735,7 +4747,18 @@ impl Shell {
                 cx.notify();
                 return;
             }
-            DataModel::KeyValue => return,
+            DataModel::KeyValue => {
+                let tab_id = self.state.worktree_mut(&key).open_keyvalue(object.clone());
+                self.sync_inspector_flags(cx);
+                if self.state.active_worktree_key() == Some(&key) {
+                    self.ensure_keyvalue_views(window, cx);
+                }
+                if let Some((view, _)) = self.keyvalues.get(&(key, tab_id)) {
+                    view.update(cx, |v, cx| v.request_export(Some(object), window, cx));
+                }
+                cx.notify();
+                return;
+            }
         }
         let tab_id = self.state.worktree_mut(&key).open_object(object);
         self.sync_inspector_flags(cx);
@@ -4748,7 +4771,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// The active tab's key when it is a Table, Document, Query, or Result tab whose Export is enabled.
+    /// The active tab's key when it is a Table, Document, KeyValue, Query, or Result tab whose Export is enabled.
     fn active_export_slot(&self, cx: &App) -> Option<(WorktreeKey, TabId)> {
         let key = self.state.active_worktree_key()?;
         let slot = (key.clone(), self.state.worktree(key)?.active_tab()?);
@@ -4758,6 +4781,10 @@ impl Shell {
             .is_some_and(|(v, _)| v.read(cx).can_export())
             || self
                 .documents
+                .get(&slot)
+                .is_some_and(|(v, _)| v.read(cx).can_export())
+            || self
+                .keyvalues
                 .get(&slot)
                 .is_some_and(|(v, _)| v.read(cx).can_export())
             || self
@@ -6000,6 +6027,7 @@ impl Shell {
             || self.close_export_confirm.is_some()
             || self.update_restart_confirm.is_some()
             || self.table_confirm.is_some()
+            || self.flush.is_open()
             || self.new_collection_dialog.is_some()
             || self.has_active_view_modal_open(cx)
     }
@@ -6027,6 +6055,10 @@ impl Shell {
         }
         if let Some(confirm) = &self.table_confirm {
             confirm.cancel_focus.focus(window, cx);
+            return;
+        }
+        if let Some(confirm) = self.flush.current() {
+            confirm.focus_first(window, cx);
             return;
         }
         if let Some(dialog) = &self.new_collection_dialog {
@@ -6198,6 +6230,8 @@ impl Shell {
             if !confirm.running {
                 self.cancel_table_op(window, cx);
             }
+        } else if self.flush.is_open() {
+            self.close_flush(window, cx);
         } else if let Some(dialog) = &self.new_collection_dialog {
             if !dialog.running {
                 self.cancel_new_collection(window, cx);
@@ -7367,6 +7401,7 @@ impl Shell {
             || self.group_delete_confirm.is_some()
             || self.close_export_confirm.is_some()
             || self.table_confirm.is_some()
+            || self.flush.is_open()
             || self.import_modal.is_some()
             || self.settings_page.is_some()
             || self.shortcuts_dialog.is_some()
@@ -8818,6 +8853,12 @@ impl Shell {
             }
             self.table_op_generation = self.table_op_generation.wrapping_add(1);
             self.table_confirm = None;
+        }
+        // A flush that was sent goes on, and is recorded.
+        if let Some(flush) = self.flush.id()
+            && self.flush.current().is_some_and(|c| c.key.connection_id == id)
+        {
+            self.flush.close(flush);
         }
         if self
             .new_collection_dialog
@@ -11791,6 +11832,7 @@ impl Render for Shell {
             .when_some(self.table_confirm.as_ref(), |d, confirm| {
                 d.child(confirm_dialog::render_table_op(confirm, window, cx))
             })
+            .children(self.render_flush(window, cx))
             .when_some(self.new_collection_dialog.as_ref(), |d, dialog| {
                 d.child(confirm_dialog::render_new_collection(dialog, window, cx))
             })

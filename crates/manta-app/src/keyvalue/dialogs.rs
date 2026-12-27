@@ -13,6 +13,22 @@ pub enum Leave {
     Refresh,
     /// Opens the dialog of an action on the selected key.
     Act(KeyAction, KvBytes),
+    /// Opens the dialog to delete the keys that match this pattern: the selected key is one.
+    DeleteMatching(String),
+}
+
+impl Leave {
+    fn opens_dialog(&self) -> bool {
+        matches!(self, Self::Act(..) | Self::DeleteMatching(_))
+    }
+
+    /// Whether the selected key is to be deleted next, so that nobody saves it.
+    pub fn deletes(&self) -> bool {
+        matches!(
+            self,
+            Self::Act(KeyAction::Delete, _) | Self::DeleteMatching(_)
+        )
+    }
 }
 
 /// Names one opening of a dialog, so that an answer finds the dialog that asked.
@@ -38,18 +54,21 @@ impl<D> Default for Dialogs<D> {
 }
 
 impl<D> Dialogs<D> {
-    /// Opens a dialog, unless one is open. An action that waits is dropped: its dialog would open
-    /// over this one.
+    /// Opens a dialog, unless one is open.
     pub fn open(&mut self, dialog: D) -> Option<DialogId> {
         if self.is_open() {
             return None;
         }
-        self.waiting
-            .take_if(|leave| matches!(leave, Leave::Act(..)));
+        self.drop_waiting_dialog();
         self.last += 1;
         let id = DialogId(self.last);
         self.open = Some((id, dialog));
         Some(id)
+    }
+
+    /// An action that waits is dropped when a dialog opens: its own would open over it.
+    pub fn drop_waiting_dialog(&mut self) {
+        self.waiting.take_if(|leave| leave.opens_dialog());
     }
 
     pub fn is_open(&self) -> bool {
@@ -81,7 +100,7 @@ impl<D> Dialogs<D> {
 
     /// Keeps `leave` for later. An open dialog refuses an action.
     pub fn wait(&mut self, leave: Leave) {
-        if !(self.is_open() && matches!(leave, Leave::Act(..))) {
+        if !(self.is_open() && leave.opens_dialog()) {
             self.waiting = Some(leave);
         }
     }
@@ -177,6 +196,11 @@ mod tests {
         assert_eq!(dialogs.take_waiting(), None);
         assert_eq!(dialogs.current(), Some(&"b"));
 
+        let mut dialogs = Dialogs::default();
+        dialogs.wait(Leave::DeleteMatching("a:*".into()));
+        dialogs.open("b");
+        assert_eq!(dialogs.take_waiting(), None);
+
         // Another key or a refresh opens nothing, so it goes on after the save.
         for leave in [Leave::Select(Some(key("c"))), Leave::Refresh] {
             let mut dialogs = Dialogs::default();
@@ -190,12 +214,21 @@ mod tests {
     fn nothing_opens_over_an_open_dialog() {
         let mut dialogs = Dialogs::default();
         let first = dialogs.open("b").unwrap();
-        dialogs.wait(rename("a"));
-        assert_eq!(dialogs.waiting(), None, "it would open over this one");
+        for leave in [rename("a"), Leave::DeleteMatching("a:*".into())] {
+            dialogs.wait(leave);
+            assert_eq!(dialogs.waiting(), None, "it would open over this one");
+        }
         assert_eq!(dialogs.open("a"), None);
         assert_eq!((dialogs.id(), dialogs.current()), (Some(first), Some(&"b")));
         assert_eq!(dialogs.close(first), Some("b"));
         assert!(dialogs.open("a").is_some());
+    }
+
+    #[test]
+    fn edits_of_a_key_that_is_deleted_next_are_not_saved() {
+        assert!(Leave::Act(KeyAction::Delete, key("a")).deletes());
+        assert!(Leave::DeleteMatching("a:*".into()).deletes());
+        assert!(![rename("a"), Leave::Refresh].iter().any(Leave::deletes));
     }
 
     #[test]

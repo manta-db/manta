@@ -60,17 +60,17 @@ pub fn save_block(
     }
 }
 
-/// Why a save of edits that were made on `edited` must not start, when its settings are `now`.
+/// Why nothing that the user asked for on `edited` may be sent, when its settings are `now`.
 /// `None` for `now` means that the connection was deleted.
 pub fn refusal(edited: &ConnectionConfig, now: Option<&ConnectionConfig>) -> Option<&'static str> {
     let Some(now) = now else {
-        return Some("The connection was deleted. Nothing was saved.");
+        return Some("The connection was deleted.");
     };
     let change = classify_change(edited, now, false);
     if now.access_mode == AccessMode::ReadOnly {
-        Some("The connection is now read-only. Nothing was saved.")
+        Some("The connection is now read-only.")
     } else if change.details {
-        Some("The connection settings have changed. Nothing was saved.")
+        Some("The connection settings have changed.")
     } else {
         None
     }

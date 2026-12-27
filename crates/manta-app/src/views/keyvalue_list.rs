@@ -26,6 +26,7 @@ use manta_app::ui::theme_runtime::{
 use manta_app::ui::tokens::{GridMetrics, Palette, TypeRole};
 use manta_core::keyvalue::KvType;
 
+use crate::views::keyvalue_delete::folder_menu;
 use crate::views::keyvalue_dialogs::key_menu;
 use crate::views::keyvalue_view::KeyValueView;
 
@@ -331,6 +332,7 @@ impl KeyValueView {
             .pl(ui_rem(INDENT * depth));
         match row {
             KeyRow::Folder {
+                path,
                 label,
                 count,
                 partial,
@@ -346,6 +348,7 @@ impl KeyValueView {
                                 small(div()).child(format!("{}{more}", thousands(count as u64))),
                             ),
                     )
+                    .context_menu(folder_menu(cx.weak_entity(), path))
                     .into_any_element()
             }
             KeyRow::Key { info, label, .. } => {

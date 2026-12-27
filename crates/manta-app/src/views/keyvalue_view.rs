@@ -13,6 +13,7 @@ use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_pane
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::connection_edit::classify_change;
+use manta_app::export::dialog::ExportOrigin;
 use manta_app::keyvalue::action::KeyAction;
 use manta_app::keyvalue::dialogs::{Dialogs, Leave};
 use manta_app::keyvalue::keys::{KeyRow, KeyTtl, RowId};
@@ -41,12 +42,13 @@ use tokio::task::AbortHandle;
 use crate::Services;
 use crate::run_history::RunHistory;
 use crate::views::HoistedModalChanged;
-use crate::views::keyvalue_dialogs::KeyDialog;
+use crate::views::export_controller::{ExportController, ExportSource};
+use crate::views::keyvalue_dialogs::TabDialog;
 use crate::views::keyvalue_editor::{KeyValueEditor, KeyValueEditorEvent};
 
 const SEARCH_DELAY: Duration = Duration::from_millis(300);
 /// The separator of the sidebar's keyspaces.
-const SEPARATOR: &str = ":";
+pub(super) const SEPARATOR: &str = ":";
 /// Widths at 100% UI scale.
 const LIST_WIDTH: f32 = 420.0;
 const LIST_MIN_WIDTH: f32 = 220.0;
@@ -93,10 +95,13 @@ pub struct KeyValueView {
     pub(super) selected: Option<KvBytes>,
     pub(super) editor: Entity<KeyValueEditor>,
     /// The dialog of an action, and what waits until the edits of the selected key are left.
-    pub(super) dialogs: Dialogs<KeyDialog>,
+    pub(super) dialogs: Dialogs<TabDialog>,
     /// Whether to save the edits is asked before what waits.
     asking: bool,
     dialog_focus: FocusHandle,
+    export: ExportController<Self>,
+    /// What the last export was asked for, so that Retry exports the same keys.
+    export_pattern: String,
     pub(super) split: Entity<ResizableState>,
     /// Repaints a TTL that counts down.
     tick: Option<Task<()>>,
@@ -186,6 +191,8 @@ impl KeyValueView {
             dialogs: Dialogs::default(),
             asking: false,
             dialog_focus: cx.focus_handle(),
+            export: ExportController::new(|v| &mut v.export, Self::export_source),
+            export_pattern: String::new(),
             split: cx.new(|_| ResizableState::default()),
             tick: None,
             _search_events: search_events,
@@ -395,17 +402,25 @@ impl KeyValueView {
                 cx.emit(KeyValueViewEvent::SelectionChanged(name));
             }
             Some(Leave::Act(action, key)) => {
-                self.editor.update(cx, |editor, cx| {
-                    if editor.has_edits() {
-                        editor.discard(cx);
-                    }
-                });
+                self.drop_edits(cx);
                 self.open_dialog(action, Some(key), window, cx);
+            }
+            Some(Leave::DeleteMatching(pattern)) => {
+                self.drop_edits(cx);
+                self.open_delete_matching(pattern, window, cx);
             }
             Some(Leave::Refresh) => self.editor.update(cx, |editor, cx| editor.reload(cx)),
             None => {}
         }
         cx.notify();
+    }
+
+    fn drop_edits(&mut self, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| {
+            if editor.has_edits() {
+                editor.discard(cx);
+            }
+        });
     }
 
     /// Stays with the selected key.
@@ -477,14 +492,18 @@ impl KeyValueView {
     }
 
     pub fn saving(&self, cx: &App) -> bool {
-        self.editor.read(cx).saving() || self.dialogs.current().is_some_and(|d| d.running)
+        let dialog = self.dialogs.current().and_then(TabDialog::key);
+        self.editor.read(cx).saving() || dialog.is_some_and(|d| d.running)
     }
 
     pub fn has_dialog(&self) -> bool {
-        self.asking || self.dialogs.is_open()
+        self.asking || self.dialogs.is_open() || self.export.dialog().is_some()
     }
 
     pub fn focus_dialog(&self, window: &mut Window, cx: &mut App) {
+        if let Some(dialog) = self.export.dialog() {
+            return dialog.read(cx).first_focus().focus(window, cx);
+        }
         match self.dialogs.current() {
             Some(dialog) if !self.asking => dialog.focus_first(window, cx),
             _ => self.dialog_focus.focus(window, cx),
@@ -500,6 +519,60 @@ impl KeyValueView {
     ) -> Option<AnyElement> {
         self.render_leave_dialog(entity, window, cx)
             .or_else(|| self.render_key_dialog(entity, window, cx))
+            .or_else(|| self.render_delete_matching(entity, window, cx))
+            .or_else(|| Some(self.export.dialog()?.into_any_element()))
+    }
+
+    // -------------------------------------------------------------------------
+    // Export
+    // -------------------------------------------------------------------------
+
+    /// The pattern of the search box.
+    fn current_pattern(&self, cx: &App) -> String {
+        search_pattern(&self.search.read(cx).value())
+    }
+
+    pub fn can_export(&self) -> bool {
+        !self.export.running() && !self.has_dialog()
+    }
+
+    pub fn exporting(&self) -> bool {
+        self.export.running()
+    }
+
+    /// Opens the Export dialog for `pattern`, or for the current search.
+    pub fn request_export(
+        &mut self,
+        pattern: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_export() {
+            return;
+        }
+        self.dialogs.drop_waiting_dialog();
+        self.export_pattern = pattern.unwrap_or_else(|| self.current_pattern(cx));
+        let source = self.export_source();
+        self.export.open(source, window, cx);
+    }
+
+    fn export_source(&self) -> Option<ExportSource> {
+        let engine = self.connection.engine;
+        let (database, name) = (&self.key.database, &self.connection.name);
+        Some(ExportSource {
+            origin: ExportOrigin::Keys {
+                pattern: self.export_pattern.clone(),
+            },
+            engine,
+            subtitle: format!("{database} · {name} ({})", engine.spec().label),
+            columns: Vec::new(),
+            rows: Vec::new(),
+            structure: None,
+            manager: self.manager.clone(),
+            connection_id: self.key.connection_id.clone(),
+            database: database.clone(),
+            runtime: self.runtime.clone(),
+        })
     }
 
     /// The question before the edits are left.
@@ -517,10 +590,7 @@ impl KeyValueView {
             count => format!("{count} changes"),
         };
         // Nobody saves what is deleted next.
-        let deletes = matches!(
-            self.dialogs.waiting(),
-            Some(Leave::Act(KeyAction::Delete, _))
-        );
+        let deletes = self.dialogs.waiting().is_some_and(Leave::deletes);
         let block = editor.save_block().filter(|_| !deletes);
         let answer = |save: Option<bool>| {
             let view = entity.downgrade();
@@ -601,6 +671,12 @@ impl KeyValueView {
         )
     }
 
+    pub(super) fn type_filter_label(&self) -> Option<&'static str> {
+        let filter = self.scan.type_filter.as_ref()?;
+        let (label, _) = type_filters(true).find(|(_, kv_type)| kv_type == filter)?;
+        Some(label)
+    }
+
     fn set_type_filter(&mut self, kv_type: Option<KvType>, cx: &mut Context<Self>) {
         self.search(kv_type, cx);
     }
@@ -628,9 +704,7 @@ impl KeyValueView {
     fn render_toolbar(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let scanning = self.scan.running();
         let filter = self.scan.type_filter.clone();
-        let filter_label = type_filters(true)
-            .find(|(_, kv_type)| Some(kv_type) == filter.as_ref())
-            .map_or("All types", |(label, _)| label);
+        let filter_label = self.type_filter_label().unwrap_or("All types");
         let (view, has_json) = (cx.entity().downgrade(), self.has_json);
         let type_menu = outline_button("kv-type", filter_label, None)
             .dropdown_caret(true)
@@ -664,6 +738,20 @@ impl KeyValueView {
             .disabled(block.is_some())
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.start_action(KeyAction::New, None, window, cx);
+            }));
+        let export = icon_button("kv-export", IconName::Download, "Export…")
+            .size(ButtonSize::IconSm)
+            .disabled(!self.can_export())
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.request_export(None, window, cx);
+            }));
+        let block = self.delete_block(&self.current_pattern(cx), cx);
+        let delete = icon_button("kv-delete-all", IconName::Trash, "Delete matching keys…")
+            .size(ButtonSize::IconSm)
+            .tooltip(block.unwrap_or("Delete matching keys…"))
+            .disabled(block.is_some())
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.start_delete_matching(this.current_pattern(cx), window, cx);
             }));
         let modes = [(true, "Tree"), (false, "List")].map(|(tree, label)| {
             MantaButton::new(label)
@@ -704,6 +792,8 @@ impl KeyValueView {
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start_scan(cx))),
             )
             .child(new_key)
+            .child(export)
+            .child(delete)
             .child(segmented_switch(p, modes))
     }
 }
@@ -727,7 +817,7 @@ impl Render for KeyValueView {
             .bg(rgb(p.panel))
             .child(self.render_toolbar(&p, cx))
             .child(
-                div().flex_1().min_h_0().child(
+                div().relative().flex_1().min_h_0().child(
                     h_resizable("kv-split")
                         .with_state(&self.split)
                         .child(
@@ -741,7 +831,9 @@ impl Render for KeyValueView {
                                 .size_range(px(DETAIL_MIN_WIDTH * scale)..Pixels::MAX)
                                 .child(self.editor.clone()),
                         ),
-                ),
+                )
+                .children(self.export.render_toast(cx)),
             )
+            .children(self.export.render_strip(cx))
     }
 }

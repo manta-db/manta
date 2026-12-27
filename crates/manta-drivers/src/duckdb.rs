@@ -1425,7 +1425,8 @@ fn infer_duckdb_parquet_type(col: &ColumnInfo, rows: &[Vec<Value>], idx: usize) 
     let mut saw_bool = false;
     let mut saw_bytes = false;
     let mut saw_text = false;
-    for row in rows.iter().take(256) {
+    // All rows: a later one that does not fit the type would end the export.
+    for row in rows {
         match row.get(idx) {
             None | Some(Value::Null) => {}
             Some(Value::Int(_)) => saw_int = true,
@@ -1518,6 +1519,26 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn parquet_export_writes_text_after_many_rows_of_bytes() {
+        let col = ColumnInfo { name: "value".into(), data_type: "json".into(), ..Default::default() };
+        let mut rows = vec![vec![Value::Bytes(vec![0xff, 0x00])]; 300];
+        rows.push(vec![Value::Text("tên \\ \n".into())]);
+        let bytes = write_parquet_bytes(&[col], &rows).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mixed.parquet");
+        std::fs::write(&file, &bytes).unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        let sql = format!(
+            "SELECT value, count(*) FROM read_parquet('{}') GROUP BY value ORDER BY 2",
+            file.to_string_lossy()
+        );
+        let mut statement = conn.prepare(&sql).unwrap();
+        let read = statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        let read: Vec<(String, i64)> = read.map(|row| row.unwrap()).collect();
+        assert_eq!(read, [("tên \\ \n".into(), 1), (r"\xFF\x00".into(), 300)]);
     }
 
     #[test]

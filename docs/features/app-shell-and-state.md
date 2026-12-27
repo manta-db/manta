@@ -17,7 +17,8 @@
 - `crates/manta-app/src/panes/mod.rs`: `Shell` (about 11k lines). It holds all view entities, action handlers, palette items, workspace saving, update and license wiring.
 - `crates/manta-app/src/panes/workspace_pane.rs`: center rendering: tab row, layout tree, pane cards, drop overlays, approval sheet/toast, connect banners.
 - `crates/manta-app/src/panes/{sidebar.rs,explorer_pane.rs,db_tree_view.rs,database_panel.rs}`: Explorer sidebar pieces.
-- `crates/manta-app/src/views/{keyvalue_view.rs,keyvalue_list.rs,keyvalue_editor.rs,keyvalue_grid.rs,keyvalue_dialogs.rs}`: key browser of a `KeyValue` tab, the editors of the value and the actions on a key.
+- `crates/manta-app/src/views/{keyvalue_view.rs,keyvalue_list.rs,keyvalue_editor.rs,keyvalue_grid.rs,keyvalue_dialogs.rs,keyvalue_delete.rs,keyvalue_writer.rs}`: key browser of a `KeyValue` tab, the editors of the value, the actions on a key, delete by pattern, and `Writer`, which sends every change.
+- `crates/manta-app/src/panes/flush.rs`: Flush Database of the sidebar.
 - `crates/manta-app/src/views/command_palette.rs`: palette view and `PaletteState`.
 - `crates/manta-app/src/views/plus_menu.rs`: "+" menu popover and `PlusMenuState`.
 - `crates/manta-app/src/views/shortcuts_dialog.rs`: Keyboard Shortcuts modal with search and click-to-rebind.
@@ -96,7 +97,7 @@ Value editors: `KeyValueEditor` (`views/keyvalue_editor.rs`; `views/keyvalue_gri
 - The form for a new element is staged by Add. Preview and Save stage it only if it is complete (`KeyValue::add_new`): an empty value needs Add. Until then the form stays open, counts as a change, and refuses to make room for another row (`leave_input`). Enter goes to the next input.
 - `JsonTree` (`keyvalue::json_tree`) edits the text of a RedisJSON document, not a `serde_json::Value`, so large numbers and duplicate names stay as they are. The id of a node is its path, with a number for members that share a name. The document is saved whole.
 - The field TTL column appears only when `KvCapabilities::hash_field_ttl` is known to be true.
-- Save: `KeyValue::start_save` checks `save_block`. `Writer::apply` is the one way in which the tab changes a key. Its `send` reads the connection from the store again and checks `refusal` right before `kv_apply`: the connection must exist, allow writes and still point to the same server. Editing and a second save are blocked while a save runs.
+- Save: `KeyValue::start_save` checks `save_block`. `Writer::apply` is the one way in which the tab changes a key. Its `send` calls `check` right before `kv_apply`. `check` reads the connection from the store again and asks `refusal`: the connection must exist, allow writes and still point to the same server. Delete by pattern and Flush use the same `check`. Editing and a second save are blocked while a save runs.
 - `Applied` records `KvKeyChange::summary_lines` in the run history (names and sizes, no values or members), drops the edits, reads the value again and updates the row in the key list. A conflict or an error keeps the edits and offers only Discard and reload. A save is never sent again by itself, and failed saves are not recorded. If the save may have worked (`MAYBE_SAVED`), the notice warns about new list items and stream entries with an automatic ID, which a second save would add twice, and about deleted list items, because an equal item can have moved to their index (`KeyValue::save_failure`). That warning stays with later errors until the edits are saved or dropped.
 - The task of `Writer::apply` is detached and holds the `RunHistory`. Another key, a hidden tab or a closed tab does not abort it.
 - Selecting another key or refreshing the value with edits asks Save, Discard or Stay. Save goes on only after `Applied`. Closing the tab asks through `CloseReason::Unsaved`, or `CloseReason::Saving` while a save or an action runs. "Close others" keeps tabs with edits open. Another pattern or type and a refresh of the key list ask nothing: the key and its edits stay.
@@ -114,6 +115,16 @@ Key actions: `views/keyvalue_dialogs.rs` has the menu of a key (`key_menu`, for 
 - Closing a dialog after an unknown result scans the key list again (`refresh_after`).
 - Names are edited as Text or Hex. A name opens as Hex if it is not UTF-8 or has control characters, because the one-line box drops line breaks and tabs. For the same reason, the boxes for names and fields refuse a paste with these characters (`paste_refusal`). Names are never trimmed.
 - After `Applied` the view changes the key list without a new scan (`show_change`). A new or renamed key is listed also when the pattern does not match it. `KeyScan::key_changed` drops a page that was read before the change. `KeyspaceChanged` updates the counts of the sidebar. Another open tab can stay old.
+
+Delete by pattern: `views/keyvalue_delete.rs` has the dialog (`PatternDialog`) and the menu of a folder. `PatternDelete`, `delete_matching` and the texts of the results are in `manta_app::keyvalue`.
+- It starts from a folder (`folder_pattern` escapes the name, so it matches exactly the keys of that folder) or from the toolbar for the current search. For `*` it is not offered: that is Flush Database.
+- Pattern, connection and database are fixed when the dialog opens. The type filter of the list does not limit the delete, and the dialog says so when one is set. On Prod the pattern must be typed as the dialog shows it, without trimming.
+- `delete_matching` deletes the keys of a page before it asks for the next page. It calls `progress` and looks at `stop` before each scan and each batch. `run_delete` runs `check` in `progress`: a refusal sets `stop`, and the result is `DeleteEnd::Refused`.
+- Stop, Escape, and closing the dialog or the tab let the current batch finish. The job is detached and records one entry in the run history with the pattern and the number. After Escape the number is only there.
+- `deleted_despite` reads from the error of a batch how many of its keys are gone. If the answer was lost (`MAYBE_SAVED`), the dialog and the history say "at least N keys".
+- If the pattern matches the selected key and it has edits, `Leave::DeleteMatching` asks Discard or Stay first.
+
+Flush Database: `panes/flush.rs`, from the sidebar menu of a key-value database. The dialog shows the number of keys (`DBSIZE`). On Prod the name of the database must be typed. `Writer::flush` sends `FLUSHDB ASYNC` once. After a failure the dialog offers only Close. After a flush, or if its result is unknown, `show_flushed` scans the open key tabs of the database again and reads the selected key if it has no edits.
 
 Command palette: `open_palette(filter)` gathers `palette_items` once (actions first, open tabs/agents, connections, databases, loaded tables/views/keyspaces, routines, saved queries). `search` ranks results: prefix, then word-start, then subsequence, then shorter title. Ctrl+O sets the filter to `PaletteKind::Table`.
 

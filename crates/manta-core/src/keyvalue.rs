@@ -356,6 +356,27 @@ fn missing_key_text(key: &KvBytes) -> String {
     )
 }
 
+/// What a driver answers when it deleted only some of the `count` keys of a batch.
+pub fn partly_deleted(deleted: u64, count: usize, key: &KvBytes, why: &str) -> MantaError {
+    MantaError::Driver(format!(
+        "{deleted}{OF_A_BATCH}{count} keys were deleted. '{}' was not: {why}",
+        key.display()
+    ))
+}
+
+const OF_A_BATCH: &str = " of a batch of ";
+
+/// How many keys a batch deleted that ended with `error`. A lost answer says nothing about it.
+pub fn deleted_despite(error: &MantaError) -> u64 {
+    match error {
+        MantaError::Driver(text) => text
+            .split_once(OF_A_BATCH)
+            .and_then(|(deleted, _)| deleted.parse().ok())
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
 /// Stands for a list item between `LSET` and the `LREM` that removes it, in previews.
 pub const LIST_DELETE_MARKER: &str = "__manta_deleted__";
 
@@ -715,6 +736,18 @@ mod tests {
             }],
         );
         assert_eq!(change.summary_lines(), ["HSET user:42 email <7 bytes>"]);
+    }
+
+    #[test]
+    fn a_partly_failed_batch_says_how_many_keys_it_deleted() {
+        let error = partly_deleted(3, 500, &bytes("5 of a batch of 9"), "NOPERM");
+        assert_eq!(deleted_despite(&error), 3);
+        for error in [
+            MantaError::Driver("NOPERM 7 keys".into()),
+            MantaError::Connection("3 of a batch of 5".into()),
+        ] {
+            assert_eq!(deleted_despite(&error), 0);
+        }
     }
 
     #[test]

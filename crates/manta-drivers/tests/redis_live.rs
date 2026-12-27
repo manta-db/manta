@@ -15,7 +15,7 @@ use manta_core::driver::{
 };
 use manta_core::keyvalue::{
     KvApplyOutcome, KvBytes, KvDumpEntry, KvItems, KvKeyChange, KvOp, KvReadRequest, KvScanRequest,
-    KvType, KvValuePage,
+    KvType, KvValuePage, deleted_despite,
 };
 use manta_drivers::redis::RedisDriver;
 use manta_drivers::ssh::SshTunnelManager;
@@ -1079,8 +1079,10 @@ async fn live_delete_goes_on_after_a_refused_key() {
         (drv.kv_delete(DB, &keys).await, dumped)
     })
     .await;
-    let err = deleted.unwrap_err().to_string();
-    assert!(err.contains("2 of 3") && err.contains(&b) && err.contains("NOPERM"), "{err}");
+    let err = deleted.unwrap_err();
+    assert_eq!(deleted_despite(&err), 2);
+    let err = err.to_string();
+    assert!(err.contains(&b) && err.contains("NOPERM"), "{err}");
     // A dump that leaves a key out must not look complete.
     let err = dumped.unwrap_err().to_string();
     assert!(err.contains(&b) && err.contains("NOPERM"), "{err}");

@@ -38,8 +38,38 @@ use manta_core::driver::DriverProvider as _;
 use manta_core::keyvalue::{KvApplyOutcome, KvBytes, KvKeyChange, KvKeyInfo, KvOp, KvType};
 
 use crate::views::HoistedModalChanged;
+use crate::views::keyvalue_delete::PatternDialog;
 use crate::views::keyvalue_list::type_badge;
 use crate::views::keyvalue_view::{KeyValueView, KeyValueViewEvent};
+
+/// The open dialog of a tab.
+pub(super) enum TabDialog {
+    Key(Box<KeyDialog>),
+    DeleteMatching(Box<PatternDialog>),
+}
+
+impl TabDialog {
+    pub(super) fn focus_first(&self, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Key(dialog) => dialog.focus_first(window, cx),
+            Self::DeleteMatching(dialog) => dialog.focus_first(window, cx),
+        }
+    }
+
+    pub(super) fn key(&self) -> Option<&KeyDialog> {
+        match self {
+            Self::Key(dialog) => Some(dialog),
+            Self::DeleteMatching(_) => None,
+        }
+    }
+
+    fn key_mut(&mut self) -> Option<&mut KeyDialog> {
+        match self {
+            Self::Key(dialog) => Some(dialog),
+            Self::DeleteMatching(_) => None,
+        }
+    }
+}
 
 /// The open dialog of an action.
 pub(super) struct KeyDialog {
@@ -78,7 +108,7 @@ pub(super) struct KeyDialog {
 }
 
 impl KeyDialog {
-    pub(super) fn focus_first(&self, window: &mut Window, cx: &mut App) {
+    fn focus_first(&self, window: &mut Window, cx: &mut App) {
         match self.action {
             KeyAction::New | KeyAction::Rename => {
                 self.name.update(cx, |s, cx| s.focus(window, cx));
@@ -235,6 +265,19 @@ pub(super) fn key_menu(
 
 /// What the screen knows of a key, and the actions on it.
 impl KeyValueView {
+    fn key_dialog(&self) -> Option<&KeyDialog> {
+        self.dialogs.current()?.key()
+    }
+
+    fn key_dialog_mut(&mut self) -> Option<&mut KeyDialog> {
+        self.dialogs.current_mut()?.key_mut()
+    }
+
+    /// The dialog that asked, if it is still open.
+    fn asking_key_dialog(&mut self, id: DialogId) -> Option<&mut KeyDialog> {
+        self.dialogs.get_mut(id)?.key_mut()
+    }
+
     /// The type and TTL of `key` as they are shown: of the selected key on the right side, of
     /// another one in the list.
     pub(super) fn key_info(&self, key: &KvBytes, cx: &App) -> Option<KvKeyInfo> {
@@ -364,11 +407,11 @@ impl KeyValueView {
             _facts: None,
             _input_events: input_events,
         };
-        let Some(id) = self.dialogs.open(dialog) else {
+        let Some(id) = self.dialogs.open(TabDialog::Key(Box::new(dialog))) else {
             return;
         };
         let facts = ask.then(|| self.read_facts(id, key, cx));
-        if let Some(dialog) = self.dialogs.get_mut(id) {
+        if let Some(dialog) = self.asking_key_dialog(id) {
             dialog._facts = facts;
             dialog.focus_first(window, cx);
         }
@@ -401,7 +444,7 @@ impl KeyValueView {
         cx: &mut Context<Self>,
     ) {
         // What was sent stays on the screen.
-        let Some(dialog) = self.dialogs.get_mut(id).filter(|dialog| !dialog.tried) else {
+        let Some(dialog) = self.asking_key_dialog(id).filter(|dialog| !dialog.tried) else {
             return;
         };
         match read {
@@ -427,7 +470,7 @@ impl KeyValueView {
         match event {
             InputEvent::Change => self.dialog_changed(cx),
             InputEvent::PressEnter { .. } => {
-                let Some(dialog) = self.dialogs.current() else {
+                let Some(dialog) = self.key_dialog() else {
                     return;
                 };
                 // Elsewhere in the form for a new key, the value may not be typed yet.
@@ -441,11 +484,7 @@ impl KeyValueView {
 
     fn dialog_changed(&mut self, cx: &mut Context<Self>) {
         // The warning about an unknown result stays.
-        if let Some(dialog) = self
-            .dialogs
-            .current_mut()
-            .filter(|d| d.maybe_done.is_none())
-        {
+        if let Some(dialog) = self.key_dialog_mut().filter(|d| d.maybe_done.is_none()) {
             dialog.error = None;
         }
         cx.emit(HoistedModalChanged);
@@ -457,17 +496,18 @@ impl KeyValueView {
         change: impl FnOnce(&mut KeyDialog, &mut App),
     ) {
         self.dialog_changed(cx);
-        if let Some(dialog) = self.dialogs.current_mut().filter(|dialog| !dialog.running) {
+        if let Some(dialog) = self.key_dialog_mut().filter(|dialog| !dialog.running) {
             change(dialog, cx);
         }
     }
 
     /// Closes the dialog without a change, unless one is on its way.
     fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialogs.current().is_some_and(|dialog| dialog.running) {
+        if self.key_dialog().is_some_and(|dialog| dialog.running) {
             return;
         }
-        let Some(dialog) = self.dialogs.id().and_then(|id| self.dialogs.close(id)) else {
+        let closed = self.dialogs.id().and_then(|id| self.dialogs.close(id));
+        let Some(TabDialog::Key(dialog)) = closed else {
             return;
         };
         self.list_focus.focus(window, cx);
@@ -488,7 +528,7 @@ impl KeyValueView {
 
     /// Closes the dialog of a key that was replaced, and shows the key as it is now.
     fn refresh_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = self.dialogs.current() else {
+        let Some(dialog) = self.key_dialog() else {
             return;
         };
         let (key, now) = (dialog.key.clone(), dialog.facts.now.clone());
@@ -513,14 +553,14 @@ impl KeyValueView {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(dialog) = self.dialogs.current() {
+        if let Some(dialog) = self.key_dialog() {
             let change = dialog.change(cx);
             self.send_action(change, window, cx);
         }
     }
 
     fn remove_ttl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(dialog) = self.dialogs.current() {
+        if let Some(dialog) = self.key_dialog() {
             let change = dialog.on_key(KvOp::SetTtl { ttl_ms: None });
             self.send_action(Ok(change), window, cx);
         }
@@ -533,14 +573,14 @@ impl KeyValueView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let key = match self.dialogs.current() {
+        let key = match self.key_dialog() {
             Some(dialog) if dialog.running || dialog.facts.now != KeyNow::Same => return,
             Some(dialog) => (dialog.action != KeyAction::New).then(|| dialog.key.clone()),
             None => return,
         };
         let block = self.action_block(key.as_ref(), cx);
         let writer = self.editor.read(cx).writer.clone();
-        let (Some(id), Some(dialog)) = (self.dialogs.id(), self.dialogs.current_mut()) else {
+        let (Some(id), Some(dialog)) = (self.dialogs.id(), self.key_dialog_mut()) else {
             return;
         };
         cx.emit(HoistedModalChanged);
@@ -573,13 +613,13 @@ impl KeyValueView {
     ) {
         cx.emit(HoistedModalChanged);
         if outcome != Ok(KvApplyOutcome::Applied) {
-            if let Some(dialog) = self.dialogs.get_mut(id) {
+            if let Some(dialog) = self.asking_key_dialog(id) {
                 dialog.running = false;
                 dialog.error = failure(Some(&change), outcome, &mut dialog.maybe_done);
             }
             return;
         }
-        let Some(dialog) = self.dialogs.close(id) else {
+        let Some(TabDialog::Key(dialog)) = self.dialogs.close(id) else {
             return;
         };
         self.list_focus.focus(window, cx);
@@ -678,7 +718,7 @@ impl KeyValueView {
         window: &Window,
         cx: &App,
     ) -> Option<AnyElement> {
-        let dialog = self.dialogs.current()?;
+        let dialog = self.key_dialog()?;
         let p = palette(cx);
         let (size, policy, allow_esc) = modal_spec(ModalKind::Confirm, dialog.running, false);
         let press = |act: fn(&mut Self, &mut Window, &mut Context<Self>)| {

@@ -636,6 +636,16 @@ pub(super) fn object_context_menu(
                             });
                         }),
                 );
+                let (sh, wk, ob) = (shell.clone(), key.clone(), object.clone());
+                menu = menu.separator().item(
+                    MenuItem::new("Export…")
+                        .icon(IconName::Download)
+                        .on_click(move |_, window, cx| {
+                            in_db(&sh, &wk, cx, |this, cx| {
+                                this.export_table(wk.clone(), ob.clone(), window, cx);
+                            });
+                        }),
+                );
             }
             DataModel::Tabular => {
                 menu = menu.item(

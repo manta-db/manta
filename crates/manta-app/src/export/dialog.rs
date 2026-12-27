@@ -2,6 +2,7 @@
 
 use manta_core::connection::EngineKind;
 use manta_core::driver::{DataModel, ObjectSchema, ReadSource, SortDirection, SortSpec};
+use manta_core::keyvalue::KvBytes;
 use manta_drivers::sql_util::{quote_ident, quote_qualified};
 
 use crate::grid::reconstruct_ddl;
@@ -32,6 +33,8 @@ pub enum ExportOrigin {
         shown_rows: usize,
         truncated: bool,
     },
+    /// The keys of a key-value database that match, as the server finds them.
+    Keys { pattern: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,7 +121,7 @@ impl ExportDialogModel {
 
         let sql_table = match &origin {
             ExportOrigin::Table { qualified, .. } => qualified.clone(),
-            ExportOrigin::Query { .. } => String::new(),
+            ExportOrigin::Query { .. } | ExportOrigin::Keys { .. } => String::new(),
         };
         // An untruncated result is all in memory: write it as shown, without running the
         // query again.
@@ -188,6 +191,7 @@ impl ExportDialogModel {
         match &self.origin {
             ExportOrigin::Table { object, .. } => format!("Export {object}"),
             ExportOrigin::Query { .. } => "Export query result".to_string(),
+            ExportOrigin::Keys { .. } => "Export keys".to_string(),
         }
     }
 
@@ -254,8 +258,38 @@ impl ExportDialogModel {
                     None,
                 ),
             ]),
-            ExportOrigin::Query { .. } => None,
+            ExportOrigin::Query { .. } | ExportOrigin::Keys { .. } => None,
         }
+    }
+
+    /// The pattern of exported keys, and what the user must know about the file.
+    pub fn keys_section(&self) -> Option<(String, [&'static str; 2])> {
+        let ExportOrigin::Keys { pattern } = &self.origin else {
+            return None;
+        };
+        let loss = match self.settings.format {
+            ExportFormat::Csv
+            | ExportFormat::Json
+            | ExportFormat::SqlInsert
+            | ExportFormat::Html => {
+                "Bytes that are not text are written as 0x… or \\xHH, which the file does not mark."
+            }
+            ExportFormat::Xlsx | ExportFormat::Xml => {
+                "Bytes that are not text are written as 0x… or \\xHH, which the file does not mark. \
+                 Control characters are left out."
+            }
+            ExportFormat::Markdown => {
+                "Bytes that are not text are written as 0x… or \\xHH, which the file does not mark. \
+                 Line breaks become <br>."
+            }
+            ExportFormat::Parquet => {
+                "In a column with text, bytes that are not text are written as \\xHH, which the file \
+                 does not mark."
+            }
+        };
+        let keys = "Every matching key of every type, in no order. Keys that expire during the \
+                    export are left out.";
+        Some((KvBytes(pattern.clone().into_bytes()).display(), [keys, loss]))
     }
 
     pub fn staged_hint(&self) -> Option<&'static str> {
@@ -288,6 +322,7 @@ impl ExportDialogModel {
         let base = match &self.origin {
             ExportOrigin::Table { object, .. } => object.as_str(),
             ExportOrigin::Query { .. } => "query",
+            ExportOrigin::Keys { .. } => "keys",
         };
         let base: String = base
             .chars()
@@ -313,6 +348,11 @@ impl ExportDialogModel {
                 sort: sort.clone(),
             },
             ExportOrigin::Query { sql, .. } => ReadSource::Query(sql.clone()),
+            ExportOrigin::Keys { pattern } => ReadSource::Object {
+                object: pattern.clone(),
+                filter: None,
+                sort: Vec::new(),
+            },
         })
     }
 
@@ -348,6 +388,7 @@ impl ExportDialogModel {
                 let title = match &self.origin {
                     ExportOrigin::Table { object, .. } => object.clone(),
                     ExportOrigin::Query { .. } => "Query result".into(),
+                    ExportOrigin::Keys { .. } => "Keys".into(),
                 };
                 RowWriter::Html(HtmlWriter::new(title))
             }
@@ -492,6 +533,83 @@ mod tests {
             *staged_edits = 2;
         }
         assert_eq!(m.staged_hint(), Some("Staged edits are not included"));
+    }
+
+    fn keys(format: ExportFormat) -> ExportDialogModel {
+        let settings = ExportSettings {
+            format,
+            ..ExportSettings::default()
+        };
+        let origin = ExportOrigin::Keys {
+            pattern: "a\nb:*".into(),
+        };
+        ExportDialogModel::new(origin, EngineKind::Redis, settings)
+    }
+
+    #[test]
+    fn keys_are_exported_by_pattern_alone() {
+        let m = keys(ExportFormat::Csv);
+        assert_eq!(m.title(), "Export keys");
+        assert_eq!(m.suggested_file_name(), "keys.csv");
+        assert!(m.rows_section().is_none(), "no count, sort or page");
+        assert_eq!(
+            m.source(),
+            Some(ReadSource::Object {
+                object: "a\nb:*".into(),
+                filter: None,
+                sort: Vec::new(),
+            })
+        );
+        let (pattern, notes) = m.keys_section().unwrap();
+        assert_eq!(pattern, r#""a\x0ab:*""#);
+        assert!(notes[0].contains("expire"), "{notes:?}");
+        assert!(model(query(false)).keys_section().is_none());
+    }
+
+    #[test]
+    fn keys_have_no_sql_format() {
+        let m = keys(ExportFormat::SqlInsert);
+        assert_eq!(m.settings.format, ExportFormat::Json);
+        assert!(!m.available_formats().contains(&ExportFormat::SqlInsert));
+    }
+
+    /// The value of a key can be text in one row and bytes in the next.
+    #[test]
+    fn every_key_format_writes_text_and_bytes() {
+        let column = |name: &str, data_type: &str| ColumnInfo {
+            name: name.into(),
+            data_type: data_type.into(),
+            ..Default::default()
+        };
+        let columns = [
+            column("key", "string"),
+            column("ttl", "integer"),
+            column("value", "json"),
+        ];
+        let text = [
+            Value::Text("tên \\x \u{1}\n".into()),
+            Value::Int(-1),
+            Value::Json(serde_json::json!({ "a": "\u{1}" })),
+        ];
+        let bytes = [
+            Value::Bytes(vec![0xff, 0x00]),
+            Value::Int(5),
+            Value::Bytes(vec![0xfe]),
+        ];
+        // More rows than Parquet looks at to choose the type of a column.
+        for (many, last) in [(&text, &bytes), (&bytes, &text)] {
+            let mut rows = vec![many.to_vec(); 300];
+            rows.push(last.to_vec());
+            for format in keys(ExportFormat::Csv).available_formats() {
+                let mut writer = keys(format).writer(None);
+                let mut file = Vec::new();
+                let written = writer
+                    .begin(&mut file, &columns)
+                    .and_then(|()| writer.rows(&mut file, &rows))
+                    .and_then(|()| writer.finish(&mut file));
+                assert!(written.is_ok(), "{format:?}: {written:?}");
+            }
+        }
     }
 
     #[test]

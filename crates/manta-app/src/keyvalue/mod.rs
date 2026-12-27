@@ -1,9 +1,14 @@
 //! GPUI-free models of the key-value screen.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use manta_core::driver::{QueryResult, Value};
-use manta_core::keyvalue::KvType;
+use manta_core::Result;
+use manta_core::connection::EnvTag;
+use manta_core::driver::{DriverAdapter, QueryResult, Value};
+use manta_core::keyvalue::{KvBytes, KvScanRequest, KvType, MAYBE_SAVED, deleted_despite};
+
+use crate::grid::thousands;
 
 pub mod action;
 pub mod dialogs;
@@ -30,6 +35,226 @@ pub fn search_pattern(input: &str) -> String {
     } else {
         format!("*{}*", input.replace('\\', r"\\"))
     }
+}
+
+/// The pattern of every key in a folder of the tree.
+pub fn folder_pattern(path: &str, separator: &str) -> String {
+    let mut pattern = String::new();
+    for c in path.chars().chain(separator.chars()) {
+        if matches!(c, '*' | '?' | '[' | ']' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern + "*"
+}
+
+/// Whether `pattern` is another way to write `*`. To delete all keys is a flush.
+pub fn matches_all(pattern: &str) -> bool {
+    pattern.bytes().all(|byte| byte == b'*')
+}
+
+/// A delete of every key that matches `pattern`, as its dialog shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PatternDelete {
+    pub pattern: String,
+    pub database: String,
+    pub env: EnvTag,
+}
+
+impl PatternDelete {
+    /// What the user must type first, as [`KvBytes::display`] writes it: a box with one line has
+    /// no place for a line break.
+    pub fn confirm_text(&self) -> Option<&str> {
+        (self.env == EnvTag::Prod).then_some(&*self.pattern)
+    }
+
+    pub fn can_confirm(&self, typed: &str) -> bool {
+        self.confirm_text()
+            .is_none_or(|text| typed == KvBytes(text.into()).display())
+    }
+
+    pub fn matches(&self, key: &KvBytes) -> bool {
+        Glob::new(&self.pattern).matches(&key.0)
+    }
+}
+
+/// Deletes every key that matches `pattern`, page by page, and returns how many. Calls `progress`
+/// with the number so far before each request to the server and at the end, also before an error.
+/// `progress` may set `stop`, so the caller can check there whether the job may go on.
+pub async fn delete_matching(
+    driver: &dyn DriverAdapter,
+    database: &str,
+    pattern: &str,
+    stop: &AtomicBool,
+    mut progress: impl FnMut(u64),
+) -> Result<u64> {
+    let mut deleted = 0;
+    let mut cursor = None;
+    let mut stopped = move |deleted| {
+        progress(deleted);
+        stop.load(Ordering::SeqCst)
+    };
+    loop {
+        if stopped(deleted) {
+            return Ok(deleted);
+        }
+        let request = KvScanRequest {
+            pattern: KvBytes(pattern.into()),
+            type_filter: None,
+            cursor,
+            target: DELETE_BATCH,
+        };
+        let page = driver.kv_scan(database, request).await?;
+        if stopped(deleted) {
+            return Ok(deleted);
+        }
+        let keys: Vec<KvBytes> = page.keys.into_iter().map(|info| info.key).collect();
+        if !keys.is_empty() {
+            match driver.kv_delete(database, &keys).await {
+                Ok(count) => deleted += count,
+                Err(error) => {
+                    stopped(deleted + deleted_despite(&error));
+                    return Err(error);
+                }
+            }
+        }
+        cursor = page.next_cursor;
+        if cursor.is_none() && !page.restart {
+            stopped(deleted);
+            return Ok(deleted);
+        }
+    }
+}
+
+/// Keys that one scan looks for.
+const DELETE_BATCH: usize = 500;
+
+/// What a running delete shares with its dialog.
+#[derive(Debug, Default)]
+pub struct DeleteJob {
+    pub stop: AtomicBool,
+    pub deleted: AtomicU64,
+}
+
+/// How a delete by pattern ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeleteEnd {
+    Finished,
+    /// By the user.
+    Stopped,
+    /// The connection may not be used any more, with the reason.
+    Refused(String),
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeleteResult {
+    pub deleted: u64,
+    pub end: DeleteEnd,
+}
+
+/// Runs [`delete_matching`] to its end. `check` says before each request why the connection may not
+/// be used any more.
+pub async fn run_delete(
+    driver: &dyn DriverAdapter,
+    database: &str,
+    pattern: &str,
+    job: &DeleteJob,
+    check: impl Fn() -> std::result::Result<(), String>,
+) -> DeleteResult {
+    let mut refused = None;
+    let result = delete_matching(driver, database, pattern, &job.stop, |deleted| {
+        job.deleted.store(deleted, Ordering::SeqCst);
+        if refused.is_none()
+            && let Err(why) = check()
+        {
+            refused = Some(why);
+            job.stop.store(true, Ordering::SeqCst);
+        }
+    })
+    .await;
+    let end = match (result, refused) {
+        (Err(error), _) => DeleteEnd::Failed(error.to_string()),
+        (Ok(_), Some(why)) => DeleteEnd::Refused(why),
+        (Ok(_), None) if job.stop.load(Ordering::SeqCst) => DeleteEnd::Stopped,
+        (Ok(_), None) => DeleteEnd::Finished,
+    };
+    DeleteResult {
+        deleted: job.deleted.load(Ordering::SeqCst),
+        end,
+    }
+}
+
+/// `at least 1,200 keys`: the lost answer to a batch hides how many keys it deleted.
+fn key_count(count: u64, at_least: bool) -> String {
+    let at_least = if at_least { "at least " } else { "" };
+    let keys = if count == 1 { "key" } else { "keys" };
+    format!("{at_least}{} {keys}", thousands(count))
+}
+
+pub fn progress_text(deleted: u64) -> String {
+    format!("Deleted {} so far.", key_count(deleted, false))
+}
+
+impl DeleteResult {
+    fn count(&self) -> String {
+        let lost = matches!(&self.end, DeleteEnd::Failed(error) if error.contains(MAYBE_SAVED));
+        key_count(self.deleted, lost)
+    }
+
+    /// The number, and what it means that the job did not finish.
+    pub fn text(&self) -> String {
+        let count = self.count();
+        let kept = "Deleted keys stay deleted. Other matching keys can be left.";
+        match &self.end {
+            DeleteEnd::Finished => format!("Deleted {count}."),
+            DeleteEnd::Stopped => format!("Stopped. Deleted {count}. {kept}"),
+            DeleteEnd::Refused(_) | DeleteEnd::Failed(_) => {
+                format!("The delete did not finish. Deleted {count}. {kept}")
+            }
+        }
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        match &self.end {
+            DeleteEnd::Finished | DeleteEnd::Stopped => None,
+            DeleteEnd::Refused(error) | DeleteEnd::Failed(error) => Some(error),
+        }
+    }
+
+    /// The entry in the run history. No server has a command `#`, so running it changes nothing.
+    /// An error is not part of it, because it can name a key.
+    pub fn history(&self, pattern: &str) -> String {
+        let end = match &self.end {
+            DeleteEnd::Finished => "",
+            DeleteEnd::Stopped => " (stopped)",
+            DeleteEnd::Refused(_) | DeleteEnd::Failed(_) => " (not finished)",
+        };
+        let pattern = KvBytes(pattern.into()).to_token();
+        format!("# Deleted {} matching {pattern}{end}", self.count())
+    }
+}
+
+/// Whether a flush of `database` may start after the user typed `typed`.
+pub fn can_flush(database: &str, env: EnvTag, typed: &str) -> bool {
+    env != EnvTag::Prod || typed == database
+}
+
+/// The entry of a flush in the run history, which does nothing when it runs again. `keys`: how
+/// many keys the database had before. `lost`: the answer of the server never came.
+pub fn flush_history(database: &str, keys: Option<u64>, lost: bool) -> String {
+    match (lost, keys) {
+        (false, Some(keys)) => format!("# Flushed {database}, which had {}", key_count(keys, false)),
+        (false, None) => format!("# Flushed {database}"),
+        (true, _) => format!("# Flush of {database}, result unknown. {}", flush_unknown(keys)),
+    }
+}
+
+/// How many keys a flush deleted whose answer never came: all or none.
+pub fn flush_unknown(keys: Option<u64>) -> String {
+    let of = keys.map_or(String::new(), |keys| format!(" of {}", thousands(keys)));
+    format!("At least 0{of} keys were deleted.")
 }
 
 /// A pattern that matches like `MATCH` on the server, byte by byte.
@@ -165,7 +390,19 @@ pub fn keyspace_counts(info: &QueryResult) -> HashMap<String, u64> {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    use manta_core::MantaError;
+    use manta_core::classifier::redis::parse_cli_tokens;
+    use manta_core::connection::EngineKind;
+    use manta_core::driver::{CellEdit, DriverCapabilities, PageRequest, SchemaSummary};
+    use manta_core::keyvalue::{KvKeyInfo, KvScanPage, partly_deleted};
+
+    use super::keys::{KeyList, KeyRow};
     use super::*;
+    use crate::history::{Source, rerun_start};
 
     #[test]
     fn search_pattern_examples() {
@@ -180,6 +417,437 @@ mod tests {
         ] {
             assert_eq!(search_pattern(input), pattern, "{input:?}");
         }
+    }
+
+    fn bytes(s: &str) -> KvBytes {
+        KvBytes(s.into())
+    }
+
+    fn delete(pattern: &str, env: EnvTag) -> PatternDelete {
+        PatternDelete {
+            pattern: pattern.into(),
+            database: "db1".into(),
+            env,
+        }
+    }
+
+    #[test]
+    fn a_folder_pattern_matches_only_its_folder() {
+        for (path, separator, pattern) in [
+            ("user", ":", "user:*"),
+            ("a*b", ":", r"a\*b:*"),
+            (r"a?[b]\", ":", r"a\?\[b\]\\:*"),
+            ("a:b", ":", "a:b:*"),
+            ("", ":", ":*"),
+            ("a", "*", r"a\**"),
+        ] {
+            assert_eq!(folder_pattern(path, separator), pattern);
+        }
+        let names = [
+            "a*b", "axb", "a[1]", "a1", r"a\b", r"a\\b", "a?", "ab", "a\nb", "a\tb", "a b", "tên",
+            "A*B", "^a", "a-b", "",
+        ];
+        for folder in names {
+            let delete = delete(&folder_pattern(folder, ":"), EnvTag::Local);
+            for other in names {
+                for rest in ["1", "x:y", "*", ""] {
+                    let key = bytes(&format!("{other}:{rest}"));
+                    assert_eq!(delete.matches(&key), folder == other, "{folder:?} {key:?}");
+                }
+                assert!(!delete.matches(&bytes(other)), "a key next to the folder");
+                assert!(!delete.matches(&bytes(&format!("x{folder}:1"))));
+            }
+            // Never in a folder of the tree, but the server deletes it.
+            let mut not_text = bytes(&format!("{folder}:"));
+            not_text.0.push(0xff);
+            assert!(delete.matches(&not_text));
+        }
+    }
+
+    #[test]
+    fn a_folder_pattern_matches_what_the_tree_counts() {
+        let names = [
+            "a*b:1", "axb:1", "a[1]:x", "a1:x", "a:b:1", "a:b:2", "a:b", "a::1", ":x", "::",
+            r"a:1", "a\nb:1", "a\tb:1", "tên:1", " :1", "a :1", "\"q\":1",
+        ];
+        let mut list = KeyList::new(":".into());
+        for name in names {
+            list.add(info(name), Instant::now());
+        }
+        let mut folders = 0;
+        loop {
+            let closed = list.rows(true).iter().find_map(|row| match row {
+                KeyRow::Folder { path, open: false, .. } => Some(path.clone()),
+                _ => None,
+            });
+            match closed {
+                Some(path) => list.toggle(&path),
+                None => break,
+            }
+        }
+        for row in list.rows(true).iter() {
+            if let KeyRow::Folder { path, count, .. } = row {
+                let delete = delete(&folder_pattern(path, ":"), EnvTag::Local);
+                let matching = names.iter().filter(|name| delete.matches(&bytes(name)));
+                assert_eq!(matching.count(), *count, "{path:?}");
+                folders += 1;
+            }
+        }
+        assert!(folders > 10, "{folders}");
+    }
+
+    #[test]
+    fn all_keys_are_a_flush() {
+        assert!(["*", "**", ""].into_iter().all(matches_all));
+        assert!(!["a*", r"\*", "?*", " *"].into_iter().any(matches_all));
+    }
+
+    #[test]
+    fn prod_requires_typing_the_pattern() {
+        let prod = delete("a:*", EnvTag::Prod);
+        assert_eq!(prod.confirm_text(), Some("a:*"));
+        assert!(prod.can_confirm("a:*"));
+        for typed in ["", "a:* ", " a:*", "a:", "A:*", "a:**", r#""a:*""#] {
+            assert!(!prod.can_confirm(typed), "{typed:?}");
+        }
+        for env in [EnvTag::Local, EnvTag::Staging] {
+            let delete = delete("a:*", env);
+            assert_eq!(delete.confirm_text(), None);
+            assert!(delete.can_confirm(""));
+        }
+        // As the dialog shows it.
+        let prod = delete("a\nb:*", EnvTag::Prod);
+        assert!(prod.can_confirm(r#""a\x0ab:*""#));
+        assert!(!prod.can_confirm("ab:*"));
+        assert!(delete(r"a\*b:*", EnvTag::Prod).can_confirm(r"a\*b:*"));
+        assert!(delete("a:* ", EnvTag::Prod).can_confirm("a:* "));
+    }
+
+    #[test]
+    fn prod_requires_typing_the_database() {
+        assert!(can_flush("db1", EnvTag::Prod, "db1"));
+        for typed in ["", "db", "db1 ", "DB1", "db10"] {
+            assert!(!can_flush("db1", EnvTag::Prod, typed), "{typed:?}");
+            assert!(can_flush("db1", EnvTag::Staging, typed));
+        }
+    }
+
+    fn info(name: &str) -> KvKeyInfo {
+        KvKeyInfo {
+            key: bytes(name),
+            kv_type: KvType::String,
+            ttl_ms: None,
+        }
+    }
+
+    /// Answers each scan with the next page, and remembers what was asked and deleted.
+    struct Pages {
+        pages: Vec<KvScanPage>,
+        cursors: Mutex<Vec<Option<String>>>,
+        deleted: Mutex<Vec<Vec<KvBytes>>>,
+        /// The answer to the last delete.
+        fails: Option<fn() -> MantaError>,
+    }
+
+    type Answer<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+
+    impl Pages {
+        fn new(pages: &[&[&str]]) -> Self {
+            let page = |(ix, keys): (usize, &&[&str])| KvScanPage {
+                keys: keys
+                    .iter()
+                    .map(|key| info(key))
+                    .collect(),
+                next_cursor: (ix + 1 < pages.len()).then(|| format!("c{}", ix + 1)),
+                examined: 0,
+                total_keys: 0,
+                restart: false,
+            };
+            Self {
+                pages: pages.iter().enumerate().map(page).collect(),
+                cursors: Mutex::default(),
+                deleted: Mutex::default(),
+                fails: None,
+            }
+        }
+
+        fn deleted(&self) -> Vec<String> {
+            let deleted = self.deleted.lock().unwrap();
+            deleted.iter().flatten().map(KvBytes::display).collect()
+        }
+
+        /// Runs the job. `check` gets each number and may stop it.
+        async fn run(&self, check: impl Fn(u64) -> bool) -> (Result<u64>, Vec<u64>) {
+            let (stop, mut numbers) = (AtomicBool::new(false), Vec::new());
+            let result = delete_matching(self, "db1", "k*", &stop, |deleted| {
+                numbers.push(deleted);
+                stop.fetch_or(check(deleted), Ordering::SeqCst);
+            })
+            .await;
+            numbers.dedup();
+            (result, numbers)
+        }
+    }
+
+    impl DriverAdapter for Pages {
+        fn engine(&self) -> EngineKind {
+            EngineKind::Redis
+        }
+        fn capabilities(&self) -> DriverCapabilities {
+            unimplemented!()
+        }
+        fn kv_scan<'a, 'b, 'c>(&'a self, database: &'b str, req: KvScanRequest) -> Answer<'c, KvScanPage>
+        where
+            'a: 'c,
+            'b: 'c,
+            Self: 'c,
+        {
+            assert_eq!((database, &req.pattern), ("db1", &bytes("k*")));
+            assert_eq!(req.type_filter, None);
+            let mut cursors = self.cursors.lock().unwrap();
+            let page = self.pages[cursors.len()].clone();
+            cursors.push(req.cursor);
+            Box::pin(async { Ok(page) })
+        }
+        fn kv_delete<'a, 'b, 'k, 'c>(
+            &'a self,
+            database: &'b str,
+            keys: &'k [KvBytes],
+        ) -> Answer<'c, u64>
+        where
+            'a: 'c,
+            'b: 'c,
+            'k: 'c,
+            Self: 'c,
+        {
+            assert_eq!(database, "db1");
+            let mut deleted = self.deleted.lock().unwrap();
+            let scans = self.cursors.lock().unwrap().len();
+            let page = &self.pages[scans - 1].keys;
+            assert!(page.iter().map(|info| &info.key).eq(keys), "before the next scan");
+            deleted.push(keys.to_vec());
+            let answer = match self.fails {
+                Some(error) if scans == self.pages.len() => Err(error()),
+                _ => Ok(keys.len() as u64),
+            };
+            Box::pin(async { answer })
+        }
+        fn list_databases<'a, 'c>(&'a self) -> Answer<'c, Vec<String>>
+        where
+            'a: 'c,
+            Self: 'c,
+        {
+            unimplemented!()
+        }
+        fn get_schema<'a, 'b, 'd, 'c>(
+            &'a self,
+            _: &'b str,
+            _: Option<&'d str>,
+        ) -> Answer<'c, SchemaSummary>
+        where
+            'a: 'c,
+            'b: 'c,
+            'd: 'c,
+            Self: 'c,
+        {
+            unimplemented!()
+        }
+        fn fetch_page<'a, 'b, 'c>(&'a self, _: &'b str, _: PageRequest) -> Answer<'c, QueryResult>
+        where
+            'a: 'c,
+            'b: 'c,
+            Self: 'c,
+        {
+            unimplemented!()
+        }
+        fn execute_read<'a, 'b, 'd, 'c>(
+            &'a self,
+            _: &'b str,
+            _: &'d str,
+            _: Option<usize>,
+        ) -> Answer<'c, QueryResult>
+        where
+            'a: 'c,
+            'b: 'c,
+            'd: 'c,
+            Self: 'c,
+        {
+            unimplemented!()
+        }
+        fn execute_write<'a, 'b, 'd, 'c>(&'a self, _: &'b str, _: &'d str) -> Answer<'c, QueryResult>
+        where
+            'a: 'c,
+            'b: 'c,
+            'd: 'c,
+            Self: 'c,
+        {
+            unimplemented!()
+        }
+        fn apply_edits<'a, 'b, 'd, 'e, 'c>(
+            &'a self,
+            _: &'b str,
+            _: &'d str,
+            _: &'e [CellEdit],
+        ) -> Answer<'c, u64>
+        where
+            'a: 'c,
+            'b: 'c,
+            'd: 'c,
+            'e: 'c,
+            Self: 'c,
+        {
+            unimplemented!()
+        }
+        fn close<'a, 'c>(&'a self) -> Answer<'c, ()>
+        where
+            'a: 'c,
+            Self: 'c,
+        {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_matching_goes_on_after_a_page_without_keys() {
+        let driver = Pages::new(&[&["k1", "k2"], &[], &["k3"]]);
+        let (result, numbers) = driver.run(|_| false).await;
+        assert_eq!((result.unwrap(), numbers), (3, vec![0, 2, 3]));
+        assert_eq!(driver.deleted(), ["k1", "k2", "k3"]);
+        let cursors = [None, Some("c1".into()), Some("c2".into())];
+        assert_eq!(*driver.cursors.lock().unwrap(), cursors);
+    }
+
+    #[tokio::test]
+    async fn delete_matching_starts_again_when_the_scan_must() {
+        let mut driver = Pages::new(&[&["k1"], &["k2"]]);
+        (driver.pages[0].next_cursor, driver.pages[0].restart) = (None, true);
+        assert_eq!(driver.run(|_| false).await.0.unwrap(), 2);
+        assert_eq!(*driver.cursors.lock().unwrap(), [None, None]);
+    }
+
+    #[tokio::test]
+    async fn delete_matching_stops_between_batches() {
+        let driver = Pages::new(&[&["k1", "k2"], &["k3"], &["k4"]]);
+        let (result, numbers) = driver.run(|deleted| deleted >= 2).await;
+        assert_eq!((result.unwrap(), numbers), (2, vec![0, 2]));
+        assert_eq!(driver.deleted(), ["k1", "k2"]);
+    }
+
+    #[tokio::test]
+    async fn delete_matching_checks_again_after_each_scan() {
+        // The connection changes while the first or the second scan runs.
+        for (scans, deleted) in [(1, vec![]), (2, vec!["k1"])] {
+            let driver = Pages::new(&[&["k1"], &["k2"]]);
+            let (result, _) = driver
+                .run(|_| driver.cursors.lock().unwrap().len() == scans)
+                .await;
+            assert_eq!(result.unwrap(), deleted.len() as u64);
+            assert_eq!(driver.deleted(), deleted);
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_matching_ends_with_the_number_before_a_failure() {
+        let mut driver = Pages::new(&[&["k1", "k2"], &["k3", "k4"]]);
+        driver.fails = Some(|| partly_deleted(1, 2, &KvBytes("k4".into()), "NOPERM"));
+        let (result, numbers) = driver.run(|_| false).await;
+        assert!(result.unwrap_err().to_string().contains("NOPERM"));
+        assert_eq!(numbers, [0, 2, 3]);
+        let mut driver = Pages::new(&[&["k1", "k2"], &["k3", "k4"]]);
+        driver.fails = Some(|| MantaError::Connection("lost".into()));
+        assert_eq!(driver.run(|_| false).await.1, [0, 2]);
+    }
+
+    #[tokio::test]
+    async fn a_delete_ends_when_the_connection_may_not_be_used() {
+        // One check before each request and one at the end.
+        for (allowed, deleted) in [(0, 0), (1, 0), (2, 1), (3, 1), (4, 2)] {
+            let driver = Pages::new(&[&["k1"], &["k2"], &["k3"]]);
+            let (job, checks) = (DeleteJob::default(), AtomicU64::new(0));
+            let check = || match checks.fetch_add(1, Ordering::SeqCst) < allowed {
+                true => Ok(()),
+                false => Err("The connection is now read-only.".to_string()),
+            };
+            let result = run_delete(&driver, "db1", "k*", &job, check).await;
+            let end = DeleteEnd::Refused("The connection is now read-only.".into());
+            assert_eq!(result, DeleteResult { deleted, end });
+            assert_eq!(driver.deleted().len() as u64, deleted);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_delete_says_how_it_ended() {
+        let mut driver = Pages::new(&[&["k1"], &["k2", "k3"]]);
+        let job = DeleteJob::default();
+        let result = run_delete(&driver, "db1", "k*", &job, || Ok(())).await;
+        assert_eq!((result.deleted, result.end), (3, DeleteEnd::Finished));
+
+        job.stop.store(true, Ordering::SeqCst);
+        let result = run_delete(&driver, "db1", "k*", &job, || Ok(())).await;
+        assert_eq!((result.deleted, result.end), (0, DeleteEnd::Stopped));
+
+        driver = Pages::new(&[&["k1"], &["k2", "k3"]]);
+        driver.fails = Some(|| MantaError::Connection(format!("Lost. It {MAYBE_SAVED}")));
+        let result = run_delete(&driver, "db1", "k*", &DeleteJob::default(), || Ok(())).await;
+        assert!(result.text().contains("at least 1 key"), "{result:?}");
+        assert!(result.error().is_some());
+    }
+
+    #[test]
+    fn every_end_shows_the_true_number() {
+        let lost = format!("The change {MAYBE_SAVED}");
+        for (end, count, history_end) in [
+            (DeleteEnd::Finished, "Deleted 8,000 keys.", ""),
+            (DeleteEnd::Stopped, "Deleted 8,000 keys.", " (stopped)"),
+            (
+                DeleteEnd::Refused("Read-only.".into()),
+                "Deleted 8,000 keys.",
+                " (not finished)",
+            ),
+            (
+                DeleteEnd::Failed("'secret' NOPERM".into()),
+                "Deleted 8,000 keys.",
+                " (not finished)",
+            ),
+            (
+                DeleteEnd::Failed(lost),
+                "Deleted at least 8,000 keys.",
+                " (not finished)",
+            ),
+        ] {
+            let result = DeleteResult { deleted: 8_000, end };
+            let text = result.text();
+            assert!(text.contains(count), "{text}");
+            let finished = result.end == DeleteEnd::Finished;
+            assert_eq!(text.contains("stay deleted"), !finished, "{text}");
+            let count = count.trim_end_matches('.');
+            assert_eq!(
+                result.history("a b:*"),
+                format!(r#"# {count} matching "a b:*"{history_end}"#)
+            );
+        }
+        assert_eq!(progress_text(1), "Deleted 1 key so far.");
+    }
+
+    #[test]
+    fn a_history_entry_never_runs_again_by_itself() {
+        let result = DeleteResult { deleted: 3, end: DeleteEnd::Finished };
+        for entry in [
+            result.history("user:*"),
+            result.history("a\nFLUSHALL\n*"),
+            result.history("'"),
+            flush_history("db1", Some(1_234), false),
+            flush_history("db1", None, false),
+            flush_history("db1", Some(1_234), true),
+        ] {
+            assert_eq!(entry.lines().count(), 1, "{entry}");
+            assert_eq!(parse_cli_tokens(&entry).unwrap()[0], "#", "no server has this command");
+            assert_eq!(rerun_start(Source::Query, EngineKind::Redis, &entry), None, "{entry}");
+        }
+        assert_eq!(
+            flush_history("db1", Some(1_234), true),
+            "# Flush of db1, result unknown. At least 0 of 1,234 keys were deleted."
+        );
     }
 
     #[test]
