@@ -154,7 +154,7 @@ mod tests {
         use crate::classifier::redis::{READ_ONLY_COMMANDS, is_read_only_redis_tokens};
         let reads: Vec<&str> = redis
             .lines()
-            .filter(|l| l.starts_with("- Read (`manta query`)"))
+            .filter(|l| l.starts_with("- Read ") && l.contains("(`manta query`)"))
             .flat_map(|l| l.split('`').skip(1).step_by(2))
             .filter(|c| !c.starts_with("manta "))
             .collect();
@@ -169,6 +169,7 @@ mod tests {
             assert!(READ_ONLY_COMMANDS.contains(&added), "{added}");
             assert!(reads.iter().any(|c| c.split(' ').next() == Some(added)), "{added}");
         }
+        assert!(reads.contains(&"INFO memory") && reads.contains(&"ACL LIST"), "{reads:?}");
 
         let mssql = render_skill(EngineKind::MsSql, "master", AccessMode::ReadOnly);
         assert!(mssql.contains("SELECT TOP"), "{mssql}");

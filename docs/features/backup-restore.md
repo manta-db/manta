@@ -27,7 +27,7 @@ Backs up and restores a whole database, or selected tables, for PostgreSQL, MySQ
 - `tools::ToolKind` — `PgDump`, `PgRestore`, `Psql`, `MysqlDump`, `MysqlClient`, `Sqlite3`, `DuckDbCli`, `ClickHouseClient`, `TrinoCli`, `PrestoCli`, `SnowCli`, `BigQueryCli`, `DatabricksCli`, `MongoDump`, `MongoRestore`, `Mongosh`, `RedisCli`. Methods: `display_name`, `install_hint`.
 - `tools::detect_tool(engine, kind, custom_override) -> Option<ToolInfo>` — checks the custom path, else candidate bin dirs (PATH + OS install dirs, versioned dirs newest first). For MariaDB it prefers `mariadb-*` names.
 - `tools::CommandSpec { program, args, env_additions, env_removals }`. Its `Debug` impl hides env values. `to_std_command()` applies the env changes.
-- `tools::build_pg_dump_command`, `build_pg_restore_command`, `build_mysql_dump_command`, `build_mysql_restore_command`, `build_interactive_cli_command`, `interactive_cli_tool(engine)`, `interactive_cli_refuses_read_only(engine)`.
+- `tools::build_pg_dump_command`, `build_pg_restore_command`, `build_mysql_dump_command`, `build_mysql_restore_command`, `build_interactive_cli_command`, `interactive_cli_tool(engine)`, `interactive_cli_refuses_read_only(engine)`, `interactive_cli_launch_refusal(built, now)`.
 - `tools::escape_mysql_option_value`, `format_pg_table_pattern`.
 - `temp_secrets::TempSecretDir::{new(base_dir), write_secret_file(name, bytes), path}`.
 - `keyvalue::backup::{run_kv_backup, run_kv_restore, verify_file, check_file, file_notice}`, `BackupHeader`.
@@ -84,8 +84,10 @@ Redis CLI tab (`RedisCli`, `append_redis_connection`): `redis-cli`, or `valkey-c
 - The password goes in `REDISCLI_AUTH`. `--user` is sent only with a password, as in the driver. `-n` is the open database.
 - TLS: `--sni` is the host of the connection, also through a tunnel, but not for an IP address. The client key goes to a `redis-client.key` temp file. With `danger_accept_invalid_certs` it is `--insecure`, without `--cacert`.
 - Only `redis-cli` 8.12 and later compares the certificate with the host name (`--tls-expected-peer-name`). Older versions and `valkey-cli` accept any certificate of a trusted CA, so they are refused for a TLS connection that checks certificates (`redis_cli_checks_host_name`).
-- `redis-cli` trusts only the CA file of the connection if there is one. The driver trusts the system roots too.
+- Two differences from the driver remain. `redis-cli` trusts only the CA file of the connection if there is one; the driver trusts the system roots too. And `redis-cli` accepts a certificate without a subject alternative name if its common name is the host name; the driver refuses it.
 - `redis-cli` has no read-only mode. `read_only_refusal` makes `build_cli_command` fail on Read-Only connections, disables the entry in the "+" menu and leaves it out of the command palette.
+
+`Shell::launch_db_cli` calls `interactive_cli_launch_refusal` twice, for every engine. The first call comes before the credential source and the tunnel. The second one, right before the process starts, compares with the saved connection: a CLI does not start if the connection was deleted, its details changed, or it became Read-Only since the user opened the tab.
 
 Dialog (`BackupRestoreDialog`):
 - It checks for the required tool (`refresh_tool_detection`, `ToolStatus`) and offers a custom tool path picker.

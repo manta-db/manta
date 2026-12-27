@@ -2627,6 +2627,13 @@ impl Shell {
             cx.notify();
             return;
         };
+        // Before the job asks for a password or opens a tunnel.
+        if let Some(reason) =
+            manta_app::backup::tools::interactive_cli_launch_refusal(&conn, Some(&conn))
+        {
+            self.launch_failed(&key, into, reason.into(), reason.into(), cx);
+            return;
+        }
         let tool_display = tool_kind.display_name(conn.engine).to_string();
         let install_hint = tool_kind.install_hint(conn.engine);
 
@@ -2655,7 +2662,7 @@ impl Shell {
             })
             .await
             .map_err(|e| format!("Secret load task failed: {e}"))?
-            .map_err(|e| format!("Could not resolve secrets: {e}"))?;
+            .map_err(|e| format!("Could not prepare the connection: {e}"))?;
 
             let tunnel = if conn_for_job.ssh.is_some()
                 || conn_for_job.tunnel_command.is_some()
@@ -2725,6 +2732,18 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let (label, cmd_spec, tunnel, temp_dir, into) = prepared;
+        // The password source and the tunnel can take so long that the settings change meanwhile.
+        let refusal = match self.services.store.get(&conn.id) {
+            Ok(now) => {
+                manta_app::backup::tools::interactive_cli_launch_refusal(&conn, now.as_ref())
+                    .map(String::from)
+            }
+            Err(e) => Some(format!("Could not read the connection: {e}")),
+        };
+        if let Some(reason) = refusal {
+            self.launch_failed(&key, into, reason.clone(), reason, cx);
+            return;
+        }
         let cwd = conn
             .project_repo_path
             .clone()

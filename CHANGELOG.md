@@ -11,7 +11,7 @@ A full workspace for Redis: browse and edit keys of every common type, without o
   - Edits are staged, with a preview of the commands. A save writes only what you changed, and it stops with a conflict if someone else changed the same data in the meantime.
   - Create, rename and delete keys, set or remove their expiry, and copy a key as a command.
   - Delete every key that matches a pattern, with progress and a Stop button, or empty a whole database. On production you type the pattern or the database name first.
-  - Export the keys that match a pattern to any export format.
+  - Export the keys that match a pattern to every export format except SQL.
 - **Redis in the query editor.** Command, option and key names complete as you type, with a short description of each command, and commands are highlighted. Hashes, scores, stream entries and INFO show as tables.
 - **Server dashboard for Redis.** Connected clients, memory and hit rate, the slow log, the memory doctor, background saves, and users with their rights.
 - **Backup and restore for Redis** with no extra tools. One file holds every key of a database with its expiry, and it is checked before a restore changes anything.

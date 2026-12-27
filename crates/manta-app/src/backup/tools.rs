@@ -15,6 +15,7 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use super::dialect::{CliCommandContext, backup_dialect, interactive_cli_dialect};
 use super::temp_secrets::TempSecretDir;
 use super::{BackupFormat, BackupOptions, RestoreFormat, RestoreOptions};
+use crate::connection_edit::classify_change;
 use crate::form::default_port;
 use crate::grid::split_object_ref;
 
@@ -168,6 +169,30 @@ pub fn interactive_cli_refuses_read_only(engine: EngineKind) -> bool {
     interactive_cli_dialect(engine)
         .as_supported()
         .is_some_and(|d| d.read_only_refusal().is_some())
+}
+
+/// Why the CLI that is built from the settings `built` must not start, when the saved ones are
+/// `now`. `None` for `now` means that the connection was deleted.
+pub fn interactive_cli_launch_refusal(
+    built: &ConnectionConfig,
+    now: Option<&ConnectionConfig>,
+) -> Option<&'static str> {
+    let Some(now) = now else {
+        return Some("The connection was deleted.");
+    };
+    let change = classify_change(built, now, false);
+    if now.access_mode == AccessMode::ReadOnly
+        && let Some(reason) =
+            interactive_cli_dialect(now.engine).as_supported().and_then(|d| d.read_only_refusal())
+    {
+        Some(reason)
+    } else if change.became_read_only {
+        Some("The connection is now read-only. Open the CLI again.")
+    } else if change.details || built.engine_options != now.engine_options {
+        Some("The connection settings have changed. Open the CLI again.")
+    } else {
+        None
+    }
 }
 
 /// CLI flavor distinction for MySQL vs MariaDB SSL & dump flags.
@@ -2614,5 +2639,37 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_cli_does_not_start_on_a_connection_that_changed_meanwhile() {
+        let refusal = |built: &ConnectionConfig, change: &dyn Fn(&mut ConnectionConfig)| {
+            let mut now = built.clone();
+            change(&mut now);
+            interactive_cli_launch_refusal(built, Some(&now))
+        };
+        let read_only = |c: &mut ConnectionConfig| c.access_mode = AccessMode::ReadOnly;
+        for engine in [EngineKind::Postgres, EngineKind::ClickHouse, EngineKind::Redis] {
+            let built = ConnectionConfig::new("c", engine, EnvTag::Local);
+            assert_eq!(refusal(&built, &|_| {}), None);
+            assert_eq!(refusal(&built, &|c| c.name = "other".into()), None);
+            assert!(refusal(&built, &read_only).unwrap().to_lowercase().contains("read-only"));
+            assert!(refusal(&built, &|c| c.host = Some("other".into())).unwrap().contains("changed"));
+            assert!(interactive_cli_launch_refusal(&built, None).unwrap().contains("deleted"));
+        }
+        let built = ConnectionConfig::new("c", EngineKind::ClickHouse, EnvTag::Local);
+        let port = |c: &mut ConnectionConfig| {
+            c.engine_options = Some(EngineOptions::ClickHouse { native_port: Some(9001) })
+        };
+        assert!(refusal(&built, &port).unwrap().contains("changed"));
+
+        // Built as Read-Only: a CLI with its own read-only mode starts, `redis-cli` does not.
+        let [mut postgres, mut redis] = [EngineKind::Postgres, EngineKind::Redis]
+            .map(|engine| ConnectionConfig::new("c", engine, EnvTag::Local));
+        read_only(&mut postgres);
+        read_only(&mut redis);
+        assert_eq!(refusal(&postgres, &|_| {}), None);
+        assert_eq!(refusal(&postgres, &|c| c.access_mode = AccessMode::ApprovalRequired), None);
+        assert!(refusal(&redis, &|_| {}).unwrap().contains("no read-only mode"));
     }
 }
