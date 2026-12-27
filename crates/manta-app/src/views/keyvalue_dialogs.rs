@@ -472,6 +472,10 @@ impl KeyValueView {
         };
         self.list_focus.focus(window, cx);
         cx.emit(HoistedModalChanged);
+        // The key is on the old server, and the list is for the new one.
+        if classify_change(&dialog.connection, &self.connection, false).details {
+            return;
+        }
         let refresh = refresh_after(dialog.action, dialog.tried, dialog.maybe_done.is_some());
         if refresh.keys {
             self.start_scan(cx);
@@ -499,6 +503,8 @@ impl KeyValueView {
                 cx.emit(KeyValueViewEvent::KeyspaceChanged);
             }
         }
+        self.scan.key_changed(Instant::now());
+        self.run(cx);
         self.update_rows();
         if self.selected == Some(key) {
             self.leave(Leave::Refresh, window, cx);
@@ -580,6 +586,10 @@ impl KeyValueView {
         // The key is on the old server, and the list is for the new one.
         if !classify_change(&dialog.connection, &self.connection, false).details {
             self.show_change(change, dialog.facts.kv_type, window, cx);
+            // An earlier try, perhaps with another name, may have worked too.
+            if dialog.maybe_done.is_some() {
+                self.start_scan(cx);
+            }
         }
     }
 
