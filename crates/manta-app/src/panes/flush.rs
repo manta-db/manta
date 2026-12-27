@@ -82,6 +82,8 @@ impl Shell {
         let Some(connection) = self.connection(&key.connection_id).cloned() else {
             return;
         };
+        let history = self.run_history.clone();
+        let writer = Writer::new(&self.services, history, key.database.clone());
         let typed = cx.new(|cx| InputState::new(window, cx));
         let typed_events =
             cx.subscribe_in(&typed, window, |shell, _, event, window, cx| match event {
@@ -91,7 +93,7 @@ impl Shell {
             });
         let confirm = FlushConfirm {
             key: key.clone(),
-            connection,
+            connection: writer.with_current_tag(connection),
             keys: KeyCount::Counting,
             typed,
             running: false,

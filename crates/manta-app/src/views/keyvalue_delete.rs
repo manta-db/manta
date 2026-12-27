@@ -124,11 +124,11 @@ impl KeyValueView {
         }
     }
 
-    fn pattern_delete(&self, pattern: String) -> PatternDelete {
+    fn pattern_delete(&self, pattern: String, connection: &ConnectionConfig) -> PatternDelete {
         PatternDelete {
             pattern,
             database: self.key.database.clone(),
-            env: self.connection.env_tag,
+            env: connection.env_tag,
         }
     }
 
@@ -142,7 +142,7 @@ impl KeyValueView {
         if self.has_dialog() || self.delete_block(&pattern, cx).is_some() {
             return;
         }
-        let delete = self.pattern_delete(pattern.clone());
+        let delete = self.pattern_delete(pattern.clone(), &self.connection);
         if self
             .selected
             .as_ref()
@@ -167,9 +167,11 @@ impl KeyValueView {
                 InputEvent::PressEnter { .. } => this.delete_matching(window, cx),
                 InputEvent::Focus | InputEvent::Blur => {}
             });
+        let writer = &self.editor.read(cx).writer;
+        let connection = writer.with_current_tag(self.connection.clone());
         let dialog = PatternDialog {
-            delete: self.pattern_delete(pattern),
-            connection: self.connection.clone(),
+            delete: self.pattern_delete(pattern, &connection),
+            connection,
             type_filter: self.type_filter_label(),
             typed,
             step: Step::Ask,

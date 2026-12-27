@@ -61,8 +61,13 @@ pub fn save_block(
 }
 
 /// Why nothing that the user asked for on `edited` may be sent, when its settings are `now`.
-/// `None` for `now` means that the connection was deleted.
-pub fn refusal(edited: &ConnectionConfig, now: Option<&ConnectionConfig>) -> Option<&'static str> {
+/// `None` for `now` means that the connection was deleted. `typed_on_prod`: the dialog of this
+/// change asks the user to type a confirmation on Prod.
+pub fn refusal(
+    edited: &ConnectionConfig,
+    now: Option<&ConnectionConfig>,
+    typed_on_prod: bool,
+) -> Option<&'static str> {
     let Some(now) = now else {
         return Some("The connection was deleted.");
     };
@@ -71,9 +76,9 @@ pub fn refusal(edited: &ConnectionConfig, now: Option<&ConnectionConfig>) -> Opt
         Some("The connection is now read-only.")
     } else if change.details {
         Some("The connection settings have changed.")
-    } else if now.env_tag == EnvTag::Prod && edited.env_tag != EnvTag::Prod {
-        // Its dialog did not ask for what the user must type on Prod.
-        Some("The connection is now Prod.")
+    } else if typed_on_prod && now.env_tag == EnvTag::Prod && edited.env_tag != EnvTag::Prod {
+        // The dialog opened before that, so it did not ask.
+        Some("The connection is now Prod. Close this dialog and start again.")
     } else {
         None
     }
@@ -1233,30 +1238,35 @@ mod tests {
         let with = |change: &dyn Fn(&mut ConnectionConfig)| {
             let mut now = edited.clone();
             change(&mut now);
-            refusal(&edited, Some(&now)).is_some()
+            let [save, delete] = [false, true].map(|typed| refusal(&edited, Some(&now), typed));
+            assert_eq!(save, delete);
+            save.is_some()
         };
         assert!(!with(&|_| {}));
         assert!(!with(&|now| now.name = "sessions".into()));
         assert!(with(&|now| now.access_mode = AccessMode::ReadOnly));
         assert!(with(&|now| now.host = Some("other".into())));
-        assert!(refusal(&edited, None).is_some(), "it was deleted");
+        assert!(refusal(&edited, None, false).is_some(), "it was deleted");
         let mut read_only = edited.clone();
         read_only.access_mode = AccessMode::ReadOnly;
-        assert!(refusal(&read_only, Some(&read_only)).is_some());
+        assert!(refusal(&read_only, Some(&read_only), false).is_some());
     }
 
     #[test]
-    fn a_connection_that_became_prod_gets_no_change_without_its_confirmation() {
+    fn a_connection_that_became_prod_refuses_only_what_asks_for_typing_there() {
         let tagged = |env| {
             let mut connection = ConnectionConfig::new("cache", EngineKind::Redis, EnvTag::Local);
             connection.env_tag = env;
             connection
         };
         let [local, staging, prod] = [EnvTag::Local, EnvTag::Staging, EnvTag::Prod].map(tagged);
-        assert!(refusal(&local, Some(&prod)).is_some());
-        assert!(refusal(&staging, Some(&prod)).is_some());
+        for edited in [&local, &staging] {
+            assert_eq!(refusal(edited, Some(&prod), false), None, "a save");
+            let delete = refusal(edited, Some(&prod), true);
+            assert!(delete.is_some_and(|why| why.contains("start again")), "{delete:?}");
+        }
         for (edited, now) in [(&prod, &prod), (&prod, &local), (&local, &staging)] {
-            assert_eq!(refusal(edited, Some(now)), None);
+            assert_eq!(refusal(edited, Some(now), true), None);
         }
     }
 }

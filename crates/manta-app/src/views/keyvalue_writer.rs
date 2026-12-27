@@ -43,6 +43,16 @@ impl Writer {
         }
     }
 
+    /// `connection` with the environment tag that is in the store now, for a dialog that asks for
+    /// typing on Prod: an open tab can have an old one. Only the tag, because [`refusal`] compares
+    /// the other settings.
+    pub(crate) fn with_current_tag(&self, mut connection: ConnectionConfig) -> ConnectionConfig {
+        if let Ok(Some(now)) = self.store.get(&connection.id) {
+            connection.env_tag = now.env_tag;
+        }
+        connection
+    }
+
     /// Sends `change` once. `edited` is the connection that the user made it on.
     pub(super) fn apply(
         &self,
@@ -89,7 +99,7 @@ impl Writer {
         let delete = async move {
             match manager.driver(&connection.id).await {
                 Ok(driver) => {
-                    let check = || check(&store, &connection);
+                    let check = || check(&store, &connection, true);
                     run_delete(&*driver, &database, &matching, &shared, check).await
                 }
                 Err(error) => DeleteResult {
@@ -134,7 +144,7 @@ impl Writer {
                 .driver(&connection.id)
                 .await
                 .map_err(|e| e.to_string())?;
-            check(&store, &connection).map_err(|why| format!("{why} No key was deleted."))?;
+            check(&store, &connection, true).map_err(|why| format!("{why} No key was deleted."))?;
             let result = driver.execute_write(&database, "FLUSHDB ASYNC").await;
             result.map(|_| ()).map_err(|e| e.to_string())
         };
@@ -200,10 +210,15 @@ impl Writer {
     }
 }
 
-/// Whether what the user asked for on `edited` may still be sent.
-fn check(store: &ConnectionStore, edited: &ConnectionConfig) -> Result<(), String> {
+/// Whether what the user asked for on `edited` may still be sent. `typed_on_prod`: as for
+/// [`refusal`].
+fn check(
+    store: &ConnectionStore,
+    edited: &ConnectionConfig,
+    typed_on_prod: bool,
+) -> Result<(), String> {
     let now = store.get(&edited.id).map_err(|e| e.to_string())?;
-    match refusal(edited, now.as_ref()) {
+    match refusal(edited, now.as_ref(), typed_on_prod) {
         Some(why) => Err(why.into()),
         None => Ok(()),
     }
@@ -222,7 +237,7 @@ async fn send(
         .driver(&edited.id)
         .await
         .map_err(|e| e.to_string())?;
-    check(&store, &edited).map_err(|why| format!("{why} Nothing was saved."))?;
+    check(&store, &edited, false).map_err(|why| format!("{why} Nothing was saved."))?;
     driver
         .kv_apply(&database, change)
         .await
