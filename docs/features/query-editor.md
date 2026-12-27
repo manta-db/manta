@@ -7,6 +7,7 @@ The Query tab is a SQL editor with a bottom pane (Results / Charts / Map / Expla
 - `crates/manta-app/src/query.rs` — run policy (`run_query*`, `run_script*`), run-target resolution, status summaries, simple keyword completion, bottom-pane state, `.sql` file reading.
 - `crates/manta-app/src/sql_spans.rs` — span-aware statement splitter and cursor-to-statement lookup.
 - `crates/manta-app/src/sql_complete.rs` — context-aware completion engine (aliases, CTEs, schema qualifiers, clause context).
+- `crates/manta-app/src/redis_complete.rs` — table of the Redis commands, completion and highlighting of command lines.
 - `crates/manta-app/src/sql_format.rs` — lossless, idempotent SQL formatter.
 - `crates/manta-app/src/query_params.rs` — `:name` placeholder discovery and literal inlining.
 - `crates/manta-app/src/query_library.rs` — saved queries per database (`queries.json`), `LibraryWriter`, legacy `RunOutcome`/`HistoryItem`.
@@ -37,11 +38,17 @@ sql_spans.rs
 - `StatementSpan { index, start, end, line, sql }` — 1-based index/line, byte offsets into original text, trimmed SQL without delimiter.
 - `split_statements_with_spans(engine, sql)`, `statement_at_cursor(engine, sql, cursor_byte)`.
 - `pub(crate) strip_leading_comments`, `pub(crate) clamp_char_boundary`.
+- `redis_lines(input)`, `pub(crate) is_redis_note(line)` — the lines of a Redis script, for the splitter, completion and highlighting. A line that starts with `#` or `//` is a note.
 
 sql_complete.rs
 - `CompletionSchema { engine, objects }` (`from_objects(engine, &[ObjectSchema])`), `CompletionObject`, `CompletionColumn`.
 - `SuggestionKind::{Column, Table, View, Cte, Schema, Keyword, Function}`, `SqlSuggestion { label, kind, detail }`.
 - `complete_sql(schema, full_sql, cursor_byte) -> Vec<SqlSuggestion>` (max `MAX_SUGGESTIONS` = 50).
+
+redis_complete.rs
+- `REDIS_COMMANDS: &[RedisCommand { name, args, summary, options }]` — every command that the classifier knows and the app runs. `args` is the syntax of `COMMAND DOCS`.
+- `complete_redis(keys, text, offset) -> Vec<SqlSuggestion>`; `RedisCursor::at(text, offset)` gives the text to replace and the summary of a command.
+- `redis_tokens(line) -> Vec<(Range<usize>, RedisToken)>` — `RedisToken::{Command, Key, Option, Number, String}`.
 
 sql_format.rs
 - `format_sql(engine, input) -> String` — uppercase keywords, 2-space clause/subquery indent, blank line between statements; empty input -> empty string.
@@ -64,7 +71,8 @@ views/query_editor.rs
 - `QueryView` (`new`, `set_schema`, `set_connection`, `unlink`, `has_unsaved_text`, `is_running`, `header_controls`).
 - `QuerySeed { draft, saved, schema, start, file }`, `QueryStores { library, history }`.
 - Events emitted to the shell: `DraftChanged`, `LinkedSaved`, `OpenQueryTab { sql, start, file }`, `AskAgentSql`, `FileLinked`.
-- `SqlCompletion` — `CompletionProvider` adapter over `complete_sql`, shares `SharedSchema = Rc<RefCell<CompletionSchema>>`.
+- `SqlCompletion` — `CompletionProvider` adapter over `complete_sql`, `complete_mql` and `complete_redis`, shares `SharedSchema = Rc<RefCell<CompletionSchema>>`.
+- `RedisHighlight` — `DocumentRangeSemanticTokensProvider` over `redis_tokens`. `REDIS_TOKEN_TYPES` names the theme colours.
 - `PendingRecord` — run/explain awaiting a history record.
 
 views/inline_picker.rs
@@ -89,7 +97,7 @@ Run all (`RunAllQueries`) / multi-statement selection -> `execute_script_stateme
 - Other engines with writes: one `driver.execute_script(database, stmts, wrap_tx, cap)`. `wrap_tx = !script_has_explicit_tx && !script_has_non_tx_statement`.
 - `finish_script` shows per-statement result tabs when `outcomes.len() >= 2` (`ScriptResultTab`, `default_script_result_tab`).
 
-Highlighting: `EditorState::new(..).language("sql")` from `gpui-kit` (Tree-sitter, cargo feature `tree-sitter-sql`). `sql_spans` is for statement boundaries, not colouring.
+Highlighting: `EditorState::new(..).language("sql")` from `gpui-kit` (Tree-sitter, cargo feature `tree-sitter-sql`). `sql_spans` is for statement boundaries, not colouring. Redis has no grammar: `RedisHighlight` gives semantic tokens for the whole text, on the background executor, 100 ms after an edit. The editor paints them only on top of a highlighter, so `PlainText` is installed as one without colours.
 
 Autocomplete: `SqlCompletion::completions` computes the word prefix left of the cursor and calls `complete_sql`. It maps results to LSP `CompletionItem`s with a `TextEdit` that replaces the prefix. Trigger: `.` or any word chars (`is_completion_trigger`). `complete_sql` steps:
 1. Scope to the statement at the cursor. After a `;`, only text after the last `;` is used.
@@ -98,6 +106,13 @@ Autocomplete: `SqlCompletion::completions` computes the word prefix left of the 
 4. Scan tokens and extract CTEs (`extract_ctes`) and table bindings with alias scopes (`extract_bindings`).
 5. Branch on the qualifiers: `schema.table.` gives columns; `qual.` gives binding/CTE/table columns, then the schema's objects; unqualified uses `detect_clause_context`, which gives Table, Column or General tier ordering.
 6. Sort by `(tier, match quality, insertion order)`, dedupe on `(lowercase label, kind)`, cap at 50.
+
+Redis autocomplete (`ClassifierKind::RedisCli`) works on the current line:
+1. `RedisCursor::at` splits the line with `scan_cli_args`, the tokenizer behind `parse_cli_args`. An accepted suggestion replaces the argument from its start to the cursor, and its closing quote if only that follows.
+2. The first argument completes command names, the second one subcommands (`CONFIG …`).
+3. For the others, `allowed_words` walks through `args` of the table and tells which words can stand there. `KEY_NAMES` are keys. `numkeys` counts the keys after it, and `STREAMS` is followed by as many keys as IDs. Highlighting uses the same function.
+4. Key names come from the open key browsers of the same `WorktreeKey` (`KeyTabs`, weak handles that the shell shares) at that moment, at most 50 in byte order. Nothing is copied, and completion sends no command.
+5. The menu opens after any typed character and after a space, if there is something to offer. It does not open when the only suggestion is already typed, so that Enter makes a new line.
 
 On Postgres, objects outside `public` are labelled `schema.name` (`unqualified_object_label`). The schema comes from `QuerySeed::schema` and is replaced via `QueryView::set_schema`.
 
@@ -138,6 +153,7 @@ Tab start: `QuerySeed::start: Option<TabStart>` runs deferred after creation (`R
 - `generation` guards every async completion; bump it on every new run, explain and cancel.
 - Byte offsets everywhere; use `clamp_char_boundary` before slicing. Vim/editor cursor conversion is UTF-16 columns.
 - Lexers are duplicated per module (`sql_spans`, `sql_complete::scan_tokens`, `sql_format::tokenize`, `query_params::find_params`, `query::unquoted_keywords`). A quoting/comment rule change (PG `E''`, `$tag$`, nested `/* */`, MySQL `#`, backticks, `DELIMITER`) must be applied to each relevant one.
+- There is one tokenizer for Redis, `scan_cli_args` in `manta_core::classifier::redis`. Do not write quoting rules for Redis anywhere else.
 - `find_params` skips `::` casts and `word:` (e.g. array slices `a[1:n]`). `$tag$` is handled on Postgres and DuckDB only.
 - `format_sql` must stay idempotent and preserve comments, `:params`, `::` casts and dollar bodies; tests assert this.
 - `QueryLibrary::clear_history` also drops worktrees with no saved queries.
@@ -146,7 +162,8 @@ Tab start: `QuerySeed::start: Option<TabStart>` runs deferred after creation (`R
 
 ## Tests
 
-- Unit tests (`#[cfg(test)] mod tests`) in `query.rs`, `sql_spans.rs`, `sql_complete.rs`, `sql_format.rs`, `query_params.rs`, `query_library.rs`, `vim.rs`.
+- Unit tests (`#[cfg(test)] mod tests`) in `query.rs`, `sql_spans.rs`, `sql_complete.rs`, `redis_complete.rs`, `sql_format.rs`, `query_params.rs`, `query_library.rs`, `vim.rs`.
+- Time of a completion over a full key browser: `cargo test --release -p manta-app --lib redis_complete -- --ignored --nocapture`.
 - Binary-crate view tests: `views/query_editor.rs` (save-target dirtiness, header folding, status dedupe, script tab default) and `views/inline_picker.rs` (pure helpers).
 - Integration: `crates/manta-app/tests/query_runner.rs` runs against a real SQLite file. It covers policy, selection, completions, explain, typed explain, script atomicity and `QueryBottomState`.
 - Run: `cargo test -p manta-app` (CI: `cargo test --locked --lib --bins --tests -p manta-app`). Single file: `cargo test -p manta-app --test query_runner`; module: `cargo test -p manta-app --lib sql_complete`.
@@ -154,6 +171,7 @@ Tab start: `QuerySeed::start: Option<TabStart>` runs deferred after creation (`R
 ## Common changes
 
 - New keyword for completion: add to `SQL_KEYWORDS` in `sql_complete.rs`. The separate list in `query.rs` only feeds `completions`.
+- New Redis command: add it to a list in `classifier/redis.rs` and to `REDIS_COMMANDS`; a test compares both. Take `args` from `COMMAND DOCS`. If a key has a new name there, add it to `KEY_NAMES`, and compare with `COMMAND GETKEYS`.
 - New formatter keyword: `is_sql_keyword` in `sql_format.rs`; if it takes `KW (`, add it to `space_before_lparen_keyword`. Add a test.
 - New engine-specific quoting: update every lexer listed above, then add tests in each module.
 - New Query tab action: declare it in `ui/shortcuts.rs` `actions!`, bind it under `QUERY_VIEW`, add `.on_action` in `QueryView::render`, and add a menu item in `header_controls` if visible.

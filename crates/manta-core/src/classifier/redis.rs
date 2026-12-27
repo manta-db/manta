@@ -1,5 +1,6 @@
 //! Redis / Valkey CLI command tokenizer and read/write/session classifier.
 
+use std::ops::Range;
 use std::str::Chars;
 
 use crate::keyvalue::KvBytes;
@@ -7,7 +8,7 @@ use crate::{MantaError, Result};
 
 use super::{Classification, StatementKind};
 
-const READ_ONLY_COMMANDS: &[&str] = &[
+pub const READ_ONLY_COMMANDS: &[&str] = &[
     "PING",
     "ECHO",
     "EXISTS",
@@ -115,7 +116,7 @@ const SESSION_SWITCH_COMMANDS: &[&str] = &[
     "RESET",
 ];
 
-const WRITE_COMMANDS: &[&str] = &[
+pub const WRITE_COMMANDS: &[&str] = &[
     "SET",
     "SETNX",
     "SETEX",
@@ -213,7 +214,7 @@ const WRITE_COMMANDS: &[&str] = &[
     "JSON.DEL",
 ];
 
-const DDL_ADMIN_COMMANDS: &[&str] = &[
+pub const DDL_ADMIN_COMMANDS: &[&str] = &[
     "FLUSHDB",
     "FLUSHALL",
     "SWAPDB",
@@ -269,22 +270,43 @@ fn push_char(out: &mut Vec<u8>, ch: char) {
     out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
 }
 
+/// One argument of a command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliArg {
+    pub value: KvBytes,
+    /// Its place in the text, with its quotes.
+    pub range: Range<usize>,
+    /// Whether the text ends inside a quote of this argument.
+    pub open: bool,
+}
+
 /// Tokenizes a single Redis CLI command line respecting `'...'`, `"..."`, and backslash escapes.
 /// Rejects unquoted newlines (`\r` / `\n`) to prevent multi-command batch smuggling.
 pub fn parse_cli_args(input: &str) -> Result<Vec<KvBytes>> {
-    let mut tokens = Vec::new();
+    match scan_cli_args(input) {
+        (args, None) => Ok(args.into_iter().map(|arg| arg.value).collect()),
+        (_, Some(error)) => Err(MantaError::QueryRejected(error.into())),
+    }
+}
+
+/// [`parse_cli_args`] for text that is still being typed: the arguments up to the first error, and
+/// that error. An argument with an unclosed quote is included.
+pub fn scan_cli_args(input: &str) -> (Vec<CliArg>, Option<&'static str>) {
+    let mut args = Vec::new();
     let mut cur = Vec::new();
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
-    let mut has_token = false;
+    let mut start = None;
+    let mut error = None;
 
     let mut chars = input.chars();
-    while let Some(ch) = chars.next() {
+    let end = loop {
+        let at = input.len() - chars.as_str().len();
+        let Some(ch) = chars.next() else { break at };
         if escaped {
             push_escape(&mut cur, ch, &mut chars, in_double);
             escaped = false;
-            has_token = true;
             continue;
         }
         if in_single {
@@ -307,43 +329,38 @@ pub fn parse_cli_args(input: &str) -> Result<Vec<KvBytes>> {
         }
         match ch {
             '\n' | '\r' => {
-                return Err(MantaError::QueryRejected(
-                    "multi-line Redis command batches are not allowed".into(),
-                ));
-            }
-            '\\' => {
-                escaped = true;
-                has_token = true;
-            }
-            '\'' => {
-                in_single = true;
-                has_token = true;
-            }
-            '"' => {
-                in_double = true;
-                has_token = true;
+                error = Some("multi-line Redis command batches are not allowed");
+                break at;
             }
             c if c.is_whitespace() => {
-                if has_token {
-                    tokens.push(KvBytes(std::mem::take(&mut cur)));
-                    has_token = false;
+                if let Some(start) = start.take() {
+                    args.push(CliArg {
+                        value: KvBytes(std::mem::take(&mut cur)),
+                        range: start..at,
+                        open: false,
+                    });
                 }
+                continue;
             }
-            c => {
-                push_char(&mut cur, c);
-                has_token = true;
-            }
+            '\\' => escaped = true,
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            c => push_char(&mut cur, c),
         }
+        start.get_or_insert(at);
+    };
+    let open = in_single || in_double;
+    if open {
+        error = Some("unterminated quote in Redis command");
     }
-    if in_single || in_double {
-        return Err(MantaError::QueryRejected(
-            "unterminated quote in Redis command".into(),
-        ));
+    if let Some(start) = start {
+        args.push(CliArg {
+            value: KvBytes(cur),
+            range: start..end,
+            open,
+        });
     }
-    if has_token {
-        tokens.push(KvBytes(cur));
-    }
-    Ok(tokens)
+    (args, error)
 }
 
 /// Returns `true` when `tokens` represents a strictly read-only Redis command.
@@ -694,5 +711,45 @@ mod tests {
     fn tokens_keep_valid_text_unchanged() {
         assert_eq!(parse_cli_tokens(r#"SET k "a\nb""#).unwrap()[2], "a\nb");
         assert_eq!(parse_cli_tokens(r#"SET k '"hi"'"#).unwrap()[2], r#""hi""#);
+    }
+
+    #[test]
+    fn scan_gives_the_place_of_each_argument() {
+        let scan = |input: &str| {
+            let (args, error) = scan_cli_args(input);
+            let args: Vec<_> = args
+                .into_iter()
+                .map(|a| (input[a.range].to_string(), a.value.display(), a.open))
+                .collect();
+            (args, error.is_some())
+        };
+        let arg = |raw: &str, value: &str, open| (raw.to_string(), value.to_string(), open);
+        assert_eq!(
+            scan(r#" SET  "đơn 🦀"'x' a\ b "" "#),
+            (
+                vec![
+                    arg("SET", "SET", false),
+                    arg(r#""đơn 🦀"'x'"#, "đơn 🦀x", false),
+                    arg(r"a\ b", "a b", false),
+                    arg(r#""""#, "", false),
+                ],
+                false
+            )
+        );
+        assert_eq!(
+            scan(r#"GET "a b"#),
+            (
+                vec![arg("GET", "GET", false), arg(r#""a b"#, "a b", true)],
+                true
+            )
+        );
+        assert_eq!(
+            scan("GET a\nGET b"),
+            (
+                vec![arg("GET", "GET", false), arg("a", "a", false)],
+                true
+            )
+        );
+        assert_eq!(scan(r"a\"), (vec![arg(r"a\", "a", false)], false));
     }
 }

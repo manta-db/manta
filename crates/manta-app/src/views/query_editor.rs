@@ -24,8 +24,9 @@ use std::time::Instant;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{
-    CompletionProvider, Editor, EditorState, Enter, Escape, IndentInline, Input, InputEvent,
-    InputState, Rope, RopeExt as _,
+    CompletionProvider, DocumentRangeSemanticTokensProvider, Editor, EditorState, Enter, Escape,
+    FoldRange, HighlightStyleResolver, IndentInline, Input, InputEdit, InputEvent,
+    InputHighlighter, InputState, Rope, RopeExt as _,
 };
 use manta_app::ui::menu::{DropdownMenuExt as _, Menu, MenuItem};
 use gpui_kit::component::popover::Popover;
@@ -34,6 +35,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
+    Documentation, SemanticToken, SemanticTokenType, SemanticTokens, SemanticTokensLegend,
     TextEdit,
 };
 use manta_app::explain::compare::{PlanHistory, PlanSnapshot};
@@ -53,9 +55,10 @@ use manta_app::document::DocumentViewMode;
 use manta_app::document::table::flatten_document_page;
 use manta_app::mql_complete::complete_mql;
 use manta_app::query_params::{bind_params, param_names};
+use manta_app::redis_complete::{RedisCursor, complete_redis, redis_tokens};
 use manta_app::sql_complete::{CompletionSchema, SuggestionKind, complete_sql};
 use manta_app::sql_format::format_sql;
-use manta_app::sql_spans::split_statements_with_spans;
+use manta_app::sql_spans::{redis_lines, split_statements_with_spans};
 use manta_app::state::now_ms;
 use manta_app::ui::chrome::{
     TypeStyleExt, empty_state, partition_toolbar_actions, section_tab_item, segmented_switch,
@@ -89,6 +92,7 @@ use crate::library::Library;
 use crate::run_history::RunHistory;
 use crate::views::cell_inspector::CellInspector;
 use crate::views::chart_panel::{ChartPanel, ChartStatusMessage};
+use crate::views::keyvalue_view::KeyTabs;
 use crate::views::map_panel::MapPanel;
 use crate::views::data_grid::{self, COPIED_FEEDBACK_DELAY};
 use crate::views::document_tree::render_readonly_bson_tree;
@@ -170,6 +174,8 @@ pub struct QuerySeed {
     pub draft: String,
     pub saved: Option<String>,
     pub schema: CompletionSchema,
+    /// Where the completion of a key-value command finds key names.
+    pub key_tabs: KeyTabs,
     /// What the tab does once it opens (a run reused from the History drawer).
     pub start: Option<TabStart>,
     /// The `.sql` file the tab saves to.
@@ -198,9 +204,11 @@ fn code_fence_for_classifier(classifier: ClassifierKind) -> &'static str {
 }
 
 struct SqlCompletion {
+    key: WorktreeKey,
     classifier: ClassifierKind,
     schema: SharedSchema,
     sampled_fields: SharedSampledFields,
+    key_tabs: KeyTabs,
 }
 
 fn is_word(c: char) -> bool {
@@ -225,6 +233,55 @@ fn lsp_kind(kind: SuggestionKind) -> CompletionItemKind {
     }
 }
 
+impl SqlCompletion {
+    /// Takes the key names that the open key browsers of this database have loaded now.
+    fn redis_items(&self, text: &Rope, offset: usize, cx: &App) -> Vec<CompletionItem> {
+        let full_text = text.to_string();
+        let Some(cursor) = RedisCursor::at(&full_text, offset) else {
+            return Vec::new();
+        };
+        let views: Vec<_> = self
+            .key_tabs
+            .borrow()
+            .iter()
+            .filter(|(key, _)| *key == self.key)
+            .filter_map(|(_, view)| view.upgrade())
+            .collect();
+        let keys = views.iter().flat_map(|view| view.read(cx).loaded_keys());
+        let range = lsp_types::Range::new(
+            text.offset_to_position(cursor.replace.start),
+            text.offset_to_position(cursor.replace.end),
+        );
+        let typed = &full_text[cursor.replace.start..offset];
+        complete_redis(keys, &full_text, offset)
+            .into_iter()
+            .map(|s| CompletionItem {
+                kind: Some(lsp_kind(s.kind)),
+                documentation: cursor.summary(&s.label).map(|summary| {
+                    // The row cuts long arguments.
+                    let args = s.detail.as_ref().map(|args| format!("\n\n`{args}`"));
+                    Documentation::String(format!("{summary}{}", args.unwrap_or_default()))
+                }),
+                detail: s.detail,
+                // The menu marks as many characters at the start of the label.
+                filter_text: Some(
+                    if s.label.starts_with('"') && typed.starts_with(|c| c != '"' && c != '\'') {
+                        format!("\"{typed}")
+                    } else {
+                        typed.into()
+                    },
+                ),
+                text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                    range,
+                    new_text: s.label.clone(),
+                })),
+                label: s.label,
+                ..Default::default()
+            })
+            .collect()
+    }
+}
+
 impl CompletionProvider for SqlCompletion {
     fn completions(
         &self,
@@ -232,10 +289,14 @@ impl CompletionProvider for SqlCompletion {
         offset: usize,
         _: CompletionContext,
         _: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
-        let full_text = text.to_string();
         let classifier = self.classifier;
+        if classifier == ClassifierKind::RedisCli {
+            let items = self.redis_items(text, offset, cx);
+            return Task::ready(Ok(CompletionResponse::Array(items)));
+        }
+        let full_text = text.to_string();
         let prefix_len: usize = text
             .chars_at(offset)
             .reversed()
@@ -281,11 +342,101 @@ impl CompletionProvider for SqlCompletion {
                     || (!new_text.is_empty()
                         && new_text.chars().all(|c| is_word(c) || c == '$'))
             }
-            ClassifierKind::Sql | ClassifierKind::RedisCli => {
+            // Any typed text, because a key can hold any character. A pasted line opens no menu.
+            ClassifierKind::RedisCli => {
+                new_text == " "
+                    || (!new_text.is_empty() && !new_text.contains(char::is_whitespace))
+            }
+            ClassifierKind::Sql => {
                 new_text == "." || (!new_text.is_empty() && new_text.chars().all(is_word))
             }
         }
     }
+}
+
+/// The theme's name for the colour of each kind. `RedisToken as u32` is the place in this list.
+const REDIS_TOKEN_TYPES: [&str; 5] = ["keyword", "function", "type", "number", "string"];
+
+/// The editor paints semantic tokens only on top of a highlighter, and Redis has no grammar.
+struct PlainText;
+
+impl InputHighlighter for PlainText {
+    fn language(&self) -> SharedString {
+        "text".into()
+    }
+
+    fn update(
+        &mut self,
+        _: Option<InputEdit>,
+        _: &Rope,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<EditorState>,
+    ) {
+    }
+
+    fn styles(
+        &self,
+        range: &std::ops::Range<usize>,
+        _: &dyn HighlightStyleResolver,
+    ) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+        vec![(range.clone(), HighlightStyle::default())]
+    }
+
+    fn fold_ranges(&self, _: &Rope) -> Vec<FoldRange> {
+        Vec::new()
+    }
+}
+
+struct RedisHighlight;
+
+impl DocumentRangeSemanticTokensProvider for RedisHighlight {
+    fn legend(&self) -> SemanticTokensLegend {
+        SemanticTokensLegend {
+            token_types: REDIS_TOKEN_TYPES.map(SemanticTokenType::new).to_vec(),
+            token_modifiers: Vec::new(),
+        }
+    }
+
+    fn semantic_tokens(
+        &self,
+        text: &Rope,
+        _: std::ops::Range<usize>,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<SemanticTokens>> {
+        let text = text.clone();
+        cx.background_spawn(async move {
+            Ok(SemanticTokens {
+                result_id: None,
+                data: redis_semantic_tokens(&text.to_string()),
+            })
+        })
+    }
+}
+
+/// Each token relative to the one before it. The editor counts in characters.
+fn redis_semantic_tokens(text: &str) -> Vec<SemanticToken> {
+    let mut tokens = Vec::new();
+    let mut skipped_lines = 0;
+    for (line, next) in redis_lines(text) {
+        // Only a byte order mark stands before the first line.
+        let line_start = text[..line.start].rfind('\n').map_or(0, |end| end + 1);
+        let mut from = line_start;
+        for (range, token) in redis_tokens(&text[line.clone()]) {
+            let (start, end) = (line.start + range.start, line.start + range.end);
+            tokens.push(SemanticToken {
+                delta_line: std::mem::take(&mut skipped_lines),
+                delta_start: text[from..start].chars().count() as u32,
+                length: text[start..end].chars().count() as u32,
+                token_type: token as u32,
+                token_modifiers_bitset: 0,
+            });
+            from = start;
+        }
+        skipped_lines += u32::from(text[..next].ends_with('\n'));
+    }
+    tokens
 }
 
 /// A run or Explain under way, recorded in the history when it ends.
@@ -428,10 +579,16 @@ impl QueryView {
                 editor = editor.language(lang);
             }
             editor.lsp_mut().completion_provider = Some(Rc::new(SqlCompletion {
+                key: key.clone(),
                 classifier,
                 schema: schema.clone(),
                 sampled_fields: sampled_fields.clone(),
+                key_tabs: seed.key_tabs,
             }));
+            if classifier == ClassifierKind::RedisCli {
+                editor.set_highlighter_factory(Rc::new(|_| Some(Box::new(PlainText))), cx);
+                editor.lsp_mut().semantic_tokens_provider = Some(Rc::new(RedisHighlight));
+            }
             editor
         });
         // Views are created while the shell renders; focus once that frame is done.
@@ -3372,8 +3529,13 @@ fn query_text_unsaved(text: &str, saved: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use manta_app::query::QueryBottomTab;
+    use manta_app::ui::theme_catalog::{built_in_themes, derive_palette};
+    use manta_app::ui::theme_runtime::build_highlight_theme;
 
-    use super::{bottom_sub_strip_status, query_text_unsaved, shows_results_footer};
+    use super::{
+        REDIS_TOKEN_TYPES, bottom_sub_strip_status, query_text_unsaved, redis_semantic_tokens,
+        shows_results_footer,
+    };
 
     #[test]
     fn query_text_is_unsaved_only_when_it_differs_from_its_save_target() {
@@ -3475,5 +3637,50 @@ mod tests {
         let label = script_result_pill_label(&read_entry);
         assert!(label.starts_with("#2 SELECT id, name FROM us"), "{label}");
         assert!(label.contains("(2 rows · 5 ms)"), "{label}");
+    }
+
+    #[test]
+    fn redis_tokens_have_editor_positions() {
+        let text = "\u{feff}GET a\r\n# note\r\n\n  SET \"đơn 🦀\" 5 EX 1\nPING";
+        let lines: Vec<Vec<char>> = text.split('\n').map(|l| l.chars().collect()).collect();
+        let (mut line, mut start) = (0, 0);
+        let mut found = Vec::new();
+        for token in redis_semantic_tokens(text) {
+            if token.delta_line > 0 {
+                (line, start) = (line + token.delta_line as usize, 0);
+            }
+            start += token.delta_start as usize;
+            let shown = &lines[line][start..start + token.length as usize];
+            let kind = REDIS_TOKEN_TYPES[token.token_type as usize];
+            found.push((line, String::from_iter(shown), kind));
+        }
+        let expected = [
+            (0, "GET", "keyword"),
+            (0, "a", "function"),
+            (3, "SET", "keyword"),
+            (3, "\"đơn 🦀\"", "function"),
+            (3, "5", "number"),
+            (3, "EX", "type"),
+            (3, "1", "number"),
+            (4, "PING", "keyword"),
+        ];
+        assert_eq!(found, expected.map(|(line, text, kind)| (line, text.to_string(), kind)));
+    }
+
+    #[test]
+    fn redis_token_colours_differ_from_plain_text() {
+        for theme in built_in_themes() {
+            let highlight = build_highlight_theme(&theme, &derive_palette(&theme));
+            let colours = REDIS_TOKEN_TYPES
+                .map(|name| highlight.style.syntax.style(name).and_then(|s| s.color));
+            for (ix, colour) in colours.iter().enumerate() {
+                assert!(colour.is_some(), "{}", theme.id);
+                assert_ne!(*colour, highlight.style.editor_foreground, "{}", theme.id);
+                // Rose Pine has one colour for keywords and types.
+                if theme.id != "rose-pine" {
+                    assert!(!colours[..ix].contains(colour), "{}: {ix}", theme.id);
+                }
+            }
+        }
     }
 }

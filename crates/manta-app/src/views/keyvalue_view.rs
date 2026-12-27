@@ -2,6 +2,8 @@
 //! tab: a search over the key names, the loaded keys (`keyvalue_list`) and the value of the
 //! selected key (`keyvalue_editor`).
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -59,11 +61,14 @@ pub enum KeyValueViewEvent {
     OpenInQuery(String),
     /// The user selected another key. Not sent while the view starts or loads.
     SelectionChanged(Option<String>),
-    KeysLoaded(#[expect(dead_code, reason = "for the completion of key names")] Vec<KvBytes>),
     KeyspaceChanged,
     /// A delete by pattern on this connection ended, so other tabs can show deleted keys.
     KeysDeleted(Box<ConnectionConfig>, PatternDelete),
 }
+
+/// The key browsers that are open, for the completion of key names. A closed one is gone from its
+/// handle.
+pub type KeyTabs = Rc<RefCell<Vec<(WorktreeKey, WeakEntity<KeyValueView>)>>>;
 
 pub struct KeyValueView {
     pub(super) key: WorktreeKey,
@@ -302,6 +307,10 @@ impl KeyValueView {
         }
     }
 
+    pub fn loaded_keys(&self) -> impl Iterator<Item = &KvBytes> {
+        self.scan.list.names()
+    }
+
     pub(super) fn load_more(&mut self, keys: usize, cx: &mut Context<Self>) {
         self.scan.load_more(keys);
         self.run(cx);
@@ -342,8 +351,6 @@ impl KeyValueView {
         page: Result<KvScanPage, String>,
         cx: &mut Context<Self>,
     ) {
-        let names = page.iter().flat_map(|page| &page.keys);
-        let names = names.map(|info| info.key.clone()).collect();
         let loaded = self.scan.finish(ticket, page, Instant::now());
         cx.notify();
         match loaded {
@@ -352,7 +359,6 @@ impl KeyValueView {
             Loaded::Replaced => self.scroll_to_top(),
         }
         self.update_rows();
-        cx.emit(KeyValueViewEvent::KeysLoaded(names));
         self.run(cx);
     }
 

@@ -41,6 +41,7 @@ pub mod project_detect;
 pub mod query;
 pub mod query_library;
 pub mod query_params;
+pub mod redis_complete;
 pub mod rewind;
 pub mod rich_value;
 pub mod row_ops;

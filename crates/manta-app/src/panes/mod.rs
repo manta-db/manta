@@ -161,7 +161,7 @@ use crate::views::confirm_dialog::{
     TableOpConfirm, UpdateRestartConfirm, close_reason,
 };
 use crate::views::document_view::{DocumentView, DocumentViewEvent};
-use crate::views::keyvalue_view::{KeyValueView, KeyValueViewEvent};
+use crate::views::keyvalue_view::{KeyTabs, KeyValueView, KeyValueViewEvent};
 use manta_app::document::DocumentSubTab;
 use crate::views::connection_form::{ConnectionFormView, FormEvent, FormServices};
 use crate::views::connection_import_dialog::{
@@ -444,6 +444,8 @@ pub struct Shell {
     pub(crate) documents: HashMap<(WorktreeKey, TabId), (Entity<DocumentView>, Vec<Subscription>)>,
     /// Views of KeyValue tabs (`TabKind::KeyValue`), with their event subscription.
     keyvalues: HashMap<(WorktreeKey, TabId), (Entity<KeyValueView>, [Subscription; 2])>,
+    /// The views of `keyvalues`, shared with the Query tabs.
+    key_tabs: KeyTabs,
     /// Sampled field names per `(WorktreeKey -> collection -> field_paths)` from `DocumentView`
     /// Schema Sampling, forwarded to `QueryView` for MQL autocomplete.
     sampled_fields: HashMap<WorktreeKey, HashMap<String, Vec<String>>>,
@@ -770,6 +772,7 @@ impl Shell {
             tables: HashMap::new(),
             documents: HashMap::new(),
             keyvalues: HashMap::new(),
+            key_tabs: KeyTabs::default(),
             sampled_fields: HashMap::new(),
             imports: HashMap::new(),
             import_modal: None,
@@ -3511,11 +3514,13 @@ impl Shell {
                     KeyValueViewEvent::KeysDeleted(connection, delete) => {
                         this.show_deleted(&wk, connection, delete, cx);
                     }
-                    // Nothing in the shell uses key names yet.
-                    KeyValueViewEvent::KeysLoaded(_) => {}
                 }
             });
             let modal_sub = self.subscribe_hoisted_modal(&view, cx);
+            let mut key_tabs = self.key_tabs.borrow_mut();
+            key_tabs.retain(|(_, view)| view.upgrade().is_some());
+            key_tabs.push((key.clone(), view.downgrade()));
+            drop(key_tabs);
             self.keyvalues
                 .insert((key.clone(), id), (view, [sub, modal_sub]));
         }
@@ -4237,6 +4242,7 @@ impl Shell {
                         draft,
                         saved,
                         schema,
+                        key_tabs: self.key_tabs.clone(),
                         start: self.pending_starts.remove(&(key.clone(), id)),
                         file,
                     },

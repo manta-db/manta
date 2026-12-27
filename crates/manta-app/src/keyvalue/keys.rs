@@ -332,6 +332,10 @@ impl KeyList {
             .rposition(|row| matches!(row, KeyRow::Folder { path, .. } if in_folder(path)))
     }
 
+    pub fn names(&self) -> impl Iterator<Item = &KvBytes> {
+        self.keys.keys()
+    }
+
     pub fn get(&self, key: &KvBytes) -> Option<&KvKeyInfo> {
         self.keys.get(key).map(|(info, _)| info)
     }
