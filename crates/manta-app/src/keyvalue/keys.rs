@@ -112,6 +112,18 @@ impl ScanStatus {
     }
 }
 
+/// What is left of a TTL that was `ttl_ms` at the time `loaded`.
+pub(super) fn ttl_left(ttl_ms: Option<u64>, loaded: Instant, now: Instant) -> KeyTtl {
+    let Some(ttl) = ttl_ms else {
+        return KeyTtl::Persistent;
+    };
+    let elapsed = now.saturating_duration_since(loaded).as_millis();
+    match ttl.saturating_sub(u64::try_from(elapsed).unwrap_or(u64::MAX)) {
+        0 => KeyTtl::Expired,
+        left => KeyTtl::Remaining(left),
+    }
+}
+
 /// A folder while the tree is built.
 #[derive(Default)]
 struct Node<'a> {
@@ -314,16 +326,9 @@ impl KeyList {
 
     /// A key that is not in the list counts as persistent.
     pub fn ttl_at(&self, key: &KvBytes, now: Instant) -> KeyTtl {
-        let Some((info, loaded)) = self.keys.get(key) else {
-            return KeyTtl::Persistent;
-        };
-        let Some(ttl) = info.ttl_ms else {
-            return KeyTtl::Persistent;
-        };
-        let elapsed = now.saturating_duration_since(*loaded).as_millis();
-        match ttl.saturating_sub(u64::try_from(elapsed).unwrap_or(u64::MAX)) {
-            0 => KeyTtl::Expired,
-            left => KeyTtl::Remaining(left),
+        match self.keys.get(key) {
+            Some((info, loaded)) => ttl_left(info.ttl_ms, *loaded, now),
+            None => KeyTtl::Persistent,
         }
     }
 

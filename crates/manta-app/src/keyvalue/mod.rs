@@ -8,6 +8,7 @@ use manta_core::keyvalue::KvType;
 pub mod keys;
 pub mod scan;
 pub mod staged;
+pub mod value;
 
 /// The `SCAN` pattern for what the user typed. Text without a glob matches anywhere in a name.
 pub fn search_pattern(input: &str) -> String {
@@ -17,6 +18,94 @@ pub fn search_pattern(input: &str) -> String {
         input.into()
     } else {
         format!("*{}*", input.replace('\\', r"\\"))
+    }
+}
+
+/// A pattern that matches like `MATCH` on the server, byte by byte.
+struct Glob(Vec<GlobPart>);
+
+enum GlobPart {
+    Star,
+    /// One of the bytes that are set.
+    OneOf(Box<[bool; 256]>),
+}
+
+impl Glob {
+    fn new(pattern: &str) -> Self {
+        let mut parts = Vec::new();
+        let mut rest = pattern.as_bytes();
+        while let Some((&first, after)) = rest.split_first() {
+            rest = after;
+            let mut set = Box::new([false; 256]);
+            match first {
+                b'*' => {
+                    parts.push(GlobPart::Star);
+                    continue;
+                }
+                b'?' => set.fill(true),
+                b'[' => {
+                    let negated = rest.first() == Some(&b'^');
+                    rest = &rest[usize::from(negated)..];
+                    loop {
+                        rest = match *rest {
+                            [b'\\', byte, ref after @ ..] => {
+                                set[usize::from(byte)] = true;
+                                after
+                            }
+                            [b']', ref after @ ..] => {
+                                rest = after;
+                                break;
+                            }
+                            [from, b'-', to, ref after @ ..] => {
+                                set[usize::from(from.min(to))..=usize::from(from.max(to))]
+                                    .fill(true);
+                                after
+                            }
+                            [byte, ref after @ ..] => {
+                                set[usize::from(byte)] = true;
+                                after
+                            }
+                            [] => break,
+                        };
+                    }
+                    set.iter_mut().for_each(|byte| *byte ^= negated);
+                }
+                b'\\' if !rest.is_empty() => {
+                    set[usize::from(rest[0])] = true;
+                    rest = &rest[1..];
+                }
+                byte => set[usize::from(byte)] = true,
+            }
+            parts.push(GlobPart::OneOf(set));
+        }
+        Self(parts)
+    }
+
+    fn matches(&self, text: &[u8]) -> bool {
+        let (mut part, mut at) = (0, 0);
+        // The part after the last star, and the first byte that this star does not cover.
+        let mut star = None;
+        loop {
+            match (self.0.get(part), text.get(at)) {
+                (Some(GlobPart::Star), _) => {
+                    part += 1;
+                    star = Some((part, at));
+                }
+                (Some(GlobPart::OneOf(set)), Some(&byte)) if set[usize::from(byte)] => {
+                    part += 1;
+                    at += 1;
+                }
+                (None, None) => return true,
+                (_, None) => return false,
+                (_, Some(_)) => {
+                    let Some((after_star, end)) = star else {
+                        return false;
+                    };
+                    (part, at) = (after_star, end + 1);
+                    star = Some((after_star, at));
+                }
+            }
+        }
     }
 }
 
@@ -80,6 +169,49 @@ mod tests {
         ] {
             assert_eq!(search_pattern(input), pattern, "{input:?}");
         }
+    }
+
+    #[test]
+    fn glob_matches_like_redis() {
+        for (pattern, text, matches) in [
+            ("*", "", true),
+            ("*a*", "bab", true),
+            ("*a*", "bbb", false),
+            ("a*b*c", "a__b_b_c", true),
+            ("a*b*c", "a__b_b_", false),
+            ("**", "x", true),
+            ("a?c", "abc", true),
+            ("a?c", "ac", false),
+            // One byte, not one character.
+            ("?", "é", false),
+            ("??", "é", true),
+            ("abc", "abcd", false),
+            ("ABC", "abc", false),
+            ("[ab]c", "bc", true),
+            ("[^ab]c", "bc", false),
+            ("[^ab]c", "xc", true),
+            ("[a-c]", "b", true),
+            ("[c-a]", "b", true),
+            ("[a-c]", "d", false),
+            (r"[\]]", "]", true),
+            (r"[a\-c]", "b", false),
+            ("[]", "a", false),
+            ("[ab", "b", true),
+            (r"a\*", "a*", true),
+            (r"a\*", "ab", false),
+            (r"a\", r"a\", true),
+            (r"*a\\b*", r"xa\bx", true),
+            ("*\n*", "a\nb", true),
+        ] {
+            assert_eq!(
+                Glob::new(pattern).matches(text.as_bytes()),
+                matches,
+                "{pattern:?} {text:?}"
+            );
+        }
+        // Must not try every way to split the text between the stars.
+        let text = "a".repeat(100_000);
+        assert!(!Glob::new("*a*a*a*a*a*a*a*b").matches(text.as_bytes()));
     }
 
     #[test]

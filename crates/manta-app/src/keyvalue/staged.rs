@@ -1,9 +1,220 @@
-//! Edits of one key that are not saved yet.
+//! Edits of one key that are not saved yet, and the text forms in which values are edited.
 
+use manta_core::connection::AccessMode;
 use manta_core::keyvalue::{KvBytes, KvKeyChange, KvOp, KvType};
+use serde::de::IgnoredAny;
+
+/// The largest value that can be edited.
+pub const MAX_EDIT_BYTES: usize = 10 * 1024 * 1024;
+/// Indented JSON longer than this is not shown: every level of nesting makes the lines longer.
+const MAX_INDENTED_BYTES: usize = 10 * MAX_EDIT_BYTES;
+
+/// Why the staged edits cannot be saved.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SaveBlock {
+    ReadOnly,
+    NothingStaged,
+    PartlyLoaded,
+    TooLarge,
+}
+
+/// `loaded_fully` is about a value that is saved whole. `bytes` is the size of the largest new
+/// value.
+pub fn save_block(
+    access: AccessMode,
+    staged: &StagedKey,
+    loaded_fully: bool,
+    bytes: usize,
+) -> Option<SaveBlock> {
+    if access == AccessMode::ReadOnly {
+        Some(SaveBlock::ReadOnly)
+    } else if staged.is_empty() {
+        Some(SaveBlock::NothingStaged)
+    } else if !loaded_fully && staged.op_for(&KvElement::Whole).is_some() {
+        Some(SaveBlock::PartlyLoaded)
+    } else if bytes > MAX_EDIT_BYTES {
+        Some(SaveBlock::TooLarge)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TextFormat {
+    Text,
+    Json,
+    Hex,
+}
+
+/// The value that `input` stands for.
+pub fn parse_text(format: TextFormat, input: &str) -> Result<KvBytes, String> {
+    match format {
+        TextFormat::Text => Ok(KvBytes(input.into())),
+        TextFormat::Json => check_json(input).map(|()| KvBytes(input.into())),
+        TextFormat::Hex => parse_hex(input),
+    }
+}
+
+/// The text to edit `value` in. [`TextFormat::Text`] and [`TextFormat::Hex`] read back to the same
+/// bytes, and [`TextFormat::Json`] to the same tokens.
+pub fn show_text(format: TextFormat, value: &KvBytes) -> Result<String, String> {
+    let text = || value.as_utf8().ok_or("The value is not UTF-8 text.");
+    match format {
+        TextFormat::Text => Ok(text()?.into()),
+        TextFormat::Json => respace(text()?, true),
+        TextFormat::Hex => Ok(show_hex(&value.0)),
+    }
+}
+
+/// The format in which a value opens. [`show_text`] works for it.
+pub fn open_format(value: &KvBytes) -> TextFormat {
+    let is_binary = |c: char| c.is_control() && !matches!(c, '\t' | '\n' | '\r');
+    match value.as_utf8() {
+        None => TextFormat::Hex,
+        Some(text) if text.contains(is_binary) => TextFormat::Hex,
+        Some(text)
+            if text.trim_start().starts_with(['{', '['])
+                && show_text(TextFormat::Json, value).is_ok() =>
+        {
+            TextFormat::Json
+        }
+        Some(_) => TextFormat::Text,
+    }
+}
+
+/// JSON without the whitespace outside strings. Every token stays as it is written.
+pub fn compact_json(json: &str) -> Result<String, String> {
+    respace(json, false)
+}
+
+/// The value to stage for `input`, which the user typed over `current`. JSON that only got new
+/// spaces when it was shown gets the old ones back.
+pub(super) fn edited_bytes(
+    format: TextFormat,
+    input: &str,
+    loaded: Option<&KvBytes>,
+    current: Option<&KvBytes>,
+) -> Result<KvBytes, String> {
+    if format == TextFormat::Json {
+        for value in [current, loaded].into_iter().flatten() {
+            if show_text(format, value).is_ok_and(|shown| shown == input) {
+                return Ok(value.clone());
+            }
+        }
+        let loaded = loaded.and_then(KvBytes::as_utf8);
+        if loaded.is_some_and(|loaded| compact_json(loaded).is_ok_and(|json| json == loaded)) {
+            return compact_json(input).map(|json| KvBytes(json.into()));
+        }
+    }
+    parse_text(format, input)
+}
+
+fn check_json(text: &str) -> Result<(), String> {
+    serde_json::from_str::<IgnoredAny>(text)
+        .map(drop)
+        .map_err(|e| format!("This is not valid JSON: {e}."))
+}
+
+/// Changes only the whitespace outside strings. `serde_json::Value` would change numbers and drop
+/// duplicate keys.
+fn respace(json: &str, indent: bool) -> Result<String, String> {
+    check_json(json)?;
+    let is_space = |c: &char| matches!(c, ' ' | '\t' | '\n' | '\r');
+    let new_line = |out: &mut String, depth: usize| {
+        if indent {
+            out.push('\n');
+            out.extend(std::iter::repeat_n("  ", depth));
+        }
+    };
+    let mut out = String::with_capacity(json.len());
+    let (mut depth, mut in_string, mut escaped) = (0, false, false);
+    let mut chars = json.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            in_string = escaped || c != '"';
+            escaped = !escaped && c == '\\';
+            continue;
+        }
+        match c {
+            c if is_space(&c) => {}
+            '{' | '[' => {
+                out.push(c);
+                while chars.next_if(is_space).is_some() {}
+                if let Some(end) = chars.next_if(|c| matches!(c, '}' | ']')) {
+                    out.push(end);
+                } else {
+                    depth += 1;
+                    new_line(&mut out, depth);
+                }
+            }
+            '}' | ']' => {
+                depth -= 1;
+                new_line(&mut out, depth);
+                out.push(c);
+            }
+            ',' => {
+                out.push(c);
+                new_line(&mut out, depth);
+            }
+            ':' => out.push_str(if indent { ": " } else { ":" }),
+            c => {
+                in_string = c == '"';
+                out.push(c);
+            }
+        }
+        if out.len() > MAX_INDENTED_BYTES {
+            return Err("This JSON is too large to show with indentation.".into());
+        }
+    }
+    Ok(out)
+}
+
+fn parse_hex(input: &str) -> Result<KvBytes, String> {
+    let mut out = Vec::with_capacity(input.len() / 2);
+    let mut high = None;
+    // A space ends the last byte.
+    for (at, c) in input.chars().chain([' ']).enumerate() {
+        match (c.to_digit(16), high) {
+            (Some(digit), None) => high = Some(digit),
+            (Some(low), Some(digit)) => {
+                out.push((digit * 16 + low) as u8);
+                high = None;
+            }
+            (None, None) if c.is_whitespace() => {}
+            (None, Some(_)) if c.is_whitespace() => {
+                return Err(format!(
+                    "There is an odd number of digits before character {}: each byte needs two.",
+                    at + 1
+                ));
+            }
+            (None, _) => {
+                return Err(format!(
+                    "'{}' at character {} is not a hexadecimal digit.",
+                    c.escape_debug(),
+                    at + 1
+                ));
+            }
+        }
+    }
+    Ok(KvBytes(out))
+}
+
+fn show_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for (at, byte) in bytes.iter().enumerate() {
+        if at > 0 {
+            out.push(if at % 16 == 0 { '\n' } else { ' ' });
+        }
+        for digit in [byte >> 4, byte & 15] {
+            out.extend(char::from_digit(digit.into(), 16));
+        }
+    }
+    out
+}
 
 /// The part of a value that one staged op changes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum KvElement {
     Whole,
     Field(KvBytes),
@@ -52,6 +263,10 @@ impl StagedKey {
 
     pub fn is_empty(&self) -> bool {
         self.ops.is_empty()
+    }
+
+    pub fn ops(&self) -> &[KvOp] {
+        &self.ops
     }
 
     pub fn change(&self) -> KvKeyChange {
@@ -117,7 +332,7 @@ impl StagedKey {
 }
 
 /// `None` for the ops that are not about one part of the value, and for those that never merge.
-fn element_of(op: &KvOp) -> Option<KvElement> {
+pub(super) fn element_of(op: &KvOp) -> Option<KvElement> {
     Some(match op {
         KvOp::SetString { .. } | KvOp::SetJson { .. } => KvElement::Whole,
         KvOp::HashSet { field, .. } | KvOp::HashDel { field, .. } => {
@@ -456,6 +671,187 @@ mod tests {
         ] {
             assert_eq!(key.op_for(&element), Some(&op), "{element:?}");
         }
+    }
+
+    #[test]
+    fn save_block_order() {
+        const MIB: usize = 1024 * 1024;
+        let empty = StagedKey::new(bytes("k"), KvType::String);
+        let mut whole = StagedKey::new(bytes("k"), KvType::String);
+        whole.stage(string("a", "b"));
+        let mut field = StagedKey::new(bytes("k"), KvType::Hash);
+        field.stage(set(Some("a"), "b"));
+        let (read_only, write) = (AccessMode::ReadOnly, AccessMode::ApprovalRequired);
+        let huge = 10 * MIB + 1;
+        for (access, staged, loaded_fully, bytes, block) in [
+            (read_only, &empty, false, huge, Some(SaveBlock::ReadOnly)),
+            (read_only, &whole, true, 1, Some(SaveBlock::ReadOnly)),
+            (write, &empty, false, huge, Some(SaveBlock::NothingStaged)),
+            (write, &whole, false, huge, Some(SaveBlock::PartlyLoaded)),
+            (write, &whole, true, huge, Some(SaveBlock::TooLarge)),
+            (write, &whole, true, 10 * MIB, None),
+            // The items of a collection are checked one by one.
+            (write, &field, false, huge, Some(SaveBlock::TooLarge)),
+            (write, &field, false, 1, None),
+            (AccessMode::AutoApprove, &field, false, 1, None),
+        ] {
+            assert_eq!(save_block(access, staged, loaded_fully, bytes), block);
+        }
+    }
+
+    #[test]
+    fn hex_round_trip() {
+        let value = KvBytes(vec![0xff, 0x00, 0x41]);
+        assert_eq!(show_text(TextFormat::Hex, &value).unwrap(), "ff 00 41");
+        for input in ["ff 00 41", "FF0041", " fF\n00\t41\r\n"] {
+            assert_eq!(
+                parse_text(TextFormat::Hex, input).unwrap(),
+                value,
+                "{input:?}"
+            );
+        }
+        let all = KvBytes((0..=255).collect());
+        let shown = show_text(TextFormat::Hex, &all).unwrap();
+        assert_eq!(shown.lines().count(), 16);
+        assert!(shown.starts_with("00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f\n10 "));
+        assert_eq!(parse_text(TextFormat::Hex, &shown).unwrap(), all);
+        assert_eq!(parse_text(TextFormat::Hex, "").unwrap(), bytes(""));
+        assert_eq!(show_text(TextFormat::Hex, &bytes("")).unwrap(), "");
+
+        // `f ff` has no single meaning, so a space inside a byte is refused too.
+        for input in ["f", "ff 0", "f ff", "f f"] {
+            let error = parse_text(TextFormat::Hex, input).unwrap_err();
+            assert!(error.contains("odd number of digits"), "{input:?}: {error}");
+        }
+        for (input, wrong) in [
+            ("fg", "'g'"),
+            ("0x41", "'x'"),
+            ("ff,00", "','"),
+            ("é", "'é'"),
+        ] {
+            let error = parse_text(TextFormat::Hex, input).unwrap_err();
+            assert!(error.contains(wrong), "{input:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn json_must_parse() {
+        for text in ["", "{", "{'a':1}", "1 2", "[1,]", "NaN", "\"a\nb\"", "[1]]"] {
+            assert!(parse_text(TextFormat::Json, text).is_err(), "{text:?}");
+            assert!(
+                show_text(TextFormat::Json, &bytes(text)).is_err(),
+                "{text:?}"
+            );
+            assert!(compact_json(text).is_err(), "{text:?}");
+        }
+        assert!(show_text(TextFormat::Json, &KvBytes(vec![b'"', 0xff, b'"'])).is_err());
+        let typed = "{ \"a\" : 1 }\r\n";
+        assert_eq!(parse_text(TextFormat::Json, typed).unwrap(), bytes(typed));
+    }
+
+    #[test]
+    fn json_formatting_changes_no_token() {
+        let compact = concat!(
+            r#"{"n":12345678901234567890123,"b":1.10,"a":1e5,"a":-0.0,"#,
+            r#""s":"\u00e9\ud800 \"{[ , :]}\\","e":[],"o":{},"l":[true,null,[1E+400]]}"#
+        );
+        let pretty = concat!(
+            "{\n  \"n\": 12345678901234567890123,\n  \"b\": 1.10,\n  \"a\": 1e5,\n  \"a\": -0.0,\n",
+            r#"  "s": "\u00e9\ud800 \"{[ , :]}\\","#,
+            "\n  \"e\": [],\n  \"o\": {},\n  \"l\": [\n    true,\n    null,\n    [\n      1E+400\n    ]\n  ]\n}"
+        );
+        assert_eq!(
+            show_text(TextFormat::Json, &bytes(compact)).unwrap(),
+            pretty
+        );
+        assert_eq!(show_text(TextFormat::Json, &bytes(pretty)).unwrap(), pretty);
+        assert_eq!(compact_json(pretty).unwrap(), compact);
+        assert_eq!(compact_json(compact).unwrap(), compact);
+        assert_eq!(compact_json(" [ ] ").unwrap(), "[]");
+        assert_eq!(show_text(TextFormat::Json, &bytes("[ \n ]")).unwrap(), "[]");
+    }
+
+    #[test]
+    fn json_nested_too_deeply_to_indent_is_shown_as_text() {
+        let deep = |levels: usize| bytes(&("[".repeat(levels) + &"]".repeat(levels)));
+        assert_eq!(open_format(&deep(1_000)), TextFormat::Json);
+        // Every level is a line, and the lines get longer: this would need terabytes.
+        assert!(show_text(TextFormat::Json, &deep(1_000_000)).is_err());
+        assert_eq!(open_format(&deep(1_000_000)), TextFormat::Text);
+    }
+
+    #[test]
+    fn text_keeps_every_byte() {
+        for text in [
+            "a\r\nb\r\n",
+            "\ta\t",
+            "\r",
+            "\"quoted",
+            " a ",
+            "\n",
+            "",
+            "tên",
+        ] {
+            assert_eq!(parse_text(TextFormat::Text, text).unwrap(), bytes(text));
+            assert_eq!(show_text(TextFormat::Text, &bytes(text)).unwrap(), text);
+        }
+        assert!(show_text(TextFormat::Text, &KvBytes(vec![0xff])).is_err());
+    }
+
+    #[test]
+    fn binary_value_opens_as_hex() {
+        for value in [
+            &b"\xff\x00A"[..],
+            b"a\0",
+            b"\x1b[0m",
+            b"\x7f",
+            b"[\"a\"]\xc3",
+        ] {
+            assert_eq!(
+                open_format(&KvBytes(value.into())),
+                TextFormat::Hex,
+                "{value:?}"
+            );
+        }
+        for (text, format) in [
+            ("a\tb\r\n", TextFormat::Text),
+            ("", TextFormat::Text),
+            ("12", TextFormat::Text),
+            ("\"a\"", TextFormat::Text),
+            ("{a}", TextFormat::Text),
+            ("[1", TextFormat::Text),
+            ("[1]", TextFormat::Json),
+            (" {\"a\": 1}\n", TextFormat::Json),
+        ] {
+            assert_eq!(open_format(&bytes(text)), format, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn edited_json_keeps_the_spacing_of_the_loaded_value() {
+        let edit = |input: &str, loaded: Option<&str>, current: Option<&str>| {
+            let (loaded, current) = (loaded.map(bytes), current.map(bytes));
+            edited_bytes(TextFormat::Json, input, loaded.as_ref(), current.as_ref()).unwrap()
+        };
+        let compact = Some(r#"{"a":1}"#);
+        let spaced = Some(r#"{"a": 1}"#);
+        let changed = "{\n  \"a\": 2\n}";
+        assert_eq!(edit(changed, compact, compact), bytes(r#"{"a":2}"#));
+        assert_eq!(edit(changed, spaced, spaced), bytes(changed));
+        assert_eq!(edit(changed, None, None), bytes(changed));
+        // What was shown and not changed is what was there.
+        let shown = "{\n  \"a\": 1\n}";
+        for value in [compact, spaced] {
+            assert_eq!(Some(edit(shown, value, value)), value.map(bytes));
+        }
+        assert_eq!(
+            edit(changed, compact, Some(r#"{"a": 2}"#)),
+            bytes(r#"{"a": 2}"#)
+        );
+        assert_eq!(edit(shown, spaced, Some("[]")), bytes(r#"{"a": 1}"#));
+        assert!(edited_bytes(TextFormat::Json, "{", None, None).is_err());
+        let text = edited_bytes(TextFormat::Text, shown, compact.map(bytes).as_ref(), None);
+        assert_eq!(text, Ok(bytes(shown)));
     }
 
     /// Field, member or list index to value or score. Set members have no value. A string or a
