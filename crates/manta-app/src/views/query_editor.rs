@@ -35,8 +35,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
-    Documentation, SemanticToken, SemanticTokenType, SemanticTokens, SemanticTokensLegend,
-    TextEdit,
+    CompletionTriggerKind, Documentation, SemanticToken, SemanticTokenType, SemanticTokens,
+    SemanticTokensLegend, TextEdit,
 };
 use manta_app::explain::compare::{PlanHistory, PlanSnapshot};
 use manta_app::explain::{Plan, parse_plan, run_explain, strip_explain};
@@ -235,9 +235,17 @@ fn lsp_kind(kind: SuggestionKind) -> CompletionItemKind {
 
 impl SqlCompletion {
     /// Takes the key names that the open key browsers of this database have loaded now.
-    fn redis_items(&self, text: &Rope, offset: usize, cx: &App) -> Vec<CompletionItem> {
+    fn redis_items(
+        &self,
+        text: &Rope,
+        offset: usize,
+        trigger: CompletionTriggerKind,
+        cx: &App,
+    ) -> Vec<CompletionItem> {
         let full_text = text.to_string();
-        let Some(cursor) = RedisCursor::at(&full_text, offset) else {
+        let Some(cursor) = RedisCursor::at(&full_text, offset)
+            .filter(|cursor| trigger == CompletionTriggerKind::INVOKED || cursor.opens_menu())
+        else {
             return Vec::new();
         };
         let views: Vec<_> = self
@@ -287,13 +295,13 @@ impl CompletionProvider for SqlCompletion {
         &self,
         text: &Rope,
         offset: usize,
-        _: CompletionContext,
+        context: CompletionContext,
         _: &mut Window,
         cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
         let classifier = self.classifier;
         if classifier == ClassifierKind::RedisCli {
-            let items = self.redis_items(text, offset, cx);
+            let items = self.redis_items(text, offset, context.trigger_kind, cx);
             return Task::ready(Ok(CompletionResponse::Array(items)));
         }
         let full_text = text.to_string();

@@ -47,7 +47,7 @@ sql_complete.rs
 
 redis_complete.rs
 - `REDIS_COMMANDS: &[RedisCommand { name, args, summary, options }]` — every command that the classifier knows and the app runs. `args` is the syntax of `COMMAND DOCS`.
-- `complete_redis(keys, text, offset) -> Vec<SqlSuggestion>`; `RedisCursor::at(text, offset)` gives the text to replace and the summary of a command.
+- `complete_redis(keys, text, offset) -> Vec<SqlSuggestion>`; `RedisCursor::at(text, offset)` gives the text to replace, the summary of a command and whether the menu opens by itself (`opens_menu`).
 - `redis_tokens(line) -> Vec<(Range<usize>, RedisToken)>` — `RedisToken::{Command, Key, Option, Number, String}`.
 
 sql_format.rs
@@ -108,11 +108,12 @@ Autocomplete: `SqlCompletion::completions` computes the word prefix left of the 
 6. Sort by `(tier, match quality, insertion order)`, dedupe on `(lowercase label, kind)`, cap at 50.
 
 Redis autocomplete (`ClassifierKind::RedisCli`) works on the current line:
-1. `RedisCursor::at` splits the line with `scan_cli_args`, the tokenizer behind `parse_cli_args`. An accepted suggestion replaces the argument from its start to the cursor, and its closing quote if only that follows.
+1. `RedisCursor::at` splits the line with `scan_cli_args`, the tokenizer behind `parse_cli_args`. An accepted suggestion replaces the argument from its start to the cursor, and its closing quote if only that follows. Nothing is offered if the argument goes on after the cursor, or after its closing quote.
 2. The first argument completes command names, the second one subcommands (`CONFIG …`).
 3. For the others, `allowed_words` walks through `args` of the table and tells which words can stand there. `KEY_NAMES` are keys. `numkeys` counts the keys after it, and `STREAMS` is followed by as many keys as IDs. Highlighting uses the same function.
 4. Key names come from the open key browsers of the same `WorktreeKey` (`KeyTabs`, weak handles that the shell shares) at that moment, at most 50 in byte order. Nothing is copied, and completion sends no command.
-5. The menu opens after any typed character and after a space, if there is something to offer. It does not open when the only suggestion is already typed, so that Enter makes a new line.
+5. The menu selects its first row, and Enter and Tab accept it. So the first row at a typed key is the text as typed, and there is no menu if no other key fits. Never put another key first: `RENAME tmp user:1` and Enter would overwrite `user:10`.
+6. The menu opens after any typed character. After a space it opens only if the command still needs an argument (`GET `, not `DEL a ` or `SET k v `), so that Enter makes a new line. The options of `SET k v ` appear with their first letter. No shortcut opens the menu by hand: the editor has the action `ShowCompletions`, but no key is bound to it.
 
 On Postgres, objects outside `public` are labelled `schema.name` (`unqualified_object_label`). The schema comes from `QuerySeed::schema` and is replaced via `QueryView::set_schema`.
 

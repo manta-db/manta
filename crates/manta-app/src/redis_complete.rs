@@ -241,7 +241,7 @@ pub const REDIS_COMMANDS: &[RedisCommand] = &[
     cmd("RANDOMKEY", "", "Picks a random key.", &[]),
     cmd("RENAME", "key newkey", "Renames a key. It replaces a key that has the new name.", &[]),
     cmd("RENAMENX", "key newkey", "Renames a key if the new name is free.", &[]),
-    cmd("REPLICAOF", "<host port | NO ONE>", "Makes this server a replica of another one. NO ONE ends that.", &["NO", "ONE"]),
+    cmd("REPLICAOF", "<host port | NO ONE>", "Makes this server a copy of another one: it loses its own data. NO ONE ends that.", &["NO", "ONE"]),
     cmd("RESTORE", "key ttl serialized-value [REPLACE] [ABSTTL] [IDLETIME seconds] [FREQ frequency]", "Creates a key from the output of DUMP.", &["REPLACE", "ABSTTL", "IDLETIME", "FREQ"]),
     cmd("ROLE", "", "Shows if this server is a master or a replica.", &[]),
     cmd("RPOP", "key [count]", "Takes elements from the end of a list.", &[]),
@@ -268,7 +268,7 @@ pub const REDIS_COMMANDS: &[RedisCommand] = &[
     cmd("SINTERCARD", "numkeys key [key ...] [LIMIT limit]", "Counts the members that all sets have.", &["LIMIT"]),
     cmd("SINTERSTORE", "destination key [key ...]", "Stores the members that all sets have.", &[]),
     cmd("SISMEMBER", "key member", "Checks if a set has a member.", &[]),
-    cmd("SLAVEOF", "<host port | NO ONE>", "Old name of REPLICAOF.", &["NO", "ONE"]),
+    cmd("SLAVEOF", "<host port | NO ONE>", "Old name of REPLICAOF: this server loses its own data.", &["NO", "ONE"]),
     cmd("SLOWLOG GET", "[count]", "Shows the last slow commands.", &[]),
     cmd("SLOWLOG LEN", "", "Counts the entries of the slow log.", &[]),
     cmd("SLOWLOG RESET", "", "Clears the slow log.", &[]),
@@ -492,6 +492,15 @@ impl<'a> Place<'a> {
         }
     }
 
+    /// Whether nothing must follow.
+    fn can_end(&self) -> bool {
+        self.keys_left.is_none_or(|left| left == 0)
+            && self.rest.iter().all(|(node, _)| match node {
+                Node::Repeat(_) | Node::Options(_) => true,
+                Node::Word(_) | Node::Choice(_) => false,
+            })
+    }
+
     /// Goes on after `word`, which has the value `arg` and `more` arguments behind it.
     fn after(mut self, word: &str, arg: &KvBytes, more: usize) -> Option<Self> {
         if word == "numkeys" {
@@ -508,9 +517,15 @@ impl<'a> Place<'a> {
     }
 }
 
-/// For each of `values`, the words of the syntax `args` that can stand there. Nothing after a
-/// value that does not fit.
-fn allowed_words(args: &'static str, values: &[&KvBytes]) -> Vec<Vec<&'static str>> {
+struct Allowed {
+    /// The words of the syntax that can stand here. None after a value that does not fit.
+    words: Vec<&'static str>,
+    /// Whether the command can also end before this argument.
+    end: bool,
+}
+
+/// What the syntax `args` allows at each of `values`.
+fn allowed_words(args: &'static str, values: &[&KvBytes]) -> Vec<Allowed> {
     let syntax = parse_syntax(&mut syntax_words(args)).0;
     let start = Place {
         rest: Vec::new(),
@@ -520,10 +535,14 @@ fn allowed_words(args: &'static str, values: &[&KvBytes]) -> Vec<Vec<&'static st
     let mut allowed = Vec::with_capacity(values.len());
     for (ix, value) in values.iter().enumerate() {
         let mut next = Vec::new();
+        let end = places.iter().any(Place::can_end);
         for place in places {
             place.next_words(&mut next);
         }
-        allowed.push(next.iter().map(|(word, _)| *word).collect());
+        allowed.push(Allowed {
+            words: next.iter().map(|(word, _)| *word).collect(),
+            end,
+        });
         let keyword = |word: &str| is_keyword(word) && same_word(value, word);
         let has_keyword = next.iter().any(|(word, _)| keyword(word));
         places = next
@@ -572,13 +591,12 @@ impl<'a> RedisCursor<'a> {
         let mut replace = cursor..cursor;
         let mut value = KvBytes(Vec::new());
         if let Some(arg) = args.pop_if(|arg| arg.range.end == cursor) {
-            if ends_in_escape(&before[arg.range.clone()], &arg) {
+            let whole = all.iter().find(|a| a.range.start == arg.range.start)?;
+            let closing_quote = arg.open && !whole.open && whole.range.end == cursor + 1;
+            replace = arg.range.start..cursor + usize::from(closing_quote);
+            let raw = &before[arg.range.clone()];
+            if whole.range.end != replace.end || is_closed(raw, &arg) || ends_in_escape(raw, &arg) {
                 return None;
-            }
-            replace.start = arg.range.start;
-            let closed = arg.range.start..cursor + 1;
-            if arg.open && all.iter().any(|a| a.range == closed && !a.open) {
-                replace.end += 1;
             }
             value = arg.value;
         } else if line[cursor..].starts_with(|c: char| !c.is_whitespace()) {
@@ -597,6 +615,16 @@ impl<'a> RedisCursor<'a> {
                 .collect(),
             at,
         })
+    }
+
+    /// Whether the menu opens here by itself. After a space it does so only if the command still
+    /// needs an argument, so that Enter makes a new line after a finished one.
+    pub fn opens_menu(&self) -> bool {
+        let args: Vec<&KvBytes> = self.args.iter().collect();
+        !self.replaced.is_empty()
+            || find_command(&args[..self.at]).is_none_or(|(command, words)| {
+                !allowed_words(command.args, &args[words..])[self.at - words].end
+            })
     }
 
     /// The summary of the command or subcommand `label`, if that is offered here.
@@ -637,17 +665,23 @@ impl<'a> RedisCursor<'a> {
                 Some(command) => command,
                 None => return Vec::new(),
             };
-            let allowed = allowed_words(command.args, &args[words..]).swap_remove(self.at - words);
+            let allowed = allowed_words(command.args, &args[words..])
+                .swap_remove(self.at - words)
+                .words;
             if allowed.iter().any(|word| KEY_NAMES.contains(word)) {
-                found.extend(
-                    first_keys(keys, typed)
-                        .into_iter()
-                        .map(|key| SqlSuggestion {
-                            label: key.to_token(),
-                            kind: SuggestionKind::Table,
-                            detail: None,
-                        }),
-                );
+                let is_typed = !self.replaced.is_empty();
+                let others = keys.into_iter().filter(|key| !is_typed || *key != typed);
+                let key = |label: String, detail: Option<&str>| SqlSuggestion {
+                    label,
+                    kind: SuggestionKind::Table,
+                    detail: detail.map(Into::into),
+                };
+                let others = first_keys(others, typed);
+                // The menu selects its first row, and Enter must not change the key of a command.
+                if is_typed && !others.is_empty() {
+                    found.push(key(self.replaced.into(), Some("as typed")));
+                }
+                found.extend(others.into_iter().map(|other| key(other.to_token(), None)));
             }
             let options = allowed
                 .iter()
@@ -666,6 +700,13 @@ impl<'a> RedisCursor<'a> {
         });
         found
     }
+}
+
+/// Whether `raw`, which is `arg`, ends with a closing quote.
+fn is_closed(raw: &str, arg: &CliArg) -> bool {
+    let before = raw.strip_suffix(['"', '\'']);
+    !arg.open
+        && before.is_some_and(|before| scan_cli_args(before).0.last().is_some_and(|arg| arg.open))
 }
 
 /// Whether `raw`, which ends with `arg`, stops inside an escape: then the next characters change
@@ -743,7 +784,9 @@ pub fn redis_tokens(line: &str) -> Vec<(Range<usize>, RedisToken)> {
         if ix == 0 {
             return None;
         }
-        let allowed = allowed.get(ix - words).map_or(&[][..], Vec::as_slice);
+        let allowed = allowed
+            .get(ix - words)
+            .map_or(&[][..], |allowed| &allowed.words);
         let option = |word: &&str| is_keyword(word) && same_word(&arg.value, word);
         Some(if allowed.iter().any(option) {
             RedisToken::Option
@@ -853,13 +896,27 @@ mod tests {
             .collect()
     }
 
-    /// The text after the first suggestion at `|` is accepted.
+    /// The text after the last suggestion at `|` is accepted: the first one can be the typed text.
     fn accept(keys: &[KvBytes], text: &str) -> String {
         let offset = text.find('|').unwrap();
-        let mut text = text.replacen('|', "", 1);
-        let label = labels(keys, &text, offset).swap_remove(0);
-        text.replace_range(RedisCursor::at(&text, offset).unwrap().replace, &label);
+        let text = text.replacen('|', "", 1);
+        let label = labels(keys, &text, offset).pop().unwrap();
+        replaced(&text, offset, &label)
+    }
+
+    fn replaced(text: &str, offset: usize, label: &str) -> String {
+        let mut text = text.to_string();
+        text.replace_range(RedisCursor::at(&text, offset).unwrap().replace, label);
         text
+    }
+
+    /// The text after Enter at the end of `line`, without a new line.
+    fn enter(keys: &[KvBytes], line: &str) -> String {
+        let opens = RedisCursor::at(line, line.len()).is_some_and(|cursor| cursor.opens_menu());
+        match labels(keys, line, line.len()).first() {
+            Some(label) if opens => replaced(line, line.len(), label),
+            _ => line.into(),
+        }
     }
 
     /// The shortest line for `command`: no optional part, and the first of each choice.
@@ -961,7 +1018,7 @@ mod tests {
         assert_eq!(complete(&[], "config re|"), ["RESETSTAT", "REWRITE"]);
         assert!(complete(&[], "SET k v |").contains(&"EX".into()));
         assert_eq!(complete(&[], "SET k v ex|"), ["EX", "EXAT"]);
-        assert_eq!(complete(&["other", "user:1"], "GET us|"), ["user:1"]);
+        assert_eq!(complete(&["other", "user:1"], "GET us|"), ["us", "user:1"]);
         assert_eq!(complete(&["b", "a"], "GET |"), ["a", "b"]);
         assert_eq!(complete(&["User"], "GET us|"), [""; 0]);
     }
@@ -1028,7 +1085,138 @@ mod tests {
         assert_eq!(complete(&[], "DBSIZE|"), [""; 0]);
         assert_eq!(complete(&["k"], "GET k|"), [""; 0]);
         assert_eq!(complete(&[], "dbsize|"), ["DBSIZE"]);
-        assert_eq!(complete(&["k", "k2"], "GET k|"), ["k", "k2"]);
+    }
+
+    #[test]
+    fn a_typed_key_stays_unless_the_user_chooses_another() {
+        assert_eq!(complete(&["k2", "k"], "GET k|"), ["k", "k2"]);
+        assert_eq!(complete(&["k", "k2"], "GET \"k|\""), ["\"k\"", "k2"]);
+        assert_eq!(complete(&["k", "k2"], "GET 'k|"), ["'k", "k2"]);
+        assert_eq!(complete(&["k", "k2"], "GET \"|\""), ["\"\"", "k", "k2"]);
+        let offered = complete_redis(&keys(&["k2"]), "GET k", 5);
+        assert_eq!(offered[0].detail.as_deref(), Some("as typed"));
+        assert_eq!(offered[1].detail, None);
+
+        let loaded = keys(&["user:10", "user:11", "my key", "zzz"]);
+        for line in [
+            "RENAME tmp user:1",
+            "COPY tmp user:1",
+            "DEL user:1",
+            "DEL \"user:1\"",
+            "DEL \"user:1",
+            "DEL user:10",
+            "DEL my",
+            "DEL user:10 ",
+            "EXPIRE k 10 ",
+            "SET k v ",
+        ] {
+            assert_eq!(enter(&loaded, line), line);
+        }
+    }
+
+    #[test]
+    fn the_first_suggestion_never_changes_a_typed_key() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut random = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let parts = ["k", "k:", "1", "đ", "\\ ", "\"", "'", "EX", "\\x6b", "\\"];
+        let loaded = keys(&[
+            "k", "k:1", "k:11", "k1", "kk", "đ1", "đ", " k", "EX1", "EXEX", "'k",
+        ]);
+        let values =
+            |line: &str| Vec::from_iter(scan_cli_args(line).0.into_iter().map(|a| a.value));
+        let mut offered = 0;
+        for _ in 0..5_000 {
+            let command = &REDIS_COMMANDS[random(REDIS_COMMANDS.len())];
+            let mut line = example(command);
+            let mut places = redis_tokens(&line);
+            places.retain(|(_, token)| *token == RedisToken::Key);
+            if places.is_empty() {
+                continue;
+            }
+            line.truncate(places[random(places.len())].0.start);
+            for _ in 0..=random(4) {
+                line.push_str(parts[random(parts.len())]);
+            }
+            offered += usize::from(!labels(&loaded, &line, line.len()).is_empty());
+            // A line can end after the key: then Enter can add the next argument.
+            let after = enter(&loaded, &line);
+            assert!(
+                values(&after).starts_with(&values(&line)),
+                "{line}: {after}"
+            );
+        }
+        assert!(offered > 500, "{offered}");
+    }
+
+    #[test]
+    fn the_menu_opens_after_a_space_only_for_a_missing_argument() {
+        let opens = |text: &str| RedisCursor::at(text, text.len()).unwrap().opens_menu();
+        for text in [
+            "GET ",
+            "CONFIG ",
+            "RENAME a ",
+            "LMPOP 1 k ",
+            "EVAL s 2 a ",
+            "XREAD STREAMS ",
+            "SET k v E",
+            "DEL a b",
+        ] {
+            assert!(opens(text), "{text}");
+        }
+        for text in [
+            "DEL user:10 ",
+            "EXPIRE k 10 ",
+            "SET k v ",
+            "MSET a 1 ",
+            "EVAL s 1 a ",
+            "COMMAND ",
+            "ACL LOG ",
+            "DBSIZE ",
+        ] {
+            assert!(!opens(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_offered_inside_or_after_an_argument() {
+        for text in [
+            "GET us|er:10",
+            "GET user:1|0",
+            "GET \"my| old key\"",
+            "GET \"my| old key",
+            "GET \"my|\"x",
+            "GET it|x",
+            "GET \"user:1\"|",
+            "GET 'user:1'|",
+            "GET a'user:1'|",
+            "GET \"\"|",
+            "HG|ET",
+            "\"HGE\"|",
+            "CONFIG RE|SET",
+            "CONFIG \"RE\"|",
+            "SET k v E|X",
+            "SET k v \"E\"|",
+        ] {
+            let keys = ["user:10", "my key", "it's", "auser:10"];
+            assert_eq!(complete(&keys, text), [""; 0], "{text}");
+        }
+        assert_eq!(
+            complete(&["my\"key"], r#"GET my\"|"#),
+            [r#"my\""#, r#""my\"key""#]
+        );
+    }
+
+    #[test]
+    fn replicas_lose_their_data() {
+        for name in ["REPLICAOF", "SLAVEOF"] {
+            let command = REDIS_COMMANDS.iter().find(|c| c.name == name).unwrap();
+            assert!(command.summary.contains("loses its own data"));
+        }
     }
 
     #[test]
@@ -1045,7 +1233,8 @@ mod tests {
         let names: Vec<String> = (0..300).rev().map(|n| format!("k:{n:03}")).collect();
         let keys = keys(&Vec::from_iter(names.iter().map(String::as_str)));
         let offered = complete_redis(keys.iter().chain(&keys), "GET k", 5);
-        let expected: Vec<String> = (0..50).map(|n| format!("k:{n:03}")).collect();
+        let mut expected = vec!["k".to_string()];
+        expected.extend((0..49).map(|n| format!("k:{n:03}")));
         assert_eq!(
             Vec::from_iter(offered.into_iter().map(|s| s.label)),
             expected
@@ -1063,9 +1252,8 @@ mod tests {
         assert_eq!(accept(&keys, r"GET my\ |"), r#"GET "my key""#);
         assert_eq!(accept(&keys, r#"GET "đơn h|""#), r#"GET "đơn hàng/{1}""#);
         assert_eq!(accept(&keys, r#"GET "it|""#), r#"GET "it's""#);
-        // Other text after the cursor stays.
+        // The next arguments stay.
         assert_eq!(accept(&keys, "GET my| b"), r#"GET "my key" b"#);
-        assert_eq!(accept(&keys, "GET it|x"), r#"GET "it's"x"#);
     }
 
     #[test]
@@ -1104,7 +1292,10 @@ mod tests {
             assert_eq!(labels(&keys, text, text.len()), [""; 0], "{text}");
         }
         let text = r#"GET "bin\xff"#;
-        assert_eq!(labels(&keys, text, text.len()), [r#""bin\xff\x00key""#]);
+        assert_eq!(
+            labels(&keys, text, text.len()),
+            [text.get(4..).unwrap(), r#""bin\xff\x00key""#]
+        );
         assert_eq!(accept(&keys, r#"GET "binx|""#), "GET binx4");
     }
 
