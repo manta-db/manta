@@ -18,7 +18,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use flate2::Compression;
 use flate2::bufread::GzDecoder;
 use flate2::write::GzEncoder;
-use manta_core::driver::DriverAdapter;
+use manta_core::MantaError;
+use manta_core::driver::{DriverAdapter, Value};
 use manta_core::keyvalue::{KvBytes, KvDumpEntry, KvRestoreOutcome, KvScanRequest, MAYBE_SAVED};
 use serde::{Deserialize, Serialize};
 
@@ -38,10 +39,13 @@ const SMALL_BATCH: usize = 8 * MIB;
 /// Keys that one scan looks for.
 const SCAN_TARGET: usize = 500;
 const MAX_HEADER: u64 = 64 * 1024;
-/// The largest value that is sent only to ask whether the server can read it.
-const MAX_SAMPLE: usize = MIB;
-/// How many of the failed keys a message names.
-const NAMED_FAILURES: usize = 3;
+/// The largest argument that a server accepts, unless its `proto-max-bulk-len` is changed.
+#[cfg(not(test))]
+const MAX_ARGUMENT: usize = 512 * MIB;
+#[cfg(test)]
+const MAX_ARGUMENT: usize = 3 * MIB;
+/// How many keys a message names.
+const NAMED_KEYS: usize = 3;
 /// The first byte of a dump whose type comes from a module. The ID of the module follows.
 const MODULE_VALUE: u8 = 7;
 
@@ -97,6 +101,48 @@ fn count(progress: &BackupProgress, entries: &[KvDumpEntry]) {
     progress
         .keys_processed
         .fetch_add(entries.len() as u64, Ordering::Relaxed);
+}
+
+/// `'a', 'b', 'c' and 2 more.` for `total` keys, of which `named` has the first ones.
+fn key_list(named: &[String], total: u64) -> String {
+    let more = match total - named.len() as u64 {
+        0 => ".".into(),
+        more => format!(" and {} more.", thousands(more)),
+    };
+    named.join(", ") + &more
+}
+
+/// The keys whose values a server with default settings does not accept in a restore.
+#[derive(Debug, Default)]
+pub struct TooLarge {
+    keys: u64,
+    named: Vec<String>,
+}
+
+impl TooLarge {
+    fn add(&mut self, entries: &[KvDumpEntry]) {
+        for entry in entries
+            .iter()
+            .filter(|entry| entry.payload.len() > MAX_ARGUMENT)
+        {
+            self.keys += 1;
+            if self.named.len() < NAMED_KEYS {
+                self.named.push(format!("'{}'", entry.key.display()));
+            }
+        }
+    }
+
+    /// What the user should know about these keys, if there are any.
+    pub fn notice(&self) -> Option<String> {
+        (self.keys > 0).then(|| {
+            format!(
+                "{} with a value of more than 512 MiB: {} To restore them, the server needs a \
+                 higher proto-max-bulk-len.",
+                key_count(self.keys, false),
+                key_list(&self.named, self.keys)
+            )
+        })
+    }
 }
 
 /// Runs work on files and gzip off the async threads.
@@ -192,6 +238,18 @@ pub async fn run_kv_backup(
     progress: &BackupProgress,
     cancel: &AtomicBool,
 ) -> Result<u64, BackupError> {
+    let (keys, _) = back_up(driver, database, out, progress, cancel).await?;
+    Ok(keys)
+}
+
+/// [`run_kv_backup`] that also returns the keys which are hard to restore.
+pub(crate) async fn back_up(
+    driver: &dyn DriverAdapter,
+    database: &str,
+    out: &Path,
+    progress: &BackupProgress,
+    cancel: &AtomicBool,
+) -> Result<(u64, TooLarge), BackupError> {
     let failed = |e: manta_core::MantaError| BackupError::Io(e.to_string());
     let stopped = || match cancel.load(Ordering::Relaxed) {
         true => Err(BackupError::Cancelled),
@@ -217,6 +275,7 @@ pub async fn run_kv_backup(
     let mut seen = HashSet::new();
     let (mut names, mut cursor, mut more) = (Vec::<KvBytes>::new(), None, true);
     let mut size = FIRST_BATCH;
+    let mut too_large = TooLarge::default();
     loop {
         while more && names.len() < size {
             stopped()?;
@@ -243,10 +302,12 @@ pub async fn run_kv_backup(
         let entries = driver.kv_dump(database, &batch).await.map_err(failed)?;
         size = next_batch(size, payload_bytes(&entries));
         count(progress, &entries);
+        too_large.add(&entries);
         file = blocking(move || file.add(&entries).map(|()| file)).await?;
     }
     stopped()?;
-    blocking(move || file.finish()).await
+    let keys = blocking(move || file.finish()).await?;
+    Ok((keys, too_large))
 }
 
 // ------------------------------------------------------------------------------------ Reading
@@ -405,24 +466,50 @@ pub fn verify_file(path: &Path) -> Result<(BackupHeader, u64), String> {
     Ok((file.header, file.keys))
 }
 
-/// A file that [`verify_file`] accepts.
-pub struct CheckedFile {
+/// What a user should see of a file before they restore it.
+pub struct FileInfo {
     pub header: BackupHeader,
     pub keys: u64,
+    /// How many of the keys have expired.
+    pub expired: u64,
+    pub too_large: TooLarge,
+}
+
+/// A file that [`verify_file`] accepts.
+pub struct CheckedFile {
+    pub info: FileInfo,
     file: OpenFile,
-    /// One small value of each kind in the file.
+    /// The smallest value of each kind in the file.
     samples: Vec<KvDumpEntry>,
+    /// When the last key expires. `u64::MAX` if one never does.
+    last_expiry: u64,
+}
+
+/// The time of the server in Unix milliseconds.
+pub async fn server_time(driver: &dyn DriverAdapter, database: &str) -> Result<u64, String> {
+    let time = driver.execute_read(database, "TIME", None).await;
+    let rows = time.map_err(|e| e.to_string())?.rows;
+    let part = |row: usize| match rows.get(row)?.last()? {
+        Value::Text(number) => number.parse::<u64>().ok(),
+        _ => None,
+    };
+    let time = part(0).zip(part(1));
+    time.map(|(secs, micros)| secs * 1000 + micros / 1000)
+        .ok_or_else(|| "the answer to TIME is not a time".into())
 }
 
 /// [`verify_file`] in the background. It ends when `cancel` is set or the future is dropped.
+/// [`FileInfo::expired`] is about the time `now`, in Unix milliseconds.
 pub async fn check_file(
     path: &Path,
+    now: u64,
     progress: &BackupProgress,
     cancel: &AtomicBool,
 ) -> Result<CheckedFile, BackupError> {
     let path = path.to_path_buf();
     let mut file = blocking(move || OpenFile::open(&path)).await?;
-    let mut samples = Vec::new();
+    let (mut samples, mut too_large) = (Vec::new(), TooLarge::default());
+    let (mut expired, mut last_expiry) = (0, 0);
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(BackupError::Cancelled);
@@ -433,15 +520,24 @@ pub async fn check_file(
             break;
         }
         count(progress, &entries);
+        too_large.add(&entries);
         for entry in entries {
+            let expiry = entry.expire_at_ms.unwrap_or(u64::MAX);
+            expired += u64::from(expiry <= now);
+            last_expiry = last_expiry.max(expiry);
             add_sample(&mut samples, entry);
         }
     }
     Ok(CheckedFile {
-        header: file.header.clone(),
-        keys: file.keys,
+        info: FileInfo {
+            header: file.header.clone(),
+            keys: file.keys,
+            expired,
+            too_large,
+        },
         file,
         samples,
+        last_expiry,
     })
 }
 
@@ -453,9 +549,6 @@ fn add_sample(samples: &mut Vec<KvDumpEntry>, entry: KvDumpEntry) {
             1
         };
         &entry.payload[..end.min(entry.payload.len())]
-    }
-    if entry.payload.len() > MAX_SAMPLE {
-        return;
     }
     match samples
         .iter_mut()
@@ -551,19 +644,15 @@ fn restore_text(outcome: &KvRestoreOutcome, total: Option<u64>) -> String {
         let named: Vec<String> = outcome
             .failed
             .iter()
-            .take(NAMED_FAILURES)
+            .take(NAMED_KEYS)
             .map(|(key, why)| format!("'{}' ({})", key.display(), why.trim_end_matches('.')))
             .collect();
-        let failed = outcome.failed.len();
+        let failed = outcome.failed.len() as u64;
         text += &format!(
             "\n{} failed: {}",
-            key_count(failed as u64, false),
-            named.join(", ")
+            key_count(failed, false),
+            key_list(&named, failed)
         );
-        text += &match failed - named.len() {
-            0 => ".".into(),
-            more => format!(" and {} more.", thousands(more as u64)),
-        };
     }
     text
 }
@@ -622,21 +711,39 @@ async fn explain(driver: &dyn DriverAdapter, header: &BackupHeader, why: &str) -
     )
 }
 
-/// Asks the server whether it can read `sample`, and changes nothing: it checks the data first and
-/// then stores no key whose time is over. `REPLACE` would delete the key.
+/// Asks the server whether it can read `sample`: it checks the data first and then stores no key
+/// whose time is over. Only a replica that accepts writes keeps the new key, hidden as expired, and
+/// the delete that follows removes it. `REPLACE` would delete the key.
+///
+/// The error says why no key may be deleted.
 async fn try_sample(
     driver: &dyn DriverAdapter,
     database: &str,
-    sample: &KvDumpEntry,
-) -> manta_core::Result<()> {
+    header: &BackupHeader,
+    sample: KvDumpEntry,
+) -> Result<(), String> {
     // A new name, because the server does not look at the data for a key that exists. It starts like
     // the key, so a user whose rights cover only some names may use it.
-    let mut name = sample.key.clone();
+    let mut name = sample.key;
     name.0
         .extend_from_slice(format!(":manta-check-{}", uuid::Uuid::new_v4()).as_bytes());
-    let payload = KvBytes(sample.payload.clone()).to_token();
+    let payload = KvBytes(sample.payload).to_token();
     let command = format!("RESTORE {} 1 {payload} ABSTTL", name.to_token());
-    driver.execute_write(database, &command).await.map(drop)
+    let Err(e) = driver.execute_write(database, &command).await else {
+        return Ok(());
+    };
+    let why = e.to_string();
+    if matches!(e, MantaError::Driver(_)) || why.contains("NOPERM") {
+        return Err(explain(driver, header, &why).await);
+    }
+    // The driver says that the change may have been saved, but there is none.
+    let why = match why.contains(MAYBE_SAVED) {
+        true => "the connection was lost before it answered",
+        false => why.trim_end_matches('.'),
+    };
+    Err(format!(
+        "The server could not be asked whether it can read the file: {why}."
+    ))
 }
 
 /// Writes the keys of `input` to `database`. The whole file is checked before anything changes.
@@ -664,12 +771,13 @@ pub(crate) async fn restore_while(
 ) -> Result<KvRestoreOutcome, BackupError> {
     const CANCELLED: &str = "The restore was cancelled.";
     progress.push_log("Checking the file…", &[]);
-    let checked = check_file(input, progress, cancel).await;
+    // The number of expired keys is only for the dialog.
+    let checked = check_file(input, 0, progress, cancel).await;
     let CheckedFile {
-        header,
-        keys,
+        info: FileInfo { header, keys, .. },
         file,
         samples,
+        last_expiry,
     } = checked.map_err(|e| match e {
         BackupError::Cancelled => Restore::new(None).stop(true, CANCELLED),
         e => Restore::new(None).stop(false, e.to_string()),
@@ -686,12 +794,28 @@ pub(crate) async fn restore_while(
 
     if opts.clean_before_restore {
         progress.push_log("Asking the server whether it can read the file…", &[]);
-        for sample in &samples {
+        for sample in samples {
             if let Err(why) = check() {
                 return Err(run.stop(false, why));
             }
-            if let Err(e) = try_sample(driver, database, sample).await {
-                let why = explain(driver, &header, &e.to_string()).await;
+            if let Err(why) = try_sample(driver, database, &header, sample).await {
+                return Err(run.stop(false, format!("{why} No key was deleted.")));
+            }
+        }
+        if keys > 0 && last_expiry < u64::MAX {
+            let why = match server_time(driver, database).await {
+                Ok(now) if last_expiry > now => None,
+                Ok(_) => Some(
+                    "All keys of the file have expired, so there is nothing to restore.".into(),
+                ),
+                Err(why) => {
+                    let why = why.trim_end_matches('.');
+                    Some(format!(
+                        "The server could not be asked for its time: {why}."
+                    ))
+                }
+            };
+            if let Some(why) = why {
                 return Err(run.stop(false, format!("{why} No key was deleted.")));
             }
         }
@@ -765,12 +889,12 @@ mod tests {
     use std::pin::Pin;
     use std::sync::Mutex;
 
+    use manta_core::Result;
     use manta_core::connection::EngineKind;
     use manta_core::driver::{
         CellEdit, DriverCapabilities, PageRequest, QueryResult, SchemaSummary,
     };
     use manta_core::keyvalue::{KvCapabilities, KvKeyInfo, KvScanPage, KvTopology, KvType};
-    use manta_core::{MantaError, Result};
 
     use super::*;
 
@@ -805,6 +929,8 @@ mod tests {
         on_dump: Option<Hook<usize, Vec<KvDumpEntry>>>,
         on_restore: Option<Hook<Vec<KvDumpEntry>, KvRestoreOutcome>>,
         on_command: Option<Hook<String, QueryResult>>,
+        /// The answer to `TIME`, in milliseconds.
+        now: u64,
     }
 
     impl Server {
@@ -996,7 +1122,7 @@ mod tests {
         fn execute_read<'a, 'b, 'd, 'c>(
             &'a self,
             _: &'b str,
-            _: &'d str,
+            command: &'d str,
             _: Option<usize>,
         ) -> Answer<'c, QueryResult>
         where
@@ -1005,7 +1131,15 @@ mod tests {
             'd: 'c,
             Self: 'c,
         {
-            unimplemented!()
+            assert_eq!(command, "TIME");
+            let row = |index, value: u64| vec![Value::Int(index), Value::Text(value.to_string())];
+            let rows = vec![row(0, self.now / 1000), row(1, self.now % 1000 * 1000)];
+            Box::pin(async {
+                Ok(QueryResult {
+                    rows,
+                    ..Default::default()
+                })
+            })
         }
         fn apply_edits<'a, 'b, 'd, 'e, 'c>(
             &'a self,
@@ -1591,7 +1725,7 @@ mod tests {
                 ..entry("b:1")
             },
             KvDumpEntry {
-                payload: vec![9; MAX_SAMPLE + 1],
+                payload: vec![9; 100],
                 ..entry("large")
             },
         ];
@@ -1604,9 +1738,10 @@ mod tests {
         let outcome = folder.restore(&target, &clean()).await.unwrap();
         assert_eq!((outcome.restored, target.entries().len()), (5, 5));
         let writes = target.writes();
-        assert_eq!(writes.len(), 5, "{writes:?}");
-        let mut asked = writes[..3].to_vec();
+        assert_eq!(writes.len(), 6, "{writes:?}");
+        let mut asked = writes[..4].to_vec();
         asked.sort();
+        assert!(asked.pop().unwrap().starts_with("RESTORE large:"));
         for (command, (name, payload)) in asked.iter().zip([
             ("a:2", r#""\x00short\xff""#),
             ("b:1", r#""\x07\x81BLOOM---x""#),
@@ -1622,7 +1757,7 @@ mod tests {
                 "{command}"
             );
         }
-        assert_eq!(writes[3..], ["FLUSHDB ASYNC", "RESTORE 5"]);
+        assert_eq!(writes[4..], ["FLUSHDB ASYNC", "RESTORE 5"]);
 
         // A refusal of any kind of value deletes nothing.
         for part in ["a:2", "j:1"] {
@@ -1643,6 +1778,119 @@ mod tests {
                     .any(|w| w == "FLUSHDB ASYNC" || w == "RESTORE 5")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn clean_asks_about_large_values_too() {
+        let folder = Folder::new();
+        let large = |name: &str, size| KvDumpEntry {
+            payload: vec![4; size],
+            ..entry(name)
+        };
+        let source = Server::with(vec![large("a", 2 * MIB), large("b", MIB + 1)], 10);
+        folder.backup(&source).await.unwrap();
+
+        let mut target = Server::many(3);
+        target.on_command = Some(Box::new(|_, command| {
+            command
+                .starts_with("RESTORE")
+                .then(|| Err(MantaError::Driver(WRONG_VERSION.into())))
+        }));
+        let (text, _) = message(folder.restore(&target, &clean()).await);
+        assert!(text.contains("No key was deleted."), "{text}");
+        let writes = target.writes();
+        assert_eq!(writes.len(), 1);
+        assert!(writes[0].starts_with("RESTORE b:"), "the smallest one");
+        assert_eq!(target.entries().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn clean_refuses_a_file_whose_keys_have_all_expired() {
+        let until = |name: &str, at| KvDumpEntry {
+            expire_at_ms: at,
+            ..entry(name)
+        };
+        let folder = Folder::new();
+        for (last, refused) in [(Some(2_000), true), (Some(2_001), false), (None, false)] {
+            let source = Server::with(vec![until("a", Some(1_000)), until("b", last)], 10);
+            folder.backup(&source).await.unwrap();
+            let mut target = Server::many(3);
+            target.now = 2_000;
+            let result = folder.restore(&target, &clean()).await;
+            assert_eq!(result.is_err(), refused, "{last:?}");
+            if refused {
+                let (text, _) = message(result);
+                assert!(text.contains("have expired"), "{text}");
+                assert!(text.contains("No key was deleted."), "{text}");
+                assert!(!target.writes().iter().any(|w| w == "FLUSHDB ASYNC"));
+                assert_eq!(target.entries().len(), 3);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_says_what_is_hard_to_restore() {
+        let folder = Folder::new();
+        let value = |name: &str, size, at| KvDumpEntry {
+            key: key(name),
+            expire_at_ms: at,
+            payload: vec![0; size],
+        };
+        let info = async || {
+            let (progress, cancel) = (BackupProgress::new(), AtomicBool::new(false));
+            let checked = check_file(&folder.file(), 2_000, &progress, &cancel).await;
+            checked.unwrap().info
+        };
+        let back_up = async |values: Vec<KvDumpEntry>| {
+            let (progress, cancel) = (BackupProgress::new(), AtomicBool::new(false));
+            let server = Server::with(values, 10);
+            let done = back_up(&server, "db0", &folder.file(), &progress, &cancel).await;
+            done.unwrap().1.notice()
+        };
+
+        let values = vec![
+            value("limit", MAX_ARGUMENT, Some(2_000)),
+            value("a", 1, Some(1)),
+            value("b", 1, Some(2_001)),
+        ];
+        assert_eq!(back_up(values).await, None);
+        assert_eq!(
+            (info().await.expired, info().await.too_large.notice()),
+            (2, None)
+        );
+
+        let large = |name| value(name, MAX_ARGUMENT + 1, None);
+        let mut values: Vec<_> = ["a", "b", "c", "d", "e"].map(large).into();
+        values.push(value("small", 1, None));
+        let notice = back_up(values).await.unwrap();
+        assert_eq!(
+            notice,
+            "5 keys with a value of more than 512 MiB: 'a', 'b', 'c' and 2 more. To restore them, \
+             the server needs a higher proto-max-bulk-len."
+        );
+        assert_eq!(
+            (info().await.expired, info().await.too_large.notice()),
+            (0, Some(notice))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_connection_during_the_question_is_not_a_refusal() {
+        let folder = Folder::new();
+        folder.backup(&Server::many(5)).await.unwrap();
+        let mut target = Server::many(3);
+        target.on_command = Some(Box::new(|_, _| {
+            let error = format!("Lost. The result is unknown: the change {MAYBE_SAVED}");
+            Some(Err(MantaError::Connection(error)))
+        }));
+        let (text, _) = message(folder.restore(&target, &clean()).await);
+        assert!(text.contains("could not be asked"), "{text}");
+        assert!(text.contains("No key was deleted."), "{text}");
+        assert!(
+            !text.contains("refused") && !text.contains(MAYBE_SAVED),
+            "{text}"
+        );
+        assert_eq!(target.writes().len(), 1);
     }
 
     #[tokio::test]

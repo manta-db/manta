@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
 use manta_app::ui::button::{ButtonSize, MantaButton};
+use chrono::Utc;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use manta_app::ui::switch::MantaSwitch;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -27,7 +28,7 @@ use manta_app::backup::{
     default_backup_filename, format_bytes, probe_restore_file, rewrite_extension,
 };
 use manta_app::grid::{object_ref, thousands};
-use manta_app::keyvalue::backup::{BackupHeader, check_file, file_notice};
+use manta_app::keyvalue::backup::{FileInfo, check_file, file_notice, server_time};
 use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec};
 use manta_app::ui::components::{
     ACCESS_PILL_ALPHA, composite, danger_button, engine_badge, env_dot, ghost_button, pill,
@@ -113,8 +114,8 @@ pub struct BackupRestoreDialog {
     restore_opts: RestoreOptions,
     input_file: Entity<InputState>,
     restore_probe: Option<Result<RestoreFileProbe, String>>,
-    /// The first line and the number of keys of a key-value backup, once the whole file is checked.
-    kv_file: Option<(BackupHeader, u64)>,
+    /// Of a key-value backup, once the whole file is checked.
+    kv_file: Option<FileInfo>,
     kv_check: Option<AbortHandle>,
     /// Of a key-value database, if it is known.
     server_version: String,
@@ -284,21 +285,30 @@ impl BackupRestoreDialog {
     /// Reads the whole key-value backup at `path`. A restore starts only after that.
     fn check_kv_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let probe_gen = self.probe_gen;
+        let (manager, worktree) = (self.services.manager.clone(), self.worktree.clone());
         let job = self.services.runtime.spawn(async move {
-            check_file(&path, &BackupProgress::new(), &AtomicBool::new(false)).await
+            let now = match manager.driver(&worktree.connection_id).await {
+                Ok(driver) => server_time(&*driver, &worktree.database).await.ok(),
+                Err(_) => None,
+            };
+            let now = now.unwrap_or_else(|| Utc::now().timestamp_millis().cast_unsigned());
+            check_file(&path, now, &BackupProgress::new(), &AtomicBool::new(false)).await
         });
         self.kv_check = Some(job.abort_handle());
         cx.spawn(async move |this, cx| {
-            let Ok(checked) = job.await else {
-                return;
+            let checked = match job.await {
+                Ok(checked) => checked.map_err(|e| e.to_string()),
+                // Another file was chosen, or the dialog is closed.
+                Err(e) if e.is_cancelled() => return,
+                Err(e) => Err(format!("The file could not be checked: {e}")),
             };
             this.update(cx, |dialog, cx| {
                 if dialog.probe_gen != probe_gen {
                     return;
                 }
                 match checked {
-                    Ok(file) => dialog.kv_file = Some((file.header, file.keys)),
-                    Err(e) => dialog.restore_probe = Some(Err(e.to_string())),
+                    Ok(file) => dialog.kv_file = Some(file.info),
+                    Err(why) => dialog.restore_probe = Some(Err(why)),
                 }
                 cx.notify();
             })
@@ -885,12 +895,12 @@ impl BackupRestoreDialog {
                         dialog.outcome = Some(RunOutcome::Failed(err.to_string()));
                     }
                     Err(err) => {
-                        let keys = dialog.progress.keys_text();
-                        let keys = keys.map(|keys| format!(" Restored about {keys} before."));
-                        dialog.outcome = Some(RunOutcome::Failed(format!(
-                            "Restore task failed: {err}.{}",
-                            keys.unwrap_or_default()
-                        )));
+                        let unknown = match dialog.is_key_value() {
+                            true => ". It may have deleted or restored keys before.",
+                            false => "",
+                        };
+                        let text = format!("Restore task failed: {err}{unknown}");
+                        dialog.outcome = Some(RunOutcome::Failed(text));
                     }
                 }
                 // A restore of keys that did not finish leaves what it has written.
@@ -1896,7 +1906,15 @@ impl Render for BackupRestoreDialog {
                         .text_color(rgb(p.muted))
                         .truncate()
                         .child(sum.output_path.display().to_string()),
-                ),
+                )
+                .when_some(sum.notice.clone(), |d, notice| {
+                    d.child(
+                        div()
+                            .type_role(TypeRole::Secondary)
+                            .text_color(rgb(p.warning))
+                            .child(notice),
+                    )
+                }),
             RunOutcome::RestoreDone(sum) => div()
                 .p_2p5()
                 .corner_md()
@@ -2161,23 +2179,28 @@ impl Render for BackupRestoreDialog {
 impl BackupRestoreDialog {
     /// Where the keys of the chosen file come from, and how many there are.
     fn render_kv_file(&self, p: &Palette) -> Div {
+        let engine = self.conn.engine.spec().label;
         let facts = div().mt_1().flex().flex_col().gap_1().type_role(TypeRole::Secondary);
-        let Some((header, keys)) = &self.kv_file else {
+        let Some(FileInfo { header, keys, expired, too_large }) = &self.kv_file else {
             return facts.text_color(rgb(p.muted)).child("Checking the file…");
         };
+        let keys = match expired {
+            0 => thousands(*keys),
+            _ => format!("{} ({} expired)", thousands(*keys), thousands(*expired)),
+        };
+        let notices = [file_notice(header, engine, &self.server_version), too_large.notice()];
         let target = &self.worktree.database;
         let database = match header.database == *target {
             true => target.clone(),
             false => format!("{} (restored into {target})", header.database),
         };
-        let engine = self.conn.engine.spec().label;
         facts
             .child(fact_row("Made on", format!("{} {}", header.engine, header.server_version), p))
             .child(fact_row("Database", database, p))
-            .child(fact_row("Keys", thousands(*keys), p))
-            .when_some(file_notice(header, engine, &self.server_version), |d, notice| {
-                d.child(div().text_color(rgb(p.warning)).child(notice))
-            })
+            .child(fact_row("Keys", keys, p))
+            .children(notices.into_iter().flatten().map(|notice| {
+                div().text_color(rgb(p.warning)).child(notice)
+            }))
     }
 }
 

@@ -284,6 +284,8 @@ pub struct BackupSummary {
     pub elapsed_ms: u64,
     /// Key-value databases only.
     pub keys: Option<u64>,
+    /// What a restore of the file needs.
+    pub notice: Option<String>,
 }
 
 /// Result summary of a completed restore.

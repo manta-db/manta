@@ -33,7 +33,7 @@ use super::{
     RestoreOptions, RestoreSummary, probe_restore_file,
 };
 use crate::form::default_port;
-use crate::keyvalue::backup::{restore_end, restore_while, run_kv_backup};
+use crate::keyvalue::backup::{back_up, restore_end, restore_while};
 use crate::keyvalue::staged::refusal;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -181,13 +181,14 @@ pub async fn run_backup(
             let started = Instant::now();
             let driver = key_value_driver(&ctx).await?;
             let database = &ctx.worktree.database;
-            let keys =
-                run_kv_backup(&*driver, database, &output_path, &ctx.progress, &ctx.cancel).await?;
+            let (keys, too_large) =
+                back_up(&*driver, database, &output_path, &ctx.progress, &ctx.cancel).await?;
             return Ok(BackupSummary {
                 bytes_written: std::fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0),
                 output_path,
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 keys: Some(keys),
+                notice: too_large.notice(),
             });
         }
         BackupStrategy::ExternalCli => {}
@@ -578,6 +579,7 @@ fn execute_backup_process(
         bytes_written,
         elapsed_ms: started.elapsed().as_millis() as u64,
         keys: None,
+        notice: None,
     })
 }
 

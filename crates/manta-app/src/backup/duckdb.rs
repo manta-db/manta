@@ -328,6 +328,7 @@ pub async fn run_duckdb_backup(
             bytes_written,
             elapsed_ms: started.elapsed().as_millis() as u64,
             keys: None,
+            notice: None,
         })
     })
     .await

@@ -160,6 +160,7 @@ fn backup_sqlite_file(
         bytes_written,
         elapsed_ms: started.elapsed().as_millis() as u64,
         keys: None,
+        notice: None,
     })
 }
 
@@ -271,6 +272,7 @@ fn backup_sqlite_sql(
         bytes_written,
         elapsed_ms: started.elapsed().as_millis() as u64,
         keys: None,
+        notice: None,
     })
 }
 
