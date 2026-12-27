@@ -144,7 +144,12 @@ pub async fn delete_matching(
         progress(deleted);
         stop.load(Ordering::SeqCst)
     };
-    let primary = driver.kv_primary(database).await?;
+    let primary = driver.kv_primary(database).await.map_err(|e| match e {
+        MantaError::Connection(why) => {
+            MantaError::Connection(format!("nothing was written, because {why}"))
+        }
+        e => e,
+    })?;
     loop {
         if stopped(deleted) {
             return Ok(deleted);
@@ -689,6 +694,8 @@ mod tests {
         fails: Option<fn() -> MantaError>,
         /// After how many deletes another server is the primary.
         moves_after: Option<usize>,
+        /// Whether no Sentinel answers.
+        no_primary: bool,
     }
 
     type Answer<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
@@ -711,6 +718,7 @@ mod tests {
                 deleted: Mutex::default(),
                 fails: None,
                 moves_after: None,
+                no_primary: false,
             }
         }
 
@@ -750,7 +758,11 @@ mod tests {
                 true => "new".to_string(),
                 false => "old".to_string(),
             });
-            Box::pin(async { Ok(now) })
+            let answer = match self.no_primary {
+                true => Err(MantaError::Connection("no Sentinel answered".into())),
+                false => Ok(now),
+            };
+            Box::pin(async { answer })
         }
         fn kv_scan<'a, 'b, 'c>(&'a self, database: &'b str, req: KvScanRequest) -> Answer<'c, KvScanPage>
         where
@@ -928,6 +940,17 @@ mod tests {
         let mut driver = Pages::new(&[&["k1", "k2"], &["k3"]]);
         driver.moves_after = Some(9);
         assert_eq!(driver.run(|_| false).await.0.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_delete_that_finds_no_primary_says_that_nothing_was_written() {
+        let mut driver = Pages::new(&[&["k1"]]);
+        driver.no_primary = true;
+        let error = driver.run(|_| false).await.0.unwrap_err().to_string();
+        for text in ["nothing was written", "no Sentinel answered"] {
+            assert!(error.contains(text), "{error}");
+        }
+        assert!(driver.deleted().is_empty());
     }
 
     #[tokio::test]

@@ -719,13 +719,15 @@ impl RedisDriver {
         loop {
             let scan = async {
                 let (names, next, _) = self.scan_names(db, &req).await?;
-                Ok::<_, MantaError>((self.describe(db, names, true).await?.0, next))
+                // Before `describe`, which leaves out the keys that a new primary lacks.
+                let named_by = server_name(&self.pool.primary);
+                Ok::<_, MantaError>((self.describe(db, names, true).await?.0, next, named_by))
             };
-            let (keys, next) = tokio::select! {
+            let (keys, next, named_by) = tokio::select! {
                 _ = tx.closed() => return Ok(sent),
                 page = scan => page?,
             };
-            server = server.or_else(|| server_name(&self.pool.primary));
+            server = server.or(named_by);
             for keys in keys.chunks(batch.clamp(1, VALUE_BATCH)) {
                 let rows = tokio::select! {
                     _ = tx.closed() => return Ok(sent),

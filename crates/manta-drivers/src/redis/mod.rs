@@ -1067,7 +1067,12 @@ mod tests {
         let (drv, mock, _server) = connect_mock().await;
         mock.hang_up_after("GET user:1");
         get(&drv, "db0", "user:1").await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let noticed = async {
+            while drv.pool.is_connected(0) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), noticed).await.unwrap();
         drv.execute_write("db0", "INCR n").await.unwrap();
         assert_eq!((mock.connections(), mock.times("INCR n")), (2, 1));
     }

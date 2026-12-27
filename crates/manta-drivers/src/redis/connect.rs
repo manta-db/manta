@@ -484,6 +484,11 @@ impl Pool {
         lock(&self.shared).get(&db).filter(|c| !c.driver.is_finished()).cloned()
     }
 
+    #[cfg(test)]
+    pub fn is_connected(&self, db: u32) -> bool {
+        self.live(db).is_some()
+    }
+
     /// Two first users may both dial. The map keeps the last connection, and the other one closes
     /// after its command.
     async fn open_shared(&self, db: u32) -> Result<Driven> {
@@ -1133,7 +1138,7 @@ mod tests {
     async fn an_export_does_not_mix_two_servers() {
         use manta_core::driver::ReadSource;
         let (old_port, old, _) = spawn_mock_redis().await;
-        let (new_port, _new, _) = spawn_mock_redis().await;
+        let (new_port, new, _) = spawn_mock_redis().await;
         let (port, sentinel) = sentinel_for(old_port).await;
         let drv = connect(&[port]).await.unwrap();
         let export = async || {
@@ -1149,6 +1154,12 @@ mod tests {
         let error = export().await.unwrap_err().to_string();
         assert!(error.contains("another server has become the primary"), "{error}");
         assert_eq!(export().await.unwrap(), 1);
+
+        // Here the types already come from the other server.
+        name_primary(&sentinel, "127.0.0.1", old_port);
+        new.hang_up_instead_of_replying("TYPE user:1");
+        let error = export().await.unwrap_err().to_string();
+        assert!(error.contains("another server has become the primary"), "{error}");
     }
 
     /// A port that accepts connections and never answers.
