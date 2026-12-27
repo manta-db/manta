@@ -1,5 +1,7 @@
 //! Live Redis test. Run with:
 //! `MANTA_TEST_REDIS_URL=redis://127.0.0.1:6379 cargo test -p manta-drivers --test redis_live -- --ignored`
+//!
+//! The Sentinel test needs the servers of `docker/redis-compose.yml`, which says how to run it.
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::pin;
@@ -8,16 +10,18 @@ use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use manta_core::MantaError;
-use manta_core::connection::{ConnectionConfig, EngineKind, EnvTag, ResolvedSecrets};
+use manta_core::connection::{
+    ConnectionConfig, EngineKind, EngineOptions, EnvTag, ResolvedSecrets,
+};
 use manta_core::driver::{
     CellEdit, DriverAdapter, PageRequest, ReadBatch, ReadSource, RowDelete, RowInsert, RowMutation,
     Value,
 };
 use manta_core::keyvalue::{
     KvApplyOutcome, KvBytes, KvDumpEntry, KvItems, KvKeyChange, KvOp, KvReadRequest, KvScanRequest,
-    KvType, KvValuePage, deleted_despite,
+    KvTopology, KvType, KvValuePage, deleted_despite, parse_node,
 };
-use manta_drivers::redis::RedisDriver;
+use manta_drivers::redis::{RedisDriver, resolve_primary};
 use manta_drivers::ssh::SshTunnelManager;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -47,11 +51,15 @@ async fn connect_to((host, port): (String, u16), user: Option<&str>) -> RedisDri
         password: user.map(|_| "any".into()),
         ..Default::default()
     };
+    connect_with(&cfg, &secrets).await
+}
+
+async fn connect_with(cfg: &ConnectionConfig, secrets: &ResolvedSecrets) -> RedisDriver {
     let ssh = Arc::new(SshTunnelManager::new(
         Vec::new(),
         std::env::temp_dir().join("manta-redis-live-kh"),
     ));
-    RedisDriver::connect(&cfg, &secrets, ssh).await.expect("connect")
+    RedisDriver::connect(cfg, secrets, ssh).await.expect("connect")
 }
 
 /// What happens on the server while a save is under way.
@@ -1262,4 +1270,135 @@ async fn live_a_refused_transaction_does_not_reach_the_key() {
     }
     assert_eq!(column(&drv, &format!("ZRANGE {key} 0 -1"), 1).await, ["a"]);
     run(&drv, &format!("DEL {key}")).await;
+}
+
+/// Waits until `found` gives a value.
+async fn eventually<T>(what: &str, mut found: impl AsyncFnMut() -> Option<T>) -> T {
+    for _ in 0..600 {
+        if let Some(value) = found().await {
+            return value;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("waited 30 s: {what}");
+}
+
+/// One test, because a failover disturbs every other test on the same servers.
+#[tokio::test]
+#[ignore = "needs Redis Sentinel"]
+async fn live_sentinel_failover() {
+    let nodes = std::env::var("MANTA_TEST_REDIS_SENTINEL").unwrap_or_default();
+    if nodes.is_empty() {
+        eprintln!("skipped: MANTA_TEST_REDIS_SENTINEL is not set");
+        return;
+    }
+    let nodes: Vec<String> = nodes.split(',').map(String::from).collect();
+    let mut cfg = ConnectionConfig::new("sentinel-live", EngineKind::Redis, EnvTag::Local);
+    // Nothing listens on the first one.
+    cfg.host = Some("127.0.0.1".into());
+    cfg.port = Some(1);
+    cfg.engine_options = Some(EngineOptions::Redis {
+        topology: KvTopology::Sentinel,
+        extra_nodes: nodes.clone(),
+        sentinel_master: Some("mymaster".into()),
+        sentinel_uses_auth: false,
+        key_separator: None,
+    });
+    let secrets = ResolvedSecrets::default();
+    let drv = connect_with(&cfg, &secrets).await;
+    let sentinel = connect_to(parse_node(&nodes[0], 26379).unwrap(), None).await;
+    // Starts a failover and returns the old primary when Sentinel names the new one.
+    let fail_over = async || {
+        let old = resolve_primary(&cfg, &secrets).await.unwrap();
+        let primary = connect_to(old.clone(), None).await;
+        // Without this, the failover would lose data by itself.
+        eventually("the replica is not up to date", async || {
+            let info = primary.execute_read(DB, "INFO replication", None).await.unwrap();
+            let value = |name: &str| {
+                info.rows.iter().find(|row| row[1] == text(name)).map(|row| row[2].to_string())
+            };
+            let done = format!("state=online,offset={},", value("master_repl_offset")?);
+            value("slave0")?.contains(&done).then_some(())
+        })
+        .await;
+        // Sentinel sometimes gives up on a failover, after the 10 s of `failover-timeout`.
+        for _ in 0..4 {
+            eventually("no failover starts", async || {
+                sentinel.execute_write("", "SENTINEL FAILOVER mymaster").await.ok()
+            })
+            .await;
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(12) {
+                if resolve_primary(&cfg, &secrets).await.is_ok_and(|now| now != old) {
+                    return old;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        panic!("the primary stays {old:?}");
+    };
+    let has_role = async |drv: &RedisDriver, role: &str| {
+        let reply = drv.execute_read(DB, "ROLE", None).await;
+        // The connection breaks at the moment of the demotion.
+        reply.is_ok_and(|r| format!("{:?}", r.rows).contains(&format!("{role:?}")))
+    };
+    let becomes_replica = async |server: &(String, u16)| {
+        eventually("the old primary is not demoted", async || {
+            let old = connect_to(server.clone(), None).await;
+            has_role(&old, "slave").await.then_some(())
+        })
+        .await;
+    };
+
+    let prefix = unique_prefix();
+    let key = format!("{prefix}:text");
+    run(&drv, &format!("SET {key} before")).await;
+
+    let old = fail_over().await;
+    // The old primary still says that it is one, and accepts writes on the open connection.
+    let refused = drv.execute_write(DB, &format!("SET {key} lost")).await.unwrap_err();
+    assert!(refused.to_string().contains("was not written"), "{refused}");
+    assert_eq!(one(&drv, &format!("GET {key}")).await, text("before"));
+    let edit = vec![set_string(Some("before"), "after")];
+    let saved = apply(&drv, &key, Some(KvType::String), edit).await.unwrap();
+    assert_eq!(saved, KvApplyOutcome::Applied);
+    becomes_replica(&old).await;
+    assert_eq!(one(&drv, &format!("GET {key}")).await, text("after"));
+
+    // The other way round, with a connection that nothing uses until the old primary is demoted.
+    let old = fail_over().await;
+    becomes_replica(&old).await;
+    let read = drv.execute_read(DB, &format!("GET {key}"), None).await.unwrap();
+    assert_eq!(read.rows[0][0], text("after"));
+    assert!(has_role(&drv, "master").await);
+
+    // A restore ends when the primary changes. Only the last keys that it counted can be lost: the
+    // old primary accepts them for a second while the new one no longer copies from it.
+    let dump = drv.kv_dump(DB, &[bytes(&key)]).await.unwrap().remove(0);
+    let restore = async {
+        let mut restored = Vec::new();
+        loop {
+            let name = format!("{prefix}:restored:{}", restored.len());
+            let entry = KvDumpEntry { key: bytes(&name), ..dump.clone() };
+            match drv.kv_restore(DB, &[entry], false).await {
+                Ok(outcome) if outcome.restored == 1 => restored.push(name),
+                Ok(outcome) => panic!("{name}: {outcome:?}"),
+                Err(error) => return (restored, error.to_string()),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let (old, (restored, error)) = tokio::join!(fail_over(), restore);
+    assert!(error.contains("was not written"), "{error}");
+    becomes_replica(&old).await;
+    let Value::Int(found) = one(&drv, &format!("EXISTS {}", restored.join(" "))).await else {
+        panic!("EXISTS gives no number");
+    };
+    println!("restored {} keys, of which {found} are there: {error}", restored.len());
+    let first = one(&drv, &format!("EXISTS {}", restored[..found as usize].join(" "))).await;
+
+    let all = format!("EVAL \"return redis.call('DEL', unpack(redis.call('KEYS', ARGV[1])))\" 0 {prefix}*");
+    run(&drv, &all).await;
+    assert!(found > 0);
+    assert_eq!(first, Value::Int(found));
 }

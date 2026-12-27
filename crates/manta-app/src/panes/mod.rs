@@ -122,6 +122,7 @@ use manta_core::driver::{
     DataModel, DriverProvider as _, ObjectSchema, RoutineDefinition, RoutineInfo, RoutineKind,
 };
 use manta_core::ipc::UiEvent;
+use manta_core::keyvalue::KvTopology;
 use manta_terminal::pty::PtySession;
 use manta_terminal::view::{
     TerminalFooterChanged, TerminalInput, TerminalTitleChanged, TerminalView,
@@ -507,6 +508,8 @@ pub struct Shell {
     pub(crate) focus: FocusHandle,
     /// Why the last agent launch failed, shown above the workspace.
     agent_error: Option<String>,
+    /// How many new CLI tabs wait until Sentinel names the primary.
+    finding_primary: usize,
     /// The account sign-in running in the background (Claude Code, Codex), if any.
     account_login: Option<(LoginView, LoginRun)>,
     /// Active Full-Page Settings view, when open.
@@ -801,6 +804,7 @@ impl Shell {
             palette,
             focus,
             agent_error: workspace_notice,
+            finding_primary: 0,
             account_login: None,
             settings_page: None,
             settings_restore_focus: None,
@@ -2642,6 +2646,10 @@ impl Shell {
         let data_dir = self.services.data_dir.clone();
         let conn_for_job = conn.clone();
         let database = key.database.clone();
+        let uses_sentinel = conn.kv_topology() == KvTopology::Sentinel;
+        // The pane of an asleep tab already says that it starts.
+        let shows_wait = uses_sentinel && into.is_none();
+        self.finding_primary += usize::from(shows_wait);
 
         let job = self.services.runtime.spawn(async move {
             let tool = tokio::task::spawn_blocking(move || {
@@ -2651,7 +2659,7 @@ impl Shell {
             .map_err(|e| format!("CLI detection task failed: {e}"))?
             .ok_or_else(|| format!("`{tool_display}` not found on PATH. {install_hint}"))?;
 
-            let (conn_for_job, secrets) = tokio::task::spawn_blocking(move || {
+            let (mut conn_for_job, secrets) = tokio::task::spawn_blocking(move || {
                 let secrets = store.resolve_secrets(&conn_for_job.id)?;
                 // The same tunnel profile, `$VAR` values and password source as the driver.
                 manta_drivers::profiles::resolve_effective_connection(
@@ -2663,6 +2671,13 @@ impl Shell {
             .await
             .map_err(|e| format!("Secret load task failed: {e}"))?
             .map_err(|e| format!("Could not prepare the connection: {e}"))?;
+
+            if uses_sentinel {
+                let (host, port) = manta_drivers::redis::resolve_primary(&conn_for_job, &secrets)
+                    .await
+                    .map_err(|e| format!("Could not find the primary: {e}"))?;
+                (conn_for_job.host, conn_for_job.port) = (Some(host), Some(port));
+            }
 
             let tunnel = if conn_for_job.ssh.is_some()
                 || conn_for_job.tunnel_command.is_some()
@@ -2705,6 +2720,8 @@ impl Shell {
             };
             let _ = handle.update(cx, |_, window, cx| {
                 this.update(cx, |shell, cx| {
+                    shell.finding_primary -= usize::from(shows_wait);
+                    cx.notify();
                     // A tab closed while its CLI started never gets it.
                     if into.is_some_and(|tab| !shell.waking.contains(&(key.clone(), tab))) {
                         return;

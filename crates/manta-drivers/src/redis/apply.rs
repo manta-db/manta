@@ -746,6 +746,10 @@ fn row_commands(row: &RowMutation, key: &KvBytes, state: &mut RowState) -> Resul
 }
 
 impl RedisDriver {
+    async fn commit(&self, conn: MultiplexedConnection, commands: &Commands) -> Result<bool> {
+        commit(conn, commands).await.map_err(|e| self.pool.after_demotion(e))
+    }
+
     pub(super) async fn apply_change(
         &self,
         db: u32,
@@ -757,7 +761,9 @@ impl RedisDriver {
         validate(&change)?;
         let mut conn = self.pool.dedicated(db).await?;
         let reason = match check(&mut conn, &change).await? {
-            Ok(commands) if commit(conn, &commands).await? => return Ok(KvApplyOutcome::Applied),
+            Ok(commands) if self.commit(conn, &commands).await? => {
+                return Ok(KvApplyOutcome::Applied);
+            }
             Ok(_) => "the key was changed or has expired while it was being saved".into(),
             Err(reason) => reason,
         };
@@ -822,7 +828,7 @@ impl RedisDriver {
             changed += u64::from(!row.is_empty());
             commands.extend(row);
         }
-        if commands.is_empty() || commit(conn, &commands).await? {
+        if commands.is_empty() || self.commit(conn, &commands).await? {
             return Ok(changed);
         }
         Err(MantaError::Driver(

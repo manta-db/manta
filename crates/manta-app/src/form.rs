@@ -1092,6 +1092,32 @@ impl ConnectionForm {
         KvTopology::from_id(id).unwrap_or_default()
     }
 
+    /// Sets the `Select` field `id`. Another topology takes its default port with it, but keeps a
+    /// port that is not the default of the old one.
+    pub fn choose(&mut self, id: &str, value: &str) {
+        let old = self.kv_topology();
+        self.extra_fields.insert(id.into(), value.into());
+        let new = self.kv_topology();
+        if new != old && self.port == old.default_port().to_string() {
+            self.port = new.default_port().to_string();
+        }
+    }
+
+    /// The labels of Host and Port.
+    pub fn address_labels(&self) -> (&'static str, &'static str) {
+        match self.kv_topology() {
+            KvTopology::Standalone | KvTopology::Cluster => ("Host", "Port"),
+            KvTopology::Sentinel => ("First Sentinel host", "Sentinel port"),
+        }
+    }
+
+    pub fn port_placeholder(&self) -> String {
+        match self.kv_topology() {
+            KvTopology::Standalone | KvTopology::Cluster => "Port".into(),
+            topology @ KvTopology::Sentinel => topology.default_port().to_string(),
+        }
+    }
+
     /// Whether the form shows `field`. A hidden field keeps its value.
     pub fn shows_extra_field(&self, field: &ExtraFieldSpec) -> bool {
         let topology = self.kv_topology();
@@ -4136,18 +4162,57 @@ mod tests {
     }
 
     #[test]
-    fn only_the_key_separator_is_shown_for_redis() {
+    fn redis_shows_the_fields_of_its_topology() {
         let spec = EngineKind::Redis.spec();
-        for topology in ["standalone", "cluster", "sentinel"] {
+        let sentinel = ["extra_nodes", "sentinel_master", "sentinel_uses_auth"].as_slice();
+        for (topology, fields) in [("standalone", &[][..]), ("cluster", &[]), ("sentinel", sentinel)]
+        {
             let form = redis_form(&[("topology", topology)]);
             let shown = spec.server_extra_fields.iter().filter(|f| form.shows_extra_field(f));
-            assert_eq!(shown.map(|f| f.id).collect::<Vec<_>>(), ["key_separator"]);
+            assert_eq!(
+                shown.map(|f| f.id).collect::<Vec<_>>(),
+                [&["topology"], fields, &["key_separator"]].concat(),
+                "{topology}"
+            );
             let notice = form.topology_notice();
-            assert_eq!(notice.is_some(), topology != "standalone", "{notice:?}");
+            assert_eq!(notice.is_some(), topology == "cluster", "{notice:?}");
         }
+        let CloudFieldKind::Select(values) = spec.server_extra_fields[0].kind else {
+            panic!("the topology is not a choice");
+        };
+        let offered = ConnectionForm::offered_values("topology", values);
+        assert_eq!(offered, [("standalone", "Standalone"), ("sentinel", "Sentinel")]);
         let mongo = ConnectionForm::new(EngineKind::MongoDb);
         let fields = EngineKind::MongoDb.spec().server_extra_fields;
         assert!(fields.iter().all(|f| mongo.shows_extra_field(f)));
+    }
+
+    #[test]
+    fn another_topology_changes_only_a_port_that_was_not_typed() {
+        let switched = |from: &str, port: &str, to: &str| {
+            let mut form = redis_form(&[("topology", from), ("extra_nodes", "h2")]);
+            form.port = port.into();
+            form.choose("topology", to);
+            assert_eq!(form.extra_fields["topology"], to);
+            assert_eq!((form.host.as_str(), form.extra_fields["extra_nodes"].as_str()), ("h1", "h2"));
+            form.port
+        };
+        assert_eq!(switched("", "6379", "sentinel"), "26379");
+        assert_eq!(switched("sentinel", "26379", "standalone"), "6379");
+        assert_eq!(switched("standalone", "7000", "sentinel"), "7000");
+        assert_eq!(switched("sentinel", "6379", "sentinel"), "6379");
+        assert_eq!(switched("standalone", "", "sentinel"), "");
+    }
+
+    #[test]
+    fn host_and_port_of_sentinel_are_labelled_as_the_first_one() {
+        for form in [redis_form(&[]), ConnectionForm::new(EngineKind::Postgres)] {
+            assert_eq!(form.address_labels(), ("Host", "Port"));
+            assert_eq!(form.port_placeholder(), "Port");
+        }
+        let form = redis_form(&[("topology", "sentinel")]);
+        assert_eq!(form.address_labels(), ("First Sentinel host", "Sentinel port"));
+        assert_eq!(form.port_placeholder(), "26379");
     }
 
     #[test]

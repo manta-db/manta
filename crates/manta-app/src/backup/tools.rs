@@ -2674,6 +2674,10 @@ mod tests {
         let nodes = options(r#"{"kind":"redis","extra_nodes":["h2"]}"#);
         assert!(refusal(&redis, &nodes).unwrap().contains("changed"));
         assert_eq!(refusal(&redis, &options(r#"{"kind":"redis","key_separator":"/"}"#)), None);
+        let sentinel = r#"{"kind":"redis","topology":"sentinel","sentinel_master":"m"}"#;
+        assert!(refusal(&redis, &options(sentinel)).unwrap().contains("changed"));
+        options(sentinel)(&mut redis);
+        assert_eq!(refusal(&redis, &|_| {}), None);
         // `redis-cli` would talk to one node only.
         options(r#"{"kind":"redis","topology":"cluster"}"#)(&mut redis);
         assert_eq!(refusal(&redis, &|_| {}), Some("Redis Cluster is not supported yet."));

@@ -12,7 +12,7 @@ use super::{
     ImportCandidate, ScanReport, SkippedEntry, clean_group, expand_tilde, infer_env_tag,
     is_sqlite_memory, map_supported_engine, non_empty_trimmed,
 };
-use crate::connection_url::parse_connection_url;
+use crate::connection_url::{UrlError, parse_connection_url};
 use crate::form::default_port;
 
 /// DBeaver CE's open-source local credentials key (`DefaultCredentialStore` / `LOCAL_KEY_CACHE`).
@@ -141,10 +141,14 @@ pub fn parse_bytes_with_credentials(
 
         let conf = entry.get("configuration").unwrap_or(&Value::Null);
         let url_str = json_str(conf, "url").unwrap_or_default().trim();
-        let parsed_url = if !url_str.is_empty() {
-            parse_connection_url(url_str).ok()
-        } else {
-            None
+        let parsed_url = match parse_connection_url(url_str) {
+            Ok(url) => Some(url),
+            // Without its settings, a Redis Cluster would be imported as one server.
+            Err(UrlError::Invalid(reason)) => {
+                report.skipped.push(SkippedEntry { name, reason });
+                continue;
+            }
+            Err(_) => None,
         };
         let is_url_config = json_str(conf, "configurationType")
             .is_some_and(|t| t.trim().eq_ignore_ascii_case("url"));
@@ -752,6 +756,26 @@ mod tests {
         assert_eq!(warn_report.candidates[0].config.username, None);
         assert!(warn_report.candidates[0].needs_password);
         assert_eq!(warn_report.warnings.len(), 1);
+    }
+
+    #[test]
+    fn a_refused_redis_url_is_reported_and_not_imported_as_one_server() {
+        for mode in ["URL", "MANUAL"] {
+            for (url, why) in [
+                ("jdbc:redis://h1:6379/0?topology=foo", "Unknown topology “foo”"),
+                ("jdbc:redis://h1:6379/1?topology=cluster", "only database 0"),
+                ("jdbc:redis://h1:26379/0?topology=sentinel", "needs a master name"),
+            ] {
+                let json = serde_json::json!({"connections": {"r1": {
+                    "provider": "redis", "driver": "redis_jedis", "name": "Cache",
+                    "configuration": {"configurationType": mode, "host": "h1", "url": url},
+                }}});
+                let report = parse_bytes(json.to_string().as_bytes()).unwrap();
+                assert_eq!(report.candidates.len(), 0, "{url}");
+                assert_eq!(report.skipped[0].name, "Cache");
+                assert!(report.skipped[0].reason.contains(why), "{}", report.skipped[0].reason);
+            }
+        }
     }
 
     #[test]

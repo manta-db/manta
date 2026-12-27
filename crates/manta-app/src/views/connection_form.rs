@@ -606,6 +606,7 @@ impl ConnectionFormView {
         let stored = self.editing.as_ref().map(|e| e.stored).unwrap_or_default();
         let cleared = self.editing.as_ref().map(|e| e.cleared).unwrap_or_default();
         let spec = self.model.engine.spec();
+        self.show_port_placeholder(&self.model.clone(), window, cx);
 
         for ef in spec.server_extra_fields {
             let is_secret = ef.kind.is_secret();
@@ -897,8 +898,16 @@ impl ConnectionFormView {
         self.connect_by_url && self.url_error.is_some()
     }
 
+    fn show_port_placeholder(&self, form: &ConnectionForm, window: &mut Window, cx: &mut App) {
+        let placeholder = form.port_placeholder();
+        self.inputs
+            .port
+            .update(cx, |state, cx| state.set_placeholder(placeholder, window, cx));
+    }
+
     /// Writes the text fields a URL can fill from `form` into their inputs.
     fn load_inputs(&mut self, form: &ConnectionForm, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_port_placeholder(form, window, cx);
         let i = &self.inputs;
         for (input, value) in [
             (&i.host, &form.host),
@@ -1655,6 +1664,9 @@ impl ConnectionFormView {
         let set_value = |value: &'static str| {
             let input = input.clone();
             cx.listener(move |this, _: &ClickEvent, window, cx| {
+                let mut form = this.collect(cx);
+                form.choose(id, value);
+                this.load_inputs(&form, window, cx);
                 input.update(cx, |state, cx| state.set_value(value, window, cx));
                 this.input_changed(cx);
             })
@@ -1668,6 +1680,10 @@ impl ConnectionFormView {
                     |(i, (v, label))| {
                         segment(SharedString::from(format!("{id}-{v}")), selected(i, v), p)
                             .type_role(TypeRole::Body)
+                            .tab_index(0)
+                            .border_1()
+                            .border_color(gpui::transparent_black())
+                            .focus_visible(|s| s.border_color(rgb(p.accent)))
                             .child(label)
                             .on_click(set_value(v))
                     },
@@ -1905,6 +1921,7 @@ impl ConnectionFormView {
             div().type_role(TypeRole::Secondary).text_color(rgb(color)).child(text)
         };
         let preview = (!by_url).then(|| connection_url(&form)).flatten();
+        let (host, port) = form.address_labels();
         tab_body()
             .child(self.render_name_row(cx))
             .children(form.topology_notice().map(|text| notice(p.warning, text)))
@@ -1960,12 +1977,12 @@ impl ConnectionFormView {
                     .flex()
                     .gap_2()
                     .child(
-                        self.field_with(&p, "Host", &self.inputs.host, Some(Field::Host), by_url)
+                        self.field_with(&p, host, &self.inputs.host, Some(Field::Host), by_url)
                             .flex_1()
                             .min_w_0(),
                     )
                     .child(
-                        self.field_with(&p, "Port", &self.inputs.port, Some(Field::Port), by_url)
+                        self.field_with(&p, port, &self.inputs.port, Some(Field::Port), by_url)
                             .w(px(96.)),
                     ),
             )

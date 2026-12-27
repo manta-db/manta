@@ -207,6 +207,21 @@ fn render_agent_error_banner(
     )
 }
 
+/// Shown while a new CLI tab waits for Sentinel, which can take a while during a failover.
+fn render_finding_primary_banner(shell: &Shell, cx: &mut Context<Shell>) -> Option<Div> {
+    let p = palette(cx);
+    (shell.finding_primary > 0).then(|| {
+        div()
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .type_role(TypeRole::Body)
+            .text_color(rgb(p.muted))
+            .child("Asking Sentinel for the primary. The CLI opens when it is found…")
+    })
+}
+
 /// The connect-prompt banner shows while the prompt lives in the sidebar tree (see
 /// `database_panel::prompt_in_panel`) but the tree cannot show it (`prompt_hidden_in_tree`);
 /// it never opens anything.
@@ -303,7 +318,8 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
         .flex()
         .flex_col()
         .children(error_banner)
-        .children(connect_banner);
+        .children(connect_banner)
+        .children(render_finding_primary_banner(shell, cx));
 
     let (stage_content, peek, import_toast, import_strip) =
         if let Some((view, _)) = &shell.data_file_view {

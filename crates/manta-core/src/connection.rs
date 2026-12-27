@@ -1041,6 +1041,7 @@ mod tests {
         }
         assert_eq!(KvTopology::from_id("foo"), None);
         assert_eq!(KvTopology::Standalone.unsupported(), None);
+        assert_eq!(KvTopology::Sentinel.unsupported(), None);
         let why = KvTopology::Cluster.unsupported();
         assert_eq!(why, Some("Redis Cluster is not supported yet."));
     }

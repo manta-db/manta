@@ -161,6 +161,7 @@ fn mock_reply(store: &mut Store, db: u32, toks: &[String]) -> Vec<u8> {
     let number = |i: usize| toks.get(i).and_then(|s| s.parse::<i64>().ok()).unwrap_or(-1);
     match cmd.as_str() {
         "PING" => b"+PONG\r\n".to_vec(),
+        "ROLE" => array(&[bulk(b"master"), b":0\r\n".to_vec(), array(&[])]),
         "AUTH" if toks.last().is_some_and(|p| p == "wrong") => {
             b"-WRONGPASS invalid username-password pair or user is disabled.\r\n".to_vec()
         }

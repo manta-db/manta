@@ -51,6 +51,7 @@ const SCAN_LIMIT: usize = 2_000;
 const SCHEMA_KEYS: usize = 5_000;
 const COLLECTION_ITEM_CAP: usize = 200;
 
+pub use connect::resolve_primary;
 pub use manta_core::keyvalue::parse_db_index;
 
 /// Tokenizes a single Redis CLI command line respecting `'...'`, `"..."`, and backslash escapes.
@@ -74,6 +75,7 @@ fn default_db_index(cfg: &ConnectionConfig) -> u32 {
 pub struct RedisDriver {
     pool: Pool,
     default_db: u32,
+    topology: KvTopology,
     key_separator: String,
     capabilities: OnceCell<KvCapabilities>,
 }
@@ -88,6 +90,7 @@ impl RedisDriver {
         let drv = Self {
             pool: Pool::new(Connector::new(cfg, secrets, &ssh).await?),
             default_db: default_db_index(cfg),
+            topology: cfg.kv_topology(),
             key_separator: cfg.key_separator().into(),
             capabilities: OnceCell::new(),
         };
@@ -458,7 +461,7 @@ impl DriverAdapter for RedisDriver {
                 _ => false,
             };
             Ok(KvCapabilities {
-                topology: KvTopology::Standalone,
+                topology: self.topology,
                 server_version: version.unwrap_or_default(),
                 acl: known(0),
                 hash_field_ttl: known(1),
@@ -632,20 +635,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn other_topologies_are_refused_before_a_connection() {
+    async fn cluster_is_refused_before_a_connection() {
         let (port, mock, _server) = spawn_mock_redis().await;
-        for (topology, name) in [("cluster", "Redis Cluster"), ("sentinel", "Redis Sentinel")] {
-            let options = serde_json::json!({
-                "kind": "redis", "topology": topology, "sentinel_master": "m",
-            });
-            let options = serde_json::from_value(options).unwrap();
-            let refused = connect_with(port, ResolvedSecrets::default(), Some(options)).await;
-            match refused.err() {
-                Some(MantaError::Unsupported(m)) => {
-                    assert_eq!(m, format!("{name} is not supported yet."))
-                }
-                other => panic!("{other:?}"),
+        let options = serde_json::from_str(r#"{"kind":"redis","topology":"cluster"}"#).unwrap();
+        let refused = connect_with(port, ResolvedSecrets::default(), Some(options)).await;
+        match refused.err() {
+            Some(MantaError::Unsupported(m)) => {
+                assert_eq!(m, "Redis Cluster is not supported yet.")
             }
+            other => panic!("{other:?}"),
         }
         assert_eq!(mock.connections(), 0);
     }

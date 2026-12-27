@@ -12,7 +12,7 @@ use manta_core::keyvalue::{
 use manta_core::{MantaError, Result};
 use tokio::sync::mpsc::Sender;
 
-use super::connect::redis_error;
+use super::connect::{Primary, lock, other_server, redis_error};
 use super::reply::{bytes_cell, json, object};
 use super::{COLLECTION_ITEM_CAP, RedisDriver, missing_key};
 
@@ -42,13 +42,27 @@ struct Cursor {
     count: usize,
     /// Names already returned: a `SCAN` command may repeat one.
     seen: HashSet<Vec<u8>>,
+    /// Where the commands go, and where they went when the scan began.
+    primary: Primary,
+    server: Option<String>,
+}
+
+fn server_name(primary: &Primary) -> Option<String> {
+    lock(primary).as_ref().map(|(host, port)| format!("{host}:{port}"))
 }
 
 impl Cursor {
-    fn new(cursor: Option<&str>, count: usize) -> Result<Self> {
-        let at = cursor.unwrap_or("0").parse();
+    fn new(cursor: Option<&str>, count: usize, primary: &Primary) -> Result<Self> {
+        let server = server_name(primary);
+        let mut at = cursor.unwrap_or("0");
+        if let Some((position, began_at)) = at.split_once('@') {
+            if server.as_deref() != Some(began_at) {
+                return Err(other_server());
+            }
+            at = position;
+        }
         Ok(Self {
-            at: at.map_err(|_| {
+            at: at.parse().map_err(|_| {
                 MantaError::QueryRejected(format!(
                     "'{}' is not a position to read from",
                     cursor.unwrap_or_default()
@@ -56,7 +70,17 @@ impl Cursor {
             })?,
             count,
             seen: HashSet::new(),
+            primary: primary.clone(),
+            server,
         })
+    }
+
+    /// The position for a later scan. With Sentinel, it also names the server that it belongs to.
+    fn text(&self) -> String {
+        match &self.server {
+            Some(server) => format!("{}@{server}", self.at),
+            None => self.at.to_string(),
+        }
     }
 
     /// Adds the arguments after the name and key of a `SCAN`, `HSCAN`, `SSCAN` or `ZSCAN`.
@@ -74,6 +98,11 @@ impl Cursor {
         reply: Reply,
         name: impl Fn(&T) -> &Vec<u8>,
     ) -> Result<Vec<T>> {
+        let now = server_name(&self.primary);
+        if self.server.is_some() && self.server != now {
+            return Err(other_server());
+        }
+        self.server = now;
         let (next, mut items): (u64, Vec<T>) = parse(reply)?;
         self.at = next;
         if items.len() < FEW_MATCHES && self.count < MAX_SCAN_COUNT {
@@ -104,6 +133,7 @@ impl<'a> Loader<'a> {
         cursor: Option<&str>,
         filter: Option<&'a str>,
         count: usize,
+        primary: &Primary,
     ) -> Result<Self> {
         let (items, usual) = match kv_type {
             KvType::String => (KvItems::String(KvBytes(Vec::new())), 1024 * 1024),
@@ -122,6 +152,7 @@ impl<'a> Loader<'a> {
             cursor: Cursor::new(
                 cursor.filter(|_| !is_stream),
                 if count == 0 { usual } else { count },
+                primary,
             )?,
             last_id: cursor.filter(|_| is_stream).map(String::from),
             items,
@@ -258,7 +289,11 @@ impl<'a> Loader<'a> {
     }
 
     fn next_cursor(&self) -> Option<String> {
-        self.more.then(|| self.last_id.clone().unwrap_or_else(|| self.cursor.at.to_string()))
+        self.more.then(|| match &self.last_id {
+            Some(id) => id.clone(),
+            None if self.scans() => self.cursor.text(),
+            None => self.cursor.at.to_string(),
+        })
     }
 }
 
@@ -351,7 +386,7 @@ impl RedisDriver {
         req: &KvScanRequest,
     ) -> Result<(Vec<KvBytes>, Option<String>, u64)> {
         let start = Instant::now();
-        let mut cursor = Cursor::new(req.cursor.as_deref(), SCAN_COUNT)?;
+        let mut cursor = Cursor::new(req.cursor.as_deref(), SCAN_COUNT, &self.pool.primary)?;
         let (mut keys, mut examined) = (Vec::new(), 0);
         loop {
             let mut scan = cmd("SCAN");
@@ -363,7 +398,7 @@ impl RedisDriver {
             let reply = self.pool.read(db, &scan).await?;
             keys.extend(cursor.scanned(reply, |key| key)?.into_iter().map(KvBytes));
             if cursor.at == 0 || keys.len() >= req.target || start.elapsed() >= TIME_BUDGET {
-                let next = (cursor.at != 0).then(|| cursor.at.to_string());
+                let next = (cursor.at != 0).then(|| cursor.text());
                 return Ok((keys, next, examined));
             }
         }
@@ -442,8 +477,14 @@ impl RedisDriver {
         let (has_memory, has_field_ttl) =
             features.map_or((false, false), |f| (f.memory_usage, f.hash_field_ttl));
 
-        let mut loader =
-            Loader::new(key, &kv_type, req.cursor.as_deref(), req.filter.as_deref(), req.count)?;
+        let mut loader = Loader::new(
+            key,
+            &kv_type,
+            req.cursor.as_deref(),
+            req.filter.as_deref(),
+            req.count,
+            &self.pool.primary,
+        )?;
         let target = loader.cursor.count;
         let page = loader.command();
         let length = length_command(&kv_type);
@@ -567,7 +608,7 @@ impl RedisDriver {
         pipe.ignore_errors();
         let mut reads = Vec::new();
         for info in keys {
-            let loader = Loader::new(&info.key, &info.kv_type, None, None, count)?;
+            let loader = Loader::new(&info.key, &info.kv_type, None, None, count, &self.pool.primary)?;
             let replies = match (&info.kv_type, loader.command()) {
                 (KvType::String, _) => {
                     pipe.cmd("GET").arg(&info.key.0);

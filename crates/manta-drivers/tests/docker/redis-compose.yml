@@ -1,0 +1,115 @@
+# Redis Sentinel (one primary, one replica, three Sentinels) and a Redis Cluster of three primaries,
+# for the live tests and for trying the app.
+#
+# Start:   docker compose -f crates/manta-drivers/tests/docker/redis-compose.yml up -d --wait
+# Test:    MANTA_TEST_REDIS_SENTINEL=127.0.0.1:26379,127.0.0.1:26380,127.0.0.1:26381 \
+#          MANTA_TEST_REDIS_CLUSTER=127.0.0.1:17000,127.0.0.1:17001,127.0.0.1:17002 \
+#          cargo test -p manta-drivers --test redis_live -- --ignored sentinel
+# Remove:  docker compose -f crates/manta-drivers/tests/docker/redis-compose.yml down -v
+#
+# The master name is `mymaster`. The servers have no password.
+#
+# Every server shares the network of `net`, so they reach each other at 127.0.0.1 with the same
+# ports as the host. They can therefore announce addresses that work in both places.
+name: manta-redis-ha
+
+x-redis: &redis
+  image: redis:8
+  network_mode: service:net
+  depends_on: [net]
+
+services:
+  net:
+    image: redis:8
+    command: sleep infinity
+    init: true
+    ports:
+      - 127.0.0.1:16431-16432:16431-16432
+      - 127.0.0.1:26379-26381:26379-26381
+      - 127.0.0.1:17000-17002:17000-17002
+
+  primary:
+    <<: *redis
+    command: redis-server --port 16431 --replica-announce-ip 127.0.0.1 --protected-mode no --save ""
+    healthcheck: &healthy
+      test: redis-cli -p 16431 ping
+      interval: 1s
+      retries: 60
+
+  replica:
+    <<: *redis
+    command: >-
+      redis-server --port 16432 --replica-announce-ip 127.0.0.1 --protected-mode no --save ""
+      --replicaof 127.0.0.1 16431
+    healthcheck:
+      <<: *healthy
+      test: redis-cli -p 16432 info replication | grep -q master_link_status:up
+
+  sentinel-1: &sentinel
+    <<: *redis
+    environment: { PORT: 26379 }
+    depends_on:
+      primary: { condition: service_healthy }
+      replica: { condition: service_healthy }
+    # Sentinel keeps its state in the file.
+    command:
+      - sh
+      - -c
+      - |
+        printf '%s\n' "port $$PORT" 'protected-mode no' 'sentinel announce-ip 127.0.0.1' \
+          'sentinel monitor mymaster 127.0.0.1 16431 2' \
+          'sentinel down-after-milliseconds mymaster 2000' \
+          'sentinel failover-timeout mymaster 10000' > /data/sentinel.conf
+        exec redis-server /data/sentinel.conf --sentinel
+    healthcheck:
+      <<: *healthy
+      test: redis-cli -p $$PORT sentinel ckquorum mymaster | grep -q '^OK 3 '
+
+  sentinel-2:
+    <<: *sentinel
+    environment: { PORT: 26380 }
+
+  sentinel-3:
+    <<: *sentinel
+    environment: { PORT: 26381 }
+
+  node-1: &node
+    <<: *redis
+    environment: { PORT: 17000 }
+    # Redis 8.12 asks for this last option without TLS. The bus ports are not published.
+    command:
+      - sh
+      - -c
+      - >-
+        exec redis-server --port $$PORT --cluster-enabled yes --cluster-announce-ip 127.0.0.1
+        --protected-mode no --save "" --cluster-bus-port-protected-mode no
+    healthcheck:
+      <<: *healthy
+      test: redis-cli -p $$PORT ping
+
+  node-2:
+    <<: *node
+    environment: { PORT: 17001 }
+
+  node-3:
+    <<: *node
+    environment: { PORT: 17002 }
+
+  # Gives the slots to the nodes, and stays so that `up --wait` can wait for it.
+  cluster:
+    <<: *redis
+    depends_on:
+      node-1: { condition: service_healthy }
+      node-2: { condition: service_healthy }
+      node-3: { condition: service_healthy }
+    init: true
+    command:
+      - sh
+      - -c
+      - |
+        redis-cli -p 17000 cluster info | grep -q cluster_state:ok ||
+          redis-cli --cluster create 127.0.0.1:17000 127.0.0.1:17001 127.0.0.1:17002 --cluster-yes
+        exec sleep infinity
+    healthcheck:
+      <<: *healthy
+      test: redis-cli -p 17000 cluster info | grep -q cluster_state:ok
