@@ -80,6 +80,8 @@ pub struct KeyValueView {
     search: Entity<InputState>,
     /// Waits for the end of the typing.
     search_task: Option<Task<()>>,
+    /// What [`Self::search_for`] asked for. The box takes it at the next `render`.
+    asked: Option<String>,
     pub(super) has_json: bool,
     /// Whether to ask what the server can do when the tab is shown.
     ask_capabilities: bool,
@@ -175,6 +177,7 @@ impl KeyValueView {
             manager: services.manager.clone(),
             search,
             search_task: None,
+            asked: None,
             has_json: true,
             ask_capabilities: true,
             shown: false,
@@ -205,6 +208,23 @@ impl KeyValueView {
         view
     }
 
+    /// The user asked for the tab by the name `pattern`. It can show another search by now. The
+    /// open key and its edits stay.
+    pub fn search_for(&mut self, pattern: String, cx: &mut Context<Self>) {
+        self.asked = Some(pattern);
+        cx.notify();
+    }
+
+    fn show_asked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = self.asked.take().map(|pattern| search_text(&pattern)) else {
+            return;
+        };
+        if self.search.read(cx).value() != text || self.scan.type_filter.is_some() {
+            self.search.update(cx, |search, cx| search.set_value(text, window, cx));
+            self.search(None, cx);
+        }
+    }
+
     /// Whether a pane shows the tab. A hidden tab reads nothing new.
     pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
         self.shown = shown;
@@ -227,9 +247,10 @@ impl KeyValueView {
             self.search_task = None;
             self.stop_job();
             self.scan.clear();
-            self.update_rows();
             self.stop_leaving(cx);
         }
+        self.scan.list.set_separator(conn.key_separator());
+        self.update_rows();
         self.editor
             .update(cx, |editor, cx| editor.set_connection(conn, cx));
         self.connection = conn.clone();
@@ -811,6 +832,7 @@ impl KeyValueView {
 
 impl Render for KeyValueView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.show_asked(window, cx);
         let p = palette(cx);
         let scale = ui_scale_factor(cx);
         let list = self.render_list(&p, window, cx);

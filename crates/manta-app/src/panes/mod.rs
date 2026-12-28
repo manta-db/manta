@@ -3191,7 +3191,13 @@ impl Shell {
         match model {
             DataModel::Tabular => worktree.open_object(object),
             DataModel::Document => worktree.open_document(object, None),
-            DataModel::KeyValue => worktree.open_keyvalue(object),
+            DataModel::KeyValue => {
+                let id = worktree.open_keyvalue(object.clone());
+                if let Some((view, _)) = self.keyvalues.get(&(key.clone(), id)) {
+                    view.update(cx, |view, cx| view.search_for(object, cx));
+                }
+                id
+            }
         };
         self.sync_inspector_flags(cx);
         cx.notify();

@@ -185,6 +185,15 @@ impl KeyList {
         &self.separator
     }
 
+    /// Splits the loaded keys into other folders.
+    pub fn set_separator(&mut self, separator: &str) {
+        if separator != self.separator {
+            self.separator = separator.into();
+            self.toggled.clear();
+            self.cache = None;
+        }
+    }
+
     /// Starts a scan. The same pattern again is a refresh, which keeps the toggled folders.
     pub fn begin(&mut self, pattern: &str) -> u64 {
         if pattern != self.pattern {
@@ -592,6 +601,19 @@ mod tests {
         );
         list.toggle("user:1");
         assert_eq!(shown(&mut list, true), ["-user 2", "  +1 2"]);
+    }
+
+    #[test]
+    fn the_folders_follow_a_new_separator() {
+        let mut list = loaded("*", &["a:b/c", "a:d"]);
+        list.toggle("a");
+        assert_eq!(shown(&mut list, true), ["-a 2", "  b/c", "  d"]);
+        list.set_separator(":");
+        assert_eq!(shown(&mut list, true), ["-a 2", "  b/c", "  d"], "the same one");
+        list.set_separator("/");
+        assert_eq!(shown(&mut list, true), ["+a:b 1", "a:d"]);
+        list.set_separator("");
+        assert_eq!(shown(&mut list, true), ["a:b/c", "a:d"]);
     }
 
     #[test]
