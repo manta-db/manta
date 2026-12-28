@@ -1,5 +1,7 @@
 //! Row builders for a database's objects in the sidebar tree (Saved queries, linked SQL folder,
 //! table folders, schemas, objects, routines) and their context menus.
+use manta_app::i18n::tr;
+use manta_app::trf;
 use gpui_kit::assets::IconName;
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use manta_app::ui::components::{InputSize, MantaInputExt as _};
@@ -194,11 +196,11 @@ pub(super) fn saved_queries(
                             .flex_none()
                             .type_role(TypeRole::Micro)
                             .text_color(rgb(p.danger))
-                            .child("Delete?"),
+                            .child(tr("Delete?")),
                     )
                     .child(
                         MantaButton::new(SharedString::from(format!("saved-delete-yes-{slug}")))
-                            .label("Yes")
+                            .label(tr("Yes"))
                             .danger()
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.delete_saved_query(&yes, &no, cx);
@@ -206,7 +208,7 @@ pub(super) fn saved_queries(
                     )
                     .child(
                         MantaButton::new(SharedString::from(format!("saved-delete-no-{slug}")))
-                            .label("No")
+                            .label(tr("No"))
                             .ghost()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.ask_delete_saved(None, cx)
@@ -232,7 +234,7 @@ pub(super) fn saved_queries(
                             icon_button(
                                 SharedString::from(format!("saved-delete-{slug}")),
                                 IconName::Trash,
-                                "Delete saved query",
+                                tr("Delete saved query"),
                             )
                             .size(ButtonSize::IconSm)
                             .on_click(cx.listener(
@@ -254,7 +256,7 @@ pub(super) fn saved_queries(
             collapse_key,
             collapsed,
             0,
-            "Saved queries",
+            tr("Saved queries"),
             rows.len(),
             total,
             filtered.query_active,
@@ -289,7 +291,7 @@ pub(super) fn schema_context_menu(
         let (weak_dup, wk_dup, sc_dup) = (shell.clone(), key.clone(), schema.clone());
         if spec.data_model == DataModel::Tabular {
             menu = menu.item(
-                MenuItem::new("View ER Diagram")
+                MenuItem::new(tr("View ER Diagram"))
                     .icon(IconName::Network)
                     .on_click(move |_, window, cx| {
                         in_db(&weak_er, &wk_er, cx, |this, cx| {
@@ -302,9 +304,9 @@ pub(super) fn schema_context_menu(
         if features.supports_schema_sync || features.supports_row_sync {
             menu = menu.item(
                 MenuItem::new(if manta_app::license::is_pro(cx) {
-                    "Compare & Sync…"
+                    tr("Compare & Sync…")
                 } else {
-                    "Compare & Sync… · Pro"
+                    tr("Compare & Sync… · Pro")
                 })
                 .icon(IconName::GitCompare)
                 .on_click(move |_, window, cx| {
@@ -322,7 +324,7 @@ pub(super) fn schema_context_menu(
         }
         if features.supports_transfer {
             menu = menu.item(
-                MenuItem::new("Duplicate / Transfer Tables…")
+                MenuItem::new(tr("Duplicate / Transfer Tables…"))
                     .icon(IconName::Copy)
                     .on_click(move |_, window, cx| {
                         in_db(&weak_dup, &wk_dup, cx, |this, cx| {
@@ -353,7 +355,7 @@ pub(super) fn routine_row(
     let p = palette(cx);
     let suffix = match (&routine.signature, &routine.table) {
         (Some(sig), _) if !sig.is_empty() => Some(format!("({sig})")),
-        (_, Some(table)) => Some(format!(" on {table}")),
+        (_, Some(table)) => Some(format!(" {}", trf!("on {table}", table = table))),
         _ => None,
     };
     let target = key.clone();
@@ -413,7 +415,7 @@ pub(super) fn routine_context_menu(
         let (shell_ddl, key_ddl, r_ddl) = (shell.clone(), key.clone(), routine.clone());
         let name = routine.display_name();
         menu.item(
-            MenuItem::new("Open")
+            MenuItem::new(tr("Open"))
                 .icon(open_icon)
                 .on_click(move |_, window, cx| {
                     in_db(&shell_open, &key_open, cx, |this, cx| {
@@ -423,7 +425,7 @@ pub(super) fn routine_context_menu(
                 }),
         )
         .item(
-            MenuItem::new("Open in Query")
+            MenuItem::new(tr("Open in Query"))
                 .icon(IconName::SquareCode)
                 .on_click(move |_, _, cx| {
                     in_db(&shell_query, &key_query, cx, |this, cx| {
@@ -439,14 +441,14 @@ pub(super) fn routine_context_menu(
         )
         .separator()
         .item(
-            MenuItem::new("Copy name")
+            MenuItem::new(tr("Copy name"))
                 .icon(IconName::Copy)
                 .on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
                 }),
         )
         .item(
-            MenuItem::new("Copy DDL")
+            MenuItem::new(tr("Copy DDL"))
                 .icon(IconName::Copy)
                 .on_click(move |_, _, cx| {
                     in_db(&shell_ddl, &key_ddl, cx, |this, cx| {
@@ -552,9 +554,9 @@ pub(super) fn object_context_menu(
         let data_model = engine.spec().data_model;
         let is_document = data_model == DataModel::Document;
         let open_label = match data_model {
-            DataModel::Tabular => "Open Data",
-            DataModel::Document => "Open Documents",
-            DataModel::KeyValue => "Open Keys",
+            DataModel::Tabular => tr("Open Data"),
+            DataModel::Document => tr("Open Documents"),
+            DataModel::KeyValue => tr("Open Keys"),
         };
 
         let mut menu = menu
@@ -569,7 +571,7 @@ pub(super) fn object_context_menu(
                     }),
             )
             .item(
-                MenuItem::new("Open Beside Focused Pane")
+                MenuItem::new(tr("Open Beside Focused Pane"))
                     .icon(IconName::Columns2)
                     .disabled(!*has_focus)
                     .on_click(move |_, window, cx| {
@@ -596,9 +598,9 @@ pub(super) fn object_context_menu(
         match data_model {
             DataModel::Document => {
                 for (label, icon, sub_tab) in [
-                    ("Manage Indexes", IconName::Key, DocumentSubTab::Indexes),
-                    ("Analyze Schema", IconName::Search, DocumentSubTab::Schema),
-                    ("New Aggregation", IconName::Braces, DocumentSubTab::Aggregations),
+                    (tr("Manage Indexes"), IconName::Key, DocumentSubTab::Indexes),
+                    (tr("Analyze Schema"), IconName::Search, DocumentSubTab::Schema),
+                    (tr("New Aggregation"), IconName::Braces, DocumentSubTab::Aggregations),
                 ] {
                     let (sh, wk, ob) = (shell.clone(), key.clone(), object.clone());
                     menu = menu.item(MenuItem::new(label).icon(icon).on_click(
@@ -611,7 +613,7 @@ pub(super) fn object_context_menu(
                     ));
                 }
                 menu = menu.item(
-                    MenuItem::new("New Query")
+                    MenuItem::new(tr("New Query"))
                         .icon(IconName::SquareCode)
                         .on_click(move |_, _, cx| {
                             in_db(&shell_query, &key_query, cx, |this, cx| {
@@ -626,7 +628,7 @@ pub(super) fn object_context_menu(
             }
             DataModel::KeyValue => {
                 menu = menu.item(
-                    MenuItem::new("New Query")
+                    MenuItem::new(tr("New Query"))
                         .icon(IconName::SquareCode)
                         .on_click(move |_, _, cx| {
                             in_db(&shell_query, &key_query, cx, |this, cx| {
@@ -638,7 +640,7 @@ pub(super) fn object_context_menu(
                 );
                 let (sh, wk, ob) = (shell.clone(), key.clone(), object.clone());
                 menu = menu.separator().item(
-                    MenuItem::new("Export…")
+                    MenuItem::new(tr("Export…"))
                         .icon(IconName::Download)
                         .on_click(move |_, window, cx| {
                             in_db(&sh, &wk, cx, |this, cx| {
@@ -649,7 +651,7 @@ pub(super) fn object_context_menu(
             }
             DataModel::Tabular => {
                 menu = menu.item(
-                    MenuItem::new("Open Structure")
+                    MenuItem::new(tr("Open Structure"))
                         .icon(IconName::TableProperties)
                         .on_click(move |_, window, cx| {
                             in_db(&shell_struct, &key_struct, cx, |this, cx| {
@@ -665,7 +667,7 @@ pub(super) fn object_context_menu(
                 );
                 if engine.spec().sql.is_some() {
                     menu = menu.item(
-                        MenuItem::new("New Query")
+                        MenuItem::new(tr("New Query"))
                             .icon(IconName::SquareCode)
                             .on_click(move |_, _, cx| {
                                 in_db(&shell_query, &key_query, cx, |this, cx| {
@@ -685,9 +687,9 @@ pub(super) fn object_context_menu(
             let (shell_imp, key_imp, obj_imp) = (shell.clone(), key.clone(), object.clone());
             menu = menu.separator().item(
                 MenuItem::new(if is_document {
-                    "Export Collection…"
+                    tr("Export Collection…")
                 } else {
-                    "Export Table…"
+                    tr("Export Table…")
                 })
                 .icon(IconName::Download)
                 .on_click(move |_, window, cx| {
@@ -698,7 +700,7 @@ pub(super) fn object_context_menu(
             );
             if features.supports_sql_import {
                 menu = menu.item(
-                    MenuItem::new("Import data…")
+                    MenuItem::new(tr("Import data…"))
                         .icon(IconName::Upload)
                         .disabled(*read_only)
                         .on_click(move |_, window, cx| {
@@ -717,7 +719,7 @@ pub(super) fn object_context_menu(
             if features.supports_transfer {
                 menu = menu.item({
                     let (shell_cp, key_cp, obj_cp) = (shell.clone(), key.clone(), object.clone());
-                    MenuItem::new("Copy table to…")
+                    MenuItem::new(tr("Copy table to…"))
                         .icon(IconName::ArrowLeftRight)
                         .on_click(move |_, window, cx| {
                             in_db(&shell_cp, &key_cp, cx, |this, cx| {
@@ -753,7 +755,7 @@ pub(super) fn object_context_menu(
             }
             for folder in folder_choices {
                 let (shell_f, key_f, obj_f) = (shell.clone(), key.clone(), object.clone());
-                let label = format!("Folder: {folder}");
+                let label = trf!("Folder: {folder}", folder = folder);
                 menu = menu.item(
                     MenuItem::new(label)
                         .icon(IconName::Folder)
@@ -773,7 +775,7 @@ pub(super) fn object_context_menu(
                 let (shell_nf, key_nf, obj_nf) = (shell.clone(), key.clone(), object.clone());
                 let section_nf = section.clone();
                 menu = menu.item(
-                    MenuItem::new("New folder…")
+                    MenuItem::new(tr("New folder…"))
                         .icon(IconName::Plus)
                         .on_click(move |_, window, cx| {
                             in_db(&shell_nf, &key_nf, cx, |this, cx| {
@@ -791,7 +793,7 @@ pub(super) fn object_context_menu(
             if in_any_folder {
                 let (shell_rm, key_rm, obj_rm) = (shell.clone(), key.clone(), object.clone());
                 menu = menu.item(
-                    MenuItem::new("Remove from folder")
+                    MenuItem::new(tr("Remove from folder"))
                         .icon(IconName::FolderOpen)
                         .on_click(move |_, _, cx| {
                             in_db(&shell_rm, &key_rm, cx, |this, cx| {
@@ -803,15 +805,15 @@ pub(super) fn object_context_menu(
             menu = menu.separator();
             let lifecycle_items = if is_document {
                 [
-                    ("Rename collection…", IconName::Pencil, TableOpKind::Rename),
-                    ("Empty collection…", IconName::Eraser, TableOpKind::Truncate),
-                    ("Drop collection…", IconName::Trash, TableOpKind::Drop),
+                    (tr("Rename collection…"), IconName::Pencil, TableOpKind::Rename),
+                    (tr("Empty collection…"), IconName::Eraser, TableOpKind::Truncate),
+                    (tr("Drop collection…"), IconName::Trash, TableOpKind::Drop),
                 ]
             } else {
                 [
-                    ("Rename table…", IconName::Pencil, TableOpKind::Rename),
-                    ("Truncate table…", IconName::Eraser, TableOpKind::Truncate),
-                    ("Drop table…", IconName::Trash, TableOpKind::Drop),
+                    (tr("Rename table…"), IconName::Pencil, TableOpKind::Rename),
+                    (tr("Truncate table…"), IconName::Eraser, TableOpKind::Truncate),
+                    (tr("Drop table…"), IconName::Trash, TableOpKind::Drop),
                 ]
             };
             for (label, icon, kind) in lifecycle_items {
@@ -856,7 +858,7 @@ pub(super) fn linked_sql_folder_section(
         }
         let link_key = key.clone();
         return div().px_3().pt_1().child(
-            ghost_button("explorer-link-sql-folder", "Link SQL folder…", Some(IconName::Folder))
+            ghost_button("explorer-link-sql-folder", tr("Link SQL folder…"), Some(IconName::Folder))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.link_sql_folder_picker(link_key.clone(), window, cx);
                 })),
@@ -866,7 +868,7 @@ pub(super) fn linked_sql_folder_section(
     let folder_title = root
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("SQL Folder");
+        .unwrap_or(tr("SQL Folder"));
     let q = tree_query.trim().to_ascii_lowercase();
     let files = shell
         .linked_sql_cache
@@ -924,10 +926,10 @@ pub(super) fn linked_sql_folder_section(
                 .flex_1()
                 .min_w_0()
                 .overflow_hidden()
-                .child(section_label(&format!("SQL · {folder_title}"), Some(visible.len()), cx)),
+                .child(section_label(&trf!("SQL · {folder}", folder = folder_title), Some(visible.len()), cx)),
         )
         .child(
-            icon_button("linked-sql-new", IconName::Plus, "New .sql file")
+            icon_button("linked-sql-new", IconName::Plus, tr("New .sql file"))
                 .size(ButtonSize::IconSm)
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     cx.stop_propagation();
@@ -946,7 +948,7 @@ pub(super) fn linked_sql_folder_section(
             icon_button(
                 "linked-sql-refresh",
                 IconName::RefreshCw,
-                "Refresh linked SQL folder",
+                tr("Refresh linked SQL folder"),
             )
             .size(ButtonSize::IconSm)
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -955,7 +957,7 @@ pub(super) fn linked_sql_folder_section(
             })),
         )
         .child(
-            icon_button("linked-sql-unlink", IconName::Close, "Unlink SQL folder")
+            icon_button("linked-sql-unlink", IconName::Close, tr("Unlink SQL folder"))
                 .size(ButtonSize::IconSm)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
@@ -987,14 +989,14 @@ pub(super) fn linked_sql_folder_section(
                         .child(Input::new(input).manta_input(InputSize::Regular)),
                 )
                 .child(
-                    icon_button("linked-sql-new-ok", IconName::Check, "Create")
+                    icon_button("linked-sql-new-ok", IconName::Check, tr("Create"))
                         .size(ButtonSize::IconSm)
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.confirm_new_linked_sql_file(window, cx);
                         })),
                 )
                 .child(
-                    icon_button("linked-sql-new-cancel", IconName::Close, "Cancel")
+                    icon_button("linked-sql-new-cancel", IconName::Close, tr("Cancel"))
                         .size(ButtonSize::IconSm)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.cancel_new_linked_sql_file(cx);
@@ -1053,7 +1055,7 @@ pub(super) fn linked_sql_folder_section(
                     d.child(
                         row(0)
                             .text_color(rgb(p.muted))
-                            .child("No .sql files in folder"),
+                            .child(tr("No .sql files in folder")),
                     )
                 })
                 .children(rows)
@@ -1087,7 +1089,7 @@ pub(super) fn table_folders_section(
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .truncate()
-                        .child(format!("New folder for {obj}:")),
+                        .child(trf!("New folder for {table}:", table = obj)),
                 )
                 .child(
                     div()
@@ -1107,14 +1109,14 @@ pub(super) fn table_folders_section(
                                 .child(Input::new(input).manta_input(InputSize::Regular)),
                         )
                         .child(
-                            icon_button("new-folder-ok", IconName::Check, "Create")
+                            icon_button("new-folder-ok", IconName::Check, tr("Create"))
                                 .size(ButtonSize::IconSm)
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.confirm_new_table_folder(window, cx);
                                 })),
                         )
                         .child(
-                            icon_button("new-folder-cancel", IconName::Close, "Cancel")
+                            icon_button("new-folder-cancel", IconName::Close, tr("Cancel"))
                                 .size(ButtonSize::IconSm)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.cancel_new_table_folder(cx);
@@ -1191,7 +1193,7 @@ pub(super) fn table_folders_section(
                 d.child(
                     ghost_button(
                         SharedString::from(format!("confirm-del-folder-{folder_name}")),
-                        "Delete?",
+                        tr("Delete?"),
                         None,
                     )
                     .text_color(rgb(p.danger))
@@ -1208,7 +1210,7 @@ pub(super) fn table_folders_section(
                     icon_button(
                         SharedString::from(format!("del-table-folder-{folder_name}")),
                         IconName::Close,
-                        "Delete virtual folder",
+                        tr("Delete virtual folder"),
                     )
                     .size(ButtonSize::IconSm)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1253,7 +1255,7 @@ pub(super) fn table_folders_section(
                         let ck = ctx_key.clone();
                         let co = ctx_obj.clone();
                         menu.item(
-                            MenuItem::new("Remove from folder")
+                            MenuItem::new(tr("Remove from folder"))
                                 .icon(IconName::FolderOpen)
                                 .on_click(move |_, _, cx| {
                                     in_db(&sw, &ck, cx, |this, cx| {
@@ -1277,7 +1279,7 @@ pub(super) fn table_folders_section(
                                 icon_button(
                                     SharedString::from(format!("rm-folder-obj-{folder_name}-{i}")),
                                     IconName::Close,
-                                    "Remove from folder",
+                                    tr("Remove from folder"),
                                 )
                                 .size(ButtonSize::IconSm)
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1308,7 +1310,7 @@ pub(super) fn table_folders_section(
             collapse_key,
             collapsed,
             0,
-            "Folders",
+            tr("Folders"),
             blocks.len(),
             folders.len(),
             query_active,

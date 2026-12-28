@@ -1,5 +1,7 @@
 //! Edits of one key that are not saved yet, and the text forms in which values are edited.
 
+use crate::i18n::tr;
+use crate::trf;
 use manta_core::connection::{AccessMode, ConnectionConfig, EnvTag};
 use manta_core::keyvalue::{KvBytes, KvKeyChange, KvOp, KvType};
 use serde::de::IgnoredAny;
@@ -27,13 +29,13 @@ pub enum SaveBlock {
 impl SaveBlock {
     pub fn message(self) -> &'static str {
         match self {
-            Self::ReadOnly => "The connection is read-only.",
-            Self::NothingStaged => "There is nothing to save.",
-            Self::PartlyLoaded => "Load the whole value to save it.",
-            Self::TooLarge => "Values above 10 MiB cannot be saved.",
-            Self::Saving => "The changes are being saved.",
+            Self::ReadOnly => tr("The connection is read-only."),
+            Self::NothingStaged => tr("There is nothing to save."),
+            Self::PartlyLoaded => tr("Load the whole value to save it."),
+            Self::TooLarge => tr("Values above 10 MiB cannot be saved."),
+            Self::Saving => tr("The changes are being saved."),
             Self::ConnectionChanged => {
-                "The connection settings have changed, so these edits cannot be saved."
+                tr("The connection settings have changed, so these edits cannot be saved.")
             }
         }
     }
@@ -69,16 +71,16 @@ pub fn refusal(
     typed_on_prod: bool,
 ) -> Option<&'static str> {
     let Some(now) = now else {
-        return Some("The connection was deleted.");
+        return Some(tr("The connection was deleted."));
     };
     let change = classify_change(edited, now, false);
     if now.access_mode == AccessMode::ReadOnly {
-        Some("The connection is now read-only.")
+        Some(tr("The connection is now read-only."))
     } else if change.details {
-        Some("The connection settings have changed.")
+        Some(tr("The connection settings have changed."))
     } else if typed_on_prod && now.env_tag == EnvTag::Prod && edited.env_tag != EnvTag::Prod {
         // The dialog opened before that, so it did not ask.
-        Some("The connection is now Prod. Close this dialog and start again.")
+        Some(tr("The connection is now Prod. Close this dialog and start again."))
     } else {
         None
     }
@@ -103,7 +105,7 @@ pub fn parse_text(format: TextFormat, input: &str) -> Result<KvBytes, String> {
 /// The text to edit `value` in. [`TextFormat::Text`] and [`TextFormat::Hex`] read back to the same
 /// bytes, and [`TextFormat::Json`] to the same tokens. JSON on one line is indented.
 pub fn show_text(format: TextFormat, value: &KvBytes) -> Result<String, String> {
-    let text = || value.as_utf8().ok_or("The value is not UTF-8 text.");
+    let text = || value.as_utf8().ok_or(tr("The value is not UTF-8 text."));
     match format {
         TextFormat::Text => Ok(text()?.into()),
         TextFormat::Json => match text()? {
@@ -165,7 +167,7 @@ fn is_one_line(json: &str) -> bool {
 fn check_json(text: &str) -> Result<(), String> {
     serde_json::from_str::<IgnoredAny>(text)
         .map(drop)
-        .map_err(|e| format!("This is not valid JSON: {e}."))
+        .map_err(|e| trf!("This is not valid JSON: {err}.", err = e))
 }
 
 /// The whitespace outside strings.
@@ -261,7 +263,7 @@ fn respace(json: &str, layout: Layout) -> Result<String, String> {
         }
         if out.len() > limit {
             return Err(
-                "This JSON is too large or too deeply nested to show with indentation.".into(),
+                tr("This JSON is too large or too deeply nested to show with indentation.").into(),
             );
         }
     }
@@ -281,17 +283,10 @@ fn parse_hex(input: &str) -> Result<KvBytes, String> {
             }
             (None, None) if c.is_whitespace() => {}
             (None, Some(_)) if c.is_whitespace() => {
-                return Err(format!(
-                    "There is an odd number of digits before character {}: each byte needs two.",
-                    at + 1
-                ));
+                return Err(trf!("There is an odd number of digits before character {position}: each byte needs two.", position = at + 1));
             }
             (None, _) => {
-                return Err(format!(
-                    "'{}' at character {} is not a hexadecimal digit.",
-                    c.escape_debug(),
-                    at + 1
-                ));
+                return Err(trf!("'{character}' at character {position} is not a hexadecimal digit.", character = c.escape_debug(), position = at + 1));
             }
         }
     }

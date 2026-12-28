@@ -1,5 +1,7 @@
 //! HTTP client for license activation, validation, and deactivation over system `curl`.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::io::Write;
 use std::process::Stdio;
 
@@ -130,10 +132,10 @@ fn post_json<T: Serialize>(
 ) -> Result<(u16, Vec<u8>), String> {
     let url = format!("{}{}", base_url.trim().trim_end_matches('/'), path);
     if !url.starts_with("https://") && !url.starts_with("http://") {
-        return Err(format!("{}: invalid license server URL", host(&url)));
+        return Err(trf!("{host}: invalid license server URL", host = host(&url)));
     }
     let payload =
-        serde_json::to_vec(body).map_err(|e| format!("failed to encode license request: {e}"))?;
+        serde_json::to_vec(body).map_err(|e| trf!("failed to encode license request: {err}", err = e))?;
     let timeout = timeout_secs.to_string();
     let user_agent = format!("Manta/{VERSION}");
 
@@ -175,26 +177,26 @@ fn post_json<T: Serialize>(
         let stderr = String::from_utf8_lossy(&out.stderr);
         let detail = stderr.trim();
         if detail.is_empty() {
-            return Err(format!("{}: request failed ({})", host(&url), out.status));
+            return Err(trf!("{host}: request failed ({status})", host = host(&url), status = out.status));
         }
         return Err(format!("{}: {detail}", host(&url)));
     }
     if let Some(e) = write_err {
-        return Err(format!("{}: failed to send request body: {e}", host(&url)));
+        return Err(trf!("{host}: failed to send request body: {err}", host = host(&url), err = e));
     }
 
     let Some(split_at) = out.stdout.iter().rposition(|&b| b == b'\n') else {
-        return Err(format!("{}: unexpected response from curl", host(&url)));
+        return Err(trf!("{host}: unexpected response from curl", host = host(&url)));
     };
     let body_bytes = out.stdout[..split_at].to_vec();
     let code_str = std::str::from_utf8(&out.stdout[split_at + 1..])
         .map(str::trim)
-        .map_err(|_| format!("{}: invalid HTTP status from curl", host(&url)))?;
+        .map_err(|_| trf!("{host}: invalid HTTP status from curl", host = host(&url)))?;
     let status: u16 = code_str
         .parse()
         .ok()
         .filter(|c| (100..=599).contains(c))
-        .ok_or_else(|| format!("{}: invalid HTTP status from curl", host(&url)))?;
+        .ok_or_else(|| trf!("{host}: invalid HTTP status from curl", host = host(&url)))?;
     Ok((status, body_bytes))
 }
 
@@ -204,17 +206,17 @@ fn parse_verified_lease(
     body: &[u8],
 ) -> Result<(String, ActiveLicense), LeaseErrorKind> {
     let resp: LeaseResponse = serde_json::from_slice(body)
-        .map_err(|_| LeaseErrorKind::Response("Unexpected response from license server.".into()))?;
+        .map_err(|_| LeaseErrorKind::Response(tr("Unexpected response from license server.").into()))?;
     if resp.status != "active" {
         return Err(LeaseErrorKind::Response(
-            "Unexpected response from license server.".into(),
+            tr("Unexpected response from license server.").into(),
         ));
     }
     let lease = verify_lease_with(public_key, &resp.lease)
-        .map_err(|e| LeaseErrorKind::Lease(format!("Invalid activation lease from server: {e}")))?;
+        .map_err(|e| LeaseErrorKind::Lease(trf!("Invalid activation lease from server: {err}", err = e)))?;
     if lease.device_id != device_id {
         return Err(LeaseErrorKind::Lease(
-            "License server returned an activation lease for a different device.".into(),
+            tr("License server returned an activation lease for a different device.").into(),
         ));
     }
     Ok((resp.lease, lease))
@@ -246,14 +248,12 @@ pub fn request_activate(
     }
 
     let Ok(err) = serde_json::from_slice::<ApiErrorBody>(&body) else {
-        return Err(ActivateError::Network(format!(
-            "License server returned HTTP {status}."
-        )));
+        return Err(ActivateError::Network(trf!("License server returned HTTP {status}.", status = status)));
     };
     match (status, err.error.as_deref()) {
         (403, Some("device_limit_reached")) => Err(ActivateError::LimitReached {
             message: non_empty(err.message)
-                .unwrap_or_else(|| "This license has reached its device limit.".into()),
+                .unwrap_or_else(|| tr("This license has reached its device limit.").into()),
             active_devices: err.active_devices.unwrap_or(0),
             max_devices: err.max_devices.unwrap_or(0),
             manage_url: non_empty(err.manage_url)
@@ -264,17 +264,17 @@ pub fn request_activate(
                 .unwrap_or_else(|| MANAGE_URL.to_string()),
         }),
         (403, Some("revoked")) => Err(ActivateError::Rejected(
-            non_empty(err.message).unwrap_or_else(|| "This license key has been revoked.".into()),
+            non_empty(err.message).unwrap_or_else(|| tr("This license key has been revoked.").into()),
         )),
         (400, Some("invalid_key")) => Err(ActivateError::Rejected(
-            non_empty(err.message).unwrap_or_else(|| "This license key is invalid.".into()),
+            non_empty(err.message).unwrap_or_else(|| tr("This license key is invalid.").into()),
         )),
         (400, Some("invalid_request")) => Err(ActivateError::Rejected(
-            non_empty(err.message).unwrap_or_else(|| "Invalid activation request.".into()),
+            non_empty(err.message).unwrap_or_else(|| tr("Invalid activation request.").into()),
         )),
         _ => Err(ActivateError::Network(
             non_empty(err.message)
-                .unwrap_or_else(|| format!("License server returned HTTP {status}.")),
+                .unwrap_or_else(|| trf!("License server returned HTTP {status}.", status = status)),
         )),
     }
 }
@@ -314,9 +314,9 @@ pub fn request_validate(
             && matches!(err.error.as_deref(), Some("deactivated" | "revoked"))
         {
             let fallback = if err.error.as_deref() == Some("deactivated") {
-                "This device was removed from your license."
+                super::DEVICE_REMOVED
             } else {
-                "This license key has been revoked."
+                super::KEY_REVOKED
             };
             return ValidateOutcome::RevokedOrDeactivated(
                 non_empty(err.message).unwrap_or_else(|| fallback.to_string()),
@@ -325,7 +325,7 @@ pub fn request_validate(
     }
 
     let detail = json_error_message(&body)
-        .unwrap_or_else(|| format!("License validation failed (HTTP {status})."));
+        .unwrap_or_else(|| trf!("License validation failed (HTTP {status}).", status = status));
     ValidateOutcome::TransientError(detail)
 }
 
@@ -343,14 +343,14 @@ pub fn request_deactivate(
     let (status, body) = post_json(base_url, "/v1/deactivate", &req, ACTIVATE_TIMEOUT_SECS)?;
     if status == 200 {
         let resp: DeactivateResponse = serde_json::from_slice(&body)
-            .map_err(|_| "Unexpected response from license server.".to_string())?;
+            .map_err(|_| tr("Unexpected response from license server.").to_string())?;
         if resp.status == "deactivated" {
             return Ok(());
         }
-        return Err("Unexpected response from license server.".to_string());
+        return Err(tr("Unexpected response from license server.").to_string());
     }
     let detail =
-        json_error_message(&body).unwrap_or_else(|| format!("License server returned HTTP {status}."));
+        json_error_message(&body).unwrap_or_else(|| trf!("License server returned HTTP {status}.", status = status));
     Err(detail)
 }
 

@@ -1,6 +1,8 @@
 //! Minimal, bounded, pure-Rust XML DOM parser for external database client config files
 //! (XML plists, DataGrip `dataSources.xml`, Navicat `.ncx`).
 
+use crate::i18n::tr;
+use crate::trf;
 const MAX_XML_BYTES: usize = 16 * 1024 * 1024;
 const MAX_XML_DEPTH: usize = 128;
 const MAX_XML_NODES: usize = 65_536;
@@ -45,7 +47,7 @@ impl XmlNode {
 /// Parses an XML document and returns its root element.
 pub fn parse_xml(input: &str) -> Result<XmlNode, String> {
     if input.len() > MAX_XML_BYTES {
-        return Err("XML input exceeds maximum size (16 MiB)".into());
+        return Err(tr("XML input exceeds maximum size (16 MiB)").into());
     }
     let text = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut parser = Parser {
@@ -86,12 +88,12 @@ impl<'a> Parser<'a> {
             if rest.starts_with("<?") {
                 let end = rest
                     .find("?>")
-                    .ok_or_else(|| "unterminated XML processing instruction".to_string())?;
+                    .ok_or_else(|| tr("unterminated XML processing instruction").to_string())?;
                 self.pos += end + 2;
             } else if rest.starts_with("<!--") {
                 let end = rest
                     .find("-->")
-                    .ok_or_else(|| "unterminated XML comment".to_string())?;
+                    .ok_or_else(|| tr("unterminated XML comment").to_string())?;
                 self.pos += end + 3;
             } else if rest.starts_with("<!DOCTYPE") || rest.starts_with("<!doctype") {
                 self.skip_doctype()?;
@@ -128,25 +130,25 @@ impl<'a> Parser<'a> {
                 _ => {}
             }
         }
-        Err("unterminated DOCTYPE declaration".into())
+        Err(tr("unterminated DOCTYPE declaration").into())
     }
 
     fn parse_element(&mut self, depth: usize) -> Result<XmlNode, String> {
         if depth >= MAX_XML_DEPTH {
-            return Err("XML nesting exceeds maximum depth".into());
+            return Err(tr("XML nesting exceeds maximum depth").into());
         }
         self.nodes += 1;
         if self.nodes > MAX_XML_NODES {
-            return Err("XML document exceeds maximum element count".into());
+            return Err(tr("XML document exceeds maximum element count").into());
         }
 
         if !self.rest().starts_with('<') {
-            return Err("expected '<' at start of XML element".into());
+            return Err(tr("expected '<' at start of XML element").into());
         }
         self.pos += 1;
         let tag = self.read_name()?;
         if tag.is_empty() {
-            return Err("empty XML tag name".into());
+            return Err(tr("empty XML tag name").into());
         }
 
         let mut attrs = Vec::new();
@@ -165,15 +167,15 @@ impl<'a> Parser<'a> {
                 break;
             }
             if rest.is_empty() {
-                return Err(format!("unterminated opening tag <{tag}>"));
+                return Err(trf!("unterminated opening tag <{tag}>", tag = tag));
             }
             let attr_name = self.read_name()?;
             if attr_name.is_empty() {
-                return Err(format!("invalid attribute in <{tag}>"));
+                return Err(trf!("invalid attribute in <{tag}>", tag = tag));
             }
             self.skip_ws();
             if !self.rest().starts_with('=') {
-                return Err(format!("expected '=' after attribute {attr_name} in <{tag}>"));
+                return Err(trf!("expected '=' after attribute {attr_name} in <{tag}>", attr_name = attr_name, tag = tag));
             }
             self.pos += 1;
             self.skip_ws();
@@ -194,34 +196,32 @@ impl<'a> Parser<'a> {
         loop {
             let rest = self.rest();
             if rest.is_empty() {
-                return Err(format!("unclosed XML element <{tag}>"));
+                return Err(trf!("unclosed XML element <{tag}>", tag = tag));
             }
             if rest.starts_with("</") {
                 self.pos += 2;
                 let close_tag = self.read_name()?;
                 self.skip_ws();
                 if !self.rest().starts_with('>') {
-                    return Err(format!("expected '>' after closing tag </{close_tag}>"));
+                    return Err(trf!("expected '>' after closing tag </{close_tag}>", close_tag = close_tag));
                 }
                 self.pos += 1;
                 if close_tag != tag {
-                    return Err(format!(
-                        "mismatched closing tag </{close_tag}> for <{tag}>"
-                    ));
+                    return Err(trf!("mismatched closing tag </{close_tag}> for <{tag}>", close_tag = close_tag, tag = tag));
                 }
                 return Ok(node);
             }
             if rest.starts_with("<!--") {
                 let end = rest
                     .find("-->")
-                    .ok_or_else(|| "unterminated XML comment".to_string())?;
+                    .ok_or_else(|| tr("unterminated XML comment").to_string())?;
                 self.pos += end + 3;
                 continue;
             }
             if let Some(after) = rest.strip_prefix("<![CDATA[") {
                 let end = after
                     .find("]]>")
-                    .ok_or_else(|| "unterminated CDATA section".to_string())?;
+                    .ok_or_else(|| tr("unterminated CDATA section").to_string())?;
                 node.text.push_str(&after[..end]);
                 self.pos += 9 + end + 3;
                 continue;
@@ -229,7 +229,7 @@ impl<'a> Parser<'a> {
             if rest.starts_with("<?") {
                 let end = rest
                     .find("?>")
-                    .ok_or_else(|| "unterminated processing instruction".to_string())?;
+                    .ok_or_else(|| tr("unterminated processing instruction").to_string())?;
                 self.pos += end + 2;
                 continue;
             }
@@ -262,14 +262,14 @@ impl<'a> Parser<'a> {
         let rest = self.rest();
         let quote = match rest.chars().next() {
             Some(q @ ('"' | '\'')) => q,
-            _ => return Err("expected quoted XML attribute value".into()),
+            _ => return Err(tr("expected quoted XML attribute value").into()),
         };
         self.pos += 1;
         let start = self.pos;
         let end = self
             .rest()
             .find(quote)
-            .ok_or_else(|| "unterminated XML attribute value".to_string())?;
+            .ok_or_else(|| tr("unterminated XML attribute value").to_string())?;
         let val = self.src[start..start + end].to_string();
         self.pos += end + 1;
         Ok(val)

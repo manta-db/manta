@@ -1,6 +1,7 @@
 //! GPUI-free model and validation logic for table-level lifecycle operations
 //! (`Rename`, `Truncate`, `Drop`).
 
+use crate::i18n::tr;
 use manta_core::connection::{EngineKind, EnvTag, WorktreeKey};
 use manta_core::driver::DataModel;
 
@@ -74,23 +75,23 @@ impl TableOpState {
                 let trimmed = input.trim();
                 if trimmed.is_empty() {
                     return Some(if is_doc {
-                        "Enter a collection name."
+                        tr("Enter a collection name.")
                     } else {
-                        "Enter a table name."
+                        tr("Enter a table name.")
                     });
                 }
                 if names_equal(self.engine, trimmed, self.bare_name()) {
                     return Some(if is_doc {
-                        "Enter a different collection name."
+                        tr("Enter a different collection name.")
                     } else {
-                        "Enter a different table name."
+                        tr("Enter a different table name.")
                     });
                 }
                 if self.is_duplicate_name(trimmed) {
                     return Some(if is_doc {
-                        "A collection with that name already exists."
+                        tr("A collection with that name already exists.")
                     } else {
-                        "A table with that name already exists."
+                        tr("A table with that name already exists.")
                     });
                 }
                 None
@@ -104,15 +105,15 @@ impl TableOpState {
                     None
                 } else if trimmed.is_empty() {
                     Some(if is_doc {
-                        "Type the collection name to confirm."
+                        tr("Type the collection name to confirm.")
                     } else {
-                        "Type the table name to confirm."
+                        tr("Type the table name to confirm.")
                     })
                 } else {
                     Some(if is_doc {
-                        "Name does not match the collection name."
+                        tr("Name does not match the collection name.")
                     } else {
-                        "Name does not match the table name."
+                        tr("Name does not match the table name.")
                     })
                 }
             }

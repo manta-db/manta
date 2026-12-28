@@ -2,6 +2,8 @@
 //! `mariadb-dump`, `mysql`, `mariadb`) and pure command-spec construction reusing connection
 //! SSH tunnel, TLS, and secret configuration.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -90,49 +92,49 @@ impl ToolKind {
     pub(super) fn install_hint_for(self, is_mariadb: bool) -> &'static str {
         match (self, is_mariadb) {
             (Self::PgDump | Self::PgRestore | Self::Psql, _) => {
-                "Install PostgreSQL client tools (e.g. `brew install libpq` or `apt install postgresql-client`) or set a custom binary path."
+                tr("Install PostgreSQL client tools (e.g. `brew install libpq` or `apt install postgresql-client`) or set a custom binary path.")
             }
             (Self::MysqlDump | Self::MysqlClient, true) => {
-                "Install MariaDB or MySQL client tools (e.g. `brew install mariadb` or `apt install mariadb-client`) or set a custom binary path."
+                tr("Install MariaDB or MySQL client tools (e.g. `brew install mariadb` or `apt install mariadb-client`) or set a custom binary path.")
             }
             (Self::MysqlDump | Self::MysqlClient, false) => {
-                "Install MySQL client tools (e.g. `brew install mysql-client` or `apt install mysql-client`) or set a custom binary path."
+                tr("Install MySQL client tools (e.g. `brew install mysql-client` or `apt install mysql-client`) or set a custom binary path.")
             }
             (Self::Sqlite3, _) => {
-                "Install the SQLite CLI (`brew install sqlite` or `apt install sqlite3`)."
+                tr("Install the SQLite CLI (`brew install sqlite` or `apt install sqlite3`).")
             }
             (Self::DuckDbCli, _) => {
-                "Install the DuckDB CLI (`brew install duckdb` or download from duckdb.org)."
+                tr("Install the DuckDB CLI (`brew install duckdb` or download from duckdb.org).")
             }
             (Self::ClickHouseClient, _) => {
-                "Install ClickHouse client tools (e.g. `brew install clickhouse` or `curl https://clickhouse.com/ | sh`) or set a custom binary path."
+                tr("Install ClickHouse client tools (e.g. `brew install clickhouse` or `curl https://clickhouse.com/ | sh`) or set a custom binary path.")
             }
             (Self::TrinoCli, _) => {
-                "Install the Trino CLI (e.g. `brew install trino` or download from trino.io) or set a custom binary path."
+                tr("Install the Trino CLI (e.g. `brew install trino` or download from trino.io) or set a custom binary path.")
             }
             (Self::PrestoCli, _) => {
-                "Install the Presto CLI (e.g. `brew install presto` or download from prestodb.io) or set a custom binary path."
+                tr("Install the Presto CLI (e.g. `brew install presto` or download from prestodb.io) or set a custom binary path.")
             }
             (Self::SnowCli, _) => {
-                "Install the Snowflake CLI (`brew install snowflake-cli` or `pip install snowflake-cli`) or set a custom binary path."
+                tr("Install the Snowflake CLI (`brew install snowflake-cli` or `pip install snowflake-cli`) or set a custom binary path.")
             }
             (Self::BigQueryCli, _) => {
-                "Install the Google Cloud SDK (`brew install --cask google-cloud-sdk`) to get the `bq` CLI or set a custom binary path."
+                tr("Install the Google Cloud SDK (`brew install --cask google-cloud-sdk`) to get the `bq` CLI or set a custom binary path.")
             }
             (Self::DatabricksCli, _) => {
-                "Install the Databricks CLI (`brew install databricks/tap/databricks`) or set a custom binary path."
+                tr("Install the Databricks CLI (`brew install databricks/tap/databricks`) or set a custom binary path.")
             }
             (Self::MongoDump | Self::MongoRestore, _) => {
-                "Install MongoDB Database Tools (e.g. `brew install mongodb-database-tools` or download from mongodb.com/try/download/database-tools) or set a custom binary path."
+                tr("Install MongoDB Database Tools (e.g. `brew install mongodb-database-tools` or download from mongodb.com/try/download/database-tools) or set a custom binary path.")
             }
             (Self::Mongosh, _) => {
-                "Install MongoDB Shell (e.g. `brew install mongosh` or download from mongodb.com/try/download/shell) or set a custom binary path."
+                tr("Install MongoDB Shell (e.g. `brew install mongosh` or download from mongodb.com/try/download/shell) or set a custom binary path.")
             }
             (Self::RedisCli | Self::ValkeyCli, _) => {
-                "Install `redis-cli` (e.g. `brew install redis` or `apt install redis-tools`) or `valkey-cli` (e.g. `dnf install valkey`)."
+                tr("Install `redis-cli` (e.g. `brew install redis` or `apt install redis-tools`) or `valkey-cli` (e.g. `dnf install valkey`).")
             }
             (Self::KeyDbCli, _) => {
-                "Install `keydb-cli`, which comes with KeyDB, or `redis-cli` (e.g. `brew install redis` or `apt install redis-tools`)."
+                tr("Install `keydb-cli`, which comes with KeyDB, or `redis-cli` (e.g. `brew install redis` or `apt install redis-tools`).")
             }
         }
     }
@@ -189,7 +191,7 @@ pub fn interactive_cli_launch_refusal(
     now: Option<&ConnectionConfig>,
 ) -> Option<&'static str> {
     let Some(now) = now else {
-        return Some("The connection was deleted.");
+        return Some(tr("The connection was deleted."));
     };
     if let Some(reason) = now.kv_topology().unsupported(now.engine.spec().kv_topologies) {
         return Some(reason);
@@ -201,9 +203,9 @@ pub fn interactive_cli_launch_refusal(
     {
         Some(reason)
     } else if change.became_read_only {
-        Some("The connection is now read-only. Open the CLI again.")
+        Some(tr("The connection is now read-only. Open the CLI again."))
     } else if change.details {
-        Some("The connection settings have changed. Open the CLI again.")
+        Some(tr("The connection settings have changed. Open the CLI again."))
     } else {
         None
     }
@@ -581,10 +583,7 @@ pub fn build_pg_dump_command(
         | BackupFormat::MongoArchive
         | BackupFormat::MongoArchiveGzip
         | BackupFormat::KeyValueDump => {
-            return Err(format!(
-                "{} format is not valid for PostgreSQL",
-                opts.format.label()
-            ));
+            return Err(trf!("{format} format is not valid for PostgreSQL", format = opts.format.label()));
         }
     }
 
@@ -667,10 +666,7 @@ pub fn build_pg_restore_command(
         | RestoreFormat::MongoArchive
         | RestoreFormat::MongoArchiveGzip
         | RestoreFormat::KeyValueDump => {
-            return Err(format!(
-                "{} cannot be restored into PostgreSQL",
-                format.label()
-            ));
+            return Err(trf!("{format} cannot be restored into PostgreSQL", format = format.label()));
         }
     }
 
@@ -783,12 +779,12 @@ pub(super) fn append_pg_connection_with_user(
             }
             (Some(_), None) => {
                 return Err(
-                    "TLS client certificate is configured, but no client key is stored".into(),
+                    tr("TLS client certificate is configured, but no client key is stored").into(),
                 );
             }
             (None, Some(_)) => {
                 return Err(
-                    "TLS client key is stored, but no client certificate path is configured".into(),
+                    tr("TLS client key is stored, but no client certificate path is configured").into(),
                 );
             }
             (None, None) => {}
@@ -818,7 +814,7 @@ pub(super) fn build_mysql_dump_command_with_flavor(
     temp_dir: &mut TempSecretDir,
 ) -> Result<CommandSpec, String> {
     if !matches!(opts.format, BackupFormat::SqlPlain | BackupFormat::SqlGzip) {
-        return Err("Only Plain SQL and Gzip SQL formats are supported for MySQL/MariaDB".into());
+        return Err(tr("Only Plain SQL and Gzip SQL formats are supported for MySQL/MariaDB").into());
     }
     let flavor = tool.mysql_flavor.unwrap_or(default_flavor);
     let mut args = Vec::new();
@@ -913,7 +909,7 @@ pub(super) fn build_mysql_restore_command_with_flavor(
     temp_dir: &mut TempSecretDir,
 ) -> Result<CommandSpec, String> {
     if !matches!(format, RestoreFormat::SqlPlain | RestoreFormat::SqlGzip) {
-        return Err("Only SQL scripts can be restored into MySQL/MariaDB".into());
+        return Err(tr("Only SQL scripts can be restored into MySQL/MariaDB").into());
     }
     let flavor = tool.mysql_flavor.unwrap_or(default_flavor);
     let mut args = Vec::new();
@@ -974,10 +970,7 @@ pub fn build_interactive_cli_command(
     let dialect = interactive_cli_dialect(cfg.engine)
         .as_supported()
         .ok_or_else(|| {
-            format!(
-                "Interactive CLI terminal is not supported for {:?}",
-                cfg.engine
-            )
+            trf!("Interactive CLI terminal is not supported for {engine}", engine = format!("{:?}", cfg.engine))
         })?;
     let mut ctx = CliCommandContext {
         tool,
@@ -1085,12 +1078,12 @@ pub(super) fn append_clickhouse_connection(
             }
             (Some(_), None) => {
                 return Err(
-                    "TLS client certificate is configured, but no client key is stored".into(),
+                    tr("TLS client certificate is configured, but no client key is stored").into(),
                 );
             }
             (None, Some(_)) => {
                 return Err(
-                    "TLS client key is stored, but no client certificate path is configured".into(),
+                    tr("TLS client key is stored, but no client certificate path is configured").into(),
                 );
             }
             (None, None) => {}
@@ -1144,7 +1137,7 @@ pub(super) fn append_clickhouse_connection(
 fn validate_cli_value<'a>(field: &str, value: &'a str) -> Result<&'a str, String> {
     let trimmed = value.trim();
     if trimmed.chars().any(char::is_control) {
-        return Err(format!("{field} contains disallowed control characters"));
+        return Err(trf!("{field} contains disallowed control characters", field = field));
     }
     Ok(trimmed)
 }
@@ -1174,12 +1167,12 @@ pub(super) fn append_trino_presto_connection(
                 .unwrap_or(8080),
         ),
     };
-    let host = validate_cli_value("Host", raw_host)?;
+    let host = validate_cli_value(tr("Host"), raw_host)?;
     if host
         .chars()
         .any(|c| c.is_whitespace() || matches!(c, '/' | '@' | '?' | '#'))
     {
-        return Err("Host contains disallowed whitespace or URL delimiter characters".into());
+        return Err(tr("Host contains disallowed whitespace or URL delimiter characters").into());
     }
     let scheme = if cfg.tls.enabled { "https" } else { "http" };
     let host_fmt = if host.contains(':') && !host.starts_with('[') {
@@ -1195,7 +1188,7 @@ pub(super) fn append_trino_presto_connection(
         .map(str::trim)
         .filter(|u| !u.is_empty())
         .unwrap_or("manta");
-    let user = validate_cli_value("Username", raw_user)?;
+    let user = validate_cli_value(tr("Username"), raw_user)?;
     args.push(format!("--user={user}"));
 
     let (opt_catalog, opt_schema, auth_mode) = match &cfg.engine_options {
@@ -1222,12 +1215,12 @@ pub(super) fn append_trino_presto_connection(
         })
     };
     if let Some(cat) = catalog {
-        let cat = validate_cli_value("Catalog", cat)?;
+        let cat = validate_cli_value(tr("Catalog"), cat)?;
         args.push(format!("--catalog={cat}"));
     }
 
     if let Some(sc) = opt_schema {
-        let sc = validate_cli_value("Schema", sc)?;
+        let sc = validate_cli_value(tr("Schema"), sc)?;
         args.push(format!("--schema={sc}"));
     }
 
@@ -1248,7 +1241,7 @@ pub(super) fn append_trino_presto_connection(
 fn validate_cli_token<'a>(field: &str, value: &'a str) -> Result<&'a str, String> {
     let trimmed = validate_cli_value(field, value)?;
     if trimmed.chars().any(char::is_whitespace) {
-        return Err(format!("{field} contains disallowed whitespace characters"));
+        return Err(trf!("{field} contains disallowed whitespace characters", field = field));
     }
     Ok(trimmed)
 }
@@ -1318,10 +1311,7 @@ pub(super) fn append_redis_connection(
     }
     if !cfg.tls.danger_accept_invalid_certs {
         if !redis_cli_checks_host_name(tool) {
-            return Err(format!(
-                "{} checks the server's certificate but not its host name, so it could send the password to another server. Install `redis-cli` 8.12 or later to use the CLI tab with this TLS connection.",
-                tool.version_line.as_deref().unwrap_or("This CLI")
-            ));
+            return Err(trf!("{tool} checks the server's certificate but not its host name, so it could send the password to another server. Install `redis-cli` 8.12 or later to use the CLI tab with this TLS connection.", tool = tool.version_line.as_deref().unwrap_or(tr("This CLI"))));
         }
         // A build that cannot check the name refuses this option.
         option("--tls-expected-peer-name", host.to_string());
@@ -1336,11 +1326,11 @@ pub(super) fn append_redis_connection(
             option("--key", key_path.display().to_string());
         }
         (Some(_), None) => {
-            return Err("TLS client certificate is configured, but no client key is stored".into());
+            return Err(tr("TLS client certificate is configured, but no client key is stored").into());
         }
         (None, Some(_)) => {
             return Err(
-                "TLS client key is stored, but no client certificate path is configured".into(),
+                tr("TLS client key is stored, but no client certificate path is configured").into(),
             );
         }
         (None, None) => {}
@@ -1370,11 +1360,11 @@ pub(super) fn append_snowflake_cli_connection(
         ..
     }) = &cfg.engine_options
     else {
-        return Err("Snowflake connection options are missing".into());
+        return Err(tr("Snowflake connection options are missing").into());
     };
-    let account = validate_cli_token("Account", account)?;
+    let account = validate_cli_token(tr("Account"), account)?;
     if account.is_empty() {
-        return Err("Snowflake account is required".into());
+        return Err(tr("Snowflake account is required").into());
     }
     args.push("sql".to_string());
     args.push("--temporary-connection".to_string());
@@ -1386,7 +1376,7 @@ pub(super) fn append_snowflake_cli_connection(
         .map(str::trim)
         .filter(|u| !u.is_empty())
     {
-        let user = validate_cli_token("Username", user)?;
+        let user = validate_cli_token(tr("Username"), user)?;
         args.push(format!("--user={user}"));
     }
     if let Some(wh) = warehouse
@@ -1394,11 +1384,11 @@ pub(super) fn append_snowflake_cli_connection(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let wh = validate_cli_token("Warehouse", wh)?;
+        let wh = validate_cli_token(tr("Warehouse"), wh)?;
         args.push(format!("--warehouse={wh}"));
     }
     if let Some(r) = role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let r = validate_cli_token("Role", r)?;
+        let r = validate_cli_token(tr("Role"), r)?;
         args.push(format!("--role={r}"));
     }
     let db = if !database.trim().is_empty() {
@@ -1410,11 +1400,11 @@ pub(super) fn append_snowflake_cli_connection(
             .filter(|d| !d.is_empty())
     };
     if let Some(db) = db {
-        let db = validate_cli_token("Database", db)?;
+        let db = validate_cli_token(tr("Database"), db)?;
         args.push(format!("--database={db}"));
     }
     if let Some(sc) = schema.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let sc = validate_cli_token("Schema", sc)?;
+        let sc = validate_cli_token(tr("Schema"), sc)?;
         args.push(format!("--schema={sc}"));
     }
     match auth_mode {
@@ -1451,11 +1441,11 @@ pub(super) fn append_bigquery_cli_connection(
         ..
     }) = &cfg.engine_options
     else {
-        return Err("BigQuery connection options are missing".into());
+        return Err(tr("BigQuery connection options are missing").into());
     };
-    let proj = validate_cli_token("Project ID", project_id)?;
+    let proj = validate_cli_token(tr("Project ID"), project_id)?;
     if proj.is_empty() {
-        return Err("BigQuery project ID is required".into());
+        return Err(tr("BigQuery project ID is required").into());
     }
     args.push("shell".to_string());
     args.push(format!("--project_id={proj}"));
@@ -1464,7 +1454,7 @@ pub(super) fn append_bigquery_cli_connection(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let loc = validate_cli_token("Location", loc)?;
+        let loc = validate_cli_token(tr("Location"), loc)?;
         args.push(format!("--location={loc}"));
     }
     Ok(())
@@ -1485,14 +1475,14 @@ pub(super) fn append_databricks_cli_connection(
         ..
     }) = &cfg.engine_options
     else {
-        return Err("Databricks connection options are missing".into());
+        return Err(tr("Databricks connection options are missing").into());
     };
     let trimmed_host = workspace_host.trim();
     let without_scheme = if trimmed_host
         .get(..7)
         .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
     {
-        return Err("Databricks workspace host must use https:// (http:// is not allowed)".into());
+        return Err(tr("Databricks workspace host must use https:// (http:// is not allowed)").into());
     } else if trimmed_host
         .get(..8)
         .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
@@ -1502,9 +1492,9 @@ pub(super) fn append_databricks_cli_connection(
         trimmed_host
     };
     let raw_host = without_scheme.trim_end_matches('/');
-    let host = validate_cli_token("Workspace host", raw_host)?;
+    let host = validate_cli_token(tr("Workspace host"), raw_host)?;
     if host.is_empty() || host.chars().any(|c| matches!(c, '/' | '@' | '?' | '#')) {
-        return Err("Databricks workspace host is invalid".into());
+        return Err(tr("Databricks workspace host is invalid").into());
     }
     let host_fmt = if host.parse::<std::net::Ipv6Addr>().is_ok() {
         format!("[{host}]")
@@ -1521,7 +1511,7 @@ pub(super) fn append_databricks_cli_connection(
         .next()
         .filter(|s| !s.is_empty());
     if let Some(wh) = warehouse_id {
-        let wh = validate_cli_token("Warehouse ID", wh)?;
+        let wh = validate_cli_token(tr("Warehouse ID"), wh)?;
         args.push(format!("--warehouse-id={wh}"));
     }
 
@@ -1534,11 +1524,11 @@ pub(super) fn append_databricks_cli_connection(
             .filter(|s| !s.is_empty())
     };
     if let Some(cat) = cat {
-        let cat = validate_cli_token("Catalog", cat)?;
+        let cat = validate_cli_token(tr("Catalog"), cat)?;
         args.push(format!("--catalog={cat}"));
     }
     if let Some(sc) = schema.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let sc = validate_cli_token("Schema", sc)?;
+        let sc = validate_cli_token(tr("Schema"), sc)?;
         args.push(format!("--schema={sc}"));
     }
 
@@ -1653,12 +1643,12 @@ pub(super) fn append_mysql_connection(
             }
             (Some(_), None) => {
                 return Err(
-                    "TLS client certificate is configured, but no client key is stored".into(),
+                    tr("TLS client certificate is configured, but no client key is stored").into(),
                 );
             }
             (None, Some(_)) => {
                 return Err(
-                    "TLS client key is stored, but no client certificate path is configured".into(),
+                    tr("TLS client key is stored, but no client certificate path is configured").into(),
                 );
             }
             (None, None) => {}
@@ -1698,7 +1688,7 @@ fn build_mongo_uri(
 
     if use_srv && tunnel_port.is_some() {
         return Err(
-            "Cannot use mongodb+srv:// through an SSH/SOCKS/command tunnel; use a direct seed host instead"
+            tr("Cannot use mongodb+srv:// through an SSH/SOCKS/command tunnel; use a direct seed host instead")
                 .into(),
         );
     }
@@ -1732,12 +1722,12 @@ fn build_mongo_uri(
             .filter(|h| !h.is_empty())
             .or(spec.default_host)
             .unwrap_or("127.0.0.1");
-        let host = validate_cli_value("Host", raw_host)?;
+        let host = validate_cli_value(tr("Host"), raw_host)?;
         if host
             .chars()
             .any(|c| c.is_whitespace() || matches!(c, '/' | '@' | '?' | '#'))
         {
-            return Err("Host contains disallowed whitespace or URL delimiter characters".into());
+            return Err(tr("Host contains disallowed whitespace or URL delimiter characters").into());
         }
         if use_srv {
             uri.push_str(host);
@@ -1755,13 +1745,13 @@ fn build_mongo_uri(
             for extra in additional_hosts {
                 let extra = extra.trim();
                 if !extra.is_empty() {
-                    let extra = validate_cli_value("Additional host", extra)?;
+                    let extra = validate_cli_value(tr("Additional host"), extra)?;
                     if extra
                         .chars()
                         .any(|c| c.is_whitespace() || matches!(c, '/' | '@' | '?' | '#' | ','))
                     {
                         return Err(
-                            "Additional host contains disallowed whitespace or URL delimiter characters"
+                            tr("Additional host contains disallowed whitespace or URL delimiter characters")
                                 .into(),
                         );
                     }
@@ -1831,7 +1821,7 @@ fn build_mongo_uri(
         match (&cfg.tls.client_cert_path, &secrets.tls_client_key_pem) {
             (Some(cert_path), Some(key_pem)) => {
                 let cert_pem = std::fs::read_to_string(cert_path).map_err(|e| {
-                    format!("Cannot read TLS client certificate {}: {e}", cert_path.display())
+                    trf!("Cannot read TLS client certificate {path}: {err}", path = cert_path.display(), err = e)
                 })?;
                 let combined = format!("{}\n{}\n", cert_pem.trim_end(), key_pem.trim_end());
                 let pem_path = temp_dir.write_secret_file(
@@ -1846,12 +1836,12 @@ fn build_mongo_uri(
             }
             (Some(_), None) => {
                 return Err(
-                    "TLS client certificate is configured, but no client key is stored".into(),
+                    tr("TLS client certificate is configured, but no client key is stored").into(),
                 );
             }
             (None, Some(_)) => {
                 return Err(
-                    "TLS client key is stored, but no client certificate path is configured".into(),
+                    tr("TLS client key is stored, but no client certificate path is configured").into(),
                 );
             }
             (None, None) => {}
@@ -1879,7 +1869,7 @@ fn build_mongo_uri(
 /// YAML/JSON-escaped double-quoted `uri: "..."` entry so credentials never appear in `argv`.
 fn write_mongo_tools_config(uri: &str, temp_dir: &mut TempSecretDir) -> Result<PathBuf, String> {
     let quoted_uri =
-        serde_json::to_string(uri).map_err(|e| format!("Failed to encode MongoDB URI: {e}"))?;
+        serde_json::to_string(uri).map_err(|e| trf!("Failed to encode MongoDB URI: {err}", err = e))?;
     let yml = format!("uri: {quoted_uri}\n");
     temp_dir.write_secret_file(
         &format!("mongo-tools-{}.yml", uuid::Uuid::new_v4()),
@@ -1901,14 +1891,11 @@ pub(super) fn build_mongo_dump_command(
         opts.format,
         BackupFormat::MongoArchive | BackupFormat::MongoArchiveGzip
     ) {
-        return Err(format!(
-            "{} format is not supported for MongoDB",
-            opts.format.label()
-        ));
+        return Err(trf!("{format} format is not supported for MongoDB", format = opts.format.label()));
     }
-    let db = validate_cli_value("Database", database)?;
+    let db = validate_cli_value(tr("Database"), database)?;
     if db.is_empty() {
-        return Err("Target database name is required".into());
+        return Err(tr("Target database name is required").into());
     }
 
     let uri = build_mongo_uri(cfg, secrets, db, false, tunnel_port, temp_dir)?;
@@ -1930,13 +1917,13 @@ pub(super) fn build_mongo_dump_command(
         .filter(|s| !s.is_empty())
         .collect();
     if selected.len() == 1 {
-        let coll = validate_cli_value("Collection", selected[0])?;
+        let coll = validate_cli_value(tr("Collection"), selected[0])?;
         args.push(format!("--collection={coll}"));
     } else if selected.len() > 1 {
         for excl in &opts.exclude_tables {
             let trimmed = excl.trim();
             if !trimmed.is_empty() {
-                let excl_coll = validate_cli_value("Excluded collection", trimmed)?;
+                let excl_coll = validate_cli_value(tr("Excluded collection"), trimmed)?;
                 args.push(format!("--excludeCollection={excl_coll}"));
             }
         }
@@ -1968,14 +1955,11 @@ pub(super) fn build_mongo_restore_command(
         format,
         RestoreFormat::MongoArchive | RestoreFormat::MongoArchiveGzip
     ) {
-        return Err(format!(
-            "{} cannot be restored into MongoDB",
-            format.label()
-        ));
+        return Err(trf!("{format} cannot be restored into MongoDB", format = format.label()));
     }
-    let target_db = validate_cli_value("Database", database)?;
+    let target_db = validate_cli_value(tr("Database"), database)?;
     if target_db.is_empty() {
-        return Err("Target database name is required".into());
+        return Err(tr("Target database name is required").into());
     }
 
     let explicit_src = opts
@@ -1985,7 +1969,7 @@ pub(super) fn build_mongo_restore_command(
         .filter(|s| !s.is_empty());
     if source_databases.len() > 1 && explicit_src.is_none() {
         return Err(
-            "Archive contains multiple databases; select a source database to restore".into(),
+            tr("Archive contains multiple databases; select a source database to restore").into(),
         );
     }
     let effective_src = explicit_src.or_else(|| {
@@ -2009,7 +1993,7 @@ pub(super) fn build_mongo_restore_command(
         args.push("--stopOnError".to_string());
     }
     if let Some(src) = effective_src {
-        let src = validate_cli_value("Source database", src)?;
+        let src = validate_cli_value(tr("Source database"), src)?;
         args.push(format!("--nsInclude={src}.*"));
         if src != target_db {
             args.push(format!("--nsFrom={src}.*"));

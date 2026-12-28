@@ -1,6 +1,8 @@
 //! Step 1 of the New connection dialog: a search field and a grid of engine tiles. The
 //! state ([`manta_app::connection_dialog::Picker`]) lives on [`ConnectionFormView`].
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use gpui_kit::assets::IconName;
@@ -35,10 +37,7 @@ pub fn render_body(view: &ConnectionFormView, cx: &mut Context<ConnectionFormVie
                 .py_3()
                 .type_role(TypeRole::Body)
                 .text_color(rgb(p.muted))
-                .child(format!(
-                    "No engine matches “{}”",
-                    view.picker.query().trim()
-                )),
+                .child(trf!("No engine matches “{query}”", query = view.picker.query().trim())),
         );
     }
     let headings = view.picker.show_headings();
@@ -113,11 +112,11 @@ pub fn render_footer(view: &ConnectionFormView, cx: &mut Context<ConnectionFormV
         .items_center()
         .gap_2()
         .child(
-            ghost_button("cancel-connection", "Cancel", None)
+            ghost_button("cancel-connection", tr("Cancel"), None)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
         )
         .child(
-            primary_button("picker-next", "Next ›", None)
+            primary_button("picker-next", tr("Next ›"), None)
                 .disabled(view.picker.current().is_none())
                 .on_click(
                     cx.listener(|this, _: &ClickEvent, window, cx| this.go_to_form(window, cx)),

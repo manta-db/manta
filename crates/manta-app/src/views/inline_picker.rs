@@ -2,6 +2,8 @@
 //! `Timestamp`). Emits [`InlinePickerEvent::Commit`] or [`InlinePickerEvent::Cancel`] for its
 //! host (`TableView`).
 
+use manta_app::i18n::{mark, tr};
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _, checkbox_sized, tooltip_sized};
 use std::collections::HashSet;
@@ -33,7 +35,29 @@ const BOOL_PICKER_WIDTH: f32 = 188.;
 const OPTION_PICKER_WIDTH: f32 = 236.;
 const DATE_PICKER_WIDTH: f32 = 268.;
 const TIME_PICKER_WIDTH: f32 = 236.;
-pub(crate) const WEEKDAYS: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
+pub(crate) const WEEKDAYS: [&str; 7] = [
+    mark("Mo"),
+    mark("Tu"),
+    mark("We"),
+    mark("Th"),
+    mark("Fr"),
+    mark("Sa"),
+    mark("Su"),
+];
+const MONTHS: [&str; 12] = [
+    mark("January"),
+    mark("February"),
+    mark("March"),
+    mark("April"),
+    mark("May"),
+    mark("June"),
+    mark("July"),
+    mark("August"),
+    mark("September"),
+    mark("October"),
+    mark("November"),
+    mark("December"),
+];
 
 /// Events emitted by [`InlinePicker`] for its host grid view.
 #[derive(Debug, Clone, PartialEq)]
@@ -111,7 +135,7 @@ impl InlinePicker {
         let search_input = (kind == RichKind::Enum
             && column.enum_values.len() > ENUM_SEARCH_THRESHOLD)
             .then(|| {
-                let input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter values…"));
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Filter values…")));
                 subscriptions.push(cx.subscribe(
                     &input,
                     |this: &mut Self, _, event: &InputEvent, cx| match event {
@@ -365,7 +389,7 @@ impl InlinePicker {
                                 .type_role(TypeRole::Body)
                                 .italic()
                                 .text_color(rgb(p.muted))
-                                .child("Set NULL"),
+                                .child(tr("Set NULL")),
                         ),
                 )
                 .when(is_null, |d| {
@@ -477,9 +501,9 @@ impl InlinePicker {
         let current_text = value_as_option_string(&self.current);
 
         let list = if self.column.enum_values.is_empty() {
-            empty_list_note(p, "No enum values available")
+            empty_list_note(p, tr("No enum values available"))
         } else if filtered.is_empty() {
-            empty_list_note(p, "No matching values")
+            empty_list_note(p, tr("No matching values"))
         } else {
             div()
                 .id("inline-enum-list")
@@ -542,7 +566,7 @@ impl InlinePicker {
             .count();
 
         let list = if self.column.enum_values.is_empty() {
-            empty_list_note(p, "No set members available")
+            empty_list_note(p, tr("No set members available"))
         } else {
             div()
                 .id("inline-set-list")
@@ -584,7 +608,7 @@ impl InlinePicker {
                 div()
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
-                    .child(format!("{selected_count} selected")),
+                    .child(trf!("{n} selected", n = selected_count)),
             )
             .child(list)
             .child(
@@ -603,7 +627,7 @@ impl InlinePicker {
                             .gap_1()
                             .when(self.nullable, |d| {
                                 d.child(
-                                    ghost_button("inline-set-null", "Set NULL", None)
+                                    ghost_button("inline-set-null", tr("Set NULL"), None)
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.commit_null(cx);
                                         })),
@@ -616,13 +640,13 @@ impl InlinePicker {
                             .items_center()
                             .gap_1()
                             .child(
-                                ghost_button("inline-set-cancel", "Cancel", None)
+                                ghost_button("inline-set-cancel", tr("Cancel"), None)
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.cancel(cx);
                                     })),
                             )
                             .child(
-                                primary_button("inline-set-apply", "Apply", None)
+                                primary_button("inline-set-apply", tr("Apply"), None)
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.apply_set(cx);
                                     })),
@@ -696,9 +720,9 @@ impl InlinePicker {
                             .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child(match self.kind {
-                                RichKind::Date => "Date",
-                                RichKind::Time => "Time",
-                                _ => "Timestamp",
+                                RichKind::Date => tr("Date"),
+                                RichKind::Time => tr("Time"),
+                                _ => tr("Timestamp"),
                             }),
                     )
                     .when_some(active_offset, |d, off| {
@@ -714,7 +738,7 @@ impl InlinePicker {
                                 .text_color(rgb(p.muted))
                                 .tooltip(|window, cx| {
                                     tooltip_sized(Tooltip::new(
-                                        "Timezone offset preserved on Apply",
+                                        tr("Timezone offset preserved on Apply"),
                                     ))
                                     .build(window, cx)
                                 })
@@ -733,7 +757,7 @@ impl InlinePicker {
                     .border_1()
                     .border_color(rgb(p.border))
                     .child(tz_chip("inline-tz-utc", "UTC", TzMode::Utc))
-                    .child(tz_chip("inline-tz-local", "Local", TzMode::Local)),
+                    .child(tz_chip("inline-tz-local", tr("Local"), TzMode::Local)),
             );
 
         let calendar_section = show_calendar.then(|| {
@@ -749,7 +773,7 @@ impl InlinePicker {
                         .justify_between()
                         .gap_1()
                         .child(
-                            icon_button("inline-cal-prev", IconName::ChevronLeft, "Previous month")
+                            icon_button("inline-cal-prev", IconName::ChevronLeft, tr("Previous month"))
                                 .size(ButtonSize::IconSm)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.step_calendar_month(-1, cx);
@@ -765,7 +789,7 @@ impl InlinePicker {
                                 .child(month_year_label(self.view_year, self.view_month)),
                         )
                         .child(
-                            icon_button("inline-cal-next", IconName::ChevronRight, "Next month")
+                            icon_button("inline-cal-next", IconName::ChevronRight, tr("Next month"))
                                 .size(ButtonSize::IconSm)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.step_calendar_month(1, cx);
@@ -785,7 +809,7 @@ impl InlinePicker {
                                 .justify_center()
                                 .type_role(TypeRole::Micro)
                                 .text_color(rgb(p.muted))
-                                .child(*wd)
+                                .child(tr(wd))
                         })),
                 )
                 .child(div().grid().grid_cols(7).gap_0p5().children(
@@ -850,7 +874,7 @@ impl InlinePicker {
                                 .flex_none()
                                 .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
-                                .child("Time"),
+                                .child(tr("Time")),
                         )
                         .child(
                             div()
@@ -882,7 +906,7 @@ impl InlinePicker {
                     .gap_1()
                     .when(show_calendar, |d| {
                         d.child(
-                            ghost_button("inline-temporal-today", "Today", None)
+                            ghost_button("inline-temporal-today", tr("Today"), None)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.set_today(cx);
                                 })),
@@ -890,7 +914,7 @@ impl InlinePicker {
                     })
                     .when(show_time, |d| {
                         d.child(
-                            ghost_button("inline-temporal-now", "Now", None)
+                            ghost_button("inline-temporal-now", tr("Now"), None)
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.set_now(window, cx);
                                 })),
@@ -899,7 +923,7 @@ impl InlinePicker {
             )
             .when(self.nullable, |d| {
                 d.child(
-                    ghost_button("inline-temporal-null", "Set NULL", None)
+                    ghost_button("inline-temporal-null", tr("Set NULL"), None)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.commit_null(cx);
                         })),
@@ -915,13 +939,13 @@ impl InlinePicker {
             .justify_end()
             .gap_1()
             .child(
-                ghost_button("inline-temporal-cancel", "Cancel", None)
+                ghost_button("inline-temporal-cancel", tr("Cancel"), None)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.cancel(cx);
                     })),
             )
             .child(
-                primary_button("inline-temporal-apply", "Apply", None)
+                primary_button("inline-temporal-apply", tr("Apply"), None)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.apply_temporal(cx);
                     })),
@@ -944,7 +968,7 @@ impl InlinePicker {
                     .py_2()
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
-                    .child("No quick-picker available for this column type."),
+                    .child(tr("No quick-picker available for this column type.")),
             )
             .when(self.nullable, |d| {
                 d.child(self.render_null_row("inline-fallback-null", p, cx))
@@ -1107,21 +1131,24 @@ pub(crate) fn step_month(year: i32, month: u32, delta: i32) -> (i32, u32) {
 
 pub(crate) fn month_year_label(year: i32, month: u32) -> String {
     NaiveDate::from_ymd_opt(year, month, 1)
-        .map(|d| d.format("%B %Y").to_string())
+        .map(|d| {
+            let month = tr(MONTHS[d.month0() as usize]);
+            trf!("{month} {year}", month = month, year = d.year())
+        })
         .unwrap_or_else(|| format!("{year:04}-{month:02}"))
 }
 
 pub(crate) fn parse_time_input(raw: &str) -> Result<NaiveTime, String> {
     let s = raw.trim();
     if s.is_empty() {
-        return Err("Enter time as HH:MM:SS".into());
+        return Err(tr("Enter time as HH:MM:SS").into());
     }
     for fmt in ["%H:%M:%S%.f", "%H:%M"] {
         if let Ok(time) = NaiveTime::parse_from_str(s, fmt) {
             return Ok(time);
         }
     }
-    Err("Enter time as HH:MM:SS".into())
+    Err(tr("Enter time as HH:MM:SS").into())
 }
 
 pub(crate) fn format_time_input(time: NaiveTime) -> String {

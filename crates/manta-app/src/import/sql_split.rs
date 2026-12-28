@@ -1,6 +1,8 @@
 //! Streaming SQL statement splitter with quotes, comments, PostgreSQL dollar-quoting,
 //! MySQL `DELIMITER`, `COPY ... FROM stdin` detection, and cross-database scope guards.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::io::BufRead;
 
 use manta_core::connection::EngineKind;
@@ -138,13 +140,13 @@ pub fn check_statement_scope(
 
     if first_tok.eq_ignore_ascii_case("\\c") || first_tok.eq_ignore_ascii_case("\\connect") {
         return Err(
-            "psql \\connect / \\c commands are blocked during SQL import; switch databases in the sidebar instead".into(),
+            tr("psql \\connect / \\c commands are blocked during SQL import; switch databases in the sidebar instead").into(),
         );
     }
 
     if upper == "ATTACH" {
         return Err(
-            "ATTACH DATABASE statements are blocked during SQL import to keep writes scoped to the active database".into(),
+            tr("ATTACH DATABASE statements are blocked during SQL import to keep writes scoped to the active database").into(),
         );
     }
 
@@ -152,9 +154,7 @@ pub fn check_statement_scope(
         let db_tok = rest.split_whitespace().next().unwrap_or("");
         let db = unquote_ident(db_tok);
         if db.is_empty() || !db.eq_ignore_ascii_case(target_db) {
-            return Err(format!(
-                "USE \"{db}\" switches away from target database \"{target_db}\" and is blocked during SQL import"
-            ));
+            return Err(trf!("USE \"{database}\" switches away from target database \"{target_db}\" and is blocked during SQL import", database = db, target_db = target_db));
         }
     }
 
@@ -168,7 +168,7 @@ pub fn check_statement_scope(
             .any(|w| w[0] == "FROM" && w[1] == "STDIN")
         {
             return Err(
-                "PostgreSQL COPY ... FROM stdin dumps are not yet supported; use Backup & Restore / psql or INSERT-based dumps".into(),
+                tr("PostgreSQL COPY ... FROM stdin dumps are not yet supported; use Backup & Restore / psql or INSERT-based dumps").into(),
             );
         }
     }
@@ -496,7 +496,7 @@ impl<R: BufRead> Iterator for SqlStatementStream<R> {
                     self.eof = true;
                     return Some(Err(SqlSplitError {
                         line: self.current_line.max(1),
-                        message: format!("Error reading SQL file: {e}"),
+                        message: trf!("Error reading SQL file: {err}", err = e),
                     }));
                 }
             }

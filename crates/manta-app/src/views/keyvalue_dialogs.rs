@@ -1,6 +1,8 @@
 //! The menu of a key and the dialogs for a new key, rename, TTL and delete. What they send is in
 //! `manta_app::keyvalue::action`.
 
+use manta_app::i18n::{mark, tr};
+use manta_app::trf;
 use std::time::Instant;
 
 use chrono::Local;
@@ -141,7 +143,7 @@ impl KeyDialog {
             KeyAction::Rename => {
                 let to = parse_name(self.name_format, &name)?;
                 if to == self.key {
-                    return Err("The key has this name already.".into());
+                    return Err(tr("The key has this name already.").into());
                 }
                 KvOp::Rename { to }
             }
@@ -236,7 +238,7 @@ pub(super) fn key_menu(
         let command = info.as_ref().map(|info| read_command(&key, &info.kv_type));
         let query = {
             let (view, command) = (view.clone(), command.clone());
-            MenuItem::new("Open in Query")
+            MenuItem::new(tr("Open in Query"))
                 .icon(IconName::SquareCode)
                 .disabled(command.is_none())
                 .on_click(move |_, _, cx| {
@@ -252,14 +254,14 @@ pub(super) fn key_menu(
             Some(why) => menu.label(why).separator(),
             None => menu,
         };
-        menu.item(action("Rename…", IconName::Pencil, KeyAction::Rename))
-            .item(action("Edit TTL…", IconName::Clock, KeyAction::Ttl))
+        menu.item(action(tr("Rename…"), IconName::Pencil, KeyAction::Rename))
+            .item(action(tr("Edit TTL…"), IconName::Clock, KeyAction::Ttl))
             .separator()
-            .item(copy("Copy name", Some(copied_name(&key))))
-            .item(copy("Copy as command", command))
+            .item(copy(tr("Copy name"), Some(copied_name(&key))))
+            .item(copy(tr("Copy as command"), command))
             .item(query)
             .separator()
-            .item(action("Delete key…", IconName::Trash, KeyAction::Delete))
+            .item(action(tr("Delete key…"), IconName::Trash, KeyAction::Delete))
     }
 }
 
@@ -352,12 +354,12 @@ impl KeyValueView {
         let mut input = |placeholder: &'static str| {
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
         };
-        let name = input("e.g. user:42");
-        let field = input("Field name");
+        let name = input(tr("e.g. user:42"));
+        let field = input(tr("Field name"));
         let score = input("e.g. 1.5");
-        let entry_id = input("Empty: the server chooses");
+        let entry_id = input(tr("Empty: the server chooses"));
         let ttl = input(match action {
-            KeyAction::New => "Empty: no expiry",
+            KeyAction::New => tr("Empty: no expiry"),
             KeyAction::Rename | KeyAction::Ttl | KeyAction::Delete => "e.g. 30",
         });
         let text = cx.new(|cx| TextareaState::new(window, cx));
@@ -428,9 +430,7 @@ impl KeyValueView {
         });
         cx.spawn(async move |this, cx| {
             let read = job.await.unwrap_or_else(|e| {
-                Err(MantaError::Connection(format!(
-                    "Background read failed: {e}"
-                )))
+                Err(MantaError::Connection(trf!("Background read failed: {err}", err = e)))
             });
             this.update(cx, |this, cx| this.finish_facts(dialog, read, cx))
                 .ok();
@@ -735,23 +735,23 @@ impl KeyValueView {
             }
         };
         let (title, size) = match dialog.action {
-            KeyAction::New => ("New key", ModalSize::Medium),
-            KeyAction::Rename => ("Rename key", size),
-            KeyAction::Ttl => ("Edit TTL", size),
-            KeyAction::Delete => ("Delete this key?", size),
+            KeyAction::New => (tr("New key"), ModalSize::Medium),
+            KeyAction::Rename => (tr("Rename key"), size),
+            KeyAction::Ttl => (tr("Edit TTL"), size),
+            KeyAction::Delete => (tr("Delete this key?"), size),
         };
         let changed = dialog.facts.changed();
         let submit = match dialog.action {
-            _ if changed.is_some() => primary_button("kv-action-refresh", "Refresh", None),
-            KeyAction::New => primary_button("kv-action-submit", "Create", None),
-            KeyAction::Rename => primary_button("kv-action-submit", "Rename", None),
-            KeyAction::Ttl => primary_button("kv-action-submit", "Set TTL", None),
-            KeyAction::Delete => danger_button("kv-action-submit", "Delete", None),
+            _ if changed.is_some() => primary_button("kv-action-refresh", tr("Refresh"), None),
+            KeyAction::New => primary_button("kv-action-submit", tr("Create"), None),
+            KeyAction::Rename => primary_button("kv-action-submit", tr("Rename"), None),
+            KeyAction::Ttl => primary_button("kv-action-submit", tr("Set TTL"), None),
+            KeyAction::Delete => danger_button("kv-action-submit", tr("Delete"), None),
         };
         let can_remove =
             dialog.action == KeyAction::Ttl && dialog.expiry.is_some() && changed.is_none();
         let remove = can_remove.then(|| {
-            outline_button("kv-ttl-remove", "Remove TTL", None)
+            outline_button("kv-ttl-remove", tr("Remove TTL"), None)
                 .size(ButtonSize::Dialog)
                 .disabled(dialog.running)
                 .on_click(press(Self::remove_ttl))
@@ -762,7 +762,7 @@ impl KeyValueView {
             .items_center()
             .gap_2()
             .child(
-                ghost_button("kv-action-cancel", "Cancel", None)
+                ghost_button("kv-action-cancel", tr("Cancel"), None)
                     .size(ButtonSize::Dialog)
                     .track_focus(&dialog.cancel_focus)
                     .disabled(dialog.running)
@@ -792,13 +792,13 @@ impl KeyValueView {
             })
             .children(match dialog.action {
                 KeyAction::New => dialog.render_new(self.has_json, entity, &p, cx),
-                KeyAction::Rename => vec![dialog.render_name("New name", entity, &p, cx)],
-                KeyAction::Ttl => vec![dialog.render_ttl("Expire after", entity, &p, cx)],
+                KeyAction::Rename => vec![dialog.render_name(tr("New name"), entity, &p, cx)],
+                KeyAction::Ttl => vec![dialog.render_ttl(tr("Expire after"), entity, &p, cx)],
                 KeyAction::Delete if changed.is_some() => vec![],
                 KeyAction::Delete => vec![
                     div()
                         .text_color(rgb(p.muted))
-                        .child("This cannot be undone."),
+                        .child(tr("This cannot be undone.")),
                 ],
             })
             .children(changed.or_else(|| dialog.error.clone()).map(|error| {
@@ -840,7 +840,7 @@ impl KeyDialog {
     /// The key that the dialog is about.
     fn render_key(&self, p: &Palette, cx: &App) -> Div {
         let mut facts = vec![self.facts.length.clone()];
-        facts.push(self.expiry.clone().unwrap_or("No expiry".into()));
+        facts.push(self.expiry.clone().unwrap_or(tr("No expiry").into()));
         facts.retain(|fact| !fact.is_empty());
         div()
             .flex()
@@ -932,7 +932,7 @@ impl KeyDialog {
         let button = |(item, label): (T, &'static str)| {
             let view = view.downgrade();
             MantaButton::new(label)
-                .label(label)
+                .label(tr(label))
                 .ghost()
                 .selected(item == chosen)
                 .disabled(self.running)
@@ -953,7 +953,7 @@ impl KeyDialog {
         p: &Palette,
         cx: &App,
     ) -> Div {
-        let formats = [(TextFormat::Text, "Text"), (TextFormat::Hex, "Hex")];
+        let formats = [(TextFormat::Text, mark("Text")), (TextFormat::Hex, mark("Hex"))];
         let formats = self.choice(formats, self.name_format, Self::set_name_format, view, p);
         let formats = div().id("kv-name-format").child(formats);
         // Line breaks between the bytes of a name in Hex mean nothing.
@@ -1023,26 +1023,26 @@ impl KeyDialog {
             Self::labelled(label, None, self.input(state, label, cx), p)
         };
         let field = || {
-            let input = self.text_input(&self.field, "Field", view, cx);
-            Self::labelled("Field", None, input, p)
+            let input = self.text_input(&self.field, tr("Field"), view, cx);
+            Self::labelled(tr("Field"), None, input, p)
         };
         let more = match self.facts.kv_type {
             KvType::Hash => vec![field()],
-            KvType::ZSet => vec![line("Score", &self.score)],
-            KvType::Stream => vec![line("Entry ID", &self.entry_id), field()],
+            KvType::ZSet => vec![line(tr("Score"), &self.score)],
+            KvType::Stream => vec![line(tr("Entry ID"), &self.entry_id), field()],
             KvType::String | KvType::List | KvType::Set | KvType::Json | KvType::Other(_) => vec![],
         };
         let value = match self.facts.kv_type {
-            KvType::List => "First item",
-            KvType::Set | KvType::ZSet => "First member",
-            KvType::Json => "Document",
-            KvType::String | KvType::Hash | KvType::Stream | KvType::Other(_) => "Value",
+            KvType::List => tr("First item"),
+            KvType::Set | KvType::ZSet => tr("First member"),
+            KvType::Json => tr("Document"),
+            KvType::String | KvType::Hash | KvType::Stream | KvType::Other(_) => tr("Value"),
         };
         let formats = (self.facts.kv_type != KvType::Json).then(|| {
             let formats = [
-                (TextFormat::Text, "Text"),
+                (TextFormat::Text, mark("Text")),
                 (TextFormat::Json, "JSON"),
-                (TextFormat::Hex, "Hex"),
+                (TextFormat::Hex, mark("Hex")),
             ];
             let formats = self.choice(formats, self.format, Self::set_format, view, p);
             div().child(div().id("kv-value-format").child(formats))
@@ -1056,8 +1056,8 @@ impl KeyDialog {
                 .aria_label(value),
         );
         let mut lines = vec![
-            self.render_name("Name", view, p, cx),
-            Self::labelled("Type", None, types, p),
+            self.render_name(tr("Name"), view, p, cx),
+            Self::labelled(tr("Type"), None, types, p),
         ];
         lines.extend(more);
         lines.push(Self::labelled(value, formats, text, p));

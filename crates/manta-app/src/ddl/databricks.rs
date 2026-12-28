@@ -1,6 +1,7 @@
 //! Databricks SQL (Delta Lake / Unity Catalog) DDL dialect (backtick-quoted identifiers,
 //! `CREATE TABLE` omitting `USING DELTA`, and `DROP`/`ADD`/`RENAME COLUMN`).
 
+use crate::i18n::{mark, tr};
 use manta_core::engine_spec::DdlSyncGroup;
 use manta_drivers::sql_util::quote_ident;
 
@@ -12,7 +13,7 @@ use crate::compare::schema_diff::SchemaDiff;
 use crate::compare::schema_sql::{CompiledSyncScript, cross_engine_readonly_script};
 use crate::schema_edit::{ColumnDraft, SchemaCapabilities, SchemaEditorState};
 
-const NOTE_DATABRICKS_DDL: &str = "Databricks Delta Lake DDL commits immediately";
+const NOTE_DATABRICKS_DDL: &str = mark("Databricks Delta Lake DDL commits immediately");
 
 pub struct DatabricksDdl;
 
@@ -64,7 +65,7 @@ impl DdlDialect for DatabricksDdl {
     }
 
     fn ddl_note(&self) -> &'static str {
-        NOTE_DATABRICKS_DDL
+        tr(NOTE_DATABRICKS_DDL)
     }
 
     fn default_pk_type(&self) -> &'static str {
@@ -91,19 +92,19 @@ impl DdlDialect for DatabricksDdl {
     }
 
     fn alter_column_def_locked_reason(&self) -> Option<&'static str> {
-        Some("Delta Lake does not allow arbitrary in-place column type changes")
+        Some(tr("Delta Lake does not allow arbitrary in-place column type changes"))
     }
 
     fn alter_column_def_unsupported_reason(&self) -> Option<&'static str> {
-        Some("Delta Lake does not allow arbitrary in-place column type changes")
+        Some(tr("Delta Lake does not allow arbitrary in-place column type changes"))
     }
 
     fn alter_fk_locked_reason(&self) -> Option<&'static str> {
-        Some("Databricks foreign key constraints are informational only")
+        Some(tr("Databricks foreign key constraints are informational only"))
     }
 
     fn alter_fk_unsupported_reason(&self) -> Option<&'static str> {
-        Some("Databricks foreign key constraints are informational only")
+        Some(tr("Databricks foreign key constraints are informational only"))
     }
 
     fn build_create_table(

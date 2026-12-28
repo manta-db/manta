@@ -4,6 +4,8 @@
 //! master key lives in the OS keyring (`manta` / `data_rewind_key`), falling back to a
 //! `0600` local keyfile under Manta's data directory when the keyring is unavailable.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::path::Path;
 
 use manta_drivers::store::SecretStore;
@@ -107,10 +109,10 @@ impl RewindKey {
     /// Verifies and decrypts a blob produced by [`Self::seal`].
     pub fn open(&self, blob: &[u8]) -> Result<Vec<u8>, String> {
         if blob.len() < 1 + NONCE_LEN + TAG_LEN {
-            return Err("rewind snapshot payload is truncated".into());
+            return Err(tr("rewind snapshot payload is truncated").into());
         }
         if blob[0] != FORMAT_VERSION {
-            return Err(format!("unsupported rewind payload version {}", blob[0]));
+            return Err(trf!("unsupported rewind payload version {version}", version = blob[0]));
         }
         let nonce_bytes: [u8; NONCE_LEN] = blob[1..1 + NONCE_LEN]
             .try_into()
@@ -124,7 +126,7 @@ impl RewindKey {
         let mut buf = blob[1 + NONCE_LEN..].to_vec();
         let plain = key
             .open_in_place(nonce, Aad::empty(), &mut buf)
-            .map_err(|_| "rewind snapshot decryption failed (key mismatch or tampered)".to_string())?;
+            .map_err(|_| tr("rewind snapshot decryption failed (key mismatch or tampered)").to_string())?;
         Ok(plain.to_vec())
     }
 }

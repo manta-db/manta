@@ -1,5 +1,7 @@
 //! Index draft model, validation, and WYSIWYG `createIndex`/`dropIndex` MQL builder.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::collections::HashSet;
 
 use manta_core::classifier::mql_relax::normalize_relaxed_mql_json;
@@ -23,8 +25,8 @@ pub enum IndexKeyDir {
 impl IndexKeyDir {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Asc => "1 (Asc)",
-            Self::Desc => "-1 (Desc)",
+            Self::Asc => tr("1 (Asc)"),
+            Self::Desc => tr("-1 (Desc)"),
             Self::Text => "text",
             Self::Geo2dSphere => "2dsphere",
             Self::Hashed => "hashed",
@@ -59,18 +61,18 @@ pub fn validate_index_draft(draft: &CreateIndexDraft, existing: &[IndexInfo]) ->
     let mut errors = Vec::new();
 
     if draft.keys.is_empty() {
-        errors.push("At least one index key field is required.".into());
+        errors.push(tr("At least one index key field is required.").into());
     } else {
         let mut seen = HashSet::new();
         for (field, dir) in &draft.keys {
             let trimmed = field.trim();
             if trimmed.is_empty() {
-                errors.push("Index key field name cannot be empty.".into());
+                errors.push(tr("Index key field name cannot be empty.").into());
             } else if !seen.insert(trimmed.to_string()) {
-                errors.push(format!("Duplicate index key field `{trimmed}`."));
+                errors.push(trf!("Duplicate index key field `{field}`.", field = trimmed));
             }
             if *dir == IndexKeyDir::Hashed && draft.unique {
-                errors.push("Unique constraint cannot be combined with a `hashed` index.".into());
+                errors.push(tr("Unique constraint cannot be combined with a `hashed` index.").into());
             }
         }
     }
@@ -79,9 +81,9 @@ pub fn validate_index_draft(draft: &CreateIndexDraft, existing: &[IndexInfo]) ->
         let name = raw_name.trim();
         if !name.is_empty() {
             if name == "_id_" {
-                errors.push("Index name `_id_` is reserved by MongoDB.".into());
+                errors.push(tr("Index name `_id_` is reserved by MongoDB.").into());
             } else if existing.iter().any(|idx| idx.name == name) {
-                errors.push(format!("An index named `{name}` already exists."));
+                errors.push(trf!("An index named `{name}` already exists.", name = name));
             }
         }
     }
@@ -89,7 +91,7 @@ pub fn validate_index_draft(draft: &CreateIndexDraft, existing: &[IndexInfo]) ->
     if let Some(ttl) = draft.ttl_seconds
         && ttl < 0
     {
-        errors.push("TTL `expireAfterSeconds` must be non-negative.".into());
+        errors.push(tr("TTL `expireAfterSeconds` must be non-negative.").into());
     }
 
     if let Some(raw_filter) = draft.partial_filter_json.as_deref() {
@@ -97,7 +99,7 @@ pub fn validate_index_draft(draft: &CreateIndexDraft, existing: &[IndexInfo]) ->
         if !trimmed.is_empty() {
             match parse_partial_filter(trimmed) {
                 Ok(_) => {}
-                Err(e) => errors.push(format!("Invalid partialFilterExpression: {e}")),
+                Err(e) => errors.push(trf!("Invalid partialFilterExpression: {err}", err = e)),
             }
         }
     }
@@ -173,9 +175,9 @@ pub fn build_drop_index_mql(coll: &str, name: &str) -> String {
 fn parse_partial_filter(raw: &str) -> Result<JsonValue, String> {
     let normalized = normalize_relaxed_mql_json(raw)?;
     let parsed: JsonValue =
-        serde_json::from_str(&normalized).map_err(|e| format!("JSON parse error: {e}"))?;
+        serde_json::from_str(&normalized).map_err(|e| trf!("JSON parse error: {err}", err = e))?;
     if !parsed.is_object() {
-        return Err("must be a JSON object".into());
+        return Err(tr("must be a JSON object").into());
     }
     Ok(parsed)
 }

@@ -4,6 +4,8 @@
 //! bar with saved filters (`TablePrefsHandle`), `Table | Tree | JSON` view modes, staged
 //! field-level `$set`/`$unset` mutations, `CellInspector` right-dock sync, and `ExportController`.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -249,9 +251,9 @@ impl DocumentView {
                 .default_value(DEFAULT_PAGE_LIMIT.to_string())
         });
         let save_filter_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Preset name"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("Preset name")));
         let json_doc_input = cx.new(|cx| {
-            TextareaState::new(window, cx).placeholder("Select a document to view or edit JSON")
+            TextareaState::new(window, cx).placeholder(tr("Select a document to view or edit JSON"))
         });
         let insert_modal_input = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("{\n  \"name\": \"example\"\n}")
@@ -351,7 +353,7 @@ impl DocumentView {
             json_doc_synced_row: None,
             json_doc_error: None,
             insert_modal_open: false,
-            insert_modal_title: "Insert Document".into(),
+            insert_modal_title: tr("Insert Document").into(),
             insert_modal_input,
             insert_modal_error: None,
             insert_modal_focus: cx.focus_handle(),
@@ -430,11 +432,11 @@ impl DocumentView {
 
     pub fn header_subtitle(&self) -> Option<String> {
         match self.total_count {
-            Some(total) => Some(format!("{total} docs")),
+            Some(total) => Some(trf!("{count} docs", count = total)),
             None => self
                 .page
                 .as_ref()
-                .map(|p| format!("{} docs", p.raw_docs.len())),
+                .map(|p| trf!("{count} docs", count = p.raw_docs.len())),
         }
     }
 
@@ -606,7 +608,7 @@ impl DocumentView {
             .items_center()
             .gap_1()
             .child(
-                icon_button("doc-hdr-insert", IconName::Plus, "Insert Document…")
+                icon_button("doc-hdr-insert", IconName::Plus, tr("Insert Document…"))
                     .size(ButtonSize::IconSm)
                     .disabled(read_only)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -614,7 +616,7 @@ impl DocumentView {
                     })),
             )
             .child(
-                icon_button("doc-hdr-import", IconName::Upload, "Import Data…")
+                icon_button("doc-hdr-import", IconName::Upload, tr("Import Data…"))
                     .size(ButtonSize::IconSm)
                     .disabled(read_only)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -622,7 +624,7 @@ impl DocumentView {
                     })),
             )
             .child(
-                icon_button("doc-hdr-export", IconName::Download, "Export Collection…")
+                icon_button("doc-hdr-export", IconName::Download, tr("Export Collection…"))
                     .size(ButtonSize::IconSm)
                     .disabled(!can_export)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -630,7 +632,7 @@ impl DocumentView {
                     })),
             )
             .child(
-                icon_button("doc-hdr-refresh", IconName::RefreshCw, "Refresh")
+                icon_button("doc-hdr-refresh", IconName::RefreshCw, tr("Refresh"))
                     .size(ButtonSize::IconSm)
                     .disabled(loading)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -638,7 +640,7 @@ impl DocumentView {
                     })),
             )
             .child(
-                icon_button("doc-hdr-insp", IconName::PanelRight, "Toggle Inspector")
+                icon_button("doc-hdr-insp", IconName::PanelRight, tr("Toggle Inspector"))
                     .size(ButtonSize::IconSm)
                     .selected(inspector_open)
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
@@ -695,7 +697,7 @@ impl DocumentView {
     pub fn apply_query_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.staged.is_empty() {
             self.set_status(
-                "Commit or discard staged changes before changing filter, projection, sort, or page.",
+                tr("Commit or discard staged changes before changing filter, projection, sort, or page."),
                 true,
                 cx,
             );
@@ -714,7 +716,7 @@ impl DocumentView {
             match parse_sort_json(&sort_raw) {
                 Ok(specs) => specs,
                 Err(err) => {
-                    self.error = Some(format!("Invalid Sort specification: {err}"));
+                    self.error = Some(trf!("Invalid Sort specification: {err}", err = err));
                     cx.notify();
                     return;
                 }
@@ -727,7 +729,7 @@ impl DocumentView {
             match skip_raw.parse::<u64>() {
                 Ok(n) => n,
                 Err(_) => {
-                    self.error = Some("Skip must be a non-negative integer.".into());
+                    self.error = Some(tr("Skip must be a non-negative integer.").into());
                     cx.notify();
                     return;
                 }
@@ -740,7 +742,7 @@ impl DocumentView {
             match limit_raw.parse::<usize>() {
                 Ok(n) if n > 0 => n.min(1000),
                 _ => {
-                    self.error = Some("Limit must be between 1 and 1000.".into());
+                    self.error = Some(tr("Limit must be between 1 and 1000.").into());
                     cx.notify();
                     return;
                 }
@@ -760,7 +762,7 @@ impl DocumentView {
     fn clear_query_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.staged.is_empty() {
             self.set_status(
-                "Commit or discard staged changes before resetting filter, projection, or sort.",
+                tr("Commit or discard staged changes before resetting filter, projection, or sort."),
                 true,
                 cx,
             );
@@ -839,7 +841,7 @@ impl DocumentView {
             let res = match job.await {
                 Ok(r) => r,
                 Err(e) if e.is_cancelled() => return,
-                Err(e) => Err(format!("Background fetch failed: {e}")),
+                Err(e) => Err(trf!("Background fetch failed: {err}", err = e)),
             };
             this.update(cx, |view, cx| {
                 if view.fetch_generation != generation {
@@ -874,7 +876,7 @@ impl DocumentView {
     fn toggle_column_sort(&mut self, col_name: String, cx: &mut Context<Self>) {
         if !self.staged.is_empty() {
             self.set_status(
-                "Commit or discard staged changes before changing sort order.",
+                tr("Commit or discard staged changes before changing sort order."),
                 true,
                 cx,
             );
@@ -903,7 +905,7 @@ impl DocumentView {
         }
         if !self.staged.is_empty() {
             self.set_status(
-                "Commit or discard staged changes before changing page.",
+                tr("Commit or discard staged changes before changing page."),
                 true,
                 cx,
             );
@@ -919,7 +921,7 @@ impl DocumentView {
         }
         if !self.staged.is_empty() {
             self.set_status(
-                "Commit or discard staged changes before changing page.",
+                tr("Commit or discard staged changes before changing page."),
                 true,
                 cx,
             );
@@ -1128,8 +1130,8 @@ impl DocumentView {
             return;
         }
         let key_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("field or nested.path"));
-        let value_input = cx.new(|cx| InputState::new(window, cx).placeholder("value"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("field or nested.path")));
+        let value_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("value")));
         key_input.update(cx, |s, cx| s.focus(window, cx));
         self.tree_edit = None;
         self.tree_add_field = Some(TreeAddFieldState {
@@ -1252,7 +1254,7 @@ impl DocumentView {
         }
         if self.relaxed_json {
             self.json_doc_error = Some(
-                "Relaxed JSON is read-only. Switch to Canonical Extended JSON to edit safely without losing BSON types."
+                tr("Relaxed JSON is read-only. Switch to Canonical Extended JSON to edit safely without losing BSON types.")
                     .into(),
             );
             cx.notify();
@@ -1260,7 +1262,7 @@ impl DocumentView {
         }
         if self.projection_active() {
             self.json_doc_error = Some(
-                "Full-document replacement is blocked while a Projection is active. Clear the projection or edit fields in Table/Tree mode."
+                tr("Full-document replacement is blocked while a Projection is active. Clear the projection or edit fields in Table/Tree mode.")
                     .into(),
             );
             cx.notify();
@@ -1284,7 +1286,7 @@ impl DocumentView {
         let parsed: JsonValue = match serde_json::from_str(&normalized) {
             Ok(v) => v,
             Err(err) => {
-                self.json_doc_error = Some(format!("Invalid JSON: {err}"));
+                self.json_doc_error = Some(trf!("Invalid JSON: {err}", err = err));
                 cx.notify();
                 return;
             }
@@ -1293,7 +1295,7 @@ impl DocumentView {
             Ok(()) => {
                 self.json_doc_error = None;
                 self.inspector_dirty = true;
-                self.set_status("Staged full-document replacement", false, cx);
+                self.set_status(tr("Staged full-document replacement"), false, cx);
             }
             Err(err) => {
                 self.json_doc_error = Some(err);
@@ -1310,7 +1312,7 @@ impl DocumentView {
         if self.is_read_only() {
             return;
         }
-        self.insert_modal_title = format!("Insert Document into \"{}\"", self.object);
+        self.insert_modal_title = trf!("Insert Document into \"{collection}\"", collection = self.object);
         self.insert_modal_error = None;
         self.insert_modal_open = true;
         self.insert_modal_input
@@ -1335,7 +1337,7 @@ impl DocumentView {
             obj.remove("_id");
         }
         let pretty = serde_json::to_string_pretty(&cloned).unwrap_or_else(|_| "{}".into());
-        self.insert_modal_title = format!("Duplicate Document into \"{}\"", self.object);
+        self.insert_modal_title = trf!("Duplicate Document into \"{collection}\"", collection = self.object);
         self.insert_modal_error = None;
         self.insert_modal_open = true;
         self.insert_modal_input
@@ -1367,7 +1369,7 @@ impl DocumentView {
         let parsed: JsonValue = match serde_json::from_str(&normalized) {
             Ok(v) => v,
             Err(err) => {
-                self.insert_modal_error = Some(format!("Invalid JSON: {err}"));
+                self.insert_modal_error = Some(trf!("Invalid JSON: {err}", err = err));
                 cx.notify();
                 return;
             }
@@ -1375,7 +1377,7 @@ impl DocumentView {
         match self.staged.stage_insert(parsed) {
             Ok(_) => {
                 self.close_insert_modal(window, cx);
-                self.set_status("Staged 1 document insert (commit to apply)", false, cx);
+                self.set_status(tr("Staged 1 document insert (commit to apply)"), false, cx);
             }
             Err(err) => {
                 self.insert_modal_error = Some(err);
@@ -1449,7 +1451,7 @@ impl DocumentView {
             let result = match job.await {
                 Ok(r) => r,
                 Err(e) if e.is_cancelled() => return,
-                Err(e) => Err(format!("Commit task failed: {e}")),
+                Err(e) => Err(trf!("Commit task failed: {err}", err = e)),
             };
             this.update(cx, |view, cx| {
                 view.commit_abort = None;
@@ -1481,11 +1483,11 @@ impl DocumentView {
                 match result {
                     Ok(affected) => {
                         view.staged.clear();
-                        view.set_status(format!("Committed ({affected} affected)"), false, cx);
+                        view.set_status(trf!("Committed ({count} affected)", count = affected), false, cx);
                         view.fetch_page(cx);
                     }
                     Err(err) => {
-                        view.set_status(format!("Commit failed: {err}"), true, cx);
+                        view.set_status(trf!("Commit failed: {err}", err = err), true, cx);
                     }
                 }
             })
@@ -1535,7 +1537,7 @@ impl DocumentView {
 
         Some(InspectorSnapshot {
             target,
-            row_label: format!("Document #{}", self.page_offset as usize + row_idx + 1),
+            row_label: trf!("Document #{number}", number = self.page_offset as usize + row_idx + 1),
             active_col,
             engine: self.engine,
             access: self.access,
@@ -1543,8 +1545,8 @@ impl DocumentView {
             schema: self.schema_cache.clone(),
             fields,
             locked_key_columns: vec!["_id".into()],
-            edit_blocked: self.is_read_only().then_some("Connection is read-only."),
-            insert_blocked: self.is_read_only().then_some("Connection is read-only."),
+            edit_blocked: self.is_read_only().then_some(tr("Connection is read-only.")),
+            insert_blocked: self.is_read_only().then_some(tr("Connection is read-only.")),
             committing: self.committing,
             deleted: self.staged.is_deleted(row_idx),
             peek_states: HashMap::new(),
@@ -1621,7 +1623,7 @@ impl DocumentView {
                     let doc = self.effective_doc_for_row(row_idx);
                     if let Ok(pretty) = serde_json::to_string_pretty(&doc) {
                         cx.write_to_clipboard(ClipboardItem::new_string(pretty));
-                        self.set_status("Copied document JSON", false, cx);
+                        self.set_status(tr("Copied document JSON"), false, cx);
                     }
                 }
             }
@@ -1659,7 +1661,7 @@ impl DocumentView {
             let res = match job.await {
                 Ok(r) => r,
                 Err(e) if e.is_cancelled() => return,
-                Err(e) => Err(format!("Failed to load indexes: {e}")),
+                Err(e) => Err(trf!("Failed to load indexes: {err}", err = e)),
             };
             this.update(cx, |view, cx| {
                 view.indexes_abort = None;
@@ -1693,7 +1695,7 @@ impl DocumentView {
 
     pub fn add_index_key_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Field path (e.g. createdAt)"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("Field path (e.g. createdAt)")));
         let sub = cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -1777,7 +1779,7 @@ impl DocumentView {
         cx.spawn_in(window, async move |this, cx| {
             let res = match job.await {
                 Ok(r) => r,
-                Err(e) => Err(format!("Create index failed: {e}")),
+                Err(e) => Err(trf!("Create index failed: {err}", err = e)),
             };
             this.update_in(cx, |view, window, cx| {
                 view.indexes_state.creating = false;
@@ -1882,7 +1884,7 @@ impl DocumentView {
         cx.spawn(async move |this, cx| {
             let res = match job.await {
                 Ok(r) => r,
-                Err(e) => Err(format!("Drop index failed: {e}")),
+                Err(e) => Err(trf!("Drop index failed: {err}", err = e)),
             };
             this.update(cx, |view, cx| {
                 view.indexes_state.drop_running = false;
@@ -1962,7 +1964,7 @@ impl DocumentView {
             let res = match job.await {
                 Ok(r) => r,
                 Err(e) if e.is_cancelled() => return,
-                Err(e) => Err(format!("Schema sampling failed: {e}")),
+                Err(e) => Err(trf!("Schema sampling failed: {err}", err = e)),
             };
             this.update(cx, |view, cx| {
                 view.schema_abort = None;
@@ -2115,7 +2117,7 @@ impl DocumentView {
         match self.agg_state.pipeline.export_json() {
             Ok(json) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(json));
-                self.set_status("Copied aggregation pipeline JSON", false, cx);
+                self.set_status(tr("Copied aggregation pipeline JSON"), false, cx);
             }
             Err(err) => {
                 self.agg_state.preview_error = Some(err);
@@ -2162,7 +2164,7 @@ impl DocumentView {
                 self.agg_state.preview_is_full_run = false;
                 self.agg_state.preview_result = None;
                 self.agg_state.preview_error = Some(
-                    "Preview skipped: no enabled read-only stages precede this stage ($out / $merge are never executed during preview)."
+                    tr("Preview skipped: no enabled read-only stages precede this stage ($out / $merge are never executed during preview).")
                         .into(),
                 );
                 cx.notify();
@@ -2201,7 +2203,7 @@ impl DocumentView {
             let res = match job.await {
                 Ok(r) => r,
                 Err(e) if e.is_cancelled() => return,
-                Err(e) => Err(format!("Stage preview failed: {e}")),
+                Err(e) => Err(trf!("Stage preview failed: {err}", err = e)),
             };
             this.update(cx, |view, cx| {
                 view.agg_abort = None;
@@ -2226,7 +2228,7 @@ impl DocumentView {
         let is_write = self.agg_state.pipeline.has_write_stage();
         if is_write && self.is_read_only() {
             self.agg_state.preview_error = Some(
-                "Connection is read-only: pipelines with $out or $merge cannot run.".into(),
+                tr("Connection is read-only: pipelines with $out or $merge cannot run.").into(),
             );
             cx.notify();
             return;
@@ -2276,7 +2278,7 @@ impl DocumentView {
         let is_write = self.agg_state.pipeline.has_write_stage();
         if is_write && self.is_read_only() {
             self.agg_state.preview_error = Some(
-                "Connection is read-only: pipelines with $out or $merge cannot run.".into(),
+                tr("Connection is read-only: pipelines with $out or $merge cannot run.").into(),
             );
             cx.notify();
             return;
@@ -2322,7 +2324,7 @@ impl DocumentView {
             let res = match job.await {
                 Ok(r) => r,
                 Err(e) if e.is_cancelled() => return,
-                Err(e) => Err(format!("Pipeline failed: {e}")),
+                Err(e) => Err(trf!("Pipeline failed: {err}", err = e)),
             };
             this.update(cx, |view, cx| {
                 view.agg_abort = None;
@@ -2389,8 +2391,8 @@ impl DocumentView {
             segmented_switch(
                 p,
                 [
-                    (DocumentViewMode::Table, "Table"),
-                    (DocumentViewMode::Tree, "Tree"),
+                    (DocumentViewMode::Table, tr("Table")),
+                    (DocumentViewMode::Tree, tr("Tree")),
                     (DocumentViewMode::Json, "JSON"),
                 ]
                 .into_iter()
@@ -2416,7 +2418,7 @@ impl DocumentView {
             .child(
                 section_tab_item(
                     "doc-sub-documents",
-                    "Documents",
+                    tr("Documents"),
                     doc_count,
                     false,
                     self.sub_tab == DocumentSubTab::Documents,
@@ -2430,7 +2432,7 @@ impl DocumentView {
             .child(
                 section_tab_item(
                     "doc-sub-indexes",
-                    "Indexes",
+                    tr("Indexes"),
                     idx_count,
                     false,
                     self.sub_tab == DocumentSubTab::Indexes,
@@ -2444,7 +2446,7 @@ impl DocumentView {
             .child(
                 section_tab_item(
                     "doc-sub-schema",
-                    "Schema",
+                    tr("Schema"),
                     None,
                     self.schema_state.analysis.is_some(),
                     self.sub_tab == DocumentSubTab::Schema,
@@ -2458,7 +2460,7 @@ impl DocumentView {
             .child(
                 section_tab_item(
                     "doc-sub-agg",
-                    "Aggregations",
+                    tr("Aggregations"),
                     stage_count,
                     false,
                     self.sub_tab == DocumentSubTab::Aggregations,
@@ -2495,7 +2497,7 @@ impl DocumentView {
                     .type_role(TypeRole::Micro)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(p.muted))
-                    .child("Filter"),
+                    .child(tr("Filter")),
             )
             .child(
                 div()
@@ -2505,7 +2507,7 @@ impl DocumentView {
                     .child(Input::new(&self.filter_input).manta_input(InputSize::Regular)),
             )
             .child(
-                primary_button("doc-filter-apply", "Find", Some(IconName::Play))
+                primary_button("doc-filter-apply", tr("Find"), Some(IconName::Play))
                     .disabled(self.loading)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.apply_query_bar(window, cx);
@@ -2513,7 +2515,7 @@ impl DocumentView {
             )
             .when(has_any_filter, |d| {
                 d.child(
-                    ghost_button("doc-filter-clear", "Reset", Some(IconName::X)).on_click(
+                    ghost_button("doc-filter-clear", tr("Reset"), Some(IconName::X)).on_click(
                         cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.clear_query_bar(window, cx);
                         }),
@@ -2521,7 +2523,7 @@ impl DocumentView {
                 )
             })
             .child(
-                ghost_button("doc-opts-toggle", "Options", Some(IconName::Funnel))
+                ghost_button("doc-opts-toggle", tr("Options"), Some(IconName::Funnel))
                     .selected(self.options_open || has_options)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.options_open = !this.options_open;
@@ -2531,7 +2533,7 @@ impl DocumentView {
             .child(
                 ghost_button(
                     "doc-saved-filters-toggle",
-                    format!("Saved ({})", self.saved_filters.len()),
+                    trf!("Saved ({count})", count = self.saved_filters.len()),
                     Some(IconName::Pin),
                 )
                 .selected(self.saved_filters_open)
@@ -2541,7 +2543,7 @@ impl DocumentView {
                 })),
             )
             .child(
-                icon_button("doc-open-query", IconName::SquareCode, "Open in Query Editor")
+                icon_button("doc-open-query", IconName::SquareCode, tr("Open in Query Editor"))
                     .size(ButtonSize::IconSm)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         let mql = this.build_find_mql();
@@ -2549,7 +2551,7 @@ impl DocumentView {
                     })),
             )
             .child(
-                icon_button("doc-open-explain", IconName::Search, "Explain Find Query")
+                icon_button("doc-open-explain", IconName::Search, tr("Explain Find Query"))
                     .size(ButtonSize::IconSm)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         let mql = this.build_find_mql();
@@ -2579,7 +2581,7 @@ impl DocumentView {
                             div()
                                 .type_role(TypeRole::Micro)
                                 .text_color(rgb(p.muted))
-                                .child("Project"),
+                                .child(tr("Project")),
                         )
                         .child(
                             div().flex_1().min_w_0().font_family(mono.clone()).child(
@@ -2599,7 +2601,7 @@ impl DocumentView {
                             div()
                                 .type_role(TypeRole::Micro)
                                 .text_color(rgb(p.muted))
-                                .child("Sort"),
+                                .child(tr("Sort")),
                         )
                         .child(
                             div().flex_1().min_w_0().font_family(mono.clone()).child(
@@ -2617,7 +2619,7 @@ impl DocumentView {
                             div()
                                 .type_role(TypeRole::Micro)
                                 .text_color(rgb(p.muted))
-                                .child("Skip"),
+                                .child(tr("Skip")),
                         )
                         .child(
                             div().flex_1().min_w_0().font_family(mono.clone()).child(
@@ -2635,7 +2637,7 @@ impl DocumentView {
                             div()
                                 .type_role(TypeRole::Micro)
                                 .text_color(rgb(p.muted))
-                                .child("Limit"),
+                                .child(tr("Limit")),
                         )
                         .child(
                             div().flex_1().min_w_0().font_family(mono.clone()).child(
@@ -2667,7 +2669,7 @@ impl DocumentView {
                             ),
                         )
                         .child(
-                            ghost_button("doc-save-filter-btn", "Save Current Filter", Some(IconName::Plus))
+                            ghost_button("doc-save-filter-btn", tr("Save Current Filter"), Some(IconName::Plus))
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.save_current_filter(window, cx);
                                 })),
@@ -2708,7 +2710,7 @@ impl DocumentView {
                                         icon_button(
                                             ("doc-sf-del", i),
                                             IconName::X,
-                                            "Delete saved filter",
+                                            tr("Delete saved filter"),
                                         )
                                         .size(ButtonSize::IconSm)
                                         .on_click(cx.listener(
@@ -2735,13 +2737,13 @@ impl DocumentView {
         let p = palette(cx);
         let Some(page) = self.page.as_ref() else {
             return if self.loading {
-                empty_state(&p, "Loading documents…").into_any_element()
+                empty_state(&p, tr("Loading documents…")).into_any_element()
             } else {
-                empty_state(&p, "No documents loaded").into_any_element()
+                empty_state(&p, tr("No documents loaded")).into_any_element()
             };
         };
         if page.raw_docs.is_empty() {
-            return empty_state(&p, "No matching documents").into_any_element();
+            return empty_state(&p, tr("No matching documents")).into_any_element();
         }
 
         let metrics: GridMetrics = current_ui_prefs(cx)
@@ -3010,10 +3012,10 @@ impl DocumentView {
         let mono_px = mono_font_size(cx);
 
         let Some(page) = self.page.as_ref() else {
-            return empty_state(&p, "No documents loaded").into_any_element();
+            return empty_state(&p, tr("No documents loaded")).into_any_element();
         };
         if page.raw_docs.is_empty() {
-            return empty_state(&p, "No matching documents").into_any_element();
+            return empty_state(&p, tr("No matching documents")).into_any_element();
         }
 
         let read_only = self.is_read_only();
@@ -3023,7 +3025,7 @@ impl DocumentView {
 
         let format_switch = segmented_switch(
             &p,
-            [(false, "Canonical"), (true, "Relaxed")].into_iter().map(
+            [(false, tr("Canonical")), (true, tr("Relaxed"))].into_iter().map(
                 |(relaxed, label)| {
                     MantaButton::new(("doc-json-fmt", usize::from(relaxed)))
                         .label(label)
@@ -3059,7 +3061,7 @@ impl DocumentView {
                 let label = doc
                     .get("_id")
                     .map(|v| format_bson_badge(v).1)
-                    .unwrap_or_else(|| format!("Document #{}", i + 1));
+                    .unwrap_or_else(|| trf!("Document #{number}", number = i + 1));
 
                 div()
                     .id(("doc-json-row", i))
@@ -3121,32 +3123,32 @@ impl DocumentView {
                             .items_center()
                             .gap_1p5()
                             .child(
-                                ghost_button("doc-json-copy", "Copy JSON", Some(IconName::Copy))
+                                ghost_button("doc-json-copy", tr("Copy JSON"), Some(IconName::Copy))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         let txt = this.json_doc_input.read(cx).value().to_string();
                                         cx.write_to_clipboard(ClipboardItem::new_string(txt));
-                                        this.set_status("Copied JSON", false, cx);
+                                        this.set_status(tr("Copied JSON"), false, cx);
                                     })),
                             )
                             .child(
                                 primary_button(
                                     "doc-json-stage-replace",
-                                    "Stage Replacement",
+                                    tr("Stage Replacement"),
                                     Some(IconName::Check),
                                 )
                                 .disabled(!can_replace)
                                 .when(self.relaxed_json, |b| {
                                     b.tooltip(
-                                        "Switch to Canonical Extended JSON to edit safely without losing BSON types",
+                                        tr("Switch to Canonical Extended JSON to edit safely without losing BSON types"),
                                     )
                                 })
                                 .when(!self.relaxed_json && proj_active, |b| {
                                     b.tooltip(
-                                        "Full-document replace is locked while Projection is active",
+                                        tr("Full-document replace is locked while Projection is active"),
                                     )
                                 })
                                 .when(!self.relaxed_json && !proj_active && read_only, |b| {
-                                    b.tooltip("Connection is read-only")
+                                    b.tooltip(tr("Connection is read-only"))
                                 })
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.stage_json_mode_replace(cx);
@@ -3165,7 +3167,7 @@ impl DocumentView {
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.text))
                         .child(
-                            "Relaxed JSON is read-only — switch to Canonical Extended JSON to edit safely without losing BSON types.",
+                            tr("Relaxed JSON is read-only — switch to Canonical Extended JSON to edit safely without losing BSON types."),
                         ),
                 )
             })
@@ -3180,7 +3182,7 @@ impl DocumentView {
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.warning))
                         .child(
-                            "Projection is active: full-document JSON replacement is locked to protect omitted fields. Clear Projection or use Table / Tree mode for $set/$unset field edits.",
+                            tr("Projection is active: full-document JSON replacement is locked to protect omitted fields. Clear Projection or use Table / Tree mode for $set/$unset field edits."),
                         ),
                 )
             })
@@ -3222,7 +3224,7 @@ impl DocumentView {
         let start = if page_len == 0 { 0 } else { self.page_offset + 1 };
         let end = self.page_offset + page_len as u64;
         let range_text = match self.total_count {
-            Some(total) => format!("{start}–{end} of {total}"),
+            Some(total) => trf!("{start}–{end} of {total}", start = start, end = end, total = total),
             None => format!("{start}–{end}"),
         };
         let can_prev = self.page_offset > 0 && !self.loading;
@@ -3235,7 +3237,7 @@ impl DocumentView {
                     .items_center()
                     .gap_1p5()
                     .child(
-                        icon_button("doc-pg-prev", IconName::ChevronLeft, "Previous page")
+                        icon_button("doc-pg-prev", IconName::ChevronLeft, tr("Previous page"))
                             .size(ButtonSize::IconSm)
                             .disabled(!can_prev)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -3249,7 +3251,7 @@ impl DocumentView {
                             .child(range_text),
                     )
                     .child(
-                        icon_button("doc-pg-next", IconName::ChevronRight, "Next page")
+                        icon_button("doc-pg-next", IconName::ChevronRight, tr("Next page"))
                             .size(ButtonSize::IconSm)
                             .disabled(!can_next)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -3284,11 +3286,11 @@ impl DocumentView {
             )
             .when(change_count > 0, |d| {
                 let label = if self.committing {
-                    "Committing…".to_string()
+                    tr("Committing…").to_string()
                 } else if change_count == 1 {
-                    "Commit 1 change".to_string()
+                    tr("Commit 1 change").to_string()
                 } else {
-                    format!("Commit {change_count} changes")
+                    trf!("Commit {count} changes", count = change_count)
                 };
                 d.child(
                     div()
@@ -3296,13 +3298,13 @@ impl DocumentView {
                         .items_center()
                         .gap_1()
                         .child(pill(
-                            format!("{change_count} staged"),
+                            trf!("{count} staged", count = change_count),
                             None,
                             p.staged,
                             with_alpha(p.staged, 0.16),
                         ))
                         .child(
-                            ghost_button("doc-stage-undo", "Undo", Some(IconName::RotateCcw))
+                            ghost_button("doc-stage-undo", tr("Undo"), Some(IconName::RotateCcw))
                                 .disabled(self.committing)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.staged.undo();
@@ -3314,7 +3316,7 @@ impl DocumentView {
                                 })),
                         )
                         .child(
-                            ghost_button("doc-stage-discard", "Discard", None)
+                            ghost_button("doc-stage-discard", tr("Discard"), None)
                                 .disabled(self.committing)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.staged.clear();
@@ -3345,27 +3347,43 @@ impl DocumentView {
         let delete_count = self.staged.delete_count();
         let total_changes = self.staged.change_count();
         let is_prod = self.env_tag == EnvTag::Prod;
-        let doc_noun = if delete_count == 1 {
-            "document"
+        let title = if delete_count == 1 {
+            tr("Confirm deletion of 1 document").to_string()
         } else {
-            "documents"
+            trf!("Confirm deletion of {count} documents", count = delete_count)
         };
         let other_changes = total_changes.saturating_sub(delete_count);
-        let detail = if other_changes > 0 {
-            let change_noun = if other_changes == 1 {
-                "change"
-            } else {
-                "changes"
-            };
-            format!(
-                "Permanently deletes {delete_count} {doc_noun} from \"{}\" and applies {other_changes} other staged {change_noun}. This action cannot be undone.",
-                self.object
-            )
-        } else {
-            format!(
-                "Permanently deletes {delete_count} {doc_noun} from \"{}\". This action cannot be undone.",
-                self.object
-            )
+        let collection = &self.object;
+        let detail = match (delete_count, other_changes) {
+            (1, 0) => trf!(
+                "Permanently deletes 1 document from \"{collection}\". This action cannot be undone.",
+                collection = collection
+            ),
+            (_, 0) => trf!(
+                "Permanently deletes {count} documents from \"{collection}\". This action cannot be undone.",
+                count = delete_count,
+                collection = collection
+            ),
+            (1, 1) => trf!(
+                "Permanently deletes 1 document from \"{collection}\" and applies 1 other staged change. This action cannot be undone.",
+                collection = collection
+            ),
+            (1, _) => trf!(
+                "Permanently deletes 1 document from \"{collection}\" and applies {changes} other staged changes. This action cannot be undone.",
+                collection = collection,
+                changes = other_changes
+            ),
+            (_, 1) => trf!(
+                "Permanently deletes {count} documents from \"{collection}\" and applies 1 other staged change. This action cannot be undone.",
+                count = delete_count,
+                collection = collection
+            ),
+            _ => trf!(
+                "Permanently deletes {count} documents from \"{collection}\" and applies {changes} other staged changes. This action cannot be undone.",
+                count = delete_count,
+                collection = collection,
+                changes = other_changes
+            ),
         };
         let border_color = if is_prod {
             rgb(p.danger)
@@ -3403,7 +3421,7 @@ impl DocumentView {
                                 .gap_2()
                                 .when(is_prod, |d| {
                                     d.child(pill(
-                                        "PRODUCTION",
+                                        tr("PRODUCTION"),
                                         None,
                                         p.danger,
                                         with_alpha(p.danger, 0.16),
@@ -3421,9 +3439,7 @@ impl DocumentView {
                                                 .type_role(TypeRole::Body)
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(p.text))
-                                                .child(format!(
-                                                    "Confirm deletion of {delete_count} {doc_noun}"
-                                                )),
+                                                .child(title),
                                         )
                                         .child(
                                             div()
@@ -3440,7 +3456,7 @@ impl DocumentView {
                                 .items_center()
                                 .gap_1p5()
                                 .child(
-                                    ghost_button("doc-delete-confirm-cancel", "Cancel", None)
+                                    ghost_button("doc-delete-confirm-cancel", tr("Cancel"), None)
                                         .disabled(self.committing)
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.cancel_delete_commit(cx);
@@ -3449,7 +3465,7 @@ impl DocumentView {
                                 .child(
                                     danger_button(
                                         "doc-delete-confirm-commit",
-                                        "Confirm Delete & Commit",
+                                        tr("Confirm Delete & Commit"),
                                         Some(IconName::Trash),
                                     )
                                     .disabled(self.committing || self.is_read_only())
@@ -3490,7 +3506,7 @@ impl DocumentView {
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child(
-                        "Enter a JSON or relaxed Extended JSON document (supports ObjectId(), ISODate(), NumberDecimal(), unquoted keys).",
+                        tr("Enter a JSON or relaxed Extended JSON document (supports ObjectId(), ISODate(), NumberDecimal(), unquoted keys)."),
                     ),
             )
             .child(
@@ -3519,7 +3535,7 @@ impl DocumentView {
             .items_center()
             .gap_2()
             .child(
-                ghost_button("doc-insert-cancel", "Cancel", None)
+                ghost_button("doc-insert-cancel", tr("Cancel"), None)
                     .size(ButtonSize::Dialog)
                     .on_click(move |_: &ClickEvent, window, cx| {
                         weak_cancel
@@ -3528,7 +3544,7 @@ impl DocumentView {
                     }),
             )
             .child(
-                primary_button("doc-insert-stage", "Stage Insert", Some(IconName::Plus))
+                primary_button("doc-insert-stage", tr("Stage Insert"), Some(IconName::Plus))
                     .size(ButtonSize::Dialog)
                     .on_click(move |_: &ClickEvent, window, cx| {
                         weak_confirm
@@ -3647,19 +3663,17 @@ impl Render for DocumentView {
 fn parse_sort_json(raw: &str) -> Result<Vec<SortSpec>, String> {
     let normalized = normalize_relaxed_mql_json(raw)?;
     let val: JsonValue =
-        serde_json::from_str(&normalized).map_err(|e| format!("JSON parse error: {e}"))?;
+        serde_json::from_str(&normalized).map_err(|e| trf!("JSON parse error: {err}", err = e))?;
     let obj = val
         .as_object()
-        .ok_or_else(|| "expected a JSON object like { \"createdAt\": -1 }".to_string())?;
+        .ok_or_else(|| tr("expected a JSON object like { \"createdAt\": -1 }").to_string())?;
     let mut specs = Vec::with_capacity(obj.len());
     for (col, dir_val) in obj {
         let dir = match dir_val.as_i64() {
             Some(1) => SortDirection::Asc,
             Some(-1) => SortDirection::Desc,
             _ => {
-                return Err(format!(
-                    "sort direction for `{col}` must be `1` (asc) or `-1` (desc)"
-                ));
+                return Err(trf!("sort direction for `{field}` must be `1` (asc) or `-1` (desc)", field = col));
             }
         };
         specs.push(SortSpec {

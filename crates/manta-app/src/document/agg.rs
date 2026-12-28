@@ -1,5 +1,7 @@
 //! Aggregation pipeline builder model, starter templates, preview synthesis, and safety gate.
 
+use crate::i18n::tr;
+use crate::trf;
 use manta_core::classifier::mql_relax::normalize_relaxed_mql_json;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue};
@@ -119,30 +121,25 @@ impl PipelineState {
     pub fn import_json(&mut self, raw: &str) -> Result<usize, String> {
         let normalized = normalize_relaxed_mql_json(raw.trim())?;
         let parsed: JsonValue = serde_json::from_str(&normalized)
-            .map_err(|e| format!("invalid pipeline JSON: {e}"))?;
+            .map_err(|e| trf!("invalid pipeline JSON: {err}", err = e))?;
         let arr = parsed
             .as_array()
-            .ok_or_else(|| "aggregation pipeline must be a JSON array `[...]`".to_string())?;
+            .ok_or_else(|| tr("aggregation pipeline must be a JSON array `[...]`").to_string())?;
 
         let mut new_stages = Vec::with_capacity(arr.len());
         for (idx, item) in arr.iter().enumerate() {
             let obj = item.as_object().ok_or_else(|| {
-                format!("stage #{idx} must be a JSON object with a single `$operator` key")
+                trf!("stage #{n} must be a JSON object with a single `$operator` key", n = idx)
             })?;
             if obj.len() != 1 {
-                return Err(format!(
-                    "stage #{idx} must have exactly one operator key, found {}",
-                    obj.len()
-                ));
+                return Err(trf!("stage #{n} must have exactly one operator key, found {count}", n = idx, count = obj.len()));
             }
             let (op, body) = obj.iter().next().expect("checked len == 1");
             if !op.starts_with('$') {
-                return Err(format!(
-                    "stage #{idx} operator `{op}` must start with `$`"
-                ));
+                return Err(trf!("stage #{n} operator `{op}` must start with `$`", n = idx, op = op));
             }
             let body_json = serde_json::to_string_pretty(body)
-                .map_err(|e| format!("failed to format stage #{idx}: {e}"))?;
+                .map_err(|e| trf!("failed to format stage #{n}: {err}", n = idx, err = e))?;
             let id = self.alloc_id();
             new_stages.push(StageDraft {
                 id,
@@ -162,7 +159,7 @@ impl PipelineState {
     pub fn export_json(&self) -> Result<String, String> {
         let arr = self.build_enabled_stage_values()?;
         serde_json::to_string_pretty(&JsonValue::Array(arr))
-            .map_err(|e| format!("failed to serialize pipeline: {e}"))
+            .map_err(|e| trf!("failed to serialize pipeline: {err}", err = e))
     }
 
     /// Returns `true` if any **enabled** stage writes to a collection (`$out` or `$merge`).
@@ -200,7 +197,7 @@ impl PipelineState {
 
         preview_stages.push(serde_json::json!({ "$limit": preview_cap.max(1) }));
         let json = serde_json::to_string(&JsonValue::Array(preview_stages))
-            .map_err(|e| format!("failed to serialize preview pipeline: {e}"))?;
+            .map_err(|e| trf!("failed to serialize preview pipeline: {err}", err = e))?;
         Ok(Some(json))
     }
 
@@ -208,7 +205,7 @@ impl PipelineState {
     pub fn full_pipeline_mql(&self, coll: &str) -> Result<String, String> {
         let arr = self.build_enabled_stage_values()?;
         let arr_json = serde_json::to_string(&JsonValue::Array(arr))
-            .map_err(|e| format!("failed to serialize pipeline: {e}"))?;
+            .map_err(|e| trf!("failed to serialize pipeline: {err}", err = e))?;
         Ok(format!(
             "{}.aggregate({arr_json})",
             format_mql_collection_ref(coll)
@@ -234,12 +231,12 @@ fn is_write_stage_op(op: &str) -> bool {
 fn parse_stage_value(idx: usize, stage: &StageDraft) -> Result<JsonValue, String> {
     let op = stage.operator.trim();
     if !op.starts_with('$') {
-        return Err(format!("stage #{} operator `{op}` must start with `$`", idx + 1));
+        return Err(trf!("stage #{n} operator `{op}` must start with `$`", n = idx + 1, op = op));
     }
     let normalized = normalize_relaxed_mql_json(stage.body_json.trim())
-        .map_err(|e| format!("stage #{} (`{op}`): {e}", idx + 1))?;
+        .map_err(|e| trf!("stage #{n} (`{op}`): {err}", n = idx + 1, op = op, err = e))?;
     let body: JsonValue = serde_json::from_str(&normalized)
-        .map_err(|e| format!("stage #{} (`{op}`): invalid JSON: {e}", idx + 1))?;
+        .map_err(|e| trf!("stage #{n} (`{op}`): invalid JSON: {err}", n = idx + 1, op = op, err = e))?;
     let mut obj = Map::new();
     obj.insert(op.to_string(), body);
     Ok(JsonValue::Object(obj))

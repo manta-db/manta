@@ -1,5 +1,7 @@
 //! Validation rules for staged schema changes (Create and Alter modes).
 
+use crate::i18n::tr;
+use crate::trf;
 use manta_core::connection::EngineKind;
 
 use crate::ddl::ddl_dialect;
@@ -40,7 +42,7 @@ pub fn validate(state: &SchemaEditorState) -> Vec<ValidationIssue> {
     {
         issues.push(ValidationIssue::new(
             ValidationTarget::Header,
-            "Table name cannot be empty.",
+            tr("Table name cannot be empty."),
         ));
     }
 
@@ -54,7 +56,7 @@ pub fn validate(state: &SchemaEditorState) -> Vec<ValidationIssue> {
             .unwrap_or(ValidationTarget::Header);
         issues.push(ValidationIssue::new(
             target,
-            "Table must have at least one non-dropped column.",
+            tr("Table must have at least one non-dropped column."),
         ));
     }
 
@@ -88,7 +90,7 @@ fn validate_columns(
         if name.is_empty() {
             issues.push(ValidationIssue::new(
                 ValidationTarget::Column(col.id),
-                "Column name cannot be empty.",
+                tr("Column name cannot be empty."),
             ));
         } else if active_cols[..idx].iter().any(|prev| {
             let prev_name = prev.name.trim();
@@ -96,7 +98,7 @@ fn validate_columns(
         }) {
             issues.push(ValidationIssue::new(
                 ValidationTarget::Column(col.id),
-                format!("Duplicate column name \"{name}\"."),
+                trf!("Duplicate column name \"{name}\".", name = name),
             ));
         }
 
@@ -105,7 +107,7 @@ fn validate_columns(
         {
             issues.push(ValidationIssue::new(
                 ValidationTarget::Column(col.id),
-                "Column data type cannot be empty.",
+                tr("Column data type cannot be empty."),
             ));
         }
 
@@ -130,7 +132,7 @@ fn validate_columns(
             if col.is_primary_key && col.nullable {
                 issues.push(ValidationIssue::new(
                     ValidationTarget::Column(col.id),
-                    "Primary key column cannot be nullable.",
+                    tr("Primary key column cannot be nullable."),
                 ));
             }
 
@@ -139,11 +141,11 @@ fn validate_columns(
                 if auto_count > 1 {
                     issues.push(ValidationIssue::new(
                         ValidationTarget::Column(col.id),
-                        "Only one auto-increment column is allowed per table.",
+                        tr("Only one auto-increment column is allowed per table."),
                     ));
                 } else {
                     let reason = ddl_dialect(state.engine).as_supported().map_or(
-                        Some("Auto-increment is not supported for this engine"),
+                        Some(tr("Auto-increment is not supported for this engine")),
                         |d| {
                             d.auto_increment_lock_reason(
                                 col.is_primary_key,
@@ -178,7 +180,7 @@ fn validate_indexes(
             if name.is_empty() {
                 issues.push(ValidationIssue::new(
                     ValidationTarget::Index(idx.id),
-                    "Index name cannot be empty.",
+                    tr("Index name cannot be empty."),
                 ));
             } else if active_indexes[..pos].iter().any(|prev| {
                 let prev_name = prev.name.trim();
@@ -186,14 +188,14 @@ fn validate_indexes(
             }) {
                 issues.push(ValidationIssue::new(
                     ValidationTarget::Index(idx.id),
-                    format!("Duplicate index name \"{name}\"."),
+                    trf!("Duplicate index name \"{name}\".", name = name),
                 ));
             }
 
             if idx.columns.is_empty() {
                 issues.push(ValidationIssue::new(
                     ValidationTarget::Index(idx.id),
-                    "Index must include at least one column.",
+                    tr("Index must include at least one column."),
                 ));
             } else if let Some(missing) = idx
                 .columns
@@ -202,7 +204,7 @@ fn validate_indexes(
             {
                 issues.push(ValidationIssue::new(
                     ValidationTarget::Index(idx.id),
-                    format!("Index references unknown or dropped column \"{missing}\"."),
+                    trf!("Index references unknown or dropped column \"{column}\".", column = missing),
                 ));
             }
         } else if let Some(dropped) = idx
@@ -212,7 +214,7 @@ fn validate_indexes(
         {
             issues.push(ValidationIssue::new(
                 ValidationTarget::Index(idx.id),
-                format!("Index references dropped column \"{dropped}\"."),
+                trf!("Index references dropped column \"{column}\".", column = dropped),
             ));
         }
     }
@@ -237,21 +239,21 @@ fn validate_foreign_keys(
             {
                 issues.push(ValidationIssue::new(
                     ValidationTarget::ForeignKey(fk.id),
-                    format!("Duplicate foreign key name \"{name}\"."),
+                    trf!("Duplicate foreign key name \"{name}\".", name = name),
                 ));
             }
 
             if fk.referenced_table.trim().is_empty() {
                 issues.push(ValidationIssue::new(
                     ValidationTarget::ForeignKey(fk.id),
-                    "Referenced table cannot be empty.",
+                    tr("Referenced table cannot be empty."),
                 ));
             }
 
             if fk.columns.is_empty() {
                 issues.push(ValidationIssue::new(
                     ValidationTarget::ForeignKey(fk.id),
-                    "Foreign key must include at least one local column.",
+                    tr("Foreign key must include at least one local column."),
                 ));
             } else {
                 if fk.columns.len() != fk.referenced_columns.len()
@@ -259,7 +261,7 @@ fn validate_foreign_keys(
                 {
                     issues.push(ValidationIssue::new(
                         ValidationTarget::ForeignKey(fk.id),
-                        "Foreign key local and referenced columns must match.",
+                        tr("Foreign key local and referenced columns must match."),
                     ));
                 }
                 if let Some(missing) = fk
@@ -269,7 +271,7 @@ fn validate_foreign_keys(
                 {
                     issues.push(ValidationIssue::new(
                         ValidationTarget::ForeignKey(fk.id),
-                        format!("Foreign key references unknown or dropped column \"{missing}\"."),
+                        trf!("Foreign key references unknown or dropped column \"{column}\".", column = missing),
                     ));
                 }
             }
@@ -280,7 +282,7 @@ fn validate_foreign_keys(
         {
             issues.push(ValidationIssue::new(
                 ValidationTarget::ForeignKey(fk.id),
-                format!("Foreign key references dropped column \"{dropped}\"."),
+                trf!("Foreign key references dropped column \"{column}\".", column = dropped),
             ));
         }
     }

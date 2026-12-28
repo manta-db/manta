@@ -103,6 +103,8 @@ Manta stuft jede Anweisung eines Agenten (SQL, MongoDB MQL oder Redis-Befehle) e
 
 Mit `Pro` markierte Funktionen brauchen eine Lizenz für [Manta Pro](https://mantadb.dev/pricing). Vollständige Liste: Data Rewind, Compare & Sync, Query Insights, Encrypted export, Linked Connection Folders. Alles andere ist kostenlos.
 
+Die App gibt es in 14 Sprachen, und sie startet in der Sprache deines Systems. Ändern kannst du sie unter **Einstellungen → Darstellung**.
+
 ### Unterstützte Datenbanksysteme
 
 | Gruppe | Systeme |

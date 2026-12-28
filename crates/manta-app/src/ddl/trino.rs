@@ -1,6 +1,7 @@
 //! Trino and Presto DDL dialect implementation (double-quoted identifiers, schema-qualified
 //! `CREATE TABLE` without connector-unsafe constraints, and `ADD`/`DROP`/`RENAME COLUMN`).
 
+use crate::i18n::{mark, tr};
 use manta_core::engine_spec::DdlSyncGroup;
 use manta_drivers::sql_util::quote_ident;
 
@@ -11,7 +12,7 @@ use crate::compare::schema_diff::SchemaDiff;
 use crate::compare::schema_sql::{CompiledSyncScript, cross_engine_readonly_script};
 use crate::schema_edit::{ColumnDraft, SchemaCapabilities, SchemaEditorState};
 
-const NOTE_TRINO_DDL: &str = "Trino/Presto DDL commits immediately (connector-dependent)";
+const NOTE_TRINO_DDL: &str = mark("Trino/Presto DDL commits immediately (connector-dependent)");
 
 pub struct TrinoDdl;
 
@@ -78,7 +79,7 @@ impl DdlDialect for TrinoDdl {
     }
 
     fn ddl_note(&self) -> &'static str {
-        NOTE_TRINO_DDL
+        tr(NOTE_TRINO_DDL)
     }
 
     fn default_pk_type(&self) -> &'static str {
@@ -126,23 +127,23 @@ impl DdlDialect for TrinoDdl {
     }
 
     fn alter_limitation_banner(&self) -> Option<&'static str> {
-        Some("Trino/Presto ALTER TABLE supports ADD COLUMN, DROP COLUMN, and RENAME COLUMN.")
+        Some(tr("Trino/Presto ALTER TABLE supports ADD COLUMN, DROP COLUMN, and RENAME COLUMN."))
     }
 
     fn alter_column_def_locked_reason(&self) -> Option<&'static str> {
-        Some("Trino/Presto connectors do not uniformly support in-place column definition edits")
+        Some(tr("Trino/Presto connectors do not uniformly support in-place column definition edits"))
     }
 
     fn alter_column_def_unsupported_reason(&self) -> Option<&'static str> {
-        Some("Trino/Presto does not uniformly support altering column definitions")
+        Some(tr("Trino/Presto does not uniformly support altering column definitions"))
     }
 
     fn alter_fk_locked_reason(&self) -> Option<&'static str> {
-        Some("Trino/Presto does not support foreign key constraints")
+        Some(tr("Trino/Presto does not support foreign key constraints"))
     }
 
     fn alter_fk_unsupported_reason(&self) -> Option<&'static str> {
-        Some("Trino/Presto does not support foreign key constraints")
+        Some(tr("Trino/Presto does not support foreign key constraints"))
     }
 
     fn build_create_table(

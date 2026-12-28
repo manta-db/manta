@@ -2,6 +2,8 @@
 //! MongoDB, Redis, Valkey, KeyDB and Dragonfly.
 //! Reuses each connection's saved SSH tunnel, TLS configuration, and keyring credentials.
 
+use manta_app::i18n::{mark, tr};
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use std::collections::HashSet;
@@ -50,7 +52,7 @@ use tokio::task::AbortHandle;
 use crate::views::keyvalue_delete::fact_row;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
-const CANCELLED: &str = "Operation cancelled. No partial backup file was kept.";
+const CANCELLED: &str = mark("Operation cancelled. No partial backup file was kept.");
 
 /// Which tab the Backup & Restore modal opens on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,10 +186,10 @@ impl BackupRestoreDialog {
                 .placeholder(format!("/path/to/backup-file ({})", extensions.join(", ")))
         });
         let prod_confirm = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(format!("Type {} to confirm", worktree.database))
+            InputState::new(window, cx).placeholder(trf!("Type {database} to confirm", database = worktree.database))
         });
         let custom_tool_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("/path/to/cli-binary (optional)")
+            InputState::new(window, cx).placeholder(tr("/path/to/cli-binary (optional)"))
         });
 
         let sub_input = cx.subscribe_in(&input_file, window, |this, _, event, window, cx| {
@@ -305,7 +307,7 @@ impl BackupRestoreDialog {
                 Ok(checked) => checked.map_err(|e| e.to_string()),
                 // Another file was chosen, or the dialog is closed.
                 Err(e) if e.is_cancelled() => return,
-                Err(e) => Err(format!("The file could not be checked: {e}")),
+                Err(e) => Err(trf!("The file could not be checked: {err}", err = e)),
             };
             this.update(cx, |dialog, cx| {
                 if dialog.probe_gen != probe_gen {
@@ -384,10 +386,7 @@ impl BackupRestoreDialog {
         let Some(dialect) = backup_dialect(self.conn.engine).as_supported() else {
             self.tool_status = ToolStatus::Missing {
                 tool: "backup".into(),
-                hint: format!(
-                    "Backup & Restore is not supported for {}.",
-                    self.conn.engine.spec().label
-                ),
+                hint: trf!("Backup & Restore is not supported for {engine}.", engine = self.conn.engine.spec().label),
             };
             return;
         };
@@ -395,7 +394,7 @@ impl BackupRestoreDialog {
             self.tool_status = ToolStatus::BuiltIn(
                 dialect
                     .built_in_engine_label()
-                    .unwrap_or("Built-in database engine (no external CLI required)"),
+                    .unwrap_or(tr("Built-in database engine (no external CLI required)")),
             );
             return;
         }
@@ -436,7 +435,7 @@ impl BackupRestoreDialog {
         let Some(kind) = self.required_tool_kind() else {
             self.tool_status = ToolStatus::Missing {
                 tool: "restore".into(),
-                hint: "No restore CLI tool is registered for this engine.".into(),
+                hint: tr("No restore CLI tool is registered for this engine.").into(),
             };
             return;
         };
@@ -532,7 +531,7 @@ impl BackupRestoreDialog {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Select backup file to restore".into()),
+            prompt: Some(tr("Select backup file to restore").into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let chosen = match rx.await {
@@ -569,7 +568,7 @@ impl BackupRestoreDialog {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Select database CLI binary".into()),
+            prompt: Some(tr("Select database CLI binary").into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let chosen = match rx.await {
@@ -678,10 +677,10 @@ impl BackupRestoreDialog {
                 match res {
                     Ok(Ok(tables)) => dialog.available_tables = tables,
                     Ok(Err(err)) => {
-                        dialog.status_error = Some(format!("Could not load tables: {err}"));
+                        dialog.status_error = Some(trf!("Could not load tables: {err}", err = err));
                     }
                     Err(err) => {
-                        dialog.status_error = Some(format!("Table load failed: {err}"));
+                        dialog.status_error = Some(trf!("Table load failed: {err}", err = err));
                     }
                 }
                 cx.notify();
@@ -715,7 +714,7 @@ impl BackupRestoreDialog {
         }
         let raw_path = self.output_input.read(cx).value().trim().to_string();
         if raw_path.is_empty() {
-            self.status_error = Some("Choose an output file path first.".into());
+            self.status_error = Some(tr("Choose an output file path first.").into());
             cx.notify();
             return;
         }
@@ -724,7 +723,7 @@ impl BackupRestoreDialog {
             && !self.backup_opts.include_data
         {
             self.status_error =
-                Some("Enable at least one of Include schema or Include data.".into());
+                Some(tr("Enable at least one of Include schema or Include data.").into());
             cx.notify();
             return;
         }
@@ -732,12 +731,12 @@ impl BackupRestoreDialog {
             && self.table_scope == TableScope::Selected
             && self.selected_tables.is_empty()
         {
-            let noun = if self.conn.engine.spec().data_model == DataModel::Document {
-                "collection"
+            let text = if self.conn.engine.spec().data_model == DataModel::Document {
+                tr("Select at least one collection to back up.")
             } else {
-                "table"
+                tr("Select at least one table to back up.")
             };
-            self.status_error = Some(format!("Select at least one {noun} to back up."));
+            self.status_error = Some(text.into());
             cx.notify();
             return;
         }
@@ -804,7 +803,7 @@ impl BackupRestoreDialog {
                         cx.emit(BackupRestoreEvent::BackupFinished);
                     }
                     Ok(Err(BackupError::Cancelled)) => {
-                        dialog.outcome = Some(RunOutcome::Cancelled(CANCELLED.into()));
+                        dialog.outcome = Some(RunOutcome::Cancelled(tr(CANCELLED).into()));
                     }
                     Ok(Err(BackupError::Incomplete { cancelled: true, message })) => {
                         dialog.outcome = Some(RunOutcome::Cancelled(message));
@@ -813,7 +812,7 @@ impl BackupRestoreDialog {
                         dialog.outcome = Some(RunOutcome::Failed(err.to_string()));
                     }
                     Err(err) => {
-                        dialog.outcome = Some(RunOutcome::Failed(format!("Backup task failed: {err}")));
+                        dialog.outcome = Some(RunOutcome::Failed(trf!("Backup task failed: {err}", err = err)));
                     }
                 }
                 cx.notify();
@@ -828,7 +827,7 @@ impl BackupRestoreDialog {
             return;
         }
         let Some(Ok(probe)) = &self.restore_probe else {
-            self.status_error = Some("Select a valid backup file to restore.".into());
+            self.status_error = Some(tr("Select a valid backup file to restore.").into());
             cx.notify();
             return;
         };
@@ -837,17 +836,14 @@ impl BackupRestoreDialog {
         }
         if probe.source_databases.len() > 1 && self.restore_opts.source_database.is_none() {
             self.status_error =
-                Some("Select a source database from the archive before restoring.".into());
+                Some(tr("Select a source database from the archive before restoring.").into());
             cx.notify();
             return;
         }
         if self.conn.env_tag == EnvTag::Prod
             && self.prod_confirm.read(cx).value().trim() != self.worktree.database
         {
-            self.status_error = Some(format!(
-                "Type '{}' to confirm restoring this production database.",
-                self.worktree.database
-            ));
+            self.status_error = Some(trf!("Type '{database}' to confirm restoring this production database.", database = self.worktree.database));
             cx.notify();
             return;
         }
@@ -891,7 +887,7 @@ impl BackupRestoreDialog {
                         dialog.outcome = Some(RunOutcome::RestoreDone(summary));
                     }
                     Ok(Err(BackupError::Cancelled)) => {
-                        dialog.outcome = Some(RunOutcome::Cancelled(CANCELLED.into()));
+                        dialog.outcome = Some(RunOutcome::Cancelled(tr(CANCELLED).into()));
                     }
                     Ok(Err(BackupError::Incomplete { cancelled: true, message })) => {
                         dialog.outcome = Some(RunOutcome::Cancelled(message));
@@ -900,11 +896,10 @@ impl BackupRestoreDialog {
                         dialog.outcome = Some(RunOutcome::Failed(err.to_string()));
                     }
                     Err(err) => {
-                        let unknown = match dialog.is_key_value() {
-                            true => ". It may have deleted or restored keys before.",
-                            false => "",
-                        };
-                        let text = format!("Restore task failed: {err}{unknown}");
+                        let mut text = trf!("Restore task failed: {err}", err = err);
+                        if dialog.is_key_value() {
+                            text = format!("{text}. {}", tr("It may have deleted or restored keys before."));
+                        }
                         dialog.outcome = Some(RunOutcome::Failed(text));
                     }
                 }
@@ -924,7 +919,7 @@ impl BackupRestoreDialog {
     fn cancel_running(&mut self, cx: &mut Context<Self>) {
         if self.running {
             self.cancel.store(true, Ordering::Relaxed);
-            self.progress.push_log("Cancelling operation…", &[]);
+            self.progress.push_log(tr("Cancelling operation…"), &[]);
             cx.notify();
         }
     }
@@ -1028,7 +1023,7 @@ impl Render for BackupRestoreDialog {
                 .bg(rgb(p.panel))
                 .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
-                .child("Detecting database CLI tool…"),
+                .child(tr("Detecting database CLI tool…")),
             ToolStatus::Ready(info) => {
                 let ver = info
                     .version_line
@@ -1056,7 +1051,7 @@ impl Render for BackupRestoreDialog {
                             .child(ver),
                     )
                     .child(
-                        ghost_button("toggle-custom-tool", "Custom path…", None)
+                        ghost_button("toggle-custom-tool", tr("Custom path…"), None)
                             .disabled(self.running)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.show_custom_tool = !this.show_custom_tool;
@@ -1090,10 +1085,10 @@ impl Render for BackupRestoreDialog {
                                 .type_role(TypeRole::Body)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(p.warning))
-                                .child(format!("'{tool}' was not found on PATH")),
+                                .child(trf!("'{tool}' was not found on PATH", tool = tool)),
                         )
                         .child(
-                            ghost_button("set-custom-tool-missing", "Set path…", None)
+                            ghost_button("set-custom-tool-missing", tr("Set path…"), None)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.show_custom_tool = true;
                                     cx.notify();
@@ -1120,7 +1115,7 @@ impl Render for BackupRestoreDialog {
                         .child(Input::new(&self.custom_tool_input).manta_input(InputSize::Regular)),
                 )
                 .child(
-                    ghost_button("browse-custom-tool", "Browse…", Some(IconName::FolderOpen))
+                    ghost_button("browse-custom-tool", tr("Browse…"), Some(IconName::FolderOpen))
                         .disabled(self.running)
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.pick_custom_tool(window, cx)
@@ -1139,8 +1134,8 @@ impl Render for BackupRestoreDialog {
                 .unwrap_or(0.0);
             let logs = self.progress.snapshot_logs();
             let heading = match self.tab {
-                BackupRestoreTab::Backup => "Backing up database…",
-                BackupRestoreTab::Restore => "Restoring database…",
+                BackupRestoreTab::Backup => tr("Backing up database…"),
+                BackupRestoreTab::Restore => tr("Restoring database…"),
             };
             div()
                 .flex()
@@ -1166,7 +1161,7 @@ impl Render for BackupRestoreDialog {
                                 .type_role(TypeRole::Secondary)
                                 .font_family(mono_font(cx))
                                 .text_color(rgb(p.muted))
-                                .child(format!("{keys}{bytes} processed · {secs:.1} s elapsed")),
+                                .child(format!("{keys}{}", trf!("{size} processed · {secs} s elapsed", size = bytes, secs = format!("{secs:.1}")))),
                         ),
                 )
                 .child(
@@ -1179,7 +1174,7 @@ impl Render for BackupRestoreDialog {
                                 .type_role(TypeRole::Body)
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(p.muted))
-                                .child("Output log"),
+                                .child(tr("Output log")),
                         )
                         .child(
                             div()
@@ -1197,7 +1192,7 @@ impl Render for BackupRestoreDialog {
                                 .flex()
                                 .flex_col()
                                 .gap_0p5()
-                                .when(logs.is_empty(), |d| d.child("Waiting for output…"))
+                                .when(logs.is_empty(), |d| d.child(tr("Waiting for output…")))
                                 .children(logs.into_iter().map(|line| div().child(line))),
                         ),
                 )
@@ -1212,8 +1207,7 @@ impl Render for BackupRestoreDialog {
                         dialect.is_some_and(|d| d.supports_backup_single_transaction());
                     let show_routines = dialect.is_some_and(|d| d.supports_backup_routines());
                     let is_document = self.conn.engine.spec().data_model == DataModel::Document;
-                    let obj_plural_cap = if is_document { "Collections" } else { "Tables" };
-                    let obj_plural_low = if is_document { "collections" } else { "tables" };
+                    let obj_plural_cap = if is_document { tr("Collections") } else { tr("Tables") };
                     let scope = self.table_scope;
                     let selected_count = self.selected_tables.len();
                     let total_tables = self.available_tables.len();
@@ -1234,7 +1228,7 @@ impl Render for BackupRestoreDialog {
                                     div()
                                         .type_role(TypeRole::Body)
                                         .font_weight(FontWeight::MEDIUM)
-                                        .child("Format"),
+                                        .child(tr("File format")),
                                 )
                                 .child(div().flex().flex_wrap().gap_1p5().children(
                                     formats.iter().copied().map(|fmt| {
@@ -1261,7 +1255,7 @@ impl Render for BackupRestoreDialog {
                                     div()
                                         .type_role(TypeRole::Body)
                                         .font_weight(FontWeight::MEDIUM)
-                                        .child("Output file"),
+                                        .child(tr("Output file")),
                                 )
                                 .child(
                                     div()
@@ -1280,7 +1274,7 @@ impl Render for BackupRestoreDialog {
                                         .child(
                                             ghost_button(
                                                 "backup-save-as",
-                                                "Save as…",
+                                                tr("Save as…"),
                                                 Some(IconName::FolderOpen),
                                             )
                                             .on_click(cx.listener(
@@ -1310,7 +1304,7 @@ impl Render for BackupRestoreDialog {
                                         .child(
                                             MantaSwitch::new("bk-schema")
                                                 .checked(self.backup_opts.include_schema)
-                                                .label("Include schema (DDL)")
+                                                .label(tr("Include schema (DDL)"))
                                                 .on_click(cx.listener(|this, v: &bool, _, cx| {
                                                     this.backup_opts.include_schema = *v;
                                                     if !*v {
@@ -1322,7 +1316,7 @@ impl Render for BackupRestoreDialog {
                                         .child(
                                             MantaSwitch::new("bk-data")
                                                 .checked(self.backup_opts.include_data)
-                                                .label("Include data")
+                                                .label(tr("Include data"))
                                                 .on_click(cx.listener(|this, v: &bool, _, cx| {
                                                     this.backup_opts.include_data = *v;
                                                     cx.notify();
@@ -1332,7 +1326,7 @@ impl Render for BackupRestoreDialog {
                                             MantaSwitch::new("bk-drop")
                                                 .checked(self.backup_opts.add_drop)
                                                 .disabled(!self.backup_opts.include_schema)
-                                                .label("Add DROP statements")
+                                                .label(tr("Add DROP statements"))
                                                 .on_click(cx.listener(|this, v: &bool, _, cx| {
                                                     this.backup_opts.add_drop = *v;
                                                     cx.notify();
@@ -1342,7 +1336,7 @@ impl Render for BackupRestoreDialog {
                                             d.child(
                                                 MantaSwitch::new("bk-single-tx")
                                                     .checked(self.backup_opts.single_transaction)
-                                                    .label("Single transaction")
+                                                    .label(tr("Single transaction"))
                                                     .on_click(cx.listener(
                                                         |this, v: &bool, _, cx| {
                                                             this.backup_opts.single_transaction =
@@ -1360,7 +1354,7 @@ impl Render for BackupRestoreDialog {
                                                         !self.backup_opts.include_schema
                                                             || scope == TableScope::Selected,
                                                     )
-                                                    .label("Include routines")
+                                                    .label(tr("Include routines"))
                                                     .on_click(cx.listener(
                                                         |this, v: &bool, _, cx| {
                                                             this.backup_opts.include_routines = *v;
@@ -1390,7 +1384,7 @@ impl Render for BackupRestoreDialog {
                                             )
                                             .child(
                                                 MantaButton::new("scope-all-tables")
-                                                    .label(format!("All {obj_plural_low}"))
+                                                    .label(if is_document { tr("All collections") } else { tr("All tables") })
                                                     .ghost()
                                                     .selected(scope == TableScope::All)
                                                     .on_click(cx.listener(
@@ -1403,11 +1397,11 @@ impl Render for BackupRestoreDialog {
                                             .child(
                                                 MantaButton::new("scope-selected-tables")
                                                     .label(if total_tables > 0 {
-                                                        format!(
-                                                            "Selected ({selected_count}/{total_tables})"
-                                                        )
+                                                        trf!("Selected ({count}/{total})", count = selected_count, total = total_tables)
+                                                    } else if is_document {
+                                                        tr("Selected collections").to_string()
                                                     } else {
-                                                        format!("Selected {obj_plural_low}")
+                                                        tr("Selected tables").to_string()
                                                     })
                                                     .ghost()
                                                     .selected(scope == TableScope::Selected)
@@ -1441,9 +1435,7 @@ impl Render for BackupRestoreDialog {
                                                         div()
                                                             .type_role(TypeRole::Secondary)
                                                             .text_color(rgb(p.muted))
-                                                            .child(format!(
-                                                                "Loading {obj_plural_low}…"
-                                                            )),
+                                                            .child(if is_document { tr("Loading collections…") } else { tr("Loading tables…") }),
                                                     )
                                                 })
                                                 .when(
@@ -1459,16 +1451,12 @@ impl Render for BackupRestoreDialog {
                                                                     div()
                                                                         .type_role(TypeRole::Secondary)
                                                                         .text_color(rgb(p.muted))
-                                                                        .child(format!(
-                                                                            "No {obj_plural_low} loaded."
-                                                                        )),
+                                                                        .child(if is_document { tr("No collections loaded.") } else { tr("No tables loaded.") }),
                                                                 )
                                                                 .child(
                                                                     ghost_button(
                                                                         "reload-bk-tables",
-                                                                        format!(
-                                                                            "Load {obj_plural_low}"
-                                                                        ),
+                                                                        if is_document { tr("Load collections") } else { tr("Load tables") },
                                                                         Some(IconName::RefreshCw),
                                                                     )
                                                                     .on_click(cx.listener(
@@ -1594,7 +1582,7 @@ impl Render for BackupRestoreDialog {
                                     .text_color(rgb(p.danger))
                                     .child(Icon::new(IconName::ShieldAlert).size(px(14.)))
                                     .child(
-                                        "This connection is read-only. Change its access mode in Edit to allow restores.",
+                                        tr("This connection is read-only. Change its access mode in Edit to allow restores."),
                                     ),
                             )
                         })
@@ -1610,7 +1598,7 @@ impl Render for BackupRestoreDialog {
                                     div()
                                         .type_role(TypeRole::Body)
                                         .font_weight(FontWeight::MEDIUM)
-                                        .child("Backup file to restore"),
+                                        .child(tr("Backup file to restore")),
                                 )
                                 .child(
                                     div()
@@ -1630,7 +1618,7 @@ impl Render for BackupRestoreDialog {
                                         .child(
                                             ghost_button(
                                                 "restore-choose-file",
-                                                "Choose file…",
+                                                tr("Choose file…"),
                                                 Some(IconName::FolderOpen),
                                             )
                                             .disabled(read_only)
@@ -1652,7 +1640,7 @@ impl Render for BackupRestoreDialog {
                                         let active_src = selected_src.or(single_src);
                                         let remap_banner = active_src.as_deref().and_then(|src| {
                                             (src != target_db).then(|| {
-                                                format!("Remapping {src}.* → {target_db}.*")
+                                                trf!("Remapping {source}.* → {target}.*", source = src, target = target_db)
                                             })
                                         });
                                         let src_dbs = probe.source_databases.clone();
@@ -1660,11 +1648,7 @@ impl Render for BackupRestoreDialog {
                                             div()
                                                 .type_role(TypeRole::Secondary)
                                                 .text_color(rgb(p.success))
-                                                .child(format!(
-                                                    "Detected: {} · {}",
-                                                    probe.format.label(),
-                                                    format_bytes(probe.file_size)
-                                                )),
+                                                .child(trf!("Detected: {format} · {size}", format = probe.format.label(), size = format_bytes(probe.file_size))),
                                         )
                                         .when(probe.format == RestoreFormat::KeyValueDump, |d| {
                                             d.child(self.render_kv_file(&p))
@@ -1681,7 +1665,7 @@ impl Render for BackupRestoreDialog {
                                                             .type_role(TypeRole::Secondary)
                                                             .font_weight(FontWeight::MEDIUM)
                                                             .text_color(rgb(p.text))
-                                                            .child("Source database in archive"),
+                                                            .child(tr("Source database in archive")),
                                                     )
                                                     .child(
                                                         div().flex().flex_wrap().gap_1p5().children(
@@ -1730,9 +1714,7 @@ impl Render for BackupRestoreDialog {
                                                                 div()
                                                                     .type_role(TypeRole::Secondary)
                                                                     .text_color(rgb(p.warning))
-                                                                    .child(format!(
-                                                                        "Select which archive database to restore into '{target_db}'."
-                                                                    )),
+                                                                    .child(trf!("Select which archive database to restore into '{target}'.", target = target_db)),
                                                             )
                                                         },
                                                     ),
@@ -1800,8 +1782,8 @@ impl Render for BackupRestoreDialog {
                                                 .checked(self.restore_opts.replace_existing)
                                                 .disabled(read_only)
                                                 .label(
-                                                    "Replace keys that already exist (otherwise \
-                                                     they are skipped)",
+                                                    tr("Replace keys that already exist (otherwise \
+                                                     they are skipped)"),
                                                 )
                                                 .on_click(cx.listener(|this, v: &bool, _, cx| {
                                                     this.restore_opts.replace_existing = *v;
@@ -1814,7 +1796,7 @@ impl Render for BackupRestoreDialog {
                                             MantaSwitch::new("rs-stop")
                                                 .checked(self.restore_opts.stop_on_error)
                                                 .disabled(read_only)
-                                                .label("Stop on first error")
+                                                .label(tr("Stop on first error"))
                                                 .on_click(cx.listener(|this, v: &bool, _, cx| {
                                                     this.restore_opts.stop_on_error = *v;
                                                     cx.notify();
@@ -1827,8 +1809,8 @@ impl Render for BackupRestoreDialog {
                                                 .checked(self.restore_opts.single_transaction)
                                                 .disabled(read_only)
                                                 .label(
-                                                    "Single transaction (all-or-nothing; holds \
-                                                     locks until done)",
+                                                    tr("Single transaction (all-or-nothing; holds \
+                                                     locks until done)"),
                                                 )
                                                 .on_click(cx.listener(|this, v: &bool, _, cx| {
                                                     this.restore_opts.single_transaction = *v;
@@ -1859,16 +1841,13 @@ impl Render for BackupRestoreDialog {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(p.danger))
                                             .child(Icon::new(IconName::TriangleAlert).size(px(13.)))
-                                            .child("Production database restore"),
+                                            .child(tr("Production database restore")),
                                     )
                                     .child(
                                         div()
                                             .type_role(TypeRole::Secondary)
                                             .text_color(rgb(p.text))
-                                            .child(format!(
-                                                "Type '{}' below to enable Restore:",
-                                                self.worktree.database
-                                            )),
+                                            .child(trf!("Type '{database}' below to enable Restore:", database = self.worktree.database)),
                                     )
                                     .child(
                                         Input::new(&self.prod_confirm)
@@ -1897,12 +1876,19 @@ impl Render for BackupRestoreDialog {
                         .type_role(TypeRole::Body)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(p.success))
-                        .child(format!(
-                            "Backup complete · {}{} in {:.1} s",
-                            sum.keys.map_or(String::new(), |k| format!("{} keys · ", thousands(k))),
-                            format_bytes(sum.bytes_written),
-                            sum.elapsed_ms as f32 / 1000.0
-                        )),
+                        .child({
+                            let size = format_bytes(sum.bytes_written);
+                            let secs = format!("{:.1}", sum.elapsed_ms as f32 / 1000.0);
+                            match sum.keys {
+                                Some(k) => trf!(
+                                    "Backup complete · {count} keys · {size} in {secs} s",
+                                    count = thousands(k),
+                                    size = size,
+                                    secs = secs
+                                ),
+                                None => trf!("Backup complete · {size} in {secs} s", size = size, secs = secs),
+                            }
+                        }),
                 )
                 .child(
                     div()
@@ -1934,11 +1920,7 @@ impl Render for BackupRestoreDialog {
                         .type_role(TypeRole::Body)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(p.success))
-                        .child(format!(
-                            "Restore complete · {} in {:.1} s",
-                            format_bytes(sum.bytes_read),
-                            sum.elapsed_ms as f32 / 1000.0
-                        )),
+                        .child(trf!("Restore complete · {size} in {secs} s", size = format_bytes(sum.bytes_read), secs = format!("{:.1}", sum.elapsed_ms as f32 / 1000.0))),
                 )
                 .when_some(sum.keys.clone(), |d, keys| {
                     d.child(
@@ -1955,7 +1937,7 @@ impl Render for BackupRestoreDialog {
                             .font_family(mono_font(cx))
                             .text_color(rgb(p.muted))
                             .truncate()
-                            .child(format!("Safety snapshot: {}", bak.display())),
+                            .child(trf!("Safety snapshot: {path}", path = bak.display())),
                     )
                 }),
             RunOutcome::Cancelled(text) => div()
@@ -1993,7 +1975,7 @@ impl Render for BackupRestoreDialog {
             .child(env_dot(self.conn.env_tag, cx).flex_none())
             .when(read_only, |d| {
                 d.child(pill(
-                    "Read-only",
+                    tr("Read-only"),
                     None,
                     p.warning,
                     with_alpha(p.warning, 0.14),
@@ -2039,7 +2021,7 @@ impl Render for BackupRestoreDialog {
                     )
                     .when(self.conn.ssh.is_some(), |d| {
                         d.child(pill(
-                            "SSH tunnel",
+                            tr("SSH tunnel"),
                             None,
                             p.success,
                             with_alpha(p.success, 0.14),
@@ -2047,7 +2029,7 @@ impl Render for BackupRestoreDialog {
                     })
                     .when(self.conn.tunnel_command.is_some(), |d| {
                         d.child(pill(
-                            "Tunnel cmd",
+                            tr("Tunnel cmd"),
                             None,
                             p.success,
                             with_alpha(p.success, 0.14),
@@ -2070,8 +2052,8 @@ impl Render for BackupRestoreDialog {
                             .small()
                             .px_4()
                             .selected_index(tab_idx)
-                            .child(Tab::new().label("Backup").disabled(self.running))
-                            .child(Tab::new().label("Restore").disabled(self.running))
+                            .child(Tab::new().label(tr("Backup")).disabled(self.running))
+                            .child(Tab::new().label(tr("Restore")).disabled(self.running))
                             .on_click(cx.listener(|this, idx: &usize, window, cx| {
                                 let next = if *idx == 1 {
                                     BackupRestoreTab::Restore
@@ -2108,7 +2090,7 @@ impl Render for BackupRestoreDialog {
                 p.muted
             }))
             .child(self.status_error.clone().unwrap_or_else(|| {
-                "Reuses saved SSH tunnel, TLS settings & keyring credentials".to_string()
+                tr("Reuses saved SSH tunnel, TLS settings & keyring credentials").to_string()
             }))
             .into_any_element();
 
@@ -2118,7 +2100,7 @@ impl Render for BackupRestoreDialog {
             .gap_2()
             .when(self.running, |d| {
                 d.child(
-                    danger_button("cancel-backup-op", "Cancel operation", None)
+                    danger_button("cancel-backup-op", tr("Cancel operation"), None)
                         .size(ButtonSize::Dialog)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.cancel_running(cx)
@@ -2127,7 +2109,7 @@ impl Render for BackupRestoreDialog {
             })
             .when(!self.running, |d| {
                 d.child(
-                    ghost_button("close-backup-footer", "Close", None)
+                    ghost_button("close-backup-footer", tr("Close"), None)
                         .size(ButtonSize::Dialog)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx))),
                 )
@@ -2135,7 +2117,7 @@ impl Render for BackupRestoreDialog {
                     d.child(
                         primary_button(
                             "start-backup",
-                            "Start backup",
+                            tr("Start backup"),
                             Some(IconName::HardDriveDownload),
                         )
                         .size(ButtonSize::Dialog)
@@ -2147,7 +2129,7 @@ impl Render for BackupRestoreDialog {
                     d.child(
                         danger_button(
                             "start-restore",
-                            "Start restore",
+                            tr("Start restore"),
                             Some(IconName::HardDriveUpload),
                         )
                         .size(ButtonSize::Dialog)
@@ -2169,7 +2151,7 @@ impl Render for BackupRestoreDialog {
                     weak.update(cx, |this, cx| this.close(cx)).ok();
                 }
             },
-            "Backup & Restore",
+            tr("Backup & Restore"),
             Some(header_extra),
             body,
             Some(footer_left),
@@ -2186,22 +2168,22 @@ impl BackupRestoreDialog {
     fn render_kv_file(&self, p: &Palette) -> Div {
         let facts = div().mt_1().flex().flex_col().gap_1().type_role(TypeRole::Secondary);
         let Some(FileInfo { header, keys, expired, too_large }) = &self.kv_file else {
-            return facts.text_color(rgb(p.muted)).child("Checking the file…");
+            return facts.text_color(rgb(p.muted)).child(tr("Checking the file…"));
         };
         let keys = match expired {
             0 => thousands(*keys),
-            _ => format!("{} ({} expired)", thousands(*keys), thousands(*expired)),
+            _ => trf!("{count} ({expired} expired)", count = thousands(*keys), expired = thousands(*expired)),
         };
         let notices = [file_notice(header, &self.server_name, &self.server_version), too_large.notice()];
         let target = &self.worktree.database;
         let database = match header.database == *target {
             true => target.clone(),
-            false => format!("{} (restored into {target})", header.database),
+            false => trf!("{database} (restored into {target})", database = header.database, target = target),
         };
         facts
-            .child(fact_row("Made on", format!("{} {}", header.engine, header.server_version), p))
-            .child(fact_row("Database", database, p))
-            .child(fact_row("Keys", keys, p))
+            .child(fact_row(tr("Made on"), format!("{} {}", header.engine, header.server_version), p))
+            .child(fact_row(tr("Database"), database, p))
+            .child(fact_row(tr("Keys"), keys, p))
             .children(notices.into_iter().flatten().map(|notice| {
                 div().text_color(rgb(p.warning)).child(notice)
             }))
@@ -2223,10 +2205,10 @@ fn summarize_multi_tool_status(
             .rev()
             .filter_map(|(_, info)| info.as_ref().and_then(|i| i.version_line.clone()))
             .next()
-            .unwrap_or_else(|| "detected".into());
+            .unwrap_or_else(|| tr("detected").into());
         return ToolStatus::Ready(ToolInfo {
             path: present[0].path.clone(),
-            version_line: Some(format!("{} ready ({ver})", names.join(" & "))),
+            version_line: Some(trf!("{tools} ready ({version})", tools = names.join(" & "), version = ver)),
             mysql_flavor: None,
         });
     }
@@ -2243,7 +2225,7 @@ fn summarize_multi_tool_status(
             .join(", ");
         return ToolStatus::Ready(ToolInfo {
             path: first.path.clone(),
-            version_line: Some(format!("{ready} ready ({missing} not found)")),
+            version_line: Some(trf!("{ready} ready ({missing} not found)", ready = ready, missing = missing)),
             mysql_flavor: None,
         });
     }

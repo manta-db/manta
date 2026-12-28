@@ -1,5 +1,7 @@
 //! GPUI-free models of the key-value screen.
 
+use crate::i18n::{fill, mark, tr};
+use crate::trf;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -36,8 +38,8 @@ pub async fn driver_for(
     let (driver, settings) = opened.map_err(|e| e.to_string())?;
     if classify_change(&settings, edited, false).details {
         manager.retire(&edited.id);
-        return Err("The connection was open with other settings, so nothing was sent. It is \
-                    closed now. Refresh, then try again."
+        return Err(tr("The connection was open with other settings, so nothing was sent. It is \
+                    closed now. Refresh, then try again.")
             .into());
     }
     Ok(driver)
@@ -142,14 +144,18 @@ pub(crate) async fn check_primary(
     database: &str,
     before: &Option<String>,
 ) -> Result<()> {
-    let why = match driver.kv_primary(database).await {
+    Err(MantaError::Connection(match driver.kv_primary(database).await {
         Ok(now) if now == *before => return Ok(()),
-        Ok(_) => "another server has become the primary".into(),
-        Err(e) => format!("it is not known which server is the primary now ({e})"),
-    };
-    Err(MantaError::Connection(format!(
-        "{why}, so changes from the seconds before may be lost. Refresh, then try again"
-    )))
+        Ok(_) => tr(
+            "another server has become the primary, so changes from the seconds before may be \
+             lost. Refresh, then try again",
+        )
+        .into(),
+        Err(e) => trf!(
+            "it is not known which server is the primary now ({err}), so changes from the seconds before may be lost. Refresh, then try again",
+            err = e,
+        ),
+    }))
 }
 
 /// Deletes every key that matches `pattern`, page by page, and returns how many. Calls `progress`
@@ -173,7 +179,7 @@ pub async fn delete_matching(
     };
     let primary = driver.kv_primary(database).await.map_err(|e| match e {
         MantaError::Connection(why) => {
-            MantaError::Connection(format!("nothing was written, because {why}"))
+            MantaError::Connection(trf!("nothing was written, because {why}", why = why))
         }
         e => e,
     })?;
@@ -248,8 +254,8 @@ impl Restarts {
         (self.in_a_row, self.all) = (self.in_a_row + 1, self.all + 1);
         if self.all > Self::MOST {
             return Err(MantaError::Connection(
-                "the scan had to start again too often, because the server restarts or changes, or \
-                 its cluster moves slots between the nodes. Try again when that has ended"
+                tr("the scan had to start again too often, because the server restarts or changes, or \
+                 its cluster moves slots between the nodes. Try again when that has ended")
                     .into(),
             ));
         }
@@ -322,7 +328,8 @@ pub async fn run_delete(
     }
 }
 
-/// `at least 1,200 keys`: the lost answer to a batch hides how many keys it deleted.
+/// `at least 1,200 keys`: the lost answer to a batch hides how many keys it deleted. Only for the
+/// run history, which stays English.
 fn key_count(count: u64, at_least: bool) -> String {
     let at_least = if at_least { "at least " } else { "" };
     let keys = if count == 1 { "key" } else { "keys" };
@@ -330,26 +337,34 @@ fn key_count(count: u64, at_least: bool) -> String {
 }
 
 pub fn progress_text(deleted: u64) -> String {
-    format!("Deleted {} so far.", key_count(deleted, false))
+    match deleted {
+        1 => tr("Deleted 1 key so far.").into(),
+        _ => trf!("Deleted {count} keys so far.", count = thousands(deleted)),
+    }
 }
 
 impl DeleteResult {
-    fn count(&self) -> String {
-        let lost = matches!(&self.end, DeleteEnd::Failed(error) if error.contains(MAYBE_SAVED));
-        key_count(self.deleted, lost)
+    /// Whether an answer was lost, so that more keys can be gone than were counted.
+    fn lost(&self) -> bool {
+        matches!(&self.end, DeleteEnd::Failed(error) if error.contains(MAYBE_SAVED))
     }
 
     /// The number, and what it means that the job did not finish.
     pub fn text(&self) -> String {
-        let count = self.count();
-        let kept = "Deleted keys stay deleted. Other matching keys can be left.";
-        match &self.end {
-            DeleteEnd::Finished => format!("Deleted {count}."),
-            DeleteEnd::Stopped => format!("Stopped. Deleted {count}. {kept}"),
-            DeleteEnd::Refused(_) | DeleteEnd::Failed(_) => {
-                format!("The delete did not finish. Deleted {count}. {kept}")
-            }
-        }
+        let count = thousands(self.deleted);
+        let deleted = match (self.lost(), self.deleted) {
+            (false, 1) => tr("Deleted 1 key.").into(),
+            (false, _) => trf!("Deleted {count} keys.", count = count),
+            (true, 1) => tr("Deleted at least 1 key.").into(),
+            (true, _) => trf!("Deleted at least {count} keys.", count = count),
+        };
+        let end = match &self.end {
+            DeleteEnd::Finished => return deleted,
+            DeleteEnd::Stopped => tr("Stopped."),
+            DeleteEnd::Refused(_) | DeleteEnd::Failed(_) => tr("The delete did not finish."),
+        };
+        let kept = tr("Deleted keys stay deleted. Other matching keys can be left.");
+        format!("{end} {deleted} {kept}")
     }
 
     pub fn error(&self) -> Option<&str> {
@@ -368,7 +383,10 @@ impl DeleteResult {
             DeleteEnd::Refused(_) | DeleteEnd::Failed(_) => " (not finished)",
         };
         let pattern = KvBytes(pattern.into()).to_token();
-        format!("# Deleted {} matching {pattern}{end}", self.count())
+        format!(
+            "# Deleted {} matching {pattern}{end}",
+            key_count(self.deleted, self.lost())
+        )
     }
 }
 
@@ -383,7 +401,10 @@ pub fn flush_history(database: &str, keys: Option<u64>, lost: bool) -> String {
     match (lost, keys) {
         (false, Some(keys)) => format!("# Flushed {database}, which had {}", key_count(keys, false)),
         (false, None) => format!("# Flushed {database}"),
-        (true, _) => format!("# Flush of {database}, result unknown. {}", flush_unknown(keys)),
+        (true, _) => {
+            let unknown = fill(flush_unknown_text(keys), &[("count", &thousands(keys.unwrap_or(0)))]);
+            format!("# Flush of {database}, result unknown. {unknown}")
+        }
     }
 }
 
@@ -404,10 +425,15 @@ pub fn save_history(
 /// What a flush that did not end well can have done. A single server deletes all or none, but
 /// the nodes of a cluster can differ.
 pub fn flush_unknown(keys: Option<u64>) -> String {
+    fill(tr(flush_unknown_text(keys)), &[("count", &thousands(keys.unwrap_or(0)))])
+}
+
+/// The English text of [`flush_unknown`], which the run history keeps.
+fn flush_unknown_text(keys: Option<u64>) -> &'static str {
     match keys {
-        Some(1) => "The key may be deleted.".into(),
-        Some(keys) => format!("Some or all of the {} keys may be deleted.", thousands(keys)),
-        None => "Some or all keys may be deleted.".into(),
+        Some(1) => mark("The key may be deleted."),
+        Some(_) => mark("Some or all of the {count} keys may be deleted."),
+        None => mark("Some or all keys may be deleted."),
     }
 }
 

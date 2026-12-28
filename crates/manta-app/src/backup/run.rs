@@ -1,6 +1,8 @@
 //! Async orchestrator for database Backup & Restore reusing [`ConnectionStore`],
 //! [`ConnectionManager`], [`SshTunnelManager`], and [`TempSecretDir`].
 
+use crate::i18n::tr;
+use crate::trf;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -97,15 +99,12 @@ async fn open_backup_tunnel(
         .unwrap_or(5432);
     if let Some(ssh_cfg) = &cfg.ssh {
         let msg = match &ssh_cfg.jump_host {
-            Some(j) => format!(
-                "Opening SSH tunnel via {}:{} (jump {}:{})…",
-                ssh_cfg.host, ssh_cfg.port, j.host, j.port
-            ),
-            None => format!("Opening SSH tunnel via {}:{}…", ssh_cfg.host, ssh_cfg.port),
+            Some(j) => trf!("Opening SSH tunnel via {host}:{port} (jump {host2}:{port2})…", host = ssh_cfg.host, port = ssh_cfg.port, host2 = j.host, port2 = j.port),
+            None => trf!("Opening SSH tunnel via {host}:{port}…", host = ssh_cfg.host, port = ssh_cfg.port),
         };
         ctx.progress.push_log(&msg, &[]);
     } else if cfg.tunnel_command.is_some() {
-        ctx.progress.push_log("Starting custom tunnel command…", &[]);
+        ctx.progress.push_log(tr("Starting custom tunnel command…"), &[]);
     }
     ctx.ssh
         .open_for_connection(cfg, secrets, remote_host, remote_port)
@@ -121,14 +120,14 @@ async fn load_config_and_secrets(
         let cfg = store
             .get(&connection_id)
             .map_err(|e| BackupError::SshOrAuth(e.to_string()))?
-            .ok_or_else(|| BackupError::SshOrAuth(format!("Unknown connection: {connection_id}")))?;
+            .ok_or_else(|| BackupError::SshOrAuth(trf!("Unknown connection: {connection_id}", connection_id = connection_id)))?;
         let secrets = store
             .resolve_secrets(&connection_id)
             .map_err(|e| BackupError::SshOrAuth(e.to_string()))?;
         Ok((cfg, secrets))
     })
     .await
-    .map_err(|e| BackupError::Io(format!("config load task failed: {e}")))?
+    .map_err(|e| BackupError::Io(trf!("config load task failed: {err}", err = e)))?
 }
 
 async fn key_value_driver(ctx: &BackupContext) -> Result<Arc<dyn DriverAdapter>, BackupError> {
@@ -143,7 +142,7 @@ pub async fn run_backup(
 ) -> Result<BackupSummary, BackupError> {
     if !opts.format.is_single_file_snapshot() && !opts.include_schema && !opts.include_data {
         return Err(BackupError::InvalidOptions(
-            "Select at least one of 'Include schema' or 'Include data'".into(),
+            tr("Select at least one of 'Include schema' or 'Include data'").into(),
         ));
     }
 
@@ -153,7 +152,7 @@ pub async fn run_backup(
     let dialect = backup_dialect(cfg.engine)
         .as_supported()
         .ok_or_else(|| {
-            BackupError::UnsupportedFormat(format!("Backup is not supported for {:?}", cfg.engine))
+            BackupError::UnsupportedFormat(trf!("Backup is not supported for {engine}", engine = format!("{:?}", cfg.engine)))
         })?;
 
     match dialect.strategy() {
@@ -164,7 +163,7 @@ pub async fn run_backup(
                 backup_sqlite(&cfg, &secrets, &output_path, &opts, &progress, &cancel)
             })
             .await
-            .map_err(|e| BackupError::Io(format!("SQLite backup task failed: {e}")))?;
+            .map_err(|e| BackupError::Io(trf!("SQLite backup task failed: {err}", err = e)))?;
         }
         BackupStrategy::BuiltInDuckDb => {
             return run_duckdb_backup(
@@ -196,7 +195,7 @@ pub async fn run_backup(
 
     if ctx.worktree.database.trim().is_empty() {
         return Err(BackupError::InvalidOptions(
-            "Target database name is required".into(),
+            tr("Target database name is required").into(),
         ));
     }
 
@@ -224,7 +223,7 @@ pub async fn run_backup(
         }
         let started = Instant::now();
         let tool_kind = dialect.backup_tool().ok_or_else(|| {
-            BackupError::UnsupportedFormat(format!("Backup is not supported for {:?}", cfg.engine))
+            BackupError::UnsupportedFormat(trf!("Backup is not supported for {engine}", engine = format!("{:?}", cfg.engine)))
         })?;
         let tool = detect_tool(cfg.engine, tool_kind, opts.custom_tool_path.as_deref())
             .ok_or_else(|| BackupError::ToolNotFound {
@@ -252,7 +251,7 @@ pub async fn run_backup(
         execute_backup_process(&spec, &output_path, gzip, &progress, &cancel, &redact, started)
     })
     .await
-    .map_err(|e| BackupError::Io(format!("backup task failed: {e}")))?
+    .map_err(|e| BackupError::Io(trf!("backup task failed: {err}", err = e)))?
 }
 
 /// Runs a database restore for `ctx.worktree` from `input_path`.
@@ -268,13 +267,13 @@ pub async fn run_restore(
         return Err(BackupError::ReadOnlyConnection);
     }
     if let Some(why) = refusal(&ctx.connection, Some(&cfg), true) {
-        return Err(BackupError::InvalidOptions(format!("{why} Nothing was restored.")));
+        return Err(BackupError::InvalidOptions(trf!("{why} Nothing was restored.", why = why)));
     }
 
     let dialect = backup_dialect(cfg.engine)
         .as_supported()
         .ok_or_else(|| {
-            BackupError::UnsupportedFormat(format!("Restore is not supported for {:?}", cfg.engine))
+            BackupError::UnsupportedFormat(trf!("Restore is not supported for {engine}", engine = format!("{:?}", cfg.engine)))
         })?;
 
     let probe = probe_restore_file(&input_path, cfg.engine)
@@ -295,7 +294,7 @@ pub async fn run_restore(
                 restore_sqlite(&cfg, &secrets, &input_path, format, &opts, &progress, &cancel)
             })
             .await
-            .map_err(|e| BackupError::Io(format!("SQLite restore task failed: {e}")))?;
+            .map_err(|e| BackupError::Io(trf!("SQLite restore task failed: {err}", err = e)))?;
         }
         BackupStrategy::BuiltInDuckDb => {
             return run_duckdb_restore(
@@ -338,7 +337,7 @@ pub async fn run_restore(
 
     if ctx.worktree.database.trim().is_empty() {
         return Err(BackupError::InvalidOptions(
-            "Target database name is required".into(),
+            tr("Target database name is required").into(),
         ));
     }
     if ctx.cancel.load(Ordering::Relaxed) {
@@ -368,10 +367,7 @@ pub async fn run_restore(
             .first()
             .copied()
             .ok_or_else(|| {
-                BackupError::UnsupportedFormat(format!(
-                    "Restore is not supported for {:?}",
-                    cfg.engine
-                ))
+                BackupError::UnsupportedFormat(trf!("Restore is not supported for {engine}", engine = format!("{:?}", cfg.engine)))
             })?;
         let tool = detect_tool(cfg.engine, tool_kind, opts.custom_tool_path.as_deref())
             .ok_or_else(|| BackupError::ToolNotFound {
@@ -418,7 +414,7 @@ pub async fn run_restore(
         )
     })
     .await
-    .map_err(|e| BackupError::Io(format!("restore task failed: {e}")))?
+    .map_err(|e| BackupError::Io(trf!("restore task failed: {err}", err = e)))?
 }
 
 // --------------------------------------------------------------------------- Deadlock-free child runners
@@ -449,7 +445,7 @@ fn execute_backup_process(
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)
-            .map_err(|e| BackupError::Io(format!("cannot create output directory: {e}")))?;
+            .map_err(|e| BackupError::Io(trf!("cannot create output directory: {err}", err = e)))?;
     }
 
     let tmp_path = {
@@ -461,7 +457,7 @@ fn execute_backup_process(
         dir.join(format!(".{stem}.backup-{}.tmp", uuid::Uuid::new_v4()))
     };
     let out_file = File::create(&tmp_path)
-        .map_err(|e| BackupError::Io(format!("cannot create output file: {e}")))?;
+        .map_err(|e| BackupError::Io(trf!("cannot create output file: {err}", err = e)))?;
 
     let mut cmd = spec.to_std_command();
     cmd.stdin(Stdio::null())
@@ -470,7 +466,7 @@ fn execute_backup_process(
 
     let mut child = cmd.spawn().map_err(|e| {
         let _ = std::fs::remove_file(&tmp_path);
-        BackupError::Io(format!("failed to start {}: {e}", spec.program.display()))
+        BackupError::Io(trf!("failed to start {program}: {err}", program = spec.program.display(), err = e))
     })?;
 
     let stdout = child.stdout.take().expect("stdout piped");
@@ -485,7 +481,7 @@ fn execute_backup_process(
         if gzip {
             let mut enc = GzEncoder::new(BufWriter::new(out_file), Compression::default());
             loop {
-                let n = reader.read(&mut buf).map_err(|e| format!("read stdout: {e}"))?;
+                let n = reader.read(&mut buf).map_err(|e| trf!("read stdout: {err}", err = e))?;
                 if n == 0 {
                     break;
                 }
@@ -493,17 +489,17 @@ fn execute_backup_process(
                     return Ok(());
                 }
                 enc.write_all(&buf[..n])
-                    .map_err(|e| format!("write gzip backup: {e}"))?;
+                    .map_err(|e| trf!("write gzip backup: {err}", err = e))?;
                 copy_progress.add_bytes(n as u64);
             }
-            let mut bw = enc.finish().map_err(|e| format!("finish gzip: {e}"))?;
-            bw.flush().map_err(|e| format!("flush backup: {e}"))?;
-            let f = bw.into_inner().map_err(|e| format!("flush backup: {e}"))?;
+            let mut bw = enc.finish().map_err(|e| trf!("finish gzip: {err}", err = e))?;
+            bw.flush().map_err(|e| trf!("flush backup: {err}", err = e))?;
+            let f = bw.into_inner().map_err(|e| trf!("flush backup: {err}", err = e))?;
             let _ = f.sync_all();
         } else {
             let mut bw = BufWriter::new(out_file);
             loop {
-                let n = reader.read(&mut buf).map_err(|e| format!("read stdout: {e}"))?;
+                let n = reader.read(&mut buf).map_err(|e| trf!("read stdout: {err}", err = e))?;
                 if n == 0 {
                     break;
                 }
@@ -511,11 +507,11 @@ fn execute_backup_process(
                     return Ok(());
                 }
                 bw.write_all(&buf[..n])
-                    .map_err(|e| format!("write backup: {e}"))?;
+                    .map_err(|e| trf!("write backup: {err}", err = e))?;
                 copy_progress.add_bytes(n as u64);
             }
-            bw.flush().map_err(|e| format!("flush backup: {e}"))?;
-            let f = bw.into_inner().map_err(|e| format!("flush backup: {e}"))?;
+            bw.flush().map_err(|e| trf!("flush backup: {err}", err = e))?;
+            let f = bw.into_inner().map_err(|e| trf!("flush backup: {err}", err = e))?;
             let _ = f.sync_all();
         }
         Ok(())
@@ -541,7 +537,7 @@ fn execute_backup_process(
                 let _ = stdout_handle.join();
                 let _ = stderr_handle.join();
                 let _ = std::fs::remove_file(&tmp_path);
-                return Err(BackupError::Io(format!("process wait failed: {e}")));
+                return Err(BackupError::Io(trf!("process wait failed: {err}", err = e)));
             }
         }
     };
@@ -571,7 +567,7 @@ fn execute_backup_process(
     let bytes_written = std::fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
     std::fs::rename(&tmp_path, output_path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp_path);
-        BackupError::Io(format!("cannot finalize backup file: {e}"))
+        BackupError::Io(trf!("cannot finalize backup file: {err}", err = e))
     })?;
 
     Ok(BackupSummary {
@@ -606,7 +602,7 @@ fn execute_restore_process(
     .stderr(Stdio::piped());
 
     let mut child = cmd.spawn().map_err(|e| {
-        BackupError::Io(format!("failed to start {}: {e}", spec.program.display()))
+        BackupError::Io(trf!("failed to start {program}: {err}", program = spec.program.display(), err = e))
     })?;
 
     let stderr = child.stderr.take().expect("stderr piped");
@@ -618,7 +614,7 @@ fn execute_restore_process(
         let feed_progress = progress.clone();
         let feed_cancel = cancel.clone();
         Some(std::thread::spawn(move || -> Result<u64, String> {
-            let file = File::open(&path).map_err(|e| format!("cannot open restore file: {e}"))?;
+            let file = File::open(&path).map_err(|e| trf!("cannot open restore file: {err}", err = e))?;
             let mut reader: Box<dyn Read> = if gzip {
                 Box::new(GzDecoder::new(BufReader::new(file)))
             } else {
@@ -632,7 +628,7 @@ fn execute_restore_process(
                 }
                 let n = reader
                     .read(&mut buf)
-                    .map_err(|e| format!("cannot read restore file: {e}"))?;
+                    .map_err(|e| trf!("cannot read restore file: {err}", err = e))?;
                 if n == 0 {
                     break;
                 }
@@ -644,7 +640,7 @@ fn execute_restore_process(
                     // Child exited early (e.g. auth error or ON_ERROR_STOP=1): stop feeding cleanly
                     // so the coordinator surfaces the real stderr + exit code instead of EPIPE.
                     Err(e) if e.kind() == ErrorKind::BrokenPipe => return Ok(total),
-                    Err(e) => return Err(format!("write to database tool stdin failed: {e}")),
+                    Err(e) => return Err(trf!("write to database tool stdin failed: {err}", err = e)),
                 }
             }
             let _ = stdin.flush();
@@ -672,7 +668,7 @@ fn execute_restore_process(
                     let _ = h.join();
                 }
                 let _ = stderr_handle.join();
-                return Err(BackupError::Io(format!("process wait failed: {e}")));
+                return Err(BackupError::Io(trf!("process wait failed: {err}", err = e)));
             }
         }
     };

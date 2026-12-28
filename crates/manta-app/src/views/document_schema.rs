@@ -1,5 +1,7 @@
 //! Schema Sampling sub-tab renderer for `DocumentView`.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -77,16 +79,16 @@ pub fn render_schema_tab(
                     div()
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
-                        .child("Sample size"),
+                        .child(tr("Sample size")),
                 )
                 .child(size_switch)
                 .child(
                     primary_button(
                         "doc-schema-run",
                         if state.loading {
-                            "Sampling…"
+                            tr("Sampling…")
                         } else {
-                            "Analyze Schema"
+                            tr("Analyze Schema")
                         },
                         Some(IconName::Play),
                     )
@@ -101,12 +103,7 @@ pub fn render_schema_tab(
                 div()
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
-                    .child(format!(
-                        "{} sampled docs · {} fields · depth ≤ {}",
-                        analysis.sample_size,
-                        analysis.fields.len(),
-                        MAX_SCHEMA_DEPTH
-                    )),
+                    .child(trf!("{docs} sampled docs · {fields} fields · depth ≤ {depth}", docs = analysis.sample_size, fields = analysis.fields.len(), depth = MAX_SCHEMA_DEPTH)),
             )
         });
 
@@ -126,16 +123,16 @@ pub fn render_schema_tab(
             )
             .into_any_element()
     } else if state.loading && state.analysis.is_none() {
-        empty_state(&p, "Sampling documents with $sample…").into_any_element()
+        empty_state(&p, tr("Sampling documents with $sample…")).into_any_element()
     } else {
         match &state.analysis {
             None => empty_state(
                 &p,
-                "Click Analyze Schema to inspect field types, coverage, and mixed-type anomalies.",
+                tr("Click Analyze Schema to inspect field types, coverage, and mixed-type anomalies."),
             )
             .into_any_element(),
             Some(analysis) if analysis.fields.is_empty() => {
-                empty_state(&p, "Collection is empty — no fields to analyze.").into_any_element()
+                empty_state(&p, tr("Collection is empty — no fields to analyze.")).into_any_element()
             }
             Some(analysis) => div()
                 .id("doc-schema-fields")
@@ -189,7 +186,7 @@ pub fn render_schema_tab(
                                         )
                                         .when(stat.mixed_types, |d| {
                                             d.child(pill(
-                                                "Mixed types",
+                                                tr("Mixed types"),
                                                 None,
                                                 p.warning,
                                                 with_alpha(p.warning, 0.16),
@@ -232,10 +229,10 @@ pub fn render_schema_tab(
                                         .child(
                                             ghost_button(
                                                 ("doc-schema-filter", i),
-                                                "Filter",
+                                                tr("Filter"),
                                                 Some(IconName::Funnel),
                                             )
-                                            .tooltip("Filter Documents by this field")
+                                            .tooltip(tr("Filter Documents by this field"))
                                             .on_click(cx.listener(
                                                 move |this, _: &ClickEvent, window, cx| {
                                                     this.apply_schema_filter(
@@ -273,7 +270,7 @@ pub fn render_schema_tab(
                                                 .type_role(TypeRole::Micro)
                                                 .font_family(mono.clone())
                                                 .text_color(rgb(p.muted))
-                                                .child(format!("range: {min_v} … {max_v}")),
+                                                .child(trf!("range: {min} … {max}", min = min_v, max = max_v)),
                                         )
                                     },
                                 ),
@@ -290,7 +287,7 @@ pub fn render_schema_tab(
                                         div()
                                             .type_role(TypeRole::Micro)
                                             .text_color(rgb(p.muted))
-                                            .child("Samples:"),
+                                            .child(tr("Samples:")),
                                     )
                                     .children(stat.sample_values.iter().map(|val| {
                                         div()

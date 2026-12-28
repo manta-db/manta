@@ -1,6 +1,7 @@
 //! RAII temporary directory (`0700`) and secret files (`0600`) for ephemeral MySQL
 //! `--defaults-extra-file` and mTLS client key PEMs.
 
+use crate::trf;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -15,7 +16,7 @@ impl TempSecretDir {
     /// Creates `<base_dir>/tmp-backup-<uuid>` with mode `0700` on Unix.
     pub fn new(base_dir: &Path) -> Result<Self, String> {
         std::fs::create_dir_all(base_dir)
-            .map_err(|e| format!("cannot create data dir {}: {e}", base_dir.display()))?;
+            .map_err(|e| trf!("cannot create data dir {path}: {err}", path = base_dir.display(), err = e))?;
         let dir = base_dir.join(format!("tmp-backup-{}", uuid::Uuid::new_v4()));
         #[cfg(unix)]
         {
@@ -23,14 +24,14 @@ impl TempSecretDir {
             std::fs::DirBuilder::new()
                 .mode(0o700)
                 .create(&dir)
-                .map_err(|e| format!("cannot create private temp dir: {e}"))?;
+                .map_err(|e| trf!("cannot create private temp dir: {err}", err = e))?;
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-                .map_err(|e| format!("cannot secure private temp dir: {e}"))?;
+                .map_err(|e| trf!("cannot secure private temp dir: {err}", err = e))?;
         }
         #[cfg(not(unix))]
         {
             std::fs::create_dir(&dir)
-                .map_err(|e| format!("cannot create temp dir: {e}"))?;
+                .map_err(|e| trf!("cannot create temp dir: {err}", err = e))?;
         }
         Ok(Self {
             dir,
@@ -50,13 +51,13 @@ impl TempSecretDir {
         }
         let mut file = opts
             .open(&path)
-            .map_err(|e| format!("cannot create secret temp file: {e}"))?;
+            .map_err(|e| trf!("cannot create secret temp file: {err}", err = e))?;
         // Register immediately after creation so even partial writes are zero-wiped on Drop.
         self.files.push(path.clone());
         file.write_all(contents)
-            .map_err(|e| format!("cannot write secret temp file: {e}"))?;
+            .map_err(|e| trf!("cannot write secret temp file: {err}", err = e))?;
         file.sync_all()
-            .map_err(|e| format!("cannot sync secret temp file: {e}"))?;
+            .map_err(|e| trf!("cannot sync secret temp file: {err}", err = e))?;
         Ok(path)
     }
 

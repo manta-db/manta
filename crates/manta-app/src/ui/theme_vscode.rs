@@ -2,6 +2,8 @@
 //! VS Code color theme `.json` / JSONC files (`colors`, `tokenColors`, `terminal.ansi*`).
 //! Kept GPUI-free for direct unit testing.
 
+use crate::i18n::tr;
+use crate::trf;
 use manta_terminal::colors::{TERMINAL_DARK, TERMINAL_LIGHT};
 use serde_json::{Map, Value};
 
@@ -212,7 +214,7 @@ fn try_import_manta_theme(
     let core: CoreThemeColors = match serde_json::from_value(obj["core"].clone()) {
         Ok(core) => core,
         Err(err) => {
-            return Some(Err(format!("Invalid Manta theme 'core' definition: {err}")));
+            return Some(Err(trf!("Invalid Manta theme 'core' definition: {err}", err = err)));
         }
     };
 
@@ -227,7 +229,7 @@ fn try_import_manta_theme(
     let kind = match obj.get("kind") {
         Some(v) => match serde_json::from_value::<ThemeKind>(v.clone()) {
             Ok(kind) => kind,
-            Err(err) => return Some(Err(format!("Invalid Manta theme 'kind': {err}"))),
+            Err(err) => return Some(Err(trf!("Invalid Manta theme 'kind': {err}", err = err))),
         },
         None => {
             if luminance(core.panel) < 0.5 {
@@ -241,7 +243,7 @@ fn try_import_manta_theme(
     let overrides = match obj.get("overrides") {
         Some(v) => match serde_json::from_value::<ThemeOverrides>(v.clone()) {
             Ok(overrides) => overrides,
-            Err(err) => return Some(Err(format!("Invalid Manta theme 'overrides': {err}"))),
+            Err(err) => return Some(Err(trf!("Invalid Manta theme 'overrides': {err}", err = err))),
         },
         None => ThemeOverrides::default(),
     };
@@ -744,10 +746,10 @@ pub fn import_theme_json(
 ) -> Result<ThemeDefinition, String> {
     let stripped = strip_jsonc(input);
     let root: Value =
-        serde_json::from_str(&stripped).map_err(|err| format!("Invalid theme JSON/JSONC: {err}"))?;
+        serde_json::from_str(&stripped).map_err(|err| trf!("Invalid theme JSON/JSONC: {err}", err = err))?;
     let obj = root
         .as_object()
-        .ok_or_else(|| "Theme JSON root must be a JSON object".to_string())?;
+        .ok_or_else(|| tr("Theme JSON root must be a JSON object").to_string())?;
 
     if let Some(manta_result) = try_import_manta_theme(&root, obj, fallback_name, existing_ids) {
         return manta_result;
@@ -759,7 +761,7 @@ pub fn import_theme_json(
     let has_tokens = token_colors.is_some_and(|t| !t.is_empty());
     if !has_colors && !has_tokens {
         return Err(
-            "Theme JSON does not contain a Manta 'core' definition or VS Code 'colors'/'tokenColors'"
+            tr("Theme JSON does not contain a Manta 'core' definition or VS Code 'colors'/'tokenColors'")
                 .to_string(),
         );
     }

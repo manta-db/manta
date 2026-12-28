@@ -1,5 +1,7 @@
 //! Indexes sub-tab renderer and Create/Drop Index drawer for `DocumentView`.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -48,16 +50,16 @@ pub struct IndexesSubTabState {
 impl IndexesSubTabState {
     pub fn new(window: &mut Window, cx: &mut Context<DocumentView>) -> Self {
         let name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Optional custom index name"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("Optional custom index name")));
         let ttl_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. 86400 (seconds)"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("e.g. 86400 (seconds)")));
         let partial_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(r#"e.g. { "status": "active" }"#)
         });
         let first_key =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Field path (e.g. email)"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("Field path (e.g. email)")));
         let drop_confirm_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Type index name to confirm"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("Type index name to confirm")));
 
         let mut input_subs = Vec::new();
         for inp in [&name_input, &ttl_input, &partial_input, &drop_confirm_input] {
@@ -114,7 +116,7 @@ impl IndexesSubTabState {
         self.partial_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         let first_key =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Field path (e.g. email)"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("Field path (e.g. email)")));
         let first_key_sub = cx.subscribe(&first_key, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -148,7 +150,7 @@ impl IndexesSubTabState {
         } else {
             match ttl_raw.parse::<i64>() {
                 Ok(n) => (Some(n), None),
-                Err(_) => (None, Some("TTL must be an integer number of seconds.".into())),
+                Err(_) => (None, Some(tr("TTL must be an integer number of seconds.").into())),
             }
         };
         let partial_raw = self.partial_input.read(cx).value().trim().to_string();
@@ -223,14 +225,14 @@ pub fn render_indexes_tab(
                         .type_role(TypeRole::Body)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(p.text))
-                        .child(format!("{} indexes", state.indexes.len())),
+                        .child(trf!("{count} indexes", count = state.indexes.len())),
                 )
                 .when(state.loading, |d| {
                     d.child(
                         div()
                             .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
-                            .child("Loading…"),
+                            .child(tr("Loading…")),
                     )
                 }),
         )
@@ -240,7 +242,7 @@ pub fn render_indexes_tab(
                 .items_center()
                 .gap_1p5()
                 .child(
-                    ghost_button("doc-idx-refresh", "Refresh", Some(IconName::RefreshCw))
+                    ghost_button("doc-idx-refresh", tr("Refresh"), Some(IconName::RefreshCw))
                         .disabled(state.loading)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.load_indexes(cx);
@@ -250,14 +252,14 @@ pub fn render_indexes_tab(
                     primary_button(
                         "doc-idx-toggle-create",
                         if state.drawer_open {
-                            "Close Create Drawer"
+                            tr("Close Create Drawer")
                         } else {
-                            "Create Index"
+                            tr("Create Index")
                         },
                         Some(IconName::Plus),
                     )
                     .disabled(read_only)
-                    .when(read_only, |b| b.tooltip("Connection is read-only"))
+                    .when(read_only, |b| b.tooltip(tr("Connection is read-only")))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.toggle_create_index_drawer(cx);
                     })),
@@ -292,7 +294,7 @@ pub fn render_indexes_tab(
                             .type_role(TypeRole::Body)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(p.text))
-                            .child(format!("Drop index \"{idx_name}\"?")),
+                            .child(trf!("Drop index \"{index}\"?", index = idx_name)),
                     )
                     .child(
                         div()
@@ -316,9 +318,7 @@ pub fn render_indexes_tab(
                                     div()
                                         .type_role(TypeRole::Secondary)
                                         .text_color(rgb(p.muted))
-                                        .child(format!(
-                                            "Production database: type \"{idx_name}\" to confirm."
-                                        )),
+                                        .child(trf!("Production database: type \"{index}\" to confirm.", index = idx_name)),
                                 )
                                 .child(
                                     div().font_family(mono.clone()).child(
@@ -335,7 +335,7 @@ pub fn render_indexes_tab(
                             .justify_end()
                             .gap_1p5()
                             .child(
-                                ghost_button("doc-idx-drop-cancel", "Cancel", None)
+                                ghost_button("doc-idx-drop-cancel", tr("Cancel"), None)
                                     .disabled(state.drop_running)
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.cancel_drop_index(cx);
@@ -345,9 +345,9 @@ pub fn render_indexes_tab(
                                 danger_button(
                                     "doc-idx-drop-confirm",
                                     if state.drop_running {
-                                        "Dropping…"
+                                        tr("Dropping…")
                                     } else {
-                                        "Drop Index"
+                                        tr("Drop Index")
                                     },
                                     Some(IconName::Trash),
                                 )
@@ -395,10 +395,10 @@ pub fn render_indexes_tab(
                             .type_role(TypeRole::Body)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(p.text))
-                            .child(format!("Create Index on \"{object}\"")),
+                            .child(trf!("Create Index on \"{collection}\"", collection = object)),
                     )
                     .child(
-                        icon_button("doc-idx-drawer-close", IconName::Close, "Close")
+                        icon_button("doc-idx-drawer-close", IconName::Close, tr("Close"))
                             .size(ButtonSize::IconSm)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.toggle_create_index_drawer(cx);
@@ -420,10 +420,10 @@ pub fn render_indexes_tab(
                                 div()
                                     .type_role(TypeRole::GroupLabel)
                                     .text_color(rgb(p.muted))
-                                    .child("INDEX KEYS"),
+                                    .child(tr("INDEX KEYS")),
                             )
                             .child(
-                                ghost_button("doc-idx-add-key", "Add Field", Some(IconName::Plus))
+                                ghost_button("doc-idx-add-key", tr("Add Field"), Some(IconName::Plus))
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         this.add_index_key_row(window, cx);
                                     })),
@@ -450,14 +450,14 @@ pub fn render_indexes_tab(
                             )
                             .child(
                                 ghost_button(("doc-idx-dir", i), dir.label(), None)
-                                    .tooltip("Click to cycle index direction / type")
+                                    .tooltip(tr("Click to cycle index direction / type"))
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         this.set_index_key_dir(i, next_key_dir(dir), cx);
                                     })),
                             )
                             .when(can_remove, |d| {
                                 d.child(
-                                    icon_button(("doc-idx-rm-key", i), IconName::X, "Remove key")
+                                    icon_button(("doc-idx-rm-key", i), IconName::X, tr("Remove key"))
                                         .size(ButtonSize::IconSm)
                                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                             this.remove_index_key_row(i, cx);
@@ -476,7 +476,7 @@ pub fn render_indexes_tab(
                     .child(
                         checkbox_sized(
                             Checkbox::new("doc-idx-unique")
-                                .label("Unique")
+                                .label(tr("Unique"))
                                 .checked(state.draft.unique),
                         )
                         .on_click(cx.listener(|this, _: &bool, _, cx| {
@@ -486,7 +486,7 @@ pub fn render_indexes_tab(
                     .child(
                         checkbox_sized(
                             Checkbox::new("doc-idx-sparse")
-                                .label("Sparse")
+                                .label(tr("Sparse"))
                                 .checked(state.draft.sparse),
                         )
                         .on_click(cx.listener(|this, _: &bool, _, cx| {
@@ -510,7 +510,7 @@ pub fn render_indexes_tab(
                                 div()
                                     .type_role(TypeRole::Secondary)
                                     .text_color(rgb(p.muted))
-                                    .child("Index Name (optional)"),
+                                    .child(tr("Index Name (optional)")),
                             )
                             .child(
                                 div().font_family(mono.clone()).child(
@@ -528,7 +528,7 @@ pub fn render_indexes_tab(
                                 div()
                                     .type_role(TypeRole::Secondary)
                                     .text_color(rgb(p.muted))
-                                    .child("TTL Seconds (optional)"),
+                                    .child(tr("TTL Seconds (optional)")),
                             )
                             .child(
                                 div().font_family(mono.clone()).child(
@@ -546,7 +546,7 @@ pub fn render_indexes_tab(
                         div()
                             .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
-                            .child("Partial Filter Expression JSON (optional)"),
+                            .child(tr("Partial Filter Expression JSON (optional)")),
                     )
                     .child(
                         div().font_family(mono.clone()).child(
@@ -589,7 +589,7 @@ pub fn render_indexes_tab(
                             div()
                                 .type_role(TypeRole::Micro)
                                 .text_color(rgb(p.muted))
-                                .child("MQL Preview"),
+                                .child(tr("MQL Preview")),
                         )
                         .child(
                             div()
@@ -607,7 +607,7 @@ pub fn render_indexes_tab(
                     .justify_end()
                     .gap_1p5()
                     .child(
-                        ghost_button("doc-idx-create-cancel", "Cancel", None).on_click(
+                        ghost_button("doc-idx-create-cancel", tr("Cancel"), None).on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.toggle_create_index_drawer(cx);
                             }),
@@ -617,9 +617,9 @@ pub fn render_indexes_tab(
                         primary_button(
                             "doc-idx-create-submit",
                             if state.creating {
-                                "Creating…"
+                                tr("Creating…")
                             } else {
-                                "Create Index"
+                                tr("Create Index")
                             },
                             Some(IconName::Check),
                         )
@@ -647,7 +647,7 @@ pub fn render_indexes_tab(
             )
             .into_any_element()
     } else if state.indexes.is_empty() && !state.loading {
-        empty_state(&p, "No indexes reported for this collection").into_any_element()
+        empty_state(&p, tr("No indexes reported for this collection")).into_any_element()
     } else {
         div()
             .p_3()
@@ -696,7 +696,7 @@ pub fn render_indexes_tab(
                                     )
                                     .when(idx.is_primary, |d| {
                                         d.child(pill(
-                                            "Primary",
+                                            tr("Primary"),
                                             Some(IconName::Key),
                                             p.accent,
                                             with_alpha(p.accent, 0.14),
@@ -704,7 +704,7 @@ pub fn render_indexes_tab(
                                     })
                                     .when(idx.is_unique && !idx.is_primary, |d| {
                                         d.child(pill(
-                                            "Unique",
+                                            tr("Unique"),
                                             None,
                                             p.success,
                                             with_alpha(p.success, 0.14),
@@ -712,7 +712,7 @@ pub fn render_indexes_tab(
                                     })
                                     .when(idx.is_sparse, |d| {
                                         d.child(pill(
-                                            "Sparse",
+                                            tr("Sparse"),
                                             None,
                                             p.warning,
                                             with_alpha(p.warning, 0.14),
@@ -720,7 +720,7 @@ pub fn render_indexes_tab(
                                     })
                                     .when_some(idx.ttl_seconds, |d, ttl| {
                                         d.child(pill(
-                                            format!("TTL {ttl}s"),
+                                            trf!("TTL {seconds}s", seconds = ttl),
                                             Some(IconName::Clock),
                                             p.warning,
                                             with_alpha(p.warning, 0.14),
@@ -728,7 +728,7 @@ pub fn render_indexes_tab(
                                     })
                                     .when(idx.partial_filter.is_some(), |d| {
                                         d.child(pill(
-                                            "Partial",
+                                            tr("Partial"),
                                             Some(IconName::Funnel),
                                             p.accent,
                                             with_alpha(p.accent, 0.14),
@@ -744,13 +744,13 @@ pub fn render_indexes_tab(
                                     }),
                             )
                             .child(
-                                ghost_button(("doc-idx-drop", i), "Drop", Some(IconName::Trash))
+                                ghost_button(("doc-idx-drop", i), tr("Drop"), Some(IconName::Trash))
                                     .disabled(read_only || is_protected)
                                     .when(is_protected, |b| {
-                                        b.tooltip("Built-in _id_ index cannot be dropped")
+                                        b.tooltip(tr("Built-in _id_ index cannot be dropped"))
                                     })
                                     .when(!is_protected && read_only, |b| {
-                                        b.tooltip("Connection is read-only")
+                                        b.tooltip(tr("Connection is read-only"))
                                     })
                                     .on_click(cx.listener(
                                         move |this, _: &ClickEvent, window, cx| {

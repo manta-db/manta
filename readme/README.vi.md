@@ -103,6 +103,8 @@ Manta phân loại mọi câu lệnh của agent (SQL, MongoDB MQL hay lệnh Re
 
 Tính năng có nhãn `Pro` cần giấy phép [Manta Pro](https://mantadb.dev/pricing). Danh sách đầy đủ: Data Rewind, Compare & Sync, Query Insights, Encrypted export, Linked Connection Folders. Mọi tính năng khác đều miễn phí.
 
+Ứng dụng có 14 ngôn ngữ và mở bằng ngôn ngữ của hệ thống. Để đổi, vào **Cài đặt → Giao diện**.
+
 ### Hệ cơ sở dữ liệu được hỗ trợ
 
 | Nhóm | Hệ cơ sở dữ liệu |

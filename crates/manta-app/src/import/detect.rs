@@ -1,5 +1,7 @@
 //! File kind detection, UTF-8 BOM handling, CSV delimiter auto-detection, and SQL preview reading.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -19,9 +21,9 @@ pub fn strip_bom(s: &str) -> &str {
 
 /// Inspects `path` by extension and a 64 KB prefix to classify it as a supported data or SQL file.
 pub fn probe_file(path: &Path, allow_sql: bool) -> Result<FileProbe, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("Cannot read file: {e}"))?;
+    let meta = std::fs::metadata(path).map_err(|e| trf!("Cannot read file: {err}", err = e))?;
     if !meta.is_file() {
-        return Err("Selected path is not a file".into());
+        return Err(tr("Selected path is not a file").into());
     }
     let file_name = path
         .file_name()
@@ -31,12 +33,12 @@ pub fn probe_file(path: &Path, allow_sql: bool) -> Result<FileProbe, String> {
 
     let (kind, detected_delimiter) = if lower.ends_with(".sql.gz") {
         if !allow_sql {
-            return Err("SQL files can only be imported at the database level".into());
+            return Err(tr("SQL files can only be imported at the database level").into());
         }
         (ImportFileKind::Sql { gzip: true }, Delimiter::Comma)
     } else if lower.ends_with(".sql") {
         if !allow_sql {
-            return Err("SQL files can only be imported at the database level".into());
+            return Err(tr("SQL files can only be imported at the database level").into());
         }
         (ImportFileKind::Sql { gzip: false }, Delimiter::Comma)
     } else if lower.ends_with(".tsv") {
@@ -55,22 +57,25 @@ pub fn probe_file(path: &Path, allow_sql: bool) -> Result<FileProbe, String> {
         match first {
             Some('[') => (ImportFileKind::Data(DataFormat::JsonArray), Delimiter::Comma),
             Some('{') => (ImportFileKind::Data(DataFormat::JsonLines), Delimiter::Comma),
-            None => return Err("JSON file is empty".into()),
+            None => return Err(tr("JSON file is empty").into()),
             Some(_) => {
                 return Err(
-                    "Unsupported JSON root: expected an array of objects or JSON Lines".into(),
+                    tr("Unsupported JSON root: expected an array of objects or JSON Lines").into(),
                 );
             }
         }
     } else {
-        let supported = if allow_sql {
-            "CSV, TSV, JSON, JSONL, XLSX, SQL, or SQL.GZ"
+        return Err(if allow_sql {
+            trf!(
+                "Unsupported file type for \"{file}\". Supported: CSV, TSV, JSON, JSONL, XLSX, SQL, or SQL.GZ.",
+                file = file_name,
+            )
         } else {
-            "CSV, TSV, JSON, JSONL, or XLSX"
-        };
-        return Err(format!(
-            "Unsupported file type for \"{file_name}\". Supported: {supported}."
-        ));
+            trf!(
+                "Unsupported file type for \"{file}\". Supported: CSV, TSV, JSON, JSONL, or XLSX.",
+                file = file_name,
+            )
+        });
     };
 
     Ok(FileProbe {
@@ -83,17 +88,17 @@ pub fn probe_file(path: &Path, allow_sql: bool) -> Result<FileProbe, String> {
 }
 
 fn read_prefix_text(path: &Path) -> Result<String, String> {
-    let f = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
+    let f = File::open(path).map_err(|e| trf!("Cannot open file: {err}", err = e))?;
     let mut buf = Vec::with_capacity(PROBE_BYTES.min(8192));
     f.take(PROBE_BYTES as u64)
         .read_to_end(&mut buf)
-        .map_err(|e| format!("Cannot read file: {e}"))?;
+        .map_err(|e| trf!("Cannot read file: {err}", err = e))?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// Reads up to `max_lines` lines from a `.sql` or `.sql.gz` file for the Import SQL preview.
 pub fn read_sql_preview(path: &Path, gzip: bool, max_lines: usize) -> Result<String, String> {
-    let f = File::open(path).map_err(|e| format!("Cannot open SQL file: {e}"))?;
+    let f = File::open(path).map_err(|e| trf!("Cannot open SQL file: {err}", err = e))?;
     let reader: Box<dyn Read> = if gzip {
         Box::new(GzDecoder::new(f))
     } else {
@@ -106,7 +111,7 @@ pub fn read_sql_preview(path: &Path, gzip: bool, max_lines: usize) -> Result<Str
         line.clear();
         let n = buf_reader
             .read_line(&mut line)
-            .map_err(|e| format!("Cannot read SQL preview: {e}"))?;
+            .map_err(|e| trf!("Cannot read SQL preview: {err}", err = e))?;
         if n == 0 {
             break;
         }

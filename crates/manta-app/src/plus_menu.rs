@@ -1,6 +1,7 @@
 //! GPUI-free model of the tab strip's "+" menu: its entries, their shortcut labels and the
 //! search filter. The view lives in the binary (`views/plus_menu.rs`).
 
+use crate::i18n::tr;
 use std::borrow::Cow;
 
 use manta_core::agent::{AgentId, BuiltInAgent};
@@ -83,45 +84,45 @@ pub fn plus_menu_entries(
         separator_before: false,
     };
     let mut entries = vec![
-        action("New Query", Some("Ctrl+N"), PlusAction::NewQuery),
-        action("Open Table…", Some("Ctrl+O"), PlusAction::OpenTable),
+        action(tr("New Query"), Some("Ctrl+N"), PlusAction::NewQuery),
+        action(tr("Open Table…"), Some("Ctrl+O"), PlusAction::OpenTable),
     ];
     if can_ddl {
         entries.push(PlusEntry {
-            label: Cow::Borrowed("New Table"),
+            label: Cow::Borrowed(tr("New Table")),
             shortcut: None,
             action: PlusAction::NewTable,
             enabled: !read_only,
-            disabled_hint: read_only.then_some("read-only"),
+            disabled_hint: read_only.then_some(tr("read-only")),
             separator_before: false,
         });
     }
-    entries.push(action("Approvals", Some("Ctrl+Shift+A"), PlusAction::Approvals));
+    entries.push(action(tr("Approvals"), Some("Ctrl+Shift+A"), PlusAction::Approvals));
     if can_db_cli {
         let refused = read_only && engine.is_some_and(interactive_cli_refuses_read_only);
         entries.push(PlusEntry {
             enabled: !refused,
-            disabled_hint: refused.then_some("read-only"),
-            ..action("DB CLI Terminal", None, PlusAction::OpenDbCli)
+            disabled_hint: refused.then_some(tr("read-only")),
+            ..action(tr("DB CLI Terminal"), None, PlusAction::OpenDbCli)
         });
     }
     if can_er {
         entries.push(action(
-            "ER Diagram",
+            tr("ER Diagram"),
             Some("Ctrl+Shift+D"),
             PlusAction::OpenErDiagram,
         ));
     }
     if can_compare {
         entries.push(action(
-            "Compare & Sync",
+            tr("Compare & Sync"),
             Some("Ctrl+Shift+Y"),
             PlusAction::OpenCompareSync,
         ));
     }
     if can_dashboard {
         entries.push(action(
-            "Server Dashboard",
+            tr("Server Dashboard"),
             None,
             PlusAction::OpenServerDashboard,
         ));
@@ -144,12 +145,12 @@ pub fn plus_menu_entries(
                     id: AgentId::BuiltIn(builtin),
                 },
                 enabled: false,
-                disabled_hint: Some("not found"),
+                disabled_hint: Some(tr("not found")),
                 separator_before: i == 0,
             });
         }
         entries.push(PlusEntry {
-            label: Cow::Borrowed("Configure AI Agents…"),
+            label: Cow::Borrowed(tr("Configure AI Agents…")),
             shortcut: None,
             action: PlusAction::ConfigureAiAgents,
             enabled: true,
@@ -157,7 +158,7 @@ pub fn plus_menu_entries(
             separator_before: false,
         });
         entries.push(PlusEntry {
-            label: Cow::Borrowed("Custom command"),
+            label: Cow::Borrowed(tr("Custom command")),
             shortcut: None,
             action: PlusAction::CustomCommand,
             enabled: true,
@@ -178,7 +179,7 @@ pub fn plus_menu_entries(
             });
         }
         entries.push(PlusEntry {
-            label: Cow::Borrowed("Custom command"),
+            label: Cow::Borrowed(tr("Custom command")),
             shortcut: None,
             action: PlusAction::CustomCommand,
             enabled: true,

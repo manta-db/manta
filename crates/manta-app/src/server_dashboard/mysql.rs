@@ -1,3 +1,5 @@
+use crate::i18n::tr;
+use crate::trf;
 use manta_core::connection::EngineKind;
 use manta_core::driver::QueryResult;
 use manta_drivers::sql_util::{quote_ident, quote_qualified};
@@ -128,8 +130,8 @@ impl DashboardDialect for MySqlDashboard {
                 let val = val_str(srow, 1);
                 match name.to_ascii_lowercase().as_str() {
                     "uptime" => metrics.uptime_secs = val.trim().parse::<u64>().ok(),
-                    "slow_queries" => metrics.extra.push(("Slow queries".into(), val)),
-                    "questions" => metrics.extra.push(("Queries".into(), val)),
+                    "slow_queries" => metrics.extra.push((tr("Slow queries").into(), val)),
+                    "questions" => metrics.extra.push((tr("Queries").into(), val)),
                     _ => {}
                 }
             }
@@ -180,13 +182,13 @@ impl DashboardDialect for MySqlDashboard {
         match op {
             MaintenanceOp::Analyze => table_ref
                 .map(|t| format!("ANALYZE TABLE {t};"))
-                .ok_or_else(|| "Select a table to run ANALYZE TABLE.".into()),
+                .ok_or_else(|| tr("Select a table to run ANALYZE TABLE.").into()),
             MaintenanceOp::OptimizeTable => table_ref
                 .map(|t| format!("OPTIMIZE TABLE {t};"))
-                .ok_or_else(|| "Select a table to run OPTIMIZE TABLE.".into()),
+                .ok_or_else(|| tr("Select a table to run OPTIMIZE TABLE.").into()),
             MaintenanceOp::CheckTable => table_ref
                 .map(|t| format!("CHECK TABLE {t};"))
-                .ok_or_else(|| "Select a table to run CHECK TABLE.".into()),
+                .ok_or_else(|| tr("Select a table to run CHECK TABLE.").into()),
             MaintenanceOp::Vacuum
             | MaintenanceOp::VacuumAnalyze
             | MaintenanceOp::Reindex
@@ -200,7 +202,7 @@ impl DashboardDialect for MySqlDashboard {
             | MaintenanceOp::RedisSlowLogReset
             | MaintenanceOp::RedisBgSave
             | MaintenanceOp::RedisRewriteAof => {
-                Err(format!("{} is not supported on this engine.", op.label()))
+                Err(trf!("{operation} is not supported on this engine.", operation = op.label()))
             }
         }
     }
@@ -261,7 +263,7 @@ impl DashboardDialect for MySqlDashboard {
             || match scope {
                 GrantScopeKind::Database => {
                     if database.trim().is_empty() {
-                        return Err("No active database selected.".into());
+                        return Err(tr("No active database selected.").into());
                     }
                     Ok(format!(
                         "{}.*",
@@ -272,7 +274,7 @@ impl DashboardDialect for MySqlDashboard {
                     let tbl = table
                         .map(str::trim)
                         .filter(|t| !t.is_empty())
-                        .ok_or_else(|| "Select a target table.".to_string())?;
+                        .ok_or_else(|| tr("Select a target table.").to_string())?;
                     let (schema, name) = split_object_ref(EngineKind::MySql, tbl);
                     let db =
                         schema.or_else(|| (!database.trim().is_empty()).then_some(database.trim()));

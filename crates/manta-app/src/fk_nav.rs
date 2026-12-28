@@ -1,6 +1,7 @@
 //! GUI-free foreign-key navigation: jump/referencing targets, policy-checked filter text,
 //! query-result column-origin resolution, and inline/popover peek state.
 
+use crate::trf;
 use std::collections::HashMap;
 
 use manta_core::connection::{AccessMode, EngineKind};
@@ -28,7 +29,7 @@ pub struct FkTarget {
 
 impl FkTarget {
     pub fn tooltip(&self) -> String {
-        format!("Open {} where {}", self.table, self.display)
+        trf!("Open {table} where {condition}", table = self.table, condition = self.display)
     }
 
     pub fn tab_title(&self) -> String {

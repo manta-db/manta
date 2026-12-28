@@ -1,6 +1,8 @@
 //! `.manta` connection bundle export/import (plain Git-safe JSON and password-encrypted
 //! AES-256-GCM) plus zero-backend Linked Connection Folder synchronization.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -142,7 +144,7 @@ pub fn export_plain_manta(connections: &[ConnectionConfig]) -> Result<String, St
         exported_at_ms: now_ms(),
         connections: entries,
     };
-    serde_json::to_string_pretty(&bundle).map_err(|e| format!("serialize .manta bundle: {e}"))
+    serde_json::to_string_pretty(&bundle).map_err(|e| trf!("serialize .manta bundle: {err}", err = e))
 }
 
 /// Encrypts `entries` (configs + optional secrets) into an AES-256-GCM `.manta` envelope
@@ -152,7 +154,7 @@ pub fn export_encrypted_manta(
     passphrase: &str,
 ) -> Result<String, String> {
     if passphrase.trim().is_empty() {
-        return Err("Enter a passphrase to encrypt the .manta bundle".into());
+        return Err(tr("Enter a passphrase to encrypt the .manta bundle").into());
     }
     let bundle = MantaBundle {
         format: PLAIN_FORMAT.into(),
@@ -167,12 +169,12 @@ pub fn export_encrypted_manta(
             .collect(),
     };
     let plaintext =
-        serde_json::to_vec(&bundle).map_err(|e| format!("serialize bundle payload: {e}"))?;
+        serde_json::to_vec(&bundle).map_err(|e| trf!("serialize bundle payload: {err}", err = e))?;
 
     let mut salt = [0u8; SALT_LEN];
     SystemRandom::new()
         .fill(&mut salt)
-        .map_err(|_| "cannot generate salt".to_string())?;
+        .map_err(|_| tr("cannot generate salt").to_string())?;
 
     let key = derive_key(passphrase, &salt, PBKDF2_ITERATIONS)?;
     let sealed = key.seal(&plaintext)?;
@@ -184,7 +186,7 @@ pub fn export_encrypted_manta(
         salt_hex: encode_hex(&salt),
         payload_hex: encode_hex(&sealed),
     };
-    serde_json::to_string_pretty(&env).map_err(|e| format!("serialize encrypted .manta: {e}"))
+    serde_json::to_string_pretty(&env).map_err(|e| trf!("serialize encrypted .manta: {err}", err = e))
 }
 
 /// Returns `true` when `content` is an encrypted `.manta` envelope requiring a passphrase.
@@ -201,7 +203,7 @@ pub fn import_manta_str(
     passphrase: Option<&str>,
 ) -> Result<Vec<BundleEntry>, String> {
     let val: serde_json::Value =
-        serde_json::from_str(content).map_err(|e| format!("invalid .manta JSON: {e}"))?;
+        serde_json::from_str(content).map_err(|e| trf!("invalid .manta JSON: {err}", err = e))?;
     let format = val
         .get("format")
         .and_then(|v| v.as_str())
@@ -210,19 +212,19 @@ pub fn import_manta_str(
     if format == ENCRYPTED_FORMAT {
         let pass = passphrase
             .filter(|p| !p.is_empty())
-            .ok_or_else(|| "This .manta file is encrypted — enter its passphrase".to_string())?;
+            .ok_or_else(|| tr("This .manta file is encrypted — enter its passphrase").to_string())?;
         let env: EncryptedMantaEnvelope = serde_json::from_value(val)
-            .map_err(|e| format!("malformed encrypted .manta envelope: {e}"))?;
-        let salt = decode_hex(&env.salt_hex).ok_or_else(|| "invalid salt hex".to_string())?;
+            .map_err(|e| trf!("malformed encrypted .manta envelope: {err}", err = e))?;
+        let salt = decode_hex(&env.salt_hex).ok_or_else(|| tr("invalid salt hex").to_string())?;
         let blob =
-            decode_hex(&env.payload_hex).ok_or_else(|| "invalid ciphertext hex".to_string())?;
+            decode_hex(&env.payload_hex).ok_or_else(|| tr("invalid ciphertext hex").to_string())?;
         let iters = env.iterations.max(10_000);
         let key = derive_key(pass, &salt, iters)?;
         let plaintext = key.open(&blob).map_err(|_| {
-            "Decryption failed — wrong passphrase or corrupted .manta file".to_string()
+            tr("Decryption failed — wrong passphrase or corrupted .manta file").to_string()
         })?;
         let bundle: MantaBundle = serde_json::from_slice(&plaintext)
-            .map_err(|e| format!("corrupt decrypted .manta bundle: {e}"))?;
+            .map_err(|e| trf!("corrupt decrypted .manta bundle: {err}", err = e))?;
         return Ok(bundle
             .connections
             .into_iter()
@@ -234,10 +236,10 @@ pub fn import_manta_str(
     }
 
     if format != PLAIN_FORMAT {
-        return Err(format!("unsupported .manta format '{format}'"));
+        return Err(trf!("unsupported .manta format '{format}'", format = format));
     }
     let bundle: MantaBundle =
-        serde_json::from_value(val).map_err(|e| format!("invalid .manta bundle: {e}"))?;
+        serde_json::from_value(val).map_err(|e| trf!("invalid .manta bundle: {err}", err = e))?;
     Ok(bundle
         .connections
         .into_iter()
@@ -281,7 +283,7 @@ pub fn sync_linked_connection_folder(
     store: &ConnectionStore,
 ) -> Result<LinkedFolderSyncReport, String> {
     if !folder.is_dir() {
-        return Err(format!("Linked folder not found: {}", folder.display()));
+        return Err(trf!("Linked folder not found: {path}", path = folder.display()));
     }
     let mut manta_files = Vec::new();
     collect_manta_files(folder, 0, &mut manta_files);
@@ -299,15 +301,12 @@ pub fn sync_linked_connection_folder(
             Err(e) => {
                 report
                     .warnings
-                    .push(format!("Skipped {}: {e}", path.display()));
+                    .push(trf!("Skipped {path}: {err}", path = path.display(), err = e));
                 continue;
             }
         };
         if is_encrypted_manta(&content) {
-            report.warnings.push(format!(
-                "Skipped encrypted file {} (import manually with passphrase)",
-                path.file_name().and_then(|n| n.to_str()).unwrap_or("file")
-            ));
+            report.warnings.push(trf!("Skipped encrypted file {file} (import manually with passphrase)", file = path.file_name().and_then(|n| n.to_str()).unwrap_or("file")));
             continue;
         }
         let entries = match import_manta_str(&content, None) {
@@ -315,7 +314,7 @@ pub fn sync_linked_connection_folder(
             Err(err) => {
                 report
                     .warnings
-                    .push(format!("Skipped {}: {err}", path.display()));
+                    .push(trf!("Skipped {path}: {err}", path = path.display(), err = err));
                 continue;
             }
         };

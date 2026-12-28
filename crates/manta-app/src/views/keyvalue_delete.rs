@@ -1,6 +1,8 @@
 //! The dialog that deletes every key that matches a pattern. How the delete runs and what it says
 //! is in `manta_app::keyvalue`.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -105,7 +107,7 @@ pub(super) fn folder_menu(
         };
         let view = view.clone();
         menu.item(
-            MenuItem::new("Delete keys in folder…")
+            MenuItem::new(tr("Delete keys in folder…"))
                 .icon(IconName::Trash)
                 .disabled(block.is_some())
                 .on_click(move |_, window, cx| {
@@ -122,7 +124,7 @@ impl KeyValueView {
     /// Why the keys that match `pattern` cannot be deleted.
     pub(super) fn delete_block(&self, pattern: &str, cx: &App) -> Option<&'static str> {
         if matches_all(pattern) {
-            Some("Search for keys first. To delete all keys, flush the database in the sidebar.")
+            Some(tr("Search for keys first. To delete all keys, flush the database in the sidebar."))
         } else {
             self.editor.read(cx).write_block()
         }
@@ -318,36 +320,36 @@ impl KeyValueView {
                 let typed = dialog.typed.read(cx).value();
                 buttons
                     .child(
-                        ghost_button("kv-delete-cancel", "Cancel", None)
+                        ghost_button("kv-delete-cancel", tr("Cancel"), None)
                             .size(ButtonSize::Dialog)
                             .track_focus(&dialog.cancel_focus)
                             .on_click(press(Self::close_delete_matching)),
                     )
                     .child(
-                        danger_button("kv-delete-matching", "Delete", None)
+                        danger_button("kv-delete-matching", tr("Delete"), None)
                             .size(ButtonSize::Dialog)
                             .disabled(!dialog.delete.can_confirm(&typed))
                             .on_click(press(Self::delete_matching)),
                     )
             }
             Step::Running { job, .. } => buttons.child(
-                outline_button("kv-delete-stop", "Stop", None)
+                outline_button("kv-delete-stop", tr("Stop"), None)
                     .size(ButtonSize::Dialog)
                     .track_focus(&dialog.cancel_focus)
                     .loading(job.stop.load(Ordering::SeqCst))
                     .on_click(press(Self::stop_delete_matching)),
             ),
             Step::Ended(_) => buttons.child(
-                primary_button("kv-delete-close", "Close", None)
+                primary_button("kv-delete-close", tr("Close"), None)
                     .size(ButtonSize::Dialog)
                     .track_focus(&dialog.cancel_focus)
                     .on_click(press(Self::close_delete_matching)),
             ),
         };
         let title = match dialog.step {
-            Step::Ask => "Delete matching keys?",
-            Step::Running { .. } => "Deleting matching keys",
-            Step::Ended(_) => "Delete matching keys",
+            Step::Ask => tr("Delete matching keys?"),
+            Step::Running { .. } => tr("Deleting matching keys"),
+            Step::Ended(_) => tr("Delete matching keys"),
         };
         let (size, policy, allow_esc) = modal_spec(ModalKind::Confirm, false, false);
         let close = entity.downgrade();
@@ -418,14 +420,14 @@ impl PatternDialog {
                 .gap_2()
                 .child(line(
                     p.text,
-                    "Deletes keys of every type that match, also those that are not loaded. \
-                     This cannot be undone."
+                    tr("Deletes keys of every type that match, also those that are not loaded. \
+                     This cannot be undone.")
                         .into(),
                 ))
                 .children(self.type_filter.map(|label| {
                     line(
                         p.warning,
-                        format!("The type filter {label} does not limit the delete."),
+                        trf!("The type filter {filter} does not limit the delete.", filter = label),
                     )
                 }))
                 .when(self.delete.confirm_text().is_some(), |d| {
@@ -434,12 +436,12 @@ impl PatternDialog {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(line(p.muted, "Type the pattern to confirm".into()))
+                            .child(line(p.muted, tr("Type the pattern to confirm").into()))
                             .child(
                                 div().font_family(mono_font(cx)).child(
                                     Input::new(&self.typed)
                                         .manta_input(InputSize::Regular)
-                                        .aria_label("Type the pattern to confirm"),
+                                        .aria_label(tr("Type the pattern to confirm")),
                                 ),
                             ),
                     )
@@ -470,9 +472,9 @@ impl PatternDialog {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(fact_row("Pattern", pattern, p))
-                    .child(fact_row("Connection", self.connection.name.clone(), p))
-                    .child(fact_row("Database", self.delete.database.clone(), p)),
+                    .child(fact_row(tr("Pattern"), pattern, p))
+                    .child(fact_row(tr("Connection"), self.connection.name.clone(), p))
+                    .child(fact_row(tr("Database"), self.delete.database.clone(), p)),
             )
             .child(state)
     }

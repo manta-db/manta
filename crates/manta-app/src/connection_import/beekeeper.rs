@@ -1,5 +1,7 @@
 //! Beekeeper Studio importer (`app.db` opened strictly read-only, or JSON export).
 
+use crate::i18n::tr;
+use crate::trf;
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -51,13 +53,13 @@ pub fn default_paths() -> Vec<PathBuf> {
 }
 
 fn is_sqlite_file(path: &Path) -> Result<bool, String> {
-    let mut f = std::fs::File::open(path).map_err(|e| format!("cannot open file: {e}"))?;
+    let mut f = std::fs::File::open(path).map_err(|e| trf!("cannot open file: {err}", err = e))?;
     let mut header = [0u8; 16];
     let mut total = 0;
     while total < 16 {
         let n = f
             .read(&mut header[total..])
-            .map_err(|e| format!("cannot read file: {e}"))?;
+            .map_err(|e| trf!("cannot read file: {err}", err = e))?;
         if n == 0 {
             return Ok(false);
         }
@@ -70,7 +72,7 @@ pub fn parse_file(path: &Path) -> Result<ScanReport, String> {
     if is_sqlite_file(path)? {
         parse_sqlite_db(path)
     } else {
-        let bytes = std::fs::read(path).map_err(|e| format!("cannot read file: {e}"))?;
+        let bytes = std::fs::read(path).map_err(|e| trf!("cannot read file: {err}", err = e))?;
         parse_json_bytes(&bytes)
     }
 }
@@ -80,16 +82,16 @@ fn parse_sqlite_db(path: &Path) -> Result<ScanReport, String> {
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(|e| format!("cannot open Beekeeper SQLite database: {e}"))?;
+    .map_err(|e| trf!("cannot open Beekeeper SQLite database: {err}", err = e))?;
 
     let mut available: HashSet<String> = HashSet::new();
     {
         let mut stmt = conn
             .prepare("PRAGMA table_info(saved_connection)")
-            .map_err(|e| format!("cannot inspect saved_connection table: {e}"))?;
+            .map_err(|e| trf!("cannot inspect saved_connection table: {err}", err = e))?;
         let rows = stmt
             .query_map([], |row| row.get::<_, String>(1))
-            .map_err(|e| format!("cannot read saved_connection schema: {e}"))?;
+            .map_err(|e| trf!("cannot read saved_connection schema: {err}", err = e))?;
         for col in rows.flatten() {
             available.insert(col);
         }
@@ -98,7 +100,7 @@ fn parse_sqlite_db(path: &Path) -> Result<ScanReport, String> {
     let mut report = ScanReport::default();
     if available.is_empty() {
         report.warnings.push(
-            "Beekeeper database does not contain a 'saved_connection' table".into(),
+            tr("Beekeeper database does not contain a 'saved_connection' table").into(),
         );
         return Ok(report);
     }
@@ -110,7 +112,7 @@ fn parse_sqlite_db(path: &Path) -> Result<ScanReport, String> {
         .collect();
     if selected.is_empty() {
         report.warnings.push(
-            "Beekeeper 'saved_connection' table has no recognized columns".into(),
+            tr("Beekeeper 'saved_connection' table has no recognized columns").into(),
         );
         return Ok(report);
     }
@@ -125,14 +127,14 @@ fn parse_sqlite_db(path: &Path) -> Result<ScanReport, String> {
     );
     let mut stmt = conn
         .prepare(&sql)
-        .map_err(|e| format!("cannot query saved_connection: {e}"))?;
+        .map_err(|e| trf!("cannot query saved_connection: {err}", err = e))?;
     let mut rows = stmt
         .query([])
-        .map_err(|e| format!("cannot execute saved_connection query: {e}"))?;
+        .map_err(|e| trf!("cannot execute saved_connection query: {err}", err = e))?;
 
     while let Some(row) = rows
         .next()
-        .map_err(|e| format!("error reading saved_connection row: {e}"))?
+        .map_err(|e| trf!("error reading saved_connection row: {err}", err = e))?
     {
         let col_idx = |name: &str| selected.iter().position(|&c| c == name);
         let get_str = |name: &str| -> Option<String> {
@@ -194,7 +196,7 @@ fn parse_sqlite_db(path: &Path) -> Result<ScanReport, String> {
 
 pub fn parse_json_bytes(bytes: &[u8]) -> Result<ScanReport, String> {
     let val: Value =
-        serde_json::from_slice(bytes).map_err(|e| format!("invalid Beekeeper JSON: {e}"))?;
+        serde_json::from_slice(bytes).map_err(|e| trf!("invalid Beekeeper JSON: {err}", err = e))?;
     let items: Vec<&Value> = if let Some(arr) = val.as_array() {
         arr.iter().collect()
     } else if let Some(arr) = val.get("connections").and_then(Value::as_array) {
@@ -202,7 +204,7 @@ pub fn parse_json_bytes(bytes: &[u8]) -> Result<ScanReport, String> {
     } else if val.is_object() {
         vec![&val]
     } else {
-        return Err("Beekeeper JSON must be an object or array of connections".into());
+        return Err(tr("Beekeeper JSON must be an object or array of connections").into());
     };
 
     let mut report = ScanReport::default();
@@ -280,10 +282,7 @@ fn push_beekeeper_row(raw: RawBeekeeperRow, report: &mut ScanReport) {
     let Some(engine) = map_supported_engine(conn_type) else {
         report.skipped.push(SkippedEntry {
             name,
-            reason: format!(
-                "Unsupported engine ({})",
-                if conn_type.is_empty() { "unknown" } else { conn_type }
-            ),
+            reason: trf!("Unsupported engine ({engine})", engine = if conn_type.is_empty() { tr("unknown") } else { conn_type }),
         });
         return;
     };
@@ -294,7 +293,7 @@ fn push_beekeeper_row(raw: RawBeekeeperRow, report: &mut ScanReport) {
         if is_sqlite_memory(&raw_path) {
             report.skipped.push(SkippedEntry {
                 name,
-                reason: "SQLite connection has no file path".into(),
+                reason: tr("SQLite connection has no file path").into(),
             });
             return;
         }
@@ -312,7 +311,7 @@ fn push_beekeeper_row(raw: RawBeekeeperRow, report: &mut ScanReport) {
     let Some(host) = raw.host else {
         report.skipped.push(SkippedEntry {
             name,
-            reason: "Missing server host".into(),
+            reason: tr("Missing server host").into(),
         });
         return;
     };

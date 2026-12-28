@@ -1,6 +1,8 @@
 //! GPUI-free rich value classification, PG array parser/serializer, JSON tree
 //! mutations, binary image/hex helpers, and timezone-preserving temporal utilities.
 
+use crate::i18n::tr;
+use crate::trf;
 use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 use manta_core::driver::{ColumnInfo, Value};
 use std::fmt::Write as _;
@@ -257,15 +259,15 @@ fn navigate_mut<'a>(
         cur = match (cur, seg) {
             (serde_json::Value::Object(map), JsonPathSegment::Key(k)) => map
                 .get_mut(k)
-                .ok_or_else(|| format!("JSON object key '{k}' not found"))?,
+                .ok_or_else(|| trf!("JSON object key '{key}' not found", key = k))?,
             (serde_json::Value::Array(arr), JsonPathSegment::Index(i)) => arr
                 .get_mut(*i)
-                .ok_or_else(|| format!("JSON array index {i} out of bounds"))?,
+                .ok_or_else(|| trf!("JSON array index {index} out of bounds", index = i))?,
             (_, JsonPathSegment::Key(k)) => {
-                return Err(format!("Expected JSON object for key '{k}'"));
+                return Err(trf!("Expected JSON object for key '{key}'", key = k));
             }
             (_, JsonPathSegment::Index(i)) => {
-                return Err(format!("Expected JSON array for index {i}"));
+                return Err(trf!("Expected JSON array for index {index}", index = i));
             }
         };
     }
@@ -292,12 +294,12 @@ pub fn json_set_path(
         (serde_json::Value::Array(arr), JsonPathSegment::Index(i)) => {
             let slot = arr
                 .get_mut(*i)
-                .ok_or_else(|| format!("JSON array index {i} out of bounds"))?;
+                .ok_or_else(|| trf!("JSON array index {index} out of bounds", index = i))?;
             *slot = new_val;
             Ok(next)
         }
-        (_, JsonPathSegment::Key(k)) => Err(format!("Expected JSON object for key '{k}'")),
-        (_, JsonPathSegment::Index(i)) => Err(format!("Expected JSON array for index {i}")),
+        (_, JsonPathSegment::Key(k)) => Err(trf!("Expected JSON object for key '{key}'", key = k)),
+        (_, JsonPathSegment::Index(i)) => Err(trf!("Expected JSON array for index {index}", index = i)),
     }
 }
 
@@ -312,18 +314,18 @@ pub fn json_add_child(
     let target = navigate_mut(&mut next, path)?;
     match target {
         serde_json::Value::Object(map) => {
-            let k = key.ok_or_else(|| "Adding a field to a JSON object requires a key".to_string())?;
+            let k = key.ok_or_else(|| tr("Adding a field to a JSON object requires a key").to_string())?;
             map.insert(k, val);
             Ok(next)
         }
         serde_json::Value::Array(arr) => {
             if key.is_some() {
-                return Err("Cannot add a keyed field to a JSON array".to_string());
+                return Err(tr("Cannot add a keyed field to a JSON array").to_string());
             }
             arr.push(val);
             Ok(next)
         }
-        _ => Err("Target JSON node is not an object or array".to_string()),
+        _ => Err(tr("Target JSON node is not an object or array").to_string()),
     }
 }
 
@@ -334,25 +336,25 @@ pub fn json_remove_path(
 ) -> Result<serde_json::Value, String> {
     let (last, parent_path) = path
         .split_last()
-        .ok_or_else(|| "Cannot remove the root JSON value".to_string())?;
+        .ok_or_else(|| tr("Cannot remove the root JSON value").to_string())?;
     let mut next = root.clone();
     let parent = navigate_mut(&mut next, parent_path)?;
     match (parent, last) {
         (serde_json::Value::Object(map), JsonPathSegment::Key(k)) => {
             if map.remove(k).is_none() {
-                return Err(format!("JSON object key '{k}' not found"));
+                return Err(trf!("JSON object key '{key}' not found", key = k));
             }
             Ok(next)
         }
         (serde_json::Value::Array(arr), JsonPathSegment::Index(i)) => {
             if *i >= arr.len() {
-                return Err(format!("JSON array index {i} out of bounds"));
+                return Err(trf!("JSON array index {index} out of bounds", index = i));
             }
             arr.remove(*i);
             Ok(next)
         }
-        (_, JsonPathSegment::Key(k)) => Err(format!("Expected JSON object for key '{k}'")),
-        (_, JsonPathSegment::Index(i)) => Err(format!("Expected JSON array for index {i}")),
+        (_, JsonPathSegment::Key(k)) => Err(trf!("Expected JSON object for key '{key}'", key = k)),
+        (_, JsonPathSegment::Index(i)) => Err(trf!("Expected JSON array for index {index}", index = i)),
     }
 }
 
@@ -427,24 +429,19 @@ pub fn format_hex_dump(bytes: &[u8], limit: usize) -> String {
 /// Reads a file into memory after checking its metadata length against `max_bytes`.
 pub fn read_binary_file_capped(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
     let meta = std::fs::metadata(path)
-        .map_err(|e| format!("Failed to inspect {}: {e}", path.display()))?;
+        .map_err(|e| trf!("Failed to inspect {path}: {err}", path = path.display(), err = e))?;
     if meta.len() > max_bytes as u64 {
-        return Err(format!(
-            "File size ({} bytes) exceeds maximum allowed ({max_bytes} bytes)",
-            meta.len()
-        ));
+        return Err(trf!("File size ({size} bytes) exceeds maximum allowed ({max} bytes)", size = meta.len(), max = max_bytes));
     }
 
     let file =
-        std::fs::File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+        std::fs::File::open(path).map_err(|e| trf!("Failed to open {path}: {err}", path = path.display(), err = e))?;
     let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
     file.take(max_bytes as u64 + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+        .map_err(|e| trf!("Failed to read {path}: {err}", path = path.display(), err = e))?;
     if buf.len() > max_bytes {
-        return Err(format!(
-            "File size exceeds maximum allowed ({max_bytes} bytes)"
-        ));
+        return Err(trf!("File size exceeds maximum allowed ({max} bytes)", max = max_bytes));
     }
     Ok(buf)
 }

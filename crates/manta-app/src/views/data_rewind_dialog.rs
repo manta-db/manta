@@ -4,6 +4,8 @@
 //!   `Missing` / `PK exists`), per-row restore checkboxes, highlighted SQL preview,
 //!   Read-Only guard, and atomic single-transaction Restore.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use std::sync::Arc;
 
@@ -171,7 +173,7 @@ impl DataRewindDialog {
         let job = self.runtime.spawn(async move {
             let payload = tokio::task::spawn_blocking(move || rewind.load_payload(id))
                 .await
-                .map_err(|e| LoadError::Other(format!("background task failed: {e}")))?
+                .map_err(|e| LoadError::Other(trf!("background task failed: {err}", err = e)))?
                 .map_err(LoadError::Other)?;
             let queries = build_lookup_queries(engine, &object, &payload);
             let driver = manager.driver(&conn).await?;
@@ -185,7 +187,7 @@ impl DataRewindDialog {
         self.review_task = cx.spawn(async move |this, cx| {
             let result = job
                 .await
-                .unwrap_or_else(|e| Err(LoadError::Other(format!("background task failed: {e}"))));
+                .unwrap_or_else(|e| Err(LoadError::Other(trf!("background task failed: {err}", err = e))));
             this.update(cx, |view, cx| {
                 if view.selected_id == Some(id) {
                     view.reviews = result.into();
@@ -250,7 +252,7 @@ impl DataRewindDialog {
         self.restore_task = cx.spawn(async move |this, cx| {
             let result = job
                 .await
-                .unwrap_or_else(|e| Err(LoadError::Other(format!("background task failed: {e}"))));
+                .unwrap_or_else(|e| Err(LoadError::Other(trf!("background task failed: {err}", err = e))));
             this.update(cx, |view, cx| {
                 view.restoring = false;
                 match result {
@@ -262,7 +264,7 @@ impl DataRewindDialog {
                         cx.emit(DataRewindEvent::Closed);
                     }
                     Err(e) => {
-                        view.status_error = Some(format!("Restore failed: {e}"));
+                        view.status_error = Some(trf!("Restore failed: {err}", err = e));
                     }
                 }
                 cx.notify();
@@ -305,7 +307,7 @@ impl Render for DataRewindDialog {
                 .gap_1();
             match &self.snapshots {
                 Loadable::Loading => {
-                    list = list.child(empty_state(&p, "Loading snapshots…"));
+                    list = list.child(empty_state(&p, tr("Loading snapshots…")));
                 }
                 Loadable::Failed(e) => {
                     list = list.child(
@@ -319,7 +321,7 @@ impl Render for DataRewindDialog {
                 Loadable::Ready(items) if items.is_empty() => {
                     list = list.child(empty_state(
                         &p,
-                        "No saved snapshots in the last 7 days for this table.",
+                        tr("No saved snapshots in the last 7 days for this table."),
                     ));
                 }
                 Loadable::Ready(items) => {
@@ -370,7 +372,7 @@ impl Render for DataRewindDialog {
                                         div()
                                             .type_role(TypeRole::Secondary)
                                             .text_color(rgb(p.warning))
-                                            .child(format!("{skipped} value(s) >1 MiB skipped")),
+                                            .child(trf!("{count} value(s) >1 MiB skipped", count = skipped)),
                                     )
                                 }),
                         );
@@ -392,14 +394,14 @@ impl Render for DataRewindDialog {
                     div()
                         .type_role(TypeRole::GroupLabel)
                         .text_color(rgb(p.muted))
-                        .child("SAVES (LAST 7 DAYS)"),
+                        .child(tr("SAVES (LAST 7 DAYS)")),
                 )
                 .child(list)
                 .child(
                     div()
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
-                        .child("* Inserts are not auto-rewound."),
+                        .child(tr("* Inserts are not auto-rewound.")),
                 )
         };
 
@@ -409,11 +411,11 @@ impl Render for DataRewindDialog {
                 .flex_1()
                 .min_w_0()
                 .flex()
-                .child(empty_state(&p, "Checking current database rows for drift…")),
+                .child(empty_state(&p, tr("Checking current database rows for drift…"))),
             Loadable::Failed(err) => {
                 let retry_id = self.selected_id;
                 div().flex_1().min_w_0().flex().child(error_state(
-                    format!("Could not verify rows: {err}"),
+                    trf!("Could not verify rows: {err}", err = err),
                     "rewind-retry-drift",
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if let Some(id) = retry_id {
@@ -426,7 +428,7 @@ impl Render for DataRewindDialog {
             Loadable::Ready(rows) if rows.is_empty() => div().flex_1().min_w_0().flex().child(
                 empty_state(
                     &p,
-                    "Select a saved commit on the left to review previous values.",
+                    tr("Select a saved commit on the left to review previous values."),
                 ),
             ),
             Loadable::Ready(rows) => {
@@ -444,10 +446,10 @@ impl Render for DataRewindDialog {
                     .text_color(rgb(p.muted))
                     .child(div().w(px(22.)).child(""))
                     .child(div().w(px(96.)).child("PK"))
-                    .child(div().w(px(96.)).child("Column"))
-                    .child(div().flex_1().min_w_0().child("Current in DB"))
-                    .child(div().flex_1().min_w_0().child("Restore to"))
-                    .child(div().w(px(82.)).text_right().child("Status"));
+                    .child(div().w(px(96.)).child(tr("Column")))
+                    .child(div().flex_1().min_w_0().child(tr("Current in DB")))
+                    .child(div().flex_1().min_w_0().child(tr("Restore to")))
+                    .child(div().w(px(82.)).text_right().child(tr("Status")));
 
                 let mut rows_list = div()
                     .id("rewind-review-rows")
@@ -485,7 +487,7 @@ impl Render for DataRewindDialog {
                                     .map(|(_, v)| format_value_short(v, 28))
                                     .collect::<Vec<_>>()
                                     .join(", "),
-                                DriftState::RowMissing => "(row deleted)".into(),
+                                DriftState::RowMissing => tr("(row deleted)").into(),
                                 DriftState::AlreadyRestored => u
                                     .changes
                                     .iter()
@@ -508,13 +510,13 @@ impl Render for DataRewindDialog {
                             (cols, cur, before)
                         }
                         ReviewKind::Delete(d) => (
-                            "(row)".into(),
+                            tr("(row)").into(),
                             if matches!(row.drift, DriftState::PkConflict) {
-                                "(PK exists)".into()
+                                tr("(PK exists)").into()
                             } else {
-                                "(deleted)".into()
+                                tr("(deleted)").into()
                             },
-                            format!("RE-INSERT ({} cols)", d.values.len()),
+                            trf!("RE-INSERT ({count} cols)", count = d.values.len()),
                         ),
                     };
 
@@ -618,16 +620,14 @@ impl Render for DataRewindDialog {
                                 div()
                                     .type_role(TypeRole::GroupLabel)
                                     .text_color(rgb(p.muted))
-                                    .child("SQL PREVIEW"),
+                                    .child(tr("SQL PREVIEW")),
                             )
                             .when(drifted_count > 0, |d| {
                                 d.child(
                                     div()
                                         .type_role(TypeRole::Secondary)
                                         .text_color(rgb(p.warning))
-                                        .child(format!(
-                                            "{drifted_count} drifted row(s) unchecked by default"
-                                        )),
+                                        .child(trf!("{count} drifted row(s) unchecked by default", count = drifted_count)),
                                 )
                             }),
                     )
@@ -641,7 +641,7 @@ impl Render for DataRewindDialog {
                             .child(if preview_sql.is_empty() {
                                 div()
                                     .text_color(rgb(p.muted))
-                                    .child("(select at least one row to preview restore SQL)")
+                                    .child(tr("(select at least one row to preview restore SQL)"))
                                     .into_any_element()
                             } else {
                                 highlighted_sql(preview_sql, cx).into_any_element()
@@ -668,18 +668,18 @@ impl Render for DataRewindDialog {
             div()
                 .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.warning))
-                .child("Connection is read-only; restore is disabled.")
+                .child(tr("Connection is read-only; restore is disabled."))
         } else {
             div()
                 .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
-                .child("Runs in 1 transaction · does not undo triggers or cascades.")
+                .child(tr("Runs in 1 transaction · does not undo triggers or cascades."))
         };
 
         let restore_label = if selected_count == 1 {
-            "Restore 1 row".to_string()
+            tr("Restore 1 row").to_string()
         } else {
-            format!("Restore {selected_count} rows")
+            trf!("Restore {count} rows", count = selected_count)
         };
 
         let header_extra = div()
@@ -701,14 +701,11 @@ impl Render for DataRewindDialog {
                     .truncate()
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
-                    .child(format!(
-                        "{} · {} · local encrypted",
-                        self.connection_name, self.worktree.database
-                    )),
+                    .child(format!("{} · {} · {}", self.connection_name, self.worktree.database, tr("local encrypted"))),
             )
             .when(read_only, |d| {
                 d.child(pill(
-                    "Read-only",
+                    tr("Read-only"),
                     None,
                     p.warning,
                     with_alpha(p.warning, 0.14),
@@ -729,7 +726,7 @@ impl Render for DataRewindDialog {
             .items_center()
             .gap_2()
             .child(
-                ghost_button("rewind-cancel", "Cancel", None)
+                ghost_button("rewind-cancel", tr("Cancel"), None)
                     .size(ButtonSize::Dialog)
                     .disabled(self.restoring)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx))),
@@ -756,7 +753,7 @@ impl Render for DataRewindDialog {
                     weak.update(cx, |this, cx| this.close(cx)).ok();
                 }
             },
-            format!("Data Rewind · {}", self.object),
+            trf!("Data Rewind · {table}", table = self.object),
             Some(header_extra),
             body,
             Some(footer_note.into_any_element()),

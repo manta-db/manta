@@ -1,6 +1,8 @@
 //! ClickHouse Server Dashboard & Maintenance dialect (`system.processes`, `system.metrics`,
 //! `system.users`/`system.roles`, and `OPTIMIZE TABLE ... FINAL`).
 
+use crate::i18n::tr;
+use crate::trf;
 use manta_core::connection::EngineKind;
 use manta_core::driver::QueryResult;
 use manta_drivers::sql_util::{quote_ident, quote_qualified};
@@ -233,19 +235,19 @@ impl DashboardDialect for ClickHouseDashboard {
                 let metric_name = val_str(row, 0);
                 let val_text = val_str(row, 1);
                 match metric_name.as_str() {
-                    "Query" => metrics.extra.push(("Active queries".into(), val_text)),
-                    "TCPConnection" => metrics.extra.push(("TCP conns".into(), val_text)),
-                    "HTTPConnection" => metrics.extra.push(("HTTP conns".into(), val_text)),
+                    "Query" => metrics.extra.push((tr("Active queries").into(), val_text)),
+                    "TCPConnection" => metrics.extra.push((tr("TCP conns").into(), val_text)),
+                    "HTTPConnection" => metrics.extra.push((tr("HTTP conns").into(), val_text)),
                     "MemoryTracking" => {
                         if let Some(bytes) = val_u64(row, 1) {
-                            metrics.extra.push(("Memory".into(), format_bytes(bytes)));
+                            metrics.extra.push((tr("Memory").into(), format_bytes(bytes)));
                         }
                     }
                     "MaxPartCountForPartition" => {
-                        metrics.extra.push(("Max parts/part".into(), val_text));
+                        metrics.extra.push((tr("Max parts/part").into(), val_text));
                     }
-                    "NumberOfDatabases" => metrics.extra.push(("Databases".into(), val_text)),
-                    "NumberOfTables" => metrics.extra.push(("Tables".into(), val_text)),
+                    "NumberOfDatabases" => metrics.extra.push((tr("Databases").into(), val_text)),
+                    "NumberOfTables" => metrics.extra.push((tr("Tables").into(), val_text)),
                     _ => {}
                 }
             }
@@ -297,7 +299,7 @@ impl DashboardDialect for ClickHouseDashboard {
         match op {
             MaintenanceOp::OptimizeTable => table_ref
                 .map(|t| format!("OPTIMIZE TABLE {t} FINAL;"))
-                .ok_or_else(|| "Select a table to run OPTIMIZE TABLE.".into()),
+                .ok_or_else(|| tr("Select a table to run OPTIMIZE TABLE.").into()),
             MaintenanceOp::Vacuum
             | MaintenanceOp::VacuumAnalyze
             | MaintenanceOp::Analyze
@@ -313,7 +315,7 @@ impl DashboardDialect for ClickHouseDashboard {
             | MaintenanceOp::RedisSlowLogReset
             | MaintenanceOp::RedisBgSave
             | MaintenanceOp::RedisRewriteAof => {
-                Err(format!("{} is not supported on this engine.", op.label()))
+                Err(trf!("{operation} is not supported on this engine.", operation = op.label()))
             }
         }
     }
@@ -373,7 +375,7 @@ impl DashboardDialect for ClickHouseDashboard {
             || match scope {
                 GrantScopeKind::Database => {
                     if database.trim().is_empty() {
-                        return Err("No active database selected.".into());
+                        return Err(tr("No active database selected.").into());
                     }
                     Ok(format!(
                         "{}.*",
@@ -384,7 +386,7 @@ impl DashboardDialect for ClickHouseDashboard {
                     let tbl = table
                         .map(str::trim)
                         .filter(|t| !t.is_empty())
-                        .ok_or_else(|| "Select a target table.".to_string())?;
+                        .ok_or_else(|| tr("Select a target table.").to_string())?;
                     if let Some((db_part, tbl_part)) = tbl.split_once('.') {
                         Ok(quote_qualified(
                             EngineKind::ClickHouse,

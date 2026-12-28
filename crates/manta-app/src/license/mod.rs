@@ -3,6 +3,8 @@
 pub mod device;
 pub mod http;
 
+use crate::i18n::{mark, tr};
+use crate::trf;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -76,10 +78,10 @@ pub enum LicenseError {
 impl fmt::Display for LicenseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Format => "This is not a Manta license key",
-            Self::Signature => "This key's signature does not match",
-            Self::Version => "This key needs a newer Manta",
-            Self::NoPublicKey => "This build cannot check license keys",
+            Self::Format => tr("This is not a Manta license key"),
+            Self::Signature => tr("This key's signature does not match"),
+            Self::Version => tr("This key needs a newer Manta"),
+            Self::NoPublicKey => tr("This build cannot check license keys"),
         })
     }
 }
@@ -102,32 +104,34 @@ pub enum ProFeature {
 }
 
 impl ProFeature {
+    /// English: show it with `tr`. The names of the products stay English.
     pub fn title(self) -> &'static str {
         match self {
             Self::CompareSync => "Compare & Sync",
             Self::DataRewind => "Data Rewind",
-            Self::EncryptedExport => "Encrypted export",
-            Self::LinkedFolders => "Linked Connection Folders",
+            Self::EncryptedExport => mark("Encrypted export"),
+            Self::LinkedFolders => mark("Linked Connection Folders"),
             Self::QueryInsights => "Query Insights",
         }
     }
 
+    /// English: show it with `tr`.
     pub fn blurb(self) -> &'static str {
         match self {
             Self::CompareSync => {
-                "Diff schema and rows between two connections, then sync them in foreign-key order."
+                mark("Diff schema and rows between two connections, then sync them in foreign-key order.")
             }
             Self::DataRewind => {
-                "Restore values your saved grid edits overwrote or deleted, up to 7 days back."
+                mark("Restore values your saved grid edits overwrote or deleted, up to 7 days back.")
             }
             Self::EncryptedExport => {
-                "Export connections with passwords and SSH keys, sealed with AES-256-GCM."
+                mark("Export connections with passwords and SSH keys, sealed with AES-256-GCM.")
             }
             Self::LinkedFolders => {
-                "Keep connections in sync from a shared or Git folder, on every machine."
+                mark("Keep connections in sync from a shared or Git folder, on every machine.")
             }
             Self::QueryInsights => {
-                "See your slowest, failing and most frequent queries, grouped from local history."
+                mark("See your slowest, failing and most frequent queries, grouped from local history.")
             }
         }
     }
@@ -236,6 +240,18 @@ fn lease_status(lease: ActiveLicense, release: NaiveDate) -> LicenseStatus {
     }
 }
 
+pub(crate) const DEVICE_REMOVED: &str = mark("This device was removed from your license.");
+pub(crate) const KEY_REVOKED: &str = mark("This license key has been revoked.");
+
+/// A saved notice in the language of the app. The file keeps the English text, and other words of
+/// the server stay as they are.
+fn notice_text(notice: &str) -> String {
+    [DEVICE_REMOVED, KEY_REVOKED]
+        .into_iter()
+        .find(|text| *text == notice)
+        .map_or_else(|| notice.to_string(), |text| tr(text).to_string())
+}
+
 pub fn status_from_local(
     public_key: Option<&[u8; 32]>,
     key: Option<&str>,
@@ -247,9 +263,9 @@ pub fn status_from_local(
     let Some(lease_token) = lease else {
         return match (key, notice) {
             (Some(_), _) => LicenseStatus::Invalid(
-                "Please re-activate your license key on this device.".to_string(),
+                tr("Please re-activate your license key on this device.").to_string(),
             ),
-            (None, Some(msg)) => LicenseStatus::Invalid(msg.to_string()),
+            (None, Some(msg)) => LicenseStatus::Invalid(notice_text(msg)),
             (None, None) => LicenseStatus::Free,
         };
     };
@@ -258,7 +274,7 @@ pub fn status_from_local(
     };
     match verify_lease_with(public_key, lease_token) {
         Ok(lease) if lease.device_id != current_device_id => LicenseStatus::Invalid(
-            "This license file belongs to another device. Please activate this device."
+            tr("This license file belongs to another device. Please activate this device.")
                 .to_string(),
         ),
         Ok(lease) => lease_status(lease, release),
@@ -408,11 +424,11 @@ pub fn apply_activated(
 ) -> Result<LicenseStatus, String> {
     if lease.device_id != device::device_id() {
         return Err(
-            "This license file belongs to another device. Please activate this device.".to_string(),
+            tr("This license file belongs to another device. Please activate this device.").to_string(),
         );
     }
-    let key_path = license_path().ok_or("No config folder to save the key in")?;
-    let act_path = activation_path().ok_or("No config folder to save the activation in")?;
+    let key_path = license_path().ok_or(tr("No config folder to save the key in"))?;
+    let act_path = activation_path().ok_or(tr("No config folder to save the activation in"))?;
     save_key(&key_path, key).map_err(|e| e.to_string())?;
     if let Err(e) = save_key(&act_path, lease_token) {
         let _ = remove_key(&key_path);
@@ -436,14 +452,14 @@ pub fn apply_activated(
 pub fn apply_deactivated(cx: &mut App) -> Result<(), String> {
     if let Some(path) = activation_path() {
         remove_key(&path)
-            .map_err(|e| format!("Could not remove the activation token file: {e}"))?;
+            .map_err(|e| trf!("Could not remove the activation token file: {err}", err = e))?;
     }
     if let Some(path) = license_path() {
-        remove_key(&path).map_err(|e| format!("Could not remove the license key file: {e}"))?;
+        remove_key(&path).map_err(|e| trf!("Could not remove the license key file: {err}", err = e))?;
     }
     if let Some(path) = notice_path() {
         remove_notice(&path)
-            .map_err(|e| format!("Could not remove the license notice file: {e}"))?;
+            .map_err(|e| trf!("Could not remove the license notice file: {err}", err = e))?;
     }
     cx.set_global(LicenseState {
         key: None,
@@ -467,7 +483,7 @@ pub fn apply_revoked(reason: &str, cx: &mut App) {
     cx.set_global(LicenseState {
         key: None,
         lease_token: None,
-        status: LicenseStatus::Invalid(reason.to_string()),
+        status: LicenseStatus::Invalid(notice_text(reason)),
     });
     cx.refresh_windows();
 }

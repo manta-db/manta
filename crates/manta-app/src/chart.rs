@@ -2,6 +2,8 @@
 //! 50,000 rows), computes clean Y-axis ticks and plot geometry for Bar / Line / Area / Scatter
 //! charts, and exports crisp SVG and 2x PNG via [`crate::er::export::render_png`].
 
+use crate::i18n::tr;
+use crate::trf;
 use std::fmt::Write as _;
 
 use manta_core::driver::{QueryResult, Value};
@@ -30,10 +32,10 @@ impl ChartKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Bar => "Bar",
-            Self::Line => "Line",
-            Self::Area => "Area",
-            Self::Scatter => "Scatter",
+            Self::Bar => tr("Bar"),
+            Self::Line => tr("Line"),
+            Self::Area => tr("Area"),
+            Self::Scatter => tr("Scatter"),
         }
     }
 }
@@ -124,11 +126,11 @@ pub fn build_chart_data(result: &QueryResult, spec: &ChartSpec) -> Result<ChartD
     let x_info = result
         .columns
         .get(spec.x_col)
-        .ok_or_else(|| "Selected X column is out of range.".to_string())?;
+        .ok_or_else(|| tr("Selected X column is out of range.").to_string())?;
     let y_info = result
         .columns
         .get(spec.y_col)
-        .ok_or_else(|| "Selected Y column is out of range.".to_string())?;
+        .ok_or_else(|| tr("Selected Y column is out of range.").to_string())?;
 
     let total_rows = result.rows.len();
     let capped_rows = total_rows.min(MAX_CHART_ROWS);
@@ -148,10 +150,7 @@ pub fn build_chart_data(result: &QueryResult, spec: &ChartSpec) -> Result<ChartD
     }
 
     if raw.is_empty() {
-        return Err(format!(
-            "Column `{}` has no numeric values to plot.",
-            y_info.name
-        ));
+        return Err(trf!("Column `{column}` has no numeric values to plot.", column = y_info.name));
     }
 
     let max_pts = match spec.kind {

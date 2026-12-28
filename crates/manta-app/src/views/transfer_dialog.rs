@@ -1,6 +1,8 @@
 //! Modal dialog for copying / transferring a table (schema + data) to another database or
 //! connection — including cross-engine type conversion with live DDL preview and warnings.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _, checkbox_sized};
 use std::sync::Arc;
@@ -86,10 +88,7 @@ pub struct TransferDialog {
 
 fn unsupported_transfer_target_reason(engine: EngineKind) -> Option<String> {
     (!engine.spec().features.supports_transfer).then(|| {
-        format!(
-            "{} does not support table transfer.",
-            engine_label(engine)
-        )
+        trf!("{engine} does not support table transfer.", engine = engine_label(engine))
     })
 }
 
@@ -134,27 +133,27 @@ fn validate_multi_transfer_target(
     selected_count: usize,
 ) -> Option<String> {
     match dst_conn {
-        None => Some("Select a target connection.".into()),
+        None => Some(tr("Select a target connection.").into()),
         Some(dc) if !dc.engine.spec().features.supports_transfer => {
             unsupported_transfer_target_reason(dc.engine)
         }
         Some(dc) if dc.access_mode == AccessMode::ReadOnly => {
-            Some("Target connection is read-only.".into())
+            Some(tr("Target connection is read-only.").into())
         }
-        Some(_) if target_db.trim().is_empty() => Some("Select a target database.".into()),
+        Some(_) if target_db.trim().is_empty() => Some(tr("Select a target database.").into()),
         Some(_) if !create_table && !copy_data => {
-            Some("Enable at least one of Create tables or Copy data.".into())
+            Some(tr("Enable at least one of Create tables or Copy data.").into())
         }
-        Some(_) if selected_count == 0 => Some("Select at least one table.".into()),
+        Some(_) if selected_count == 0 => Some(tr("Select at least one table.").into()),
         Some(dc)
             if dc.id == src_key.connection_id
                 && target_db == src_key.database
                 && prefix.is_empty() =>
         {
-            Some("Specify a table prefix when duplicating into the same database.".into())
+            Some(tr("Specify a table prefix when duplicating into the same database.").into())
         }
         Some(dc) if dc.env_tag == EnvTag::Prod && prod_confirm.trim() != target_db => {
-            Some(format!("Target is Prod — type `{target_db}` to confirm."))
+            Some(trf!("Target is Prod — type `{database}` to confirm.", database = target_db))
         }
         Some(_) => None,
     }
@@ -217,7 +216,7 @@ impl TransferDialog {
                 .default_value(initial_target_name)
         });
         let prod_confirm_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Type target database name to confirm")
+            InputState::new(window, cx).placeholder(tr("Type target database name to confirm"))
         });
         let s1 = cx.subscribe(&target_table_input, |this: &mut Self, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -321,11 +320,11 @@ impl TransferDialog {
 
         let target_table_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Optional table prefix (e.g. bak_)")
+                .placeholder(tr("Optional table prefix (e.g. bak_)"))
                 .default_value(initial_prefix)
         });
         let prod_confirm_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Type target database name to confirm")
+            InputState::new(window, cx).placeholder(tr("Type target database name to confirm"))
         });
         let s1 = cx.subscribe(&target_table_input, |this: &mut Self, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -405,7 +404,7 @@ impl TransferDialog {
         self.schema_task = cx.spawn(async move |this, cx| {
             let res = match job.await {
                 Ok(r) => r,
-                Err(e) => Err(format!("Failed to load tables: {e}")),
+                Err(e) => Err(trf!("Failed to load tables: {err}", err = e)),
             };
             this.update(cx, |dlg, cx| {
                 dlg.tables_loading = false;
@@ -455,12 +454,12 @@ impl TransferDialog {
                 .objects
                 .into_iter()
                 .next()
-                .ok_or_else(|| format!("Table `{obj}` not found"))
+                .ok_or_else(|| trf!("Table `{table}` not found", table = obj))
         });
         self.schema_task = cx.spawn(async move |this, cx| {
             let res = match job.await {
                 Ok(r) => r,
-                Err(e) => Err(format!("schema task failed: {e}")),
+                Err(e) => Err(trf!("schema task failed: {err}", err = e)),
             };
             this.update(cx, |dlg, cx| {
                 dlg.source_schema = res.map(Some);
@@ -486,7 +485,7 @@ impl TransferDialog {
         self.dbs_task = cx.spawn(async move |this, cx| {
             let res = match job.await {
                 Ok(r) => r,
-                Err(e) => Err(format!("database list task failed: {e}")),
+                Err(e) => Err(trf!("database list task failed: {err}", err = e)),
             };
             this.update(cx, |dlg, cx| {
                 dlg.loading_dbs = false;
@@ -607,11 +606,11 @@ impl TransferDialog {
             let src_driver = manager
                 .driver(&src_conn_id)
                 .await
-                .map_err(|e| format!("Source driver error: {e}"))?;
+                .map_err(|e| trf!("Source driver error: {err}", err = e))?;
             let dst_driver = manager
                 .driver(&dst_conn_id)
                 .await
-                .map_err(|e| format!("Target driver error: {e}"))?;
+                .map_err(|e| trf!("Target driver error: {err}", err = e))?;
             run_table_transfer(
                 TransferRequest {
                     src_driver,
@@ -653,7 +652,7 @@ impl TransferDialog {
         self.run_task = cx.spawn(async move |this, cx| {
             let res = match job.await {
                 Ok(r) => r,
-                Err(e) => Err(format!("Transfer task failed: {e}")),
+                Err(e) => Err(trf!("Transfer task failed: {err}", err = e)),
             };
             this.update(cx, |dlg, cx| {
                 dlg.running = false;
@@ -722,11 +721,11 @@ impl TransferDialog {
             let src_driver = manager
                 .driver(&src_conn_id)
                 .await
-                .map_err(|e| format!("Source driver error: {e}"))?;
+                .map_err(|e| trf!("Source driver error: {err}", err = e))?;
             let dst_driver = manager
                 .driver(&dst_conn_id)
                 .await
-                .map_err(|e| format!("Target driver error: {e}"))?;
+                .map_err(|e| trf!("Target driver error: {err}", err = e))?;
             run_multi_table_transfer(
                 MultiTableTransferRequest {
                     src_driver,
@@ -770,7 +769,7 @@ impl TransferDialog {
         self.run_task = cx.spawn(async move |this, cx| {
             let res = match job.await {
                 Ok(r) => r,
-                Err(e) => Err(format!("Transfer task failed: {e}")),
+                Err(e) => Err(trf!("Transfer task failed: {err}", err = e)),
             };
             this.update(cx, |dlg, cx| {
                 dlg.running = false;
@@ -838,7 +837,7 @@ impl TransferDialog {
         let cur_conn_label = dst_conn
             .as_ref()
             .map(|c| format!("{} ({})", c.name, engine_label(c.engine)))
-            .unwrap_or_else(|| "Select connection…".into());
+            .unwrap_or_else(|| tr("Select connection…").into());
         let conn_picker = ghost_button(
             "transfer-multi-dst-conn",
             cur_conn_label,
@@ -851,9 +850,9 @@ impl TransferDialog {
                 let ro = c.access_mode == AccessMode::ReadOnly;
                 let unsupported = !c.engine.spec().features.supports_transfer;
                 let label = if unsupported {
-                    format!("{} ({}) — unsupported", c.name, engine_label(c.engine))
+                    trf!("{connection} ({engine}) — unsupported", connection = c.name, engine = engine_label(c.engine))
                 } else if ro {
-                    format!("{} ({}) — read-only", c.name, engine_label(c.engine))
+                    trf!("{connection} ({engine}) — read-only", connection = c.name, engine = engine_label(c.engine))
                 } else {
                     format!("{} ({})", c.name, engine_label(c.engine))
                 };
@@ -911,7 +910,7 @@ impl TransferDialog {
             div()
                 .p_3()
                 .text_color(rgb(p.muted))
-                .child("Loading source tables…")
+                .child(tr("Loading source tables…"))
                 .into_any_element()
         } else {
             match &self.all_tables {
@@ -925,7 +924,7 @@ impl TransferDialog {
                 Ok(tables) if tables.is_empty() => div()
                     .p_3()
                     .text_color(rgb(p.muted))
-                    .child("No tables found in source database.")
+                    .child(tr("No tables found in source database."))
                     .into_any_element(),
                 Ok(tables) => {
                     let show_progress = self.running || self.multi_outcome.is_some();
@@ -947,9 +946,7 @@ impl TransferDialog {
                                 .child(
                                     div()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .child(format!(
-                                            "Tables ({selected_count} / {total_count} selected · FK-ordered)"
-                                        )),
+                                        .child(trf!("Tables ({selected} / {total} selected · FK-ordered)", selected = selected_count, total = total_count)),
                                 )
                                 .child(
                                     div()
@@ -957,7 +954,7 @@ impl TransferDialog {
                                         .items_center()
                                         .gap_1()
                                         .child(
-                                            ghost_button("transfer-multi-sel-all", "All", None)
+                                            ghost_button("transfer-multi-sel-all", tr("All"), None)
                                                 .disabled(self.running)
                                                 .on_click(cx.listener(
                                                     |this, _: &ClickEvent, _, cx| {
@@ -968,7 +965,7 @@ impl TransferDialog {
                                                 )),
                                         )
                                         .child(
-                                            ghost_button("transfer-multi-sel-none", "None", None)
+                                            ghost_button("transfer-multi-sel-none", tr("None"), None)
                                                 .disabled(self.running)
                                                 .on_click(cx.listener(
                                                     |this, _: &ClickEvent, _, cx| {
@@ -996,37 +993,31 @@ impl TransferDialog {
                                                     elapsed_ms,
                                                 }) => div()
                                                     .text_color(rgb(p.success))
-                                                    .child(format!(
-                                                        "✓ {} rows ({elapsed_ms} ms)",
-                                                        thousands(*rows_copied)
-                                                    )),
+                                                    .child(trf!("✓ {count} rows ({ms} ms)", count = thousands(*rows_copied), ms = elapsed_ms)),
                                                 Some(MultiTableTransferStatus::Running {
                                                     rows_copied,
                                                 }) => div()
                                                     .text_color(rgb(p.accent))
-                                                    .child(format!(
-                                                        "Copying… {} rows",
-                                                        thousands(*rows_copied)
-                                                    )),
+                                                    .child(trf!("Copying… {count} rows", count = thousands(*rows_copied))),
                                                 Some(MultiTableTransferStatus::Failed(e)) => div()
                                                     .text_color(rgb(p.danger))
                                                     .max_w(px(240.))
                                                     .truncate()
                                                     .child(format!("✗ {e}")),
                                                 Some(MultiTableTransferStatus::Skipped) => {
-                                                    div().text_color(rgb(p.muted)).child("Skipped")
+                                                    div().text_color(rgb(p.muted)).child(tr("Skipped"))
                                                 }
                                                 _ => {
-                                                    div().text_color(rgb(p.muted)).child("Pending")
+                                                    div().text_color(rgb(p.muted)).child(tr("Pending"))
                                                 }
                                             }
                                         } else {
-                                            div().text_color(rgb(p.muted)).child("Skipped")
+                                            div().text_color(rgb(p.muted)).child(tr("Skipped"))
                                         }
                                     } else {
                                         div()
                                             .text_color(rgb(p.muted))
-                                            .child(format!("{} cols", tbl.columns.len()))
+                                            .child(trf!("{count} cols", count = tbl.columns.len()))
                                     };
                                     div()
                                         .flex()
@@ -1088,7 +1079,7 @@ impl TransferDialog {
                             .type_role(TypeRole::Body)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(p.text))
-                            .child("Target"),
+                            .child(tr("Target")),
                     )
                     .child(conn_picker)
                     .child(db_picker),
@@ -1099,7 +1090,7 @@ impl TransferDialog {
                         .pl(ui_rem(88.))
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.warning))
-                        .child(format!("Could not list target databases: {err}")),
+                        .child(trf!("Could not list target databases: {err}", err = err)),
                 )
             })
             .child(
@@ -1113,7 +1104,7 @@ impl TransferDialog {
                             .type_role(TypeRole::Body)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(p.text))
-                            .child("Table prefix"),
+                            .child(tr("Table prefix")),
                     )
                     .child(
                         div()
@@ -1134,7 +1125,7 @@ impl TransferDialog {
                     .pl(px(88.))
                     .child(
                         checkbox_sized(Checkbox::new("transfer-multi-ddl"))
-                            .label("Create tables")
+                            .label(tr("Create tables"))
                             .checked(self.create_table)
                             .disabled(self.running)
                             .on_click(cx.listener(|this, v: &bool, _, cx| {
@@ -1156,7 +1147,7 @@ impl TransferDialog {
                     )
                     .child(
                         checkbox_sized(Checkbox::new("transfer-multi-data"))
-                            .label("Copy data")
+                            .label(tr("Copy data"))
                             .checked(self.copy_data)
                             .disabled(self.running)
                             .on_click(cx.listener(|this, v: &bool, _, cx| {
@@ -1167,7 +1158,7 @@ impl TransferDialog {
                     )
                     .child(
                         checkbox_sized(Checkbox::new("transfer-multi-cont"))
-                            .label("Continue on error")
+                            .label(tr("Continue on error"))
                             .checked(self.continue_on_error)
                             .disabled(self.running)
                             .on_click(cx.listener(|this, v: &bool, _, cx| {
@@ -1216,17 +1207,19 @@ impl TransferDialog {
                         } else {
                             p.warning
                         }))
-                        .child(format!(
-                            "Transferred {} table(s) ({} rows) in {:.2}s{}",
-                            sum.tables_succeeded,
-                            thousands(sum.total_rows_copied),
-                            sum.elapsed.as_secs_f64(),
+                        .child({
+                            let done = trf!(
+                                "Transferred {count} table(s) ({rows} rows) in {secs}s",
+                                count = sum.tables_succeeded,
+                                rows = thousands(sum.total_rows_copied),
+                                secs = format!("{:.2}", sum.elapsed.as_secs_f64())
+                            );
                             if sum.tables_failed > 0 {
-                                format!(" · {} failed", sum.tables_failed)
+                                format!("{done} · {}", trf!("{count} failed", count = sum.tables_failed))
                             } else {
-                                String::new()
+                                done
                             }
-                        )),
+                        }),
                 ),
                 Err(err) => d.child(
                     div()
@@ -1241,11 +1234,11 @@ impl TransferDialog {
                 d.child(div().text_color(rgb(p.muted)).child(msg))
             });
 
-        let btn_label = format!(
-            "Transfer {} Table{}",
-            selected_count,
-            if selected_count == 1 { "" } else { "s" }
-        );
+        let btn_label = if selected_count == 1 {
+            tr("Transfer 1 Table").to_string()
+        } else {
+            trf!("Transfer {count} Tables", count = selected_count)
+        };
         let footer = div()
             .flex()
             .items_center()
@@ -1256,15 +1249,15 @@ impl TransferDialog {
                     danger_button(
                         "transfer-multi-cancel",
                         if self.cancelling {
-                            "Cancelling…"
+                            tr("Cancelling…")
                         } else {
-                            "Cancel"
+                            tr("Cancel")
                         },
                         None,
                     )
                     .disabled(self.cancelling)
                 } else {
-                    ghost_button("transfer-multi-close", "Close", None)
+                    ghost_button("transfer-multi-close", tr("Close"), None)
                 }
                 .size(ButtonSize::Dialog)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1303,7 +1296,7 @@ impl TransferDialog {
                     .update(cx, |this, cx| this.cancel_or_close(cx))
                     .ok();
             },
-            "Duplicate / Transfer Database Tables",
+            tr("Duplicate / Transfer Database Tables"),
             Some(subtitle),
             body,
             None,
@@ -1364,7 +1357,7 @@ impl Render for TransferDialog {
         let cur_conn_label = dst_conn
             .as_ref()
             .map(|c| format!("{} ({})", c.name, engine_label(c.engine)))
-            .unwrap_or_else(|| "Select connection…".into());
+            .unwrap_or_else(|| tr("Select connection…").into());
         let conn_picker = ghost_button(
             "transfer-dst-conn",
             cur_conn_label,
@@ -1377,9 +1370,9 @@ impl Render for TransferDialog {
                 let ro = c.access_mode == AccessMode::ReadOnly;
                 let unsupported = !c.engine.spec().features.supports_transfer;
                 let label = if unsupported {
-                    format!("{} ({}) — unsupported", c.name, engine_label(c.engine))
+                    trf!("{connection} ({engine}) — unsupported", connection = c.name, engine = engine_label(c.engine))
                 } else if ro {
-                    format!("{} ({}) — read-only", c.name, engine_label(c.engine))
+                    trf!("{connection} ({engine}) — read-only", connection = c.name, engine = engine_label(c.engine))
                 } else {
                     format!("{} ({})", c.name, engine_label(c.engine))
                 };
@@ -1448,7 +1441,7 @@ impl Render for TransferDialog {
                             .type_role(TypeRole::Body)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(p.muted))
-                            .child("Source:"),
+                            .child(tr("Source:")),
                     )
                     .child(
                         div()
@@ -1475,7 +1468,7 @@ impl Render for TransferDialog {
                             .type_role(TypeRole::Body)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(p.text))
-                            .child("Target"),
+                            .child(tr("Target")),
                     )
                     .child(conn_picker)
                     .child(db_picker),
@@ -1486,7 +1479,7 @@ impl Render for TransferDialog {
                         .pl(ui_rem(88.))
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.warning))
-                        .child(format!("Could not list target databases: {err}")),
+                        .child(trf!("Could not list target databases: {err}", err = err)),
                 )
             })
             .child(
@@ -1500,7 +1493,7 @@ impl Render for TransferDialog {
                             .type_role(TypeRole::Body)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(p.text))
-                            .child("Table name"),
+                            .child(tr("Table name")),
                     )
                     .child(
                         div()
@@ -1521,7 +1514,7 @@ impl Render for TransferDialog {
                     .pl(px(88.))
                     .child(
                         checkbox_sized(Checkbox::new("transfer-opt-ddl"))
-                            .label("Create table (DDL)")
+                            .label(tr("Create table (DDL)"))
                             .checked(self.create_table)
                             .disabled(self.running)
                             .on_click(cx.listener(|this, v: &bool, _, cx| {
@@ -1543,7 +1536,7 @@ impl Render for TransferDialog {
                     )
                     .child(
                         checkbox_sized(Checkbox::new("transfer-opt-data"))
-                            .label("Copy data")
+                            .label(tr("Copy data"))
                             .checked(self.copy_data)
                             .disabled(self.running)
                             .on_click(cx.listener(|this, v: &bool, _, cx| {
@@ -1569,7 +1562,7 @@ impl Render for TransferDialog {
                             .child(
                                 div()
                                     .text_color(rgb(p.danger))
-                                    .child(format!("Production target — type `{}`:", self.target_db)),
+                                    .child(trf!("Production target — type `{database}`:", database = self.target_db)),
                             )
                             .child(
                                 div()
@@ -1585,11 +1578,11 @@ impl Render for TransferDialog {
             .child(match &self.source_schema {
                 Ok(None) => div()
                     .text_color(rgb(p.muted))
-                    .child("Loading source table schema…")
+                    .child(tr("Loading source table schema…"))
                     .into_any_element(),
                 Err(err) => div()
                     .text_color(rgb(p.danger))
-                    .child(format!("Could not load schema: {err}"))
+                    .child(trf!("Could not load schema: {err}", err = err))
                     .into_any_element(),
                 Ok(Some(_)) => match &plan_result {
                     Some(Ok(plan)) => div()
@@ -1645,7 +1638,7 @@ impl Render for TransferDialog {
                 d.child(
                     div()
                         .text_color(rgb(p.accent))
-                        .child(format!("Copying… {} rows transferred", thousands(n))),
+                        .child(trf!("Copying… {count} rows transferred", count = thousands(n))),
                 )
             })
             .when_some(self.outcome.as_ref(), |d, res| match res {
@@ -1655,11 +1648,7 @@ impl Render for TransferDialog {
                         .corner_md()
                         .bg(with_alpha(p.success, 0.12))
                         .text_color(rgb(p.success))
-                        .child(format!(
-                            "Copied {} rows in {:.2}s.",
-                            thousands(sum.rows_copied),
-                            sum.elapsed.as_secs_f64()
-                        )),
+                        .child(trf!("Copied {count} rows in {secs}s.", count = thousands(sum.rows_copied), secs = format!("{:.2}", sum.elapsed.as_secs_f64()))),
                 ),
                 Err(err) => d.child(
                     div()
@@ -1685,15 +1674,15 @@ impl Render for TransferDialog {
                     danger_button(
                         "transfer-cancel",
                         if self.cancelling {
-                            "Cancelling…"
+                            tr("Cancelling…")
                         } else {
-                            "Cancel"
+                            tr("Cancel")
                         },
                         None,
                     )
                     .disabled(self.cancelling)
                 } else {
-                    ghost_button("transfer-close", "Close", None)
+                    ghost_button("transfer-close", tr("Close"), None)
                 }
                 .size(ButtonSize::Dialog)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1701,7 +1690,7 @@ impl Render for TransferDialog {
                 })),
             )
             .child(
-                primary_button("transfer-start", "Copy Table", None)
+                primary_button("transfer-start", tr("Copy Table"), None)
                     .size(ButtonSize::Dialog)
                     .disabled(!can_start)
                     .loading(self.running)
@@ -1729,7 +1718,7 @@ impl Render for TransferDialog {
                     .update(cx, |this, cx| this.cancel_or_close(cx))
                     .ok();
             },
-            "Copy Table to Another Database",
+            tr("Copy Table to Another Database"),
             Some(subtitle),
             body,
             None,

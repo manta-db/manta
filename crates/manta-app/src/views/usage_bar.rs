@@ -1,6 +1,8 @@
 //! Usage meters for the status bar and the usage popover they open (overview card plus the
 //! open provider's detail card).
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
 use manta_app::ui::button::MantaButton;
@@ -110,11 +112,11 @@ pub fn agent_icon_tile(agent: BuiltInAgent, box_size: f32, icon_size: f32) -> Di
 pub fn window_detail_title(w: &UsageWindow) -> String {
     match w.id.as_str() {
         "gemini-5h" => "Gemini · 5h".to_string(),
-        "gemini-weekly" => "Gemini · Weekly".to_string(),
+        "gemini-weekly" => tr("Gemini · Weekly").to_string(),
         "3p-5h" => "Claude/GPT · 5h".to_string(),
-        "3p-weekly" => "Claude/GPT · Weekly".to_string(),
+        "3p-weekly" => tr("Claude/GPT · Weekly").to_string(),
         "5h" => "5h".to_string(),
-        "weekly" => "Weekly".to_string(),
+        "weekly" => tr("Weekly").to_string(),
         _ => w.label.clone(),
     }
 }
@@ -139,8 +141,8 @@ pub fn render_stacked_progress_rows(
             let meta_suffix = w
                 .reset_short
                 .as_ref()
-                .map(|r| format!("· resets in {r}"))
-                .or_else(|| w.local_messages.map(|m| format!("· {m} turns")));
+                .map(|r| format!("· {}", trf!("resets in {time}", time = r)))
+                .or_else(|| w.local_messages.map(|m| format!("· {}", trf!("{count} turns", count = m))));
 
             div()
                 .flex()
@@ -313,9 +315,9 @@ fn build_bar_segments(
                 .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
                 .child(if shell.usage_store.refreshing {
-                    "Checking agent usage…"
+                    tr("Checking agent usage…")
                 } else {
-                    "AI Usage & Accounts"
+                    tr("AI Usage & Accounts")
                 })
                 .into_any_element(),
         );
@@ -372,13 +374,13 @@ fn render_left_overview_card(
                     div()
                         .type_role(TypeRole::SectionTitle)
                         .text_color(rgb(p.text))
-                        .child("Usage"),
+                        .child(tr("Usage")),
                 )
                 .child(
                     div()
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
-                        .child("· all agents"),
+                        .child(format!("· {}", tr("all agents"))),
                 )
                 .child(
                     div()
@@ -410,8 +412,8 @@ fn render_left_overview_card(
     let density_bar = segmented_switch(
         p,
         [
-            (UsagePopoverDensity::Detailed, "pop-dens-detailed", "Detailed"),
-            (UsagePopoverDensity::Compact, "pop-dens-compact", "Compact"),
+            (UsagePopoverDensity::Detailed, "pop-dens-detailed", tr("Detailed")),
+            (UsagePopoverDensity::Compact, "pop-dens-compact", tr("Compact")),
         ]
         .into_iter()
         .map(|(d, id, label)| {
@@ -477,7 +479,7 @@ fn render_left_overview_card(
             None => div()
                 .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
-                .child("Waiting for usage…")
+                .child(tr("Waiting for usage…"))
                 .into_any_element(),
         };
 
@@ -504,7 +506,7 @@ fn render_left_overview_card(
                                 .child(agent.display_name()),
                         )
                         // Account names are emails now; long ones end in "…" inside the row.
-                        .when(acct_label != SYSTEM_ACCOUNT_LABEL, |d| {
+                        .when(acct_label != tr(SYSTEM_ACCOUNT_LABEL), |d| {
                             d.child(
                                 div()
                                     .min_w_0()
@@ -602,7 +604,7 @@ fn render_left_overview_card(
                 .gap_0p5()
                 .child(popover_footer_link(
                     "pop-link-usage-details",
-                    "Usage details & history",
+                    tr("Usage details & history"),
                     p,
                     cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.open_settings_route(
@@ -614,7 +616,7 @@ fn render_left_overview_card(
                 ))
                 .child(popover_footer_link(
                     "pop-link-manage-accounts",
-                    "Manage Accounts…",
+                    tr("Manage Accounts…"),
                     p,
                     cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.open_settings_route(
@@ -663,7 +665,7 @@ fn render_right_detail_card(
         Some(s) if !s.windows.is_empty() => {
             let sync_note = (provider == BuiltInAgent::ClaudeCode
                 && s.status == UsageStatus::LocalActivityOnly)
-                .then_some("Run Claude inside Manta to sync exact 5h & Weekly %.");
+                .then_some(tr("Run Claude inside Manta to sync exact 5h & Weekly %."));
             div()
                 .flex()
                 .flex_col()
@@ -687,7 +689,7 @@ fn render_right_detail_card(
         None => div()
             .type_role(TypeRole::Secondary)
             .text_color(rgb(p.muted))
-            .child("Not checked yet — click Refresh.")
+            .child(tr("Not checked yet — click Refresh."))
             .into_any_element(),
     };
 
@@ -706,7 +708,7 @@ fn render_right_detail_card(
         let acct_heading = active_acct
             .and_then(|a| a.email.clone())
             .or_else(|| active_acct.map(|a| a.label.clone()))
-            .unwrap_or_else(|| "System default".to_string());
+            .unwrap_or_else(|| tr("System default").to_string());
 
         let header = div()
             .px_4()
@@ -783,7 +785,7 @@ fn render_right_detail_card(
             let primary_title = if acct.is_system {
                 acct.email
                     .clone()
-                    .unwrap_or_else(|| "System default".to_string())
+                    .unwrap_or_else(|| tr("System default").to_string())
             } else {
                 acct.email.clone().unwrap_or_else(|| acct.label.clone())
             };
@@ -874,7 +876,7 @@ fn render_right_detail_card(
                         .flex_none()
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
-                        .child("Not checked")
+                        .child(tr("Not checked"))
                         .into_any_element(),
                 })
         });
@@ -896,7 +898,7 @@ fn render_right_detail_card(
                     .type_role(TypeRole::Secondary)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(p.muted))
-                    .child("Accounts")
+                    .child(tr("Accounts"))
                     .child(mode.short_label()),
             )
             .children(account_rows);
@@ -908,7 +910,7 @@ fn render_right_detail_card(
             .child(div().h(px(1.)).bg(rgb(p.border)))
             .child(div().p_1p5().child(popover_footer_link(
                 "pop-right-manage-accounts",
-                "Manage Accounts…",
+                tr("Manage Accounts…"),
                 p,
                 cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.open_settings_route(SettingsRoute::agent_detail(provider), window, cx);
@@ -993,15 +995,15 @@ fn render_inline_metric_chip(
 
 fn format_updated_ago(fetched_at_secs: Option<i64>) -> String {
     let Some(ts) = fetched_at_secs else {
-        return "Not checked".to_string();
+        return tr("Not checked").to_string();
     };
     let delta = now_unix_secs().saturating_sub(ts);
     if delta < 60 {
-        "Updated just now".to_string()
+        tr("Updated just now").to_string()
     } else if delta < 3600 {
-        format!("Updated {}m ago", delta / 60)
+        trf!("Updated {n}m ago", n = delta / 60)
     } else {
-        format!("Updated {}h ago", delta / 3600)
+        trf!("Updated {n}h ago", n = delta / 3600)
     }
 }
 

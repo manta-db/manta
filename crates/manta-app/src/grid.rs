@@ -1,6 +1,8 @@
 //! GPUI-free logic behind the data grid and schema inspector: object references, the WHERE-bar
 //! policy check, paging, sorting, cell parsing and the reconstructed DDL.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -101,16 +103,12 @@ pub fn next_sort(current: &[SortSpec], column: &str, add: bool) -> Vec<SortSpec>
 /// `rows X–Y of N` for a page of `shown` rows starting at `offset`.
 pub fn page_label(offset: u64, shown: usize, total: Option<u64>) -> String {
     if shown == 0 {
-        return "0 rows".into();
+        return tr("0 rows").into();
     }
-    let range = format!(
-        "rows {}–{}",
-        thousands(offset + 1),
-        thousands(offset + shown as u64)
-    );
+    let (first, last) = (thousands(offset + 1), thousands(offset + shown as u64));
     match total {
-        Some(n) => format!("{range} of {}", thousands(n)),
-        None => range,
+        Some(n) => trf!("rows {first}–{last} of {total}", first = first, last = last, total = thousands(n)),
+        None => trf!("rows {first}–{last}", first = first, last = last),
     }
 }
 
@@ -214,11 +212,11 @@ pub fn edit_block_reason_for(
     access: AccessMode,
 ) -> Option<&'static str> {
     if object.kind.contains("view") {
-        Some("Views are read-only")
+        Some(tr("Views are read-only"))
     } else if access == AccessMode::ReadOnly {
-        Some("The connection is read-only")
+        Some(tr("The connection is read-only"))
     } else if row_identity_mode(engine, object).is_none() {
-        Some("Table has no editable row identity")
+        Some(tr("Table has no editable row identity"))
     } else {
         None
     }
@@ -302,12 +300,12 @@ pub fn row_identity_notice(mode: &RowIdentityMode) -> Option<String> {
     match mode {
         RowIdentityMode::PrimaryKey(_) => None,
         RowIdentityMode::UniqueIndex { name, .. } => {
-            Some(format!("No PK · using unique index {name}"))
+            Some(trf!("No PK · using unique index {name}", name = name))
         }
-        RowIdentityMode::SqliteRowId => Some("No PK · using rowid".into()),
-        RowIdentityMode::PostgresCtid => Some("No PK · using ctid".into()),
+        RowIdentityMode::SqliteRowId => Some(tr("No PK · using rowid").into()),
+        RowIdentityMode::PostgresCtid => Some(tr("No PK · using ctid").into()),
         RowIdentityMode::AllColumnsLimitOne => {
-            Some("No PK · matching all columns (LIMIT 1)".into())
+            Some(tr("No PK · matching all columns (LIMIT 1)").into())
         }
     }
 }
@@ -316,20 +314,17 @@ pub fn row_identity_notice(mode: &RowIdentityMode) -> Option<String> {
 pub fn row_identity_tooltip(mode: &RowIdentityMode) -> Option<String> {
     match mode {
         RowIdentityMode::PrimaryKey(_) => None,
-        RowIdentityMode::UniqueIndex { name, columns } => Some(format!(
-            "No primary key: edits and deletes target rows via UNIQUE NOT NULL index {name} ({}).",
-            columns.join(", ")
-        )),
+        RowIdentityMode::UniqueIndex { name, columns } => Some(trf!("No primary key: edits and deletes target rows via UNIQUE NOT NULL index {name} ({columns}).", name = name, columns = columns.join(", "))),
         RowIdentityMode::SqliteRowId => Some(
-            "No primary key: edits and deletes target rows via SQLite's hidden _rowid_ column."
+            tr("No primary key: edits and deletes target rows via SQLite's hidden _rowid_ column.")
                 .into(),
         ),
         RowIdentityMode::PostgresCtid => Some(
-            "No primary key: edits and deletes target rows via PostgreSQL's physical ctid (refreshed after each commit)."
+            tr("No primary key: edits and deletes target rows via PostgreSQL's physical ctid (refreshed after each commit).")
                 .into(),
         ),
         RowIdentityMode::AllColumnsLimitOne => Some(
-            "No primary key: edits and deletes match all visible column values with LIMIT 1."
+            tr("No primary key: edits and deletes match all visible column values with LIMIT 1.")
                 .into(),
         ),
     }
@@ -338,11 +333,11 @@ pub fn row_identity_tooltip(mode: &RowIdentityMode) -> Option<String> {
 /// Why the object's cells cannot be edited, or `None` when they can.
 pub fn edit_block_reason(object: &ObjectSchema, access: AccessMode) -> Option<&'static str> {
     if object.kind.contains("view") {
-        Some("Views are read-only")
+        Some(tr("Views are read-only"))
     } else if !object.columns.iter().any(|c| c.is_primary_key) {
-        Some("Editing needs a primary key")
+        Some(tr("Editing needs a primary key"))
     } else if access == AccessMode::ReadOnly {
-        Some("The connection is read-only")
+        Some(tr("The connection is read-only"))
     } else {
         None
     }
@@ -352,9 +347,9 @@ pub fn edit_block_reason(object: &ObjectSchema, access: AccessMode) -> Option<&'
 /// Unlike inline cell edits and deletes, inserting a row does not require a primary key.
 pub fn insert_block_reason(object: &ObjectSchema, access: AccessMode) -> Option<&'static str> {
     if object.kind.contains("view") {
-        Some("Views are read-only")
+        Some(tr("Views are read-only"))
     } else if access == AccessMode::ReadOnly {
-        Some("The connection is read-only")
+        Some(tr("The connection is read-only"))
     } else {
         None
     }
@@ -374,10 +369,7 @@ pub fn column_editable(schema_columns: &[ColumnInfo], column: &str) -> bool {
 pub fn unmatched_edits_warning(updated: u64, edits: usize) -> Option<String> {
     let edits = edits as u64;
     (updated < edits).then(|| {
-        format!(
-            "{} of {edits} edits matched no row — the row may have changed",
-            edits - updated
-        )
+        trf!("{count} of {edits} edits matched no row — the row may have changed", count = edits - updated, edits = edits)
     })
 }
 
@@ -406,21 +398,21 @@ pub fn parse_cell_input(original: &Value, text: &str) -> Result<Value, String> {
             .trim()
             .parse()
             .map(Value::Int)
-            .map_err(|_| format!("“{text}” is not an integer")),
+            .map_err(|_| trf!("“{text}” is not an integer", text = text)),
         Value::Float(_) => text
             .trim()
             .parse()
             .map(Value::Float)
-            .map_err(|_| format!("“{text}” is not a number")),
+            .map_err(|_| trf!("“{text}” is not a number", text = text)),
         Value::Bool(_) => match text.trim().to_ascii_lowercase().as_str() {
             "true" | "t" | "1" | "yes" => Ok(Value::Bool(true)),
             "false" | "f" | "0" | "no" => Ok(Value::Bool(false)),
-            _ => Err(format!("“{text}” is not true or false")),
+            _ => Err(trf!("“{text}” is not true or false", text = text)),
         },
         Value::Json(_) => serde_json::from_str(text)
             .map(Value::Json)
-            .map_err(|e| format!("invalid JSON: {e}")),
-        Value::Bytes(_) => Err("binary values cannot be edited as text".into()),
+            .map_err(|e| trf!("invalid JSON: {err}", err = e)),
+        Value::Bytes(_) => Err(tr("binary values cannot be edited as text").into()),
         Value::Null | Value::Text(_) => Ok(Value::Text(text.to_string())),
     }
 }
@@ -1197,41 +1189,18 @@ pub fn format_stats_pill(stats: &SelectionStats, compact: bool) -> String {
     match &stats.kind {
         SelectionStatsKind::Numeric(n) => {
             if compact {
-                format!(
-                    "Σ {} · Sum {} · Avg {}",
-                    stats.column,
-                    format_stat_number(n.sum),
-                    format_stat_number(n.avg),
-                )
+                trf!("Σ {column} · Sum {sum} · Avg {avg}", column = stats.column, sum = format_stat_number(n.sum), avg = format_stat_number(n.avg))
             } else {
-                format!(
-                    "Σ {} · Sum {} · Avg {} · Min {} · Max {}",
-                    stats.column,
-                    format_stat_number(n.sum),
-                    format_stat_number(n.avg),
-                    format_stat_number(n.min),
-                    format_stat_number(n.max),
-                )
+                trf!("Σ {column} · Sum {sum} · Avg {avg} · Min {min} · Max {max}", column = stats.column, sum = format_stat_number(n.sum), avg = format_stat_number(n.avg), min = format_stat_number(n.min), max = format_stat_number(n.max))
             }
         }
         SelectionStatsKind::Categorical(c) => {
             if compact {
-                format!("{} · {} distinct", stats.column, thousands(c.distinct as u64))
+                trf!("{column} · {distinct} distinct", column = stats.column, distinct = thousands(c.distinct as u64))
             } else if c.null_count > 0 {
-                format!(
-                    "{} · {} non-null · {} distinct · {} NULL",
-                    stats.column,
-                    thousands(c.non_null as u64),
-                    thousands(c.distinct as u64),
-                    thousands(c.null_count as u64),
-                )
+                trf!("{column} · {non_null} non-null · {distinct} distinct · {nulls} NULL", column = stats.column, non_null = thousands(c.non_null as u64), distinct = thousands(c.distinct as u64), nulls = thousands(c.null_count as u64))
             } else {
-                format!(
-                    "{} · {} non-null · {} distinct",
-                    stats.column,
-                    thousands(c.non_null as u64),
-                    thousands(c.distinct as u64),
-                )
+                trf!("{column} · {non_null} non-null · {distinct} distinct", column = stats.column, non_null = thousands(c.non_null as u64), distinct = thousands(c.distinct as u64))
             }
         }
     }
@@ -1240,25 +1209,8 @@ pub fn format_stats_pill(stats: &SelectionStats, compact: bool) -> String {
 /// Formats `stats` as a full multi-line hover tooltip.
 pub fn format_stats_tooltip(stats: &SelectionStats) -> String {
     match &stats.kind {
-        SelectionStatsKind::Numeric(n) => format!(
-            "{} ({} selected, {} non-null, {} NULL)\nSum: {}\nAvg: {}\nMin: {}\nMax: {}",
-            stats.column,
-            thousands(n.count as u64),
-            thousands(n.non_null as u64),
-            thousands(n.null_count as u64),
-            format_stat_number(n.sum),
-            format_stat_number(n.avg),
-            format_stat_number(n.min),
-            format_stat_number(n.max),
-        ),
-        SelectionStatsKind::Categorical(c) => format!(
-            "{} ({} selected, {} non-null, {} NULL)\nDistinct: {}",
-            stats.column,
-            thousands(c.count as u64),
-            thousands(c.non_null as u64),
-            thousands(c.null_count as u64),
-            thousands(c.distinct as u64),
-        ),
+        SelectionStatsKind::Numeric(n) => trf!("{column} ({selected} selected, {non_null} non-null, {nulls} NULL)\nSum: {sum}\nAvg: {avg}\nMin: {min}\nMax: {max}", column = stats.column, selected = thousands(n.count as u64), non_null = thousands(n.non_null as u64), nulls = thousands(n.null_count as u64), sum = format_stat_number(n.sum), avg = format_stat_number(n.avg), min = format_stat_number(n.min), max = format_stat_number(n.max)),
+        SelectionStatsKind::Categorical(c) => trf!("{column} ({selected} selected, {non_null} non-null, {nulls} NULL)\nDistinct: {distinct}", column = stats.column, selected = thousands(c.count as u64), non_null = thousands(c.non_null as u64), nulls = thousands(c.null_count as u64), distinct = thousands(c.distinct as u64)),
     }
 }
 

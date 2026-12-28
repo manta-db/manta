@@ -2,6 +2,8 @@
 //! are saved. The rules are in `manta_app::keyvalue::value`; this view has the text box, the reads
 //! and the writes. `keyvalue_grid` draws the rows.
 
+use manta_app::i18n::{mark, tr};
+use manta_app::trf;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -191,10 +193,10 @@ impl KeyValueEditor {
         let mut input = |placeholder: &'static str| {
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
         };
-        let name = input("Name");
-        let score = input("Score");
-        let entry_id = input("ID (empty: the server chooses)");
-        let filter = input("Filter");
+        let name = input(tr("Name"));
+        let score = input(tr("Score"));
+        let entry_id = input(tr("ID (empty: the server chooses)"));
+        let filter = input(tr("Filter"));
         let text = cx.new(|cx| TextareaState::new(window, cx));
         let mut input_events: Vec<_> = [&name, &score, &entry_id]
             .into_iter()
@@ -385,9 +387,7 @@ impl KeyValueEditor {
         self.read_abort = Some(job.abort_handle());
         self.read_task = Some(cx.spawn(async move |this, cx| {
             let page = job.await.unwrap_or_else(|e| {
-                Err(MantaError::Connection(format!(
-                    "Background read failed: {e}"
-                )))
+                Err(MantaError::Connection(trf!("Background read failed: {err}", err = e)))
             });
             this.update(cx, |this, cx| this.finish_read(ticket, page, cx))
                 .ok();
@@ -501,7 +501,7 @@ impl KeyValueEditor {
         if self.access() == AccessMode::ReadOnly {
             Some(SaveBlock::ReadOnly.message())
         } else if self.old_driver {
-            Some("The connection settings have changed. Wait for the new connection.")
+            Some(tr("The connection settings have changed. Wait for the new connection."))
         } else {
             None
         }
@@ -512,9 +512,9 @@ impl KeyValueEditor {
         self.write_block().or(if self.saving() {
             Some(SaveBlock::Saving.message())
         } else if self.gone {
-            Some("This key no longer exists.")
+            Some(tr("This key no longer exists."))
         } else if self.value.detached() {
-            Some("The connection settings have changed. Refresh the value.")
+            Some(tr("The connection settings have changed. Refresh the value."))
         } else {
             None
         })
@@ -543,10 +543,10 @@ impl KeyValueEditor {
     fn text_block(&self) -> Option<&'static str> {
         self.edit_block().or(match (&self.target, self.kv_type()?) {
             (Some(Target::Row(_)), KvType::Set) => {
-                Some("A member cannot be changed. Delete it and add another one.")
+                Some(tr("A member cannot be changed. Delete it and add another one."))
             }
-            (Some(Target::Row(_)), KvType::ZSet) => Some("Only the score can be changed."),
-            (Some(Target::Row(_)), KvType::Stream) => Some("An entry cannot be changed."),
+            (Some(Target::Row(_)), KvType::ZSet) => Some(tr("Only the score can be changed.")),
+            (Some(Target::Row(_)), KvType::Stream) => Some(tr("An entry cannot be changed.")),
             _ => None,
         })
     }
@@ -558,7 +558,7 @@ impl KeyValueEditor {
             .then(|| self.value.whole())
             .flatten()
             .map(|whole| {
-                let text = whole.as_utf8().ok_or("The document is not UTF-8 text.")?;
+                let text = whole.as_utf8().ok_or(tr("The document is not UTF-8 text."))?;
                 JsonTree::parse(text.into())
             });
         self.show_nodes();
@@ -660,7 +660,7 @@ impl KeyValueEditor {
     /// text stays: the user did not say whether to add it.
     fn leave_input(&mut self, cx: &mut Context<Self>) -> bool {
         if self.typed && self.is_new() {
-            self.input_error = Some("Add the new value first, or cancel it.".into());
+            self.input_error = Some(tr("Add the new value first, or cancel it.").into());
             cx.notify();
             return false;
         }
@@ -689,7 +689,7 @@ impl KeyValueEditor {
                 (Some(ix), Some(Ok(tree))) => {
                     self.value.edit_node(access, tree, ix, format, &input)
                 }
-                _ => Err("This part of the document is gone.".into()),
+                _ => Err(tr("This part of the document is gone.").into()),
             },
             Target::New => self.add(&input, pressed_add, cx),
             Target::NewIn(id) => self.add_in(*id, &input, cx),
@@ -728,14 +728,14 @@ impl KeyValueEditor {
     /// Stages the document with a new part inside the node `id`.
     fn add_in(&mut self, id: u64, input: &str, cx: &App) -> Result<(), String> {
         let new = parse_text(self.format, input)?;
-        let new = new.as_utf8().ok_or("A JSON document must be UTF-8 text.")?;
+        let new = new.as_utf8().ok_or(tr("A JSON document must be UTF-8 text."))?;
         let (Some(ix), Some(Ok(tree))) = (self.node(id), &self.tree) else {
-            return Err("This part of the document is gone.".into());
+            return Err(tr("This part of the document is gone.").into());
         };
         let is_object = tree.nodes()[ix].kind == JsonKind::Object;
         let name = self.name.read(cx).value();
         if is_object && name.is_empty() {
-            return Err("A field needs a name.".into());
+            return Err(tr("A field needs a name.").into());
         }
         let document = tree.add(ix, is_object.then_some(name.as_ref()), new)?;
         self.value
@@ -747,7 +747,7 @@ impl KeyValueEditor {
         let name = self.name.read(cx).value();
         let input = self.text.read(cx).value();
         let field = match parse_text(self.format, &input) {
-            _ if name.is_empty() => Err("A field needs a name.".into()),
+            _ if name.is_empty() => Err(tr("A field needs a name.").into()),
             value => value.map(|value| (text_bytes(&name), value)),
         };
         match field {
@@ -1014,7 +1014,7 @@ impl KeyValueEditor {
             self.format = TextFormat::Hex;
             let hex = show_text(TextFormat::Hex, &bytes).unwrap_or_default();
             self.text.update(cx, |s, cx| s.set_value(hex, window, cx));
-            self.input_error = Some("The text box would change this value, so it is Hex.".into());
+            self.input_error = Some(tr("The text box would change this value, so it is Hex.").into());
         }
         self.shown = self.text.read(cx).text().clone();
     }
@@ -1092,7 +1092,7 @@ impl KeyValueEditor {
                 return self.reload(cx);
             }
             Ok(KvApplyOutcome::Conflict { reason }) => {
-                format!("Nothing was saved, because the key has changed: {reason}.")
+                trf!("Nothing was saved, because the key has changed: {reason}.", reason = reason)
             }
             Err(error) => error,
         };
@@ -1126,23 +1126,23 @@ impl KeyValueEditor {
         if let Some(meta) = self.value.meta().filter(|_| !self.gone).cloned() {
             facts.push(meta.length());
             facts.push(match self.value.ttl_at(Instant::now()) {
-                KeyTtl::Persistent => "No expiry".into(),
-                KeyTtl::Expired => "Expired".into(),
-                left => format!("TTL {}", self.ttl_text(left, cx)),
+                KeyTtl::Persistent => tr("No expiry").into(),
+                KeyTtl::Expired => tr("Expired").into(),
+                left => trf!("TTL {time}", time = self.ttl_text(left, cx)),
             });
             facts.retain(|fact| !fact.is_empty());
             more.extend(meta.encoding);
             more.extend(
                 meta.memory_bytes
-                    .map(|n| format!("{} in memory", format_bytes(n))),
+                    .map(|n| trf!("{size} in memory", size = format_bytes(n))),
             );
         }
         let edit_ttl = (!facts.is_empty()).then(|| {
             let (view, key, block) = (self.view.clone(), key.clone(), self.action_block());
-            ghost_button("kv-ttl-edit", "Edit", None)
+            ghost_button("kv-ttl-edit", tr("Edit"), None)
                 .size(ButtonSize::Compact)
-                .accessibility_label("Edit TTL")
-                .tooltip(block.unwrap_or("Edit TTL"))
+                .accessibility_label(tr("Edit TTL"))
+                .tooltip(block.unwrap_or(tr("Edit TTL")))
                 .disabled(block.is_some())
                 .on_click(move |_, window, cx| {
                     view.update(cx, |view, cx| {
@@ -1198,7 +1198,7 @@ impl KeyValueEditor {
                     ),
             )
             .child(
-                icon_button("kv-value-refresh", IconName::RefreshCw, "Refresh the value")
+                icon_button("kv-value-refresh", IconName::RefreshCw, tr("Refresh the value"))
                     .size(ButtonSize::IconSm)
                     .disabled(self.saving())
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
@@ -1206,7 +1206,7 @@ impl KeyValueEditor {
                     })),
             )
             .child(
-                icon_button("kv-key-actions", IconName::Ellipsis, "Key actions")
+                icon_button("kv-key-actions", IconName::Ellipsis, tr("Key actions"))
                     .size(ButtonSize::IconSm)
                     .dropdown_menu_with_anchor(
                         Anchor::TopRight,
@@ -1218,8 +1218,8 @@ impl KeyValueEditor {
     /// What went wrong, with the way out of it.
     fn render_notice(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
         let label = match self.has_edits() {
-            true => "Discard and reload",
-            false => "Reload",
+            true => tr("Discard and reload"),
+            false => tr("Reload"),
         };
         let discard = || {
             outline_button("kv-discard-reload", label, None)
@@ -1231,14 +1231,14 @@ impl KeyValueEditor {
         } else if self.value.detached() && !self.saving() {
             let text = match self.has_edits() {
                 true => SaveBlock::ConnectionChanged.message(),
-                false => "The connection settings have changed since this value was read.",
+                false => tr("The connection settings have changed since this value was read."),
             };
             (p.warning, text.into(), discard())
         } else {
             let error = self.value.error.as_ref().filter(|_| !self.gone)?;
             let retry = match self.has_edits() && !self.value.can_load_more() {
                 true => discard(),
-                false => outline_button("kv-value-retry", "Retry", None)
+                false => outline_button("kv-value-retry", tr("Retry"), None)
                     .size(ButtonSize::Compact)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.load_more(cx))),
             };
@@ -1263,16 +1263,16 @@ impl KeyValueEditor {
     /// Filter and Add of a collection.
     fn render_tools(&self, scope: Option<FilterScope>, p: &Palette, cx: &mut Context<Self>) -> Div {
         let add = match self.kv_type() {
-            Some(KvType::Hash) => "Add field",
-            Some(KvType::List) => "Add item",
-            Some(KvType::Stream) => "Add entry",
-            _ => "Add member",
+            Some(KvType::Hash) => tr("Add field"),
+            Some(KvType::List) => tr("Add item"),
+            Some(KvType::Stream) => tr("Add entry"),
+            _ => tr("Add member"),
         };
         sub_strip_frame(p)
             .when_some(scope, |d, scope| {
                 let hint = match scope {
                     FilterScope::Server => None,
-                    FilterScope::LoadedItems => Some("Searches the loaded items only"),
+                    FilterScope::LoadedItems => Some(tr("Searches the loaded items only")),
                 };
                 d.child(
                     div().flex_1().min_w(ui_rem(80.)).child(
@@ -1310,13 +1310,13 @@ impl KeyValueEditor {
             return None;
         }
         let text = match self.value.filter() {
-            "" => format!("Partly loaded, {} in all", meta.length()),
-            _ => "More may match".into(),
+            "" => trf!("Partly loaded, {length} in all", length = meta.length()),
+            _ => tr("More may match").into(),
         };
         let label = match (loading, is_string) {
-            (true, _) => "Loading…",
-            (false, true) => "Load all",
-            (false, false) => "Load more",
+            (true, _) => tr("Loading…"),
+            (false, true) => tr("Load all"),
+            (false, false) => tr("Load more"),
         };
         Some(
             div()
@@ -1367,7 +1367,7 @@ impl KeyValueEditor {
             .font_family(mono_font(cx))
             .text_size(px(mono_font_size(cx)))
             .child(
-                row(["Group", "Consumers", "Pending", "Last ID"].map(String::from))
+                row([tr("Group"), tr("Consumers"), tr("Pending"), tr("Last ID")].map(String::from))
                     .text_color(rgb(p.muted)),
             )
             .children(groups.iter().map(|group| {
@@ -1388,7 +1388,7 @@ impl KeyValueEditor {
                     div().flex().child(
                         ghost_button(
                             "kv-groups-toggle",
-                            format!("Consumer groups ({})", groups.len()),
+                            trf!("Consumer groups ({count})", count = groups.len()),
                             Some(icon),
                         )
                         .size(ButtonSize::Compact)
@@ -1413,32 +1413,32 @@ impl KeyValueEditor {
         let title = match target {
             Target::Whole => None,
             Target::Row(KvElement::Field(name) | KvElement::Member(name)) => Some(cell_text(name)),
-            Target::Row(KvElement::Index(index)) => Some(format!("Item {index}")),
-            Target::Row(KvElement::EntryId(id)) => Some(format!("Entry {id}")),
+            Target::Row(KvElement::Index(index)) => Some(trf!("Item {index}", index = index)),
+            Target::Row(KvElement::EntryId(id)) => Some(trf!("Entry {id}", id = id)),
             Target::Row(KvElement::Whole) => None,
             Target::Node(id) => match (self.node(*id), &self.tree) {
                 (Some(ix), Some(Ok(tree))) if ix > 0 => Some(tree.nodes()[ix].label.clone()),
-                _ => Some("Document".into()),
+                _ => Some(tr("Document").into()),
             },
             Target::New => Some(
                 match kv_type {
-                    Some(KvType::Hash) => "New field",
-                    Some(KvType::List) => "New item",
-                    Some(KvType::Stream) => "New entry",
-                    _ => "New member",
+                    Some(KvType::Hash) => tr("New field"),
+                    Some(KvType::List) => tr("New item"),
+                    Some(KvType::Stream) => tr("New entry"),
+                    _ => tr("New member"),
                 }
                 .into(),
             ),
-            Target::NewIn(_) => Some("New value".into()),
+            Target::NewIn(_) => Some(tr("New value").into()),
         };
         let formats = [
-            (TextFormat::Text, "Text"),
+            (TextFormat::Text, mark("Text")),
             (TextFormat::Json, "JSON"),
-            (TextFormat::Hex, "Hex"),
+            (TextFormat::Hex, mark("Hex")),
         ]
         .map(|(format, label)| {
             MantaButton::new(label)
-                .label(label)
+                .label(tr(label))
                 .ghost()
                 .selected(self.format == format)
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -1466,7 +1466,7 @@ impl KeyValueEditor {
             .child(segmented_switch(p, formats))
             .when(matches!(target, Target::Row(_) | Target::Node(_)), |d| {
                 d.child(
-                    icon_button("kv-pane-close", IconName::X, "Close")
+                    icon_button("kv-pane-close", IconName::X, tr("Close"))
                         .size(ButtonSize::IconSm)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.open(None, cx);
@@ -1495,9 +1495,9 @@ impl KeyValueEditor {
             (Target::New, Some(KvType::ZSet)) => Some(line().child(input(&self.score))),
             (Target::New, Some(KvType::List)) => Some(line().child(segmented_switch(
                 p,
-                [(false, "At the end"), (true, "At the front")].map(|(front, label)| {
+                [(false, mark("At the end")), (true, mark("At the front"))].map(|(front, label)| {
                     MantaButton::new(label)
-                        .label(label)
+                        .label(tr(label))
                         .ghost()
                         .selected(self.at_front == front)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1511,7 +1511,7 @@ impl KeyValueEditor {
                     .child(input(&self.entry_id))
                     .child(name())
                     .child(
-                        outline_button("kv-entry-field", "Next field", None).on_click(
+                        outline_button("kv-entry-field", tr("Next field"), None).on_click(
                             cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.next_entry_field(window, cx);
                             }),
@@ -1542,7 +1542,7 @@ impl KeyValueEditor {
                         }))
                 })))
             }
-            _ if is_score_row => Some(line().child("Score").child(input(&self.score))),
+            _ if is_score_row => Some(line().child(tr("Score")).child(input(&self.score))),
             _ => None,
         };
         let added = (target == &Target::New && !self.entry_fields.is_empty()).then(|| {
@@ -1555,7 +1555,7 @@ impl KeyValueEditor {
                 )
                 .size(ButtonSize::Compact)
                 .max_w_full()
-                .tooltip("Remove this field")
+                .tooltip(tr("Remove this field"))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.entry_fields.remove(ix);
                     this.input_changed(cx);
@@ -1584,7 +1584,7 @@ impl KeyValueEditor {
                             .text_size(px(mono_font_size(cx)))
                             .h(relative(1.))
                             .readonly(block.is_some())
-                            .aria_label("Value"),
+                            .aria_label(tr("Value")),
                     ),
             )
             .children(
@@ -1602,7 +1602,7 @@ impl KeyValueEditor {
                     line()
                         .justify_end()
                         .child(
-                            ghost_button("kv-new-cancel", "Cancel", None).on_click(cx.listener(
+                            ghost_button("kv-new-cancel", tr("Cancel"), None).on_click(cx.listener(
                                 |this, _: &ClickEvent, window, cx| {
                                     this.grid_focus.focus(window, cx);
                                     this.cancel_new(cx);
@@ -1610,7 +1610,7 @@ impl KeyValueEditor {
                             )),
                         )
                         .child(
-                            outline_button("kv-new-add", "Add", None)
+                            outline_button("kv-new-add", tr("Add"), None)
                                 .disabled(self.edit_block().is_some())
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     if this.stage_input(true, cx) {
@@ -1636,11 +1636,11 @@ impl KeyValueEditor {
             KvType::Other(name) => {
                 return empty_view(
                     IconName::Key,
-                    format!("Manta cannot show values of the type {name}"),
+                    trf!("Manta cannot show values of the type {type_name}", type_name = name),
                     cx,
                 )
                 .child(
-                    outline_button("kv-open-query", "Open in Query", None).on_click(cx.listener(
+                    outline_button("kv-open-query", tr("Open in Query"), None).on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
                             if let Some(key) = &this.key {
                                 let command = read_command(key, &KvType::Other(String::new()));
@@ -1658,9 +1658,9 @@ impl KeyValueEditor {
                     .into_any_element();
             }
             KvType::Json => {
-                let modes = [(false, "Tree"), (true, "Raw")].map(|(raw, label)| {
+                let modes = [(false, mark("Tree")), (true, mark("Raw"))].map(|(raw, label)| {
                     MantaButton::new(label)
-                        .label(label)
+                        .label(tr(label))
                         .ghost()
                         .selected(self.raw_json == raw)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1682,9 +1682,9 @@ impl KeyValueEditor {
                     column().track_focus(&self.grid_focus)
                 } else {
                     let text = match self.value.filter() {
-                        "" => "No entries",
-                        _ if self.value.fully_loaded() => "Nothing matches",
-                        _ => "Nothing matches so far",
+                        "" => tr("No entries"),
+                        _ if self.value.fully_loaded() => tr("Nothing matches"),
+                        _ => tr("Nothing matches so far"),
                     };
                     // Ctrl+S needs a focus also without rows.
                     column()
@@ -1752,7 +1752,9 @@ impl KeyValueEditor {
                 div()
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
-                    .children((hidden > 0).then(|| format!("{hidden} more commands. ")))
+                    .children((hidden > 0).then(|| {
+                        format!("{} ", trf!("{count} more commands.", count = hidden))
+                    }))
                     .child(preview.note.clone()),
             )
     }
@@ -1761,7 +1763,7 @@ impl KeyValueEditor {
         let (count, saving) = (self.edit_count(), self.saving());
         let block = self.save_block();
         let (color, status) = match block {
-            _ if saving => (p.muted, "Saving…".into()),
+            _ if saving => (p.muted, tr("Saving…").into()),
             Some(SaveBlock::ReadOnly | SaveBlock::TooLarge | SaveBlock::PartlyLoaded)
                 if count > 0 =>
             {
@@ -1770,9 +1772,9 @@ impl KeyValueEditor {
             _ if self.access() == AccessMode::ReadOnly => {
                 (p.muted, SaveBlock::ReadOnly.message().into())
             }
-            _ if count == 1 => (p.staged_text, "1 change".into()),
-            _ if count > 1 => (p.staged_text, format!("{count} changes")),
-            _ => (p.muted, "No changes".into()),
+            _ if count == 1 => (p.staged_text, tr("1 change").into()),
+            _ if count > 1 => (p.staged_text, trf!("{count} changes", count = count)),
+            _ => (p.muted, tr("No changes").into()),
         };
         pane_footer_frame(p)
             .border_t_1()
@@ -1787,7 +1789,7 @@ impl KeyValueEditor {
             )
             .when(count > 0, |d| {
                 d.child(
-                    ghost_button("kv-preview", "Preview", None)
+                    ghost_button("kv-preview", tr("Preview"), None)
                         .size(ButtonSize::Compact)
                         .selected(self.preview.is_some())
                         .disabled(saving)
@@ -1796,13 +1798,13 @@ impl KeyValueEditor {
                         })),
                 )
                 .child(
-                    ghost_button("kv-discard", "Discard", None)
+                    ghost_button("kv-discard", tr("Discard"), None)
                         .size(ButtonSize::Compact)
                         .disabled(saving)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.discard(cx))),
                 )
                 .child(
-                    primary_button("kv-save", "Save", None)
+                    primary_button("kv-save", tr("Save"), None)
                         .size(ButtonSize::Compact)
                         .disabled(block.is_some())
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save(cx))),
@@ -1815,7 +1817,7 @@ impl Render for KeyValueEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         let Some(key) = self.key.clone() else {
-            return empty_view(IconName::Key, "Select a key", cx);
+            return empty_view(IconName::Key, tr("Select a key"), cx);
         };
         if self.refill {
             self.fill(window, cx);
@@ -1829,10 +1831,10 @@ impl Render for KeyValueEditor {
         let kv_type = self.kv_type().cloned();
         let body = match kv_type {
             _ if self.gone && !self.has_edits() => {
-                empty_view(IconName::Key, "This key no longer exists", cx).into_any_element()
+                empty_view(IconName::Key, tr("This key no longer exists"), cx).into_any_element()
             }
             Some(kv_type) => self.render_body(&kv_type, &p, window, cx),
-            None if self.value.loading() => empty_state(&p, "Loading…").into_any_element(),
+            None if self.value.loading() => empty_state(&p, tr("Loading…")).into_any_element(),
             None => div().flex_1().into_any_element(),
         };
         let editable = !self.gone && !matches!(self.kv_type(), Some(KvType::Other(_)) | None);

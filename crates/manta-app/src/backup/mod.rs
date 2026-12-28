@@ -8,6 +8,8 @@ pub mod sqlite;
 pub mod temp_secrets;
 pub mod tools;
 
+use crate::i18n::tr;
+use crate::trf;
 pub use dialect::{
     BackupDialect, BackupStrategy, InteractiveCliDialect, backup_dialect, interactive_cli_dialect,
 };
@@ -73,14 +75,14 @@ impl BackupFormat {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::SqlPlain => "Plain SQL (.sql)",
-            Self::SqlGzip => "Gzip SQL (.sql.gz)",
-            Self::PgCustom => "Custom archive (.dump)",
-            Self::SqliteFile => "SQLite file (.db)",
-            Self::DuckDbFile => "DuckDB file (.duckdb)",
-            Self::MongoArchive => "MongoDB archive (.archive)",
-            Self::MongoArchiveGzip => "Gzip MongoDB archive (.archive.gz)",
-            Self::KeyValueDump => "Key-value backup (.mkv.gz)",
+            Self::SqlPlain => tr("Plain SQL (.sql)"),
+            Self::SqlGzip => tr("Gzip SQL (.sql.gz)"),
+            Self::PgCustom => tr("Custom archive (.dump)"),
+            Self::SqliteFile => tr("SQLite file (.db)"),
+            Self::DuckDbFile => tr("DuckDB file (.duckdb)"),
+            Self::MongoArchive => tr("MongoDB archive (.archive)"),
+            Self::MongoArchiveGzip => tr("Gzip MongoDB archive (.archive.gz)"),
+            Self::KeyValueDump => tr("Key-value backup (.mkv.gz)"),
         }
     }
 
@@ -114,14 +116,14 @@ pub enum RestoreFormat {
 impl RestoreFormat {
     pub fn label(self) -> &'static str {
         match self {
-            Self::SqlPlain => "Plain SQL script",
-            Self::SqlGzip => "Gzip SQL script",
-            Self::PgArchive => "PostgreSQL archive (pg_restore)",
-            Self::SqliteFile => "SQLite database file",
-            Self::DuckDbFile => "DuckDB database file",
-            Self::MongoArchive => "MongoDB archive (mongorestore)",
-            Self::MongoArchiveGzip => "Gzip MongoDB archive (mongorestore)",
-            Self::KeyValueDump => "Key-value backup",
+            Self::SqlPlain => tr("Plain SQL script"),
+            Self::SqlGzip => tr("Gzip SQL script"),
+            Self::PgArchive => tr("PostgreSQL archive (pg_restore)"),
+            Self::SqliteFile => tr("SQLite database file"),
+            Self::DuckDbFile => tr("DuckDB database file"),
+            Self::MongoArchive => tr("MongoDB archive (mongorestore)"),
+            Self::MongoArchiveGzip => tr("Gzip MongoDB archive (mongorestore)"),
+            Self::KeyValueDump => tr("Key-value backup"),
         }
     }
 }
@@ -231,8 +233,8 @@ impl BackupProgress {
         match self.keys_total.load(Ordering::Relaxed) {
             0 if keys == 0 => None,
             // Keys can expire or be deleted after a backup has read them.
-            total if total < keys => Some(format!("{} keys", thousands(keys))),
-            total => Some(format!("{} of {} keys", thousands(keys), thousands(total))),
+            total if total < keys => Some(trf!("{count} keys", count = thousands(keys))),
+            total => Some(trf!("{count} of {total} keys", count = thousands(keys), total = thousands(total))),
         }
     }
 
@@ -321,32 +323,40 @@ impl fmt::Display for BackupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ReadOnlyConnection => {
-                f.write_str("Cannot restore onto a read-only connection")
+                f.write_str(tr("Cannot restore onto a read-only connection"))
             }
             Self::ToolNotFound { tool, hint } => {
-                write!(f, "Required CLI tool '{tool}' was not found. {hint}")
+                f.write_str(&trf!(
+                    "Required CLI tool '{tool}' was not found. {hint}",
+                    tool = tool,
+                    hint = hint,
+                ))
             }
             Self::InvalidOptions(msg) => f.write_str(msg),
             Self::UnsupportedFormat(msg) => f.write_str(msg),
             Self::SqlCipherUnsupported => f.write_str(
-                "Backup & restore is not supported for SQLCipher-encrypted SQLite databases",
+                tr("Backup & restore is not supported for SQLCipher-encrypted SQLite databases"),
             ),
             Self::InMemoryUnsupported => {
-                f.write_str("Backup & restore is not supported for in-memory databases")
+                f.write_str(tr("Backup & restore is not supported for in-memory databases"))
             }
-            Self::Cancelled => f.write_str("Operation cancelled"),
+            Self::Cancelled => f.write_str(tr("Operation cancelled")),
             Self::Incomplete { message, .. } => f.write_str(message),
             Self::ProcessFailed {
                 exit_code,
                 stderr_tail,
             } => {
                 let code = exit_code
-                    .map(|c| format!("exit code {c}"))
-                    .unwrap_or_else(|| "terminated by signal".to_string());
+                    .map(|c| trf!("exit code {code}", code = c))
+                    .unwrap_or_else(|| tr("terminated by signal").to_string());
                 if stderr_tail.trim().is_empty() {
-                    write!(f, "Database tool failed ({code})")
+                    f.write_str(&trf!("Database tool failed ({code})", code = code))
                 } else {
-                    write!(f, "Database tool failed ({code}): {stderr_tail}")
+                    f.write_str(&trf!(
+                        "Database tool failed ({code}): {output}",
+                        code = code,
+                        output = stderr_tail,
+                    ))
                 }
             }
             Self::Io(msg) => f.write_str(msg),
@@ -450,9 +460,9 @@ pub(super) fn copy_file_with_cancel(
     use std::io::Write;
 
     let mut src = std::fs::File::open(src_path)
-        .map_err(|e| BackupError::Io(format!("cannot open source file: {e}")))?;
+        .map_err(|e| BackupError::Io(trf!("cannot open source file: {err}", err = e)))?;
     let mut dst = std::fs::File::create(dst_path)
-        .map_err(|e| BackupError::Io(format!("cannot create staging file: {e}")))?;
+        .map_err(|e| BackupError::Io(trf!("cannot create staging file: {err}", err = e)))?;
     let mut buf = [0u8; 64 * 1024];
     let mut total: u64 = 0;
     loop {
@@ -463,21 +473,21 @@ pub(super) fn copy_file_with_cancel(
         }
         let n = src.read(&mut buf).map_err(|e| {
             let _ = std::fs::remove_file(dst_path);
-            BackupError::Io(format!("read file failed: {e}"))
+            BackupError::Io(trf!("read file failed: {err}", err = e))
         })?;
         if n == 0 {
             break;
         }
         dst.write_all(&buf[..n]).map_err(|e| {
             let _ = std::fs::remove_file(dst_path);
-            BackupError::Io(format!("write staging file failed: {e}"))
+            BackupError::Io(trf!("write staging file failed: {err}", err = e))
         })?;
         total += n as u64;
         progress.add_bytes(n as u64);
     }
     dst.sync_all().map_err(|e| {
         let _ = std::fs::remove_file(dst_path);
-        BackupError::Io(format!("sync staging file failed: {e}"))
+        BackupError::Io(trf!("sync staging file failed: {err}", err = e))
     })?;
     Ok(total)
 }
@@ -502,9 +512,9 @@ pub fn parse_mongo_archive_source_dbs(reader: &mut dyn Read) -> Result<Vec<Strin
     let mut magic = [0u8; 4];
     reader
         .read_exact(&mut magic)
-        .map_err(|e| format!("Cannot read MongoDB archive magic header: {e}"))?;
+        .map_err(|e| trf!("Cannot read MongoDB archive magic header: {err}", err = e))?;
     if !is_mongo_archive_magic(&magic) {
-        return Err("File does not have a valid MongoDB archive magic header".into());
+        return Err(tr("File does not have a valid MongoDB archive magic header").into());
     }
 
     let mut dbs = BTreeSet::new();
@@ -520,17 +530,15 @@ pub fn parse_mongo_archive_source_dbs(reader: &mut dyn Read) -> Result<Vec<Strin
         }
         let doc_size = i32::from_le_bytes(size_buf);
         if doc_size < 5 || (doc_size as usize) > MAX_PRELUDE_DOC_BYTES {
-            return Err(format!(
-                "Invalid BSON document size ({doc_size}) in MongoDB archive prelude"
-            ));
+            return Err(trf!("Invalid BSON document size ({size}) in MongoDB archive prelude", size = doc_size));
         }
         let mut buf = vec![0u8; doc_size as usize];
         buf[..4].copy_from_slice(&size_buf);
         reader
             .read_exact(&mut buf[4..])
-            .map_err(|e| format!("Truncated BSON document in MongoDB archive prelude: {e}"))?;
+            .map_err(|e| trf!("Truncated BSON document in MongoDB archive prelude: {err}", err = e))?;
         if *buf.last().unwrap_or(&1) != 0 {
-            return Err("Malformed BSON document in MongoDB archive prelude (missing NUL terminator)".into());
+            return Err(tr("Malformed BSON document in MongoDB archive prelude (missing NUL terminator)").into());
         }
         // Document 0 is the archive Header; subsequent documents are CollectionMetadata docs.
         if doc_idx > 0
@@ -549,12 +557,12 @@ fn read_exact_or_eof(reader: &mut dyn Read, buf: &mut [u8]) -> Result<bool, Stri
     while filled < buf.len() {
         let n = reader
             .read(&mut buf[filled..])
-            .map_err(|e| format!("Cannot read MongoDB archive prelude: {e}"))?;
+            .map_err(|e| trf!("Cannot read MongoDB archive prelude: {err}", err = e))?;
         if n == 0 {
             if filled == 0 {
                 return Ok(false);
             }
-            return Err("Unexpected EOF while reading MongoDB archive prelude".into());
+            return Err(tr("Unexpected EOF while reading MongoDB archive prelude").into());
         }
         filled += n;
     }
@@ -570,9 +578,9 @@ fn extract_bson_string_field(doc: &[u8], target_key: &str) -> Result<Option<Stri
         let key_end = doc[pos..end]
             .iter()
             .position(|&b| b == 0)
-            .ok_or_else(|| "Unterminated BSON field name in archive prelude".to_string())?;
+            .ok_or_else(|| tr("Unterminated BSON field name in archive prelude").to_string())?;
         let key = std::str::from_utf8(&doc[pos..pos + key_end])
-            .map_err(|_| "Invalid UTF-8 BSON field name in archive prelude".to_string())?;
+            .map_err(|_| tr("Invalid UTF-8 BSON field name in archive prelude").to_string())?;
         pos += key_end + 1;
 
         match elem_type {
@@ -581,20 +589,20 @@ fn extract_bson_string_field(doc: &[u8], target_key: &str) -> Result<Option<Stri
                 pos = pos
                     .checked_add(8)
                     .filter(|&p| p <= end)
-                    .ok_or_else(|| "Truncated 8-byte BSON value in archive prelude".to_string())?;
+                    .ok_or_else(|| tr("Truncated 8-byte BSON value in archive prelude").to_string())?;
             }
             0x02 | 0x0D | 0x0E => {
                 // UTF-8 String, JS Code, Symbol
                 let s_len = read_bson_i32(doc, pos, end)?;
                 pos += 4;
                 if s_len < 1 || pos.checked_add(s_len as usize).is_none_or(|p| p > end) {
-                    return Err("Truncated BSON string in archive prelude".into());
+                    return Err(tr("Truncated BSON string in archive prelude").into());
                 }
                 let raw = &doc[pos..pos + (s_len as usize) - 1];
                 pos += s_len as usize;
                 if elem_type == 0x02 && key == target_key {
                     let s = std::str::from_utf8(raw)
-                        .map_err(|_| "Invalid UTF-8 database name in archive prelude".to_string())?;
+                        .map_err(|_| tr("Invalid UTF-8 database name in archive prelude").to_string())?;
                     return Ok(Some(s.to_string()));
                 }
             }
@@ -602,7 +610,7 @@ fn extract_bson_string_field(doc: &[u8], target_key: &str) -> Result<Option<Stri
                 // Embedded Document, Array, Code with Scope (size includes the 4-byte length)
                 let sub_len = read_bson_i32(doc, pos, end)?;
                 if sub_len < 5 || pos.checked_add(sub_len as usize).is_none_or(|p| p > end) {
-                    return Err("Truncated embedded BSON document in archive prelude".into());
+                    return Err(tr("Truncated embedded BSON document in archive prelude").into());
                 }
                 pos += sub_len as usize;
             }
@@ -615,7 +623,7 @@ fn extract_bson_string_field(doc: &[u8], target_key: &str) -> Result<Option<Stri
                         .checked_add(1 + bin_len as usize)
                         .is_none_or(|p| p > end)
                 {
-                    return Err("Truncated BSON binary value in archive prelude".into());
+                    return Err(tr("Truncated BSON binary value in archive prelude").into());
                 }
                 pos += 1 + bin_len as usize;
             }
@@ -627,14 +635,14 @@ fn extract_bson_string_field(doc: &[u8], target_key: &str) -> Result<Option<Stri
                 pos = pos
                     .checked_add(12)
                     .filter(|&p| p <= end)
-                    .ok_or_else(|| "Truncated BSON ObjectId in archive prelude".to_string())?;
+                    .ok_or_else(|| tr("Truncated BSON ObjectId in archive prelude").to_string())?;
             }
             0x08 => {
                 // Boolean (1 byte)
                 pos = pos
                     .checked_add(1)
                     .filter(|&p| p <= end)
-                    .ok_or_else(|| "Truncated BSON boolean in archive prelude".to_string())?;
+                    .ok_or_else(|| tr("Truncated BSON boolean in archive prelude").to_string())?;
             }
             0x0B => {
                 // Regex: two C-strings
@@ -642,7 +650,7 @@ fn extract_bson_string_field(doc: &[u8], target_key: &str) -> Result<Option<Stri
                     let nul = doc[pos..end]
                         .iter()
                         .position(|&b| b == 0)
-                        .ok_or_else(|| "Unterminated BSON regex in archive prelude".to_string())?;
+                        .ok_or_else(|| tr("Unterminated BSON regex in archive prelude").to_string())?;
                     pos += nul + 1;
                 }
             }
@@ -655,7 +663,7 @@ fn extract_bson_string_field(doc: &[u8], target_key: &str) -> Result<Option<Stri
                         .checked_add(s_len as usize + 12)
                         .is_none_or(|p| p > end)
                 {
-                    return Err("Truncated BSON DBPointer in archive prelude".into());
+                    return Err(tr("Truncated BSON DBPointer in archive prelude").into());
                 }
                 pos += s_len as usize + 12;
             }
@@ -664,19 +672,17 @@ fn extract_bson_string_field(doc: &[u8], target_key: &str) -> Result<Option<Stri
                 pos = pos
                     .checked_add(4)
                     .filter(|&p| p <= end)
-                    .ok_or_else(|| "Truncated BSON Int32 in archive prelude".to_string())?;
+                    .ok_or_else(|| tr("Truncated BSON Int32 in archive prelude").to_string())?;
             }
             0x13 => {
                 // Decimal128 (16 bytes)
                 pos = pos
                     .checked_add(16)
                     .filter(|&p| p <= end)
-                    .ok_or_else(|| "Truncated BSON Decimal128 in archive prelude".to_string())?;
+                    .ok_or_else(|| tr("Truncated BSON Decimal128 in archive prelude").to_string())?;
             }
             other => {
-                return Err(format!(
-                    "Unsupported BSON element type 0x{other:02x} in MongoDB archive prelude"
-                ));
+                return Err(trf!("Unsupported BSON element type 0x{type_code} in MongoDB archive prelude", type_code = format!("{:02x}", other)));
             }
         }
     }
@@ -685,7 +691,7 @@ fn extract_bson_string_field(doc: &[u8], target_key: &str) -> Result<Option<Stri
 
 fn read_bson_i32(doc: &[u8], pos: usize, end: usize) -> Result<i32, String> {
     if pos.checked_add(4).is_none_or(|p| p > end) {
-        return Err("Truncated BSON length in archive prelude".into());
+        return Err(tr("Truncated BSON length in archive prelude").into());
     }
     Ok(i32::from_le_bytes([
         doc[pos],
@@ -699,32 +705,32 @@ fn read_bson_i32(doc: &[u8], pos: usize, end: usize) -> Result<i32, String> {
 pub fn probe_restore_file(path: &Path, engine: EngineKind) -> Result<RestoreFileProbe, String> {
     let dialect = backup_dialect(engine)
         .as_supported()
-        .ok_or_else(|| format!("Restore is not supported for {engine:?}"))?;
-    let meta = std::fs::metadata(path).map_err(|e| format!("Cannot read file: {e}"))?;
+        .ok_or_else(|| trf!("Restore is not supported for {engine}", engine = format!("{:?}", engine)))?;
+    let meta = std::fs::metadata(path).map_err(|e| trf!("Cannot read file: {err}", err = e))?;
     if !meta.is_file() {
-        return Err("Selected path is not a regular file".into());
+        return Err(tr("Selected path is not a regular file").into());
     }
     let file_size = meta.len();
     if file_size == 0 {
-        return Err("Backup file is empty (0 bytes)".into());
+        return Err(tr("Backup file is empty (0 bytes)").into());
     }
 
-    let mut f = std::fs::File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
+    let mut f = std::fs::File::open(path).map_err(|e| trf!("Cannot open file: {err}", err = e))?;
     let mut header = [0u8; 265];
     let n = f
         .read(&mut header)
-        .map_err(|e| format!("Cannot read file header: {e}"))?;
+        .map_err(|e| trf!("Cannot read file header: {err}", err = e))?;
     let format = dialect.probe_restore_file(&header[..n], path)?;
     let source_databases = match format {
         RestoreFormat::MongoArchive => {
             f.seek(SeekFrom::Start(0))
-                .map_err(|e| format!("Cannot seek archive file: {e}"))?;
+                .map_err(|e| trf!("Cannot seek archive file: {err}", err = e))?;
             let mut reader = BufReader::new(f);
             parse_mongo_archive_source_dbs(&mut reader)?
         }
         RestoreFormat::MongoArchiveGzip => {
             f.seek(SeekFrom::Start(0))
-                .map_err(|e| format!("Cannot seek archive file: {e}"))?;
+                .map_err(|e| trf!("Cannot seek archive file: {err}", err = e))?;
             let mut decoder = GzDecoder::new(BufReader::new(f));
             parse_mongo_archive_source_dbs(&mut decoder)?
         }

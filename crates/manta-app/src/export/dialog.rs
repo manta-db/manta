@@ -1,5 +1,7 @@
 //! GUI-free model behind the Export dialog.
 
+use crate::i18n::tr;
+use crate::trf;
 use manta_core::connection::EngineKind;
 use manta_core::driver::{DataModel, ObjectSchema, ReadSource, SortDirection, SortSpec};
 use manta_core::keyvalue::KvBytes;
@@ -69,7 +71,7 @@ pub fn thousands(n: u64) -> String {
 pub fn progress_label(rows: u64, total: Option<u64>) -> String {
     match total {
         Some(total) => format!("{} / {}", thousands(rows), thousands(total)),
-        None => format!("{} rows", thousands(rows)),
+        None => trf!("{count} rows", count = thousands(rows)),
     }
 }
 
@@ -92,7 +94,7 @@ pub fn size_label(bytes: u64) -> String {
 /// `1 row`, `48,213 rows`.
 pub fn rows_word(n: u64) -> String {
     if n == 1 {
-        "1 row".into()
+        tr("1 row").into()
     } else {
         progress_label(n, None)
     }
@@ -104,10 +106,14 @@ pub fn failure_text(rows: Option<u64>, reason: &str) -> (String, String) {
     let reason = reason.trim_end_matches('.');
     match rows {
         Some(rows) if rows > 0 => (
-            format!("Export failed after {}", rows_word(rows)),
-            format!("{reason}. The partial file was removed."),
+            if rows == 1 {
+                tr("Export failed after 1 row").to_string()
+            } else {
+                trf!("Export failed after {count} rows", count = thousands(rows))
+            },
+            trf!("{reason}. The partial file was removed.", reason = reason),
         ),
-        _ => ("Export failed".to_string(), format!("{reason}.")),
+        _ => (tr("Export failed").to_string(), format!("{reason}.")),
     }
 }
 
@@ -169,7 +175,7 @@ impl ExportDialogModel {
     pub fn csv_document_notice(&self) -> Option<&'static str> {
         if self.is_document_engine() && self.settings.format == ExportFormat::Csv {
             Some(
-                "Columns are inferred in a single streaming pass from the first 500 documents. Nested objects and arrays are serialized as JSON.",
+                tr("Columns are inferred in a single streaming pass from the first 500 documents. Nested objects and arrays are serialized as JSON."),
             )
         } else {
             None
@@ -189,9 +195,9 @@ impl ExportDialogModel {
 
     pub fn title(&self) -> String {
         match &self.origin {
-            ExportOrigin::Table { object, .. } => format!("Export {object}"),
-            ExportOrigin::Query { .. } => "Export query result".to_string(),
-            ExportOrigin::Keys { .. } => "Export keys".to_string(),
+            ExportOrigin::Table { object, .. } => trf!("Export {table}", table = object),
+            ExportOrigin::Query { .. } => tr("Export query result").to_string(),
+            ExportOrigin::Keys { .. } => tr("Export keys").to_string(),
         }
     }
 
@@ -207,8 +213,8 @@ impl ExportDialogModel {
                 ..
             } => {
                 let label = match total {
-                    Some(n) => format!("All {} matching rows", thousands(*n)),
-                    None => "All matching rows".to_string(),
+                    Some(n) => trf!("All {count} matching rows", count = thousands(*n)),
+                    None => tr("All matching rows").to_string(),
                 };
                 let mut parts = Vec::new();
                 if let Some(f) = filter {
@@ -225,19 +231,15 @@ impl ExportDialogModel {
                             format!("{} {arrow}", s.column)
                         })
                         .collect();
-                    parts.push(format!("sorted by {}", keys.join(", ")));
+                    parts.push(trf!("sorted by {columns}", columns = keys.join(", ")));
                 }
                 let hint = (!parts.is_empty()).then(|| parts.join(" · "));
-                let page_hint = format!(
-                    "Rows {}–{}",
-                    thousands(page_start + 1),
-                    thousands(page_start + *page_rows as u64)
-                );
+                let page_hint = trf!("Rows {first}–{last}", first = thousands(page_start + 1), last = thousands(page_start + *page_rows as u64));
                 Some([
                     (RowsChoice::All, label, hint),
                     (
                         RowsChoice::Loaded,
-                        "This page only".to_string(),
+                        tr("This page only").to_string(),
                         Some(page_hint),
                     ),
                 ])
@@ -249,12 +251,12 @@ impl ExportDialogModel {
             } => Some([
                 (
                     RowsChoice::All,
-                    "All rows".to_string(),
-                    Some("Runs the query again, read-only, without the 1000-row limit".to_string()),
+                    tr("All rows").to_string(),
+                    Some(tr("Runs the query again, read-only, without the 1000-row limit").to_string()),
                 ),
                 (
                     RowsChoice::Loaded,
-                    format!("The {} rows shown", thousands(*shown_rows as u64)),
+                    trf!("The {count} rows shown", count = thousands(*shown_rows as u64)),
                     None,
                 ),
             ]),
@@ -272,31 +274,31 @@ impl ExportDialogModel {
             | ExportFormat::Json
             | ExportFormat::SqlInsert
             | ExportFormat::Html => {
-                "Bytes that are not text are written as 0x… or \\xHH, which the file does not mark."
+                tr("Bytes that are not text are written as 0x… or \\xHH, which the file does not mark.")
             }
             ExportFormat::Xlsx | ExportFormat::Xml => {
-                "Bytes that are not text are written as 0x… or \\xHH, which the file does not mark. \
-                 Control characters are left out."
+                tr("Bytes that are not text are written as 0x… or \\xHH, which the file does not mark. \
+                 Control characters are left out.")
             }
             ExportFormat::Markdown => {
-                "Bytes that are not text are written as 0x… or \\xHH, which the file does not mark. \
-                 Line breaks become <br>."
+                tr("Bytes that are not text are written as 0x… or \\xHH, which the file does not mark. \
+                 Line breaks become <br>.")
             }
             ExportFormat::Parquet => {
-                "In a column with text, bytes that are not text are written as \\xHH, which the file \
-                 does not mark."
+                tr("In a column with text, bytes that are not text are written as \\xHH, which the file \
+                 does not mark.")
             }
         };
-        let keys = "Every matching key of every type, in no order. Keys that expire during the \
+        let keys = tr("Every matching key of every type, in no order. Keys that expire during the \
                     export are left out. For a type that Manta cannot read, the value is only the \
-                    name of the type.";
+                    name of the type.");
         Some((KvBytes(pattern.clone().into_bytes()).display(), [keys, loss]))
     }
 
     pub fn staged_hint(&self) -> Option<&'static str> {
         match &self.origin {
             ExportOrigin::Table { staged_edits, .. } if *staged_edits > 0 => {
-                Some("Staged edits are not included")
+                Some(tr("Staged edits are not included"))
             }
             _ => None,
         }
@@ -304,7 +306,7 @@ impl ExportDialogModel {
 
     pub fn can_export(&self) -> Result<(), &'static str> {
         if self.settings.format == ExportFormat::SqlInsert && self.sql_table.trim().is_empty() {
-            return Err("Enter a table name");
+            return Err(tr("Enter a table name"));
         }
         Ok(())
     }

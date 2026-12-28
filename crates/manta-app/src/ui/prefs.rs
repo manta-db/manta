@@ -1,5 +1,6 @@
 //! Persisted UI preferences (`<config_dir>/manta/ui.json`).
 
+use crate::i18n::tr;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::connection_org::{GroupBy, GroupOrder, SortBy};
 use crate::export::{ExportSettings, SqlOptions};
 use crate::history::DEFAULT_SHARE;
+use crate::i18n::Language;
 use crate::import::CsvImportDefaults;
 use crate::mcp::McpSettings;
 use crate::state::RightDockTab;
@@ -152,10 +154,10 @@ impl UsageDisplayMode {
         }
     }
 
-    pub const fn short_label(self) -> &'static str {
+    pub fn short_label(self) -> &'static str {
         match self {
-            Self::Used => "Used",
-            Self::Remaining => "Left",
+            Self::Used => tr("Used"),
+            Self::Remaining => tr("Left"),
         }
     }
 }
@@ -356,7 +358,7 @@ impl AiAgentPrefs {
                 "" => numbered_account_label(i + 2),
                 named => named.to_string(),
             })
-            .unwrap_or_else(|| SYSTEM_ACCOUNT_LABEL.to_string())
+            .unwrap_or_else(|| tr(SYSTEM_ACCOUNT_LABEL).to_string())
     }
 
     pub fn set_active_account(&mut self, agent: BuiltInAgent, id: impl Into<String>) {
@@ -388,6 +390,8 @@ impl AiAgentPrefs {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct UiPrefs {
+    /// UI language; `None` follows the operating system.
+    pub language: Option<Language>,
     pub theme: ThemePref,
     /// Selected dark theme preset id (used when resolved mode is dark).
     pub dark_theme_id: String,
@@ -463,6 +467,7 @@ pub struct UiPrefs {
 impl Default for UiPrefs {
     fn default() -> Self {
         Self {
+            language: None,
             theme: ThemePref::default(),
             dark_theme_id: DEFAULT_DARK_THEME_ID.to_string(),
             light_theme_id: DEFAULT_LIGHT_THEME_ID.to_string(),
@@ -545,6 +550,9 @@ impl UiPrefs {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
             return prefs;
         };
+        prefs.language = value
+            .get("language")
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
         if let Some(t) = value
             .get("theme")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -1208,6 +1216,18 @@ mod tests {
         }
         let got = load_text(r#"{"export": {"sql": {"rows_per_insert": 1000}}}"#);
         assert_eq!(got.export.sql.rows_per_insert, 1000);
+    }
+
+    #[test]
+    fn language_is_kept_and_an_unknown_one_follows_the_system() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("ui.json");
+        let prefs = UiPrefs { language: Some(Language::PortugueseBrazil), ..UiPrefs::default() };
+        prefs.save(&p).unwrap();
+        assert!(std::fs::read_to_string(&p).unwrap().contains(r#""language": "pt-BR""#));
+        assert_eq!(UiPrefs::load(&p).language, Some(Language::PortugueseBrazil));
+        let got = load_text(r#"{"language": "xx", "theme": "dark"}"#);
+        assert_eq!((got.language, got.theme), (None, ThemePref::Dark));
     }
 
     #[cfg(unix)]

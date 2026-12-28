@@ -1,5 +1,7 @@
 //! Pure agent status reducer: hooks, terminal titles, approvals and "being looked at" fold into one state.
 
+use crate::i18n::tr;
+
 const SPIN_WINDOW_MS: u64 = 1500;
 const STALE_MS: u64 = 5000;
 const LOOKED_MS: u64 = 1500;
@@ -26,11 +28,11 @@ impl AgentState {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::NeedsYou => "Needs you",
-            Self::Done => "Done",
-            Self::Working => "Working",
-            Self::Idle => "Idle",
-            Self::Exited => "Exited",
+            Self::NeedsYou => tr("Needs you"),
+            Self::Done => tr("Done"),
+            Self::Working => tr("Working"),
+            Self::Idle => tr("Idle"),
+            Self::Exited => tr("Exited"),
         }
     }
 }

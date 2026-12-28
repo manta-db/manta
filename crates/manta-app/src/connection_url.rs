@@ -1,6 +1,8 @@
 //! "Paste a connection URL": parses `postgres://user:pass@host:5432/db`-style URLs (and
 //! `sqlite:` paths) into the parts that fill the connection form.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::fmt;
 
 use manta_core::connection::{ConnectionConfig, EngineKind, EngineOptions};
@@ -85,21 +87,20 @@ impl fmt::Display for UrlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotAUrl => {
-                f.write_str("Not a connection URL (e.g. postgres://user@host:5432/db)")
+                f.write_str(tr("Not a connection URL (e.g. postgres://user@host:5432/db)"))
             }
-            Self::Unsupported(scheme) => write!(
-                f,
+            Self::Unsupported(scheme) => f.write_str(&trf!(
                 "“{scheme}” URLs are not supported — PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, \
-                 ClickHouse, MSSQL, Redis, Valkey, KeyDB, Dragonfly and MongoDB URLs are supported"
-            ),
-            Self::MissingPath => f.write_str("The SQLite URL has no file path"),
-            Self::BadPort => f.write_str("Port must be 1-65535"),
-            Self::WrongEngine(engine) => write!(
-                f,
-                "Not a {} URL ({}://…)",
-                engine_label(*engine),
-                url_scheme(*engine).unwrap_or("?")
-            ),
+                 ClickHouse, MSSQL, Redis, Valkey, KeyDB, Dragonfly and MongoDB URLs are supported",
+                scheme = scheme
+            )),
+            Self::MissingPath => f.write_str(tr("The SQLite URL has no file path")),
+            Self::BadPort => f.write_str(tr("Port must be 1-65535")),
+            Self::WrongEngine(engine) => f.write_str(&trf!(
+                "Not a {engine} URL ({scheme}://…)",
+                engine = engine_label(*engine),
+                scheme = url_scheme(*engine).unwrap_or("?")
+            )),
             Self::Invalid(why) => f.write_str(why),
         }
     }
@@ -298,9 +299,7 @@ fn parse_url(text: &str) -> Result<UrlFill, UrlError> {
             }
             "topology" if is_redis_opts => {
                 redis_topology = KvTopology::from_id(&v_lower).ok_or_else(|| {
-                    UrlError::Invalid(format!(
-                        "Unknown topology “{v_trimmed}”. Use standalone, cluster or sentinel"
-                    ))
+                    UrlError::Invalid(trf!("Unknown topology “{topology}”. Use standalone, cluster or sentinel", topology = v_trimmed))
                 })?;
             }
             "nodes" if is_redis_opts => redis_nodes = parse_additional_hosts(Some(v_trimmed)),

@@ -2,6 +2,7 @@
 //! `.env*`, `prisma/schema.prisma`, `docker-compose*.yml` / `compose*.yml`,
 //! Rails `config/database.yml`, and SQLite database files.
 
+use crate::trf;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -49,13 +50,13 @@ pub fn detect_project_connections(root: &Path, existing: &[ConnectionConfig]) ->
     let Ok(root_meta) = std::fs::symlink_metadata(root) else {
         report
             .warnings
-            .push(format!("Folder not found: {}", root.display()));
+            .push(trf!("Folder not found: {path}", path = root.display()));
         return report;
     };
     if !root_meta.is_dir() {
         report
             .warnings
-            .push(format!("Not a directory: {}", root.display()));
+            .push(trf!("Not a directory: {path}", path = root.display()));
         return report;
     }
 
@@ -302,10 +303,7 @@ fn read_bounded_utf8(path: &Path, warnings: &mut Vec<String>) -> Option<String> 
         return None;
     }
     if meta.len() > MAX_CONFIG_BYTES as u64 {
-        warnings.push(format!(
-            "Skipped oversized config file (>512 KiB): {}",
-            path.display()
-        ));
+        warnings.push(trf!("Skipped oversized config file (>512 KiB): {path}", path = path.display()));
         return None;
     }
     let file = std::fs::File::open(path).ok()?;
@@ -314,10 +312,7 @@ fn read_bounded_utf8(path: &Path, warnings: &mut Vec<String>) -> Option<String> 
         .read_to_end(&mut buf)
         .ok()?;
     if buf.len() > MAX_CONFIG_BYTES {
-        warnings.push(format!(
-            "Skipped oversized config file (>512 KiB): {}",
-            path.display()
-        ));
+        warnings.push(trf!("Skipped oversized config file (>512 KiB): {path}", path = path.display()));
         return None;
     }
     let text = String::from_utf8(buf).ok()?;

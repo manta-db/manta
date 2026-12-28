@@ -1,3 +1,4 @@
+use crate::trf;
 use super::dialect::DashboardDialect;
 use super::{MaintenanceOp, MaintenanceScope, OpScopeKind};
 
@@ -43,7 +44,7 @@ impl DashboardDialect for SqliteDashboard {
             | MaintenanceOp::RedisSlowLogReset
             | MaintenanceOp::RedisBgSave
             | MaintenanceOp::RedisRewriteAof => {
-                Err(format!("{} is not supported on this engine.", op.label()))
+                Err(trf!("{operation} is not supported on this engine.", operation = op.label()))
             }
         }
     }

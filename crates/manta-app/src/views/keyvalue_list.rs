@@ -1,6 +1,8 @@
 //! The left side of the key browser: the loaded keys as a tree or a flat list, and how far the
 //! scan came.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use std::ops::Range;
 use std::time::Instant;
 
@@ -183,13 +185,13 @@ impl KeyValueView {
         } else {
             let text = if !status.complete {
                 match status.examined {
-                    0 => "No keys loaded".into(),
-                    _ => "No matching keys so far".into(),
+                    0 => tr("No keys loaded").into(),
+                    _ => tr("No matching keys so far").into(),
                 }
             } else if self.scan.pattern == "*" && self.scan.type_filter.is_none() {
-                format!("{} has no keys", self.key.database)
+                trf!("{database} has no keys", database = self.key.database)
             } else {
-                "No matching keys".into()
+                tr("No matching keys").into()
             };
             empty_state(p, text).into_any_element()
         };
@@ -229,17 +231,14 @@ impl KeyValueView {
             )
             .children(self.scan.notice().map(|notice| note(notice.into())))
             .when(status.at_cap && !status.complete, |d| {
-                d.child(note(format!(
-                    "Showing the first {} keys. Use a narrower pattern.",
-                    thousands(MAX_LOADED_KEYS as u64)
-                )))
+                d.child(note(trf!("Showing the first {count} keys. Use a narrower pattern.", count = thousands(MAX_LOADED_KEYS as u64))))
             })
             .child(
                 pane_footer_frame(p)
                     .justify_between()
                     .child(div().min_w_0().truncate().child(status.footer()))
                     .when(scanning || status.next_target(usize::MAX).is_some(), |d| {
-                        let label = if scanning { "Loading…" } else { "Load more" };
+                        let label = if scanning { tr("Loading…") } else { tr("Load more") };
                         d.child(
                             ghost_button("kv-load-more", label, None)
                                 .size(ButtonSize::Compact)

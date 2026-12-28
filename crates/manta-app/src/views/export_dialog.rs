@@ -7,6 +7,8 @@
 //! the dialog, Enter exports (except in the table-name field, and on Cancel it cancels), Esc
 //! cancels.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _, tooltip_sized};
 use std::rc::Rc;
@@ -289,19 +291,19 @@ impl ExportDialog {
             ExportFormat::Csv => options
                 .child(self.check(
                     "export-csv-header",
-                    "Header row",
+                    tr("Header row"),
                     s.csv.header,
                     |s, v| s.csv.header = v,
                     cx,
                 ))
                 .child(option_row(
-                    "Delimiter",
+                    tr("Delimiter"),
                     self.segmented(
                         "export-csv-delimiter",
                         &[
-                            (Delimiter::Comma, "Comma"),
-                            (Delimiter::Semicolon, "Semicolon"),
-                            (Delimiter::Tab, "Tab"),
+                            (Delimiter::Comma, tr("Comma")),
+                            (Delimiter::Semicolon, tr("Semicolon")),
+                            (Delimiter::Tab, tr("Tab")),
                         ],
                         s.csv.delimiter,
                         |s, v| s.csv.delimiter = v,
@@ -311,10 +313,10 @@ impl ExportDialog {
                     p,
                 ))
                 .child(option_row(
-                    "NULL as",
+                    tr("NULL as"),
                     self.segmented(
                         "export-csv-null",
-                        &[(false, "Empty"), (true, "NULL")],
+                        &[(false, tr("Empty")), (true, "NULL")],
                         s.csv.null_as_text,
                         |s, v| s.csv.null_as_text = v,
                         None,
@@ -338,7 +340,7 @@ impl ExportDialog {
                             div()
                                 .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
-                                .child("(Excel on Windows)"),
+                                .child(tr("(Excel on Windows)")),
                         ),
                 )
                 .when_some(self.model.csv_document_notice(), |d, notice| {
@@ -357,10 +359,10 @@ impl ExportDialog {
                 }),
             ExportFormat::Json => options
                 .child(option_row(
-                    "Shape",
+                    tr("Shape"),
                     self.segmented(
                         "export-json-shape",
-                        &[(false, "Array of objects"), (true, "JSON Lines")],
+                        &[(false, tr("Array of objects")), (true, "JSON Lines")],
                         s.json.lines,
                         |s, v| s.json.lines = v,
                         None,
@@ -370,7 +372,7 @@ impl ExportDialog {
                 ))
                 .child(self.check(
                     "export-json-pretty",
-                    "Pretty print",
+                    tr("Pretty print"),
                     s.json.pretty,
                     |s, v| s.json.pretty = v,
                     cx,
@@ -383,7 +385,7 @@ impl ExportDialog {
                             .gap_1p5()
                             .child(self.check(
                                 "export-json-canonical",
-                                "Canonical Extended JSON",
+                                tr("Canonical Extended JSON"),
                                 s.json.canonical_extjson,
                                 |s, v| s.json.canonical_extjson = v,
                                 cx,
@@ -392,13 +394,13 @@ impl ExportDialog {
                                 div()
                                     .type_role(TypeRole::Secondary)
                                     .text_color(rgb(p.muted))
-                                    .child("(preserve $numberInt / $numberLong / $date)"),
+                                    .child(tr("(preserve $numberInt / $numberLong / $date)")),
                             ),
                     )
                 }),
             ExportFormat::SqlInsert => options
                 .child(option_row(
-                    "Table name",
+                    tr("Table name"),
                     div()
                         .w(px(220.))
                         .font_family(mono_font(cx))
@@ -415,7 +417,7 @@ impl ExportDialog {
                     )
                 })
                 .child(option_row(
-                    "Rows per INSERT",
+                    tr("Rows per INSERT"),
                     self.segmented(
                         "export-sql-batch",
                         &[(1u16, "1"), (100, "100"), (1000, "1000")],
@@ -436,7 +438,7 @@ impl ExportDialog {
                             .child(
                                 self.check(
                                     "export-sql-create",
-                                    "Start with CREATE TABLE",
+                                    tr("Start with CREATE TABLE"),
                                     s.sql.create_table && known,
                                     |s, v| s.sql.create_table = v,
                                     cx,
@@ -448,7 +450,7 @@ impl ExportDialog {
                                     div()
                                         .type_role(TypeRole::Secondary)
                                         .text_color(rgb(p.muted))
-                                        .child("(table structure not loaded)"),
+                                        .child(tr("(table structure not loaded)")),
                                 )
                             }),
                     )
@@ -457,31 +459,31 @@ impl ExportDialog {
                 div()
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
-                    .child("Single worksheet \"Data\" with header row and typed numbers/booleans."),
+                    .child(tr("Single worksheet \"Data\" with header row and typed numbers/booleans.")),
             ),
             ExportFormat::Markdown => options.child(
                 div()
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
-                    .child("GitHub-flavored Markdown table with escaped pipes and line breaks."),
+                    .child(tr("GitHub-flavored Markdown table with escaped pipes and line breaks.")),
             ),
             ExportFormat::Html => options.child(
                 div()
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
-                    .child("Standalone UTF-8 HTML document with clean table styling."),
+                    .child(tr("Standalone UTF-8 HTML document with clean table styling.")),
             ),
             ExportFormat::Xml => options.child(
                 div()
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
-                    .child("UTF-8 XML document (<rows><row>…) with nil=\"true\" for NULLs."),
+                    .child(tr("UTF-8 XML document (<rows><row>…) with nil=\"true\" for NULLs.")),
             ),
             ExportFormat::Parquet => options.child(
                 div()
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
-                    .child("Typed columnar Apache Parquet (.parquet) written via embedded DuckDB."),
+                    .child(tr("Typed columnar Apache Parquet (.parquet) written via embedded DuckDB.")),
             ),
         }
     }
@@ -500,8 +502,8 @@ impl ExportDialog {
             Some(n) => n
                 .checked_sub(self.sample.len() as u64)
                 .filter(|n| *n > 0)
-                .map(|n| format!("… {} more rows", thousands(n))),
-            None => Some("… more rows".to_string()),
+                .map(|n| trf!("… {count} more rows", count = thousands(n))),
+            None => Some(tr("… more rows").to_string()),
         };
         div()
             .id("export-preview")
@@ -627,9 +629,9 @@ impl Render for ExportDialog {
             .px(px(18.))
             .py_3()
             .type_role(TypeRole::Body)
-            .child(section("Format", format, &p))
+            .child(section(tr("File format"), format, &p))
             .when_some(self.render_rows(&p, cx), |d, rows| {
-                d.child(section("Rows", rows, &p))
+                d.child(section(tr("Rows"), rows, &p))
             })
             .when_some(self.model.keys_section(), |d, (pattern, notes)| {
                 let notes = notes.map(|note| div().text_color(rgb(p.muted)).child(note));
@@ -640,9 +642,9 @@ impl Render for ExportDialog {
                     .pt_1()
                     .child(div().font_family(mono_font(cx)).child(pattern))
                     .children(notes);
-                d.child(section("Pattern", keys, &p))
+                d.child(section(tr("Pattern"), keys, &p))
             })
-            .child(section("Options", self.render_options(&p, cx), &p))
+            .child(section(tr("Options"), self.render_options(&p, cx), &p))
             .children(staged)
             // No row of the keys is loaded.
             .when(self.model.keys_section().is_none(), |d| {
@@ -656,9 +658,9 @@ impl Render for ExportDialog {
             .type_role(TypeRole::Secondary)
             .text_color(rgb(p.muted))
             .child(kbd("Enter", cx))
-            .child("Export ·")
+            .child(format!("{} ·", tr("Export")))
             .child(kbd("Esc", cx))
-            .child("Cancel")
+            .child(tr("Cancel"))
             .into_any_element();
 
         let footer_right = div()
@@ -666,13 +668,13 @@ impl Render for ExportDialog {
             .items_center()
             .gap_2()
             .child(
-                ghost_button("export-dialog-cancel", "Cancel", None)
+                ghost_button("export-dialog-cancel", tr("Cancel"), None)
                     .size(ButtonSize::Dialog)
                     .track_focus(&self.cancel_focus)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
             )
             .child(
-                primary_button("export-dialog-confirm", "Export…", None)
+                primary_button("export-dialog-confirm", tr("Export…"), None)
                     .size(ButtonSize::Dialog)
                     .disabled(can_export.is_err())
                     .when_some(can_export.err(), |b, reason| b.tooltip(reason))

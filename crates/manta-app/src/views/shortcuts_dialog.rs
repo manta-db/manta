@@ -1,5 +1,7 @@
 //! Keyboard Shortcuts modal dialog: live search filtering + click-to-rebind custom shortcuts.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use std::collections::BTreeMap;
@@ -40,7 +42,7 @@ pub struct ShortcutsDialog {
 
 impl ShortcutsDialog {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter shortcuts…"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Filter shortcuts…")));
         let sub = cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -102,7 +104,7 @@ impl ShortcutsDialog {
                     } else {
                         this.notice = Some((
                             true,
-                            "Use Ctrl/Cmd/Alt + key or F1–F12 (Esc to cancel).".into(),
+                            tr("Use Ctrl/Cmd/Alt + key or F1–F12 (Esc to cancel).").into(),
                         ));
                         cx.notify();
                     }
@@ -130,7 +132,7 @@ impl ShortcutsDialog {
         self.notice = conflict.map(|c| {
             (
                 false,
-                format!("Shadows \"{}\" ({}). New binding takes priority.", c.action, c.scope),
+                trf!("Shadows \"{action}\" ({scope}). New binding takes priority.", action = tr(c.action), scope = tr(c.scope)),
             )
         });
         cx.notify();
@@ -188,7 +190,7 @@ impl Render for ShortcutsDialog {
             )
             .when(!query.trim().is_empty(), |d| {
                 d.child(
-                    icon_button("shortcuts-clear-filter", IconName::Close, "Clear filter")
+                    icon_button("shortcuts-clear-filter", IconName::Close, tr("Clear filter"))
                         .size(ButtonSize::IconSm)
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.search.update(cx, |s, cx| s.set_value("", window, cx));
@@ -218,7 +220,7 @@ impl Render for ShortcutsDialog {
                     .justify_center()
                     .type_role(TypeRole::Body)
                     .text_color(rgb(p.muted))
-                    .child(format!("No shortcuts matching \"{}\"", query.trim())),
+                    .child(trf!("No shortcuts matching \"{query}\"", query = query.trim())),
             );
         } else {
             let mut prev_scope: Option<&'static str> = None;
@@ -229,7 +231,7 @@ impl Render for ShortcutsDialog {
                             .when(prev_scope.is_some(), |d| d.mt_3())
                             .mb_1()
                             .px_2()
-                            .child(section_label(entry.scope, None, cx)),
+                            .child(section_label(tr(entry.scope), None, cx)),
                     );
                     prev_scope = Some(entry.scope);
                 }
@@ -265,7 +267,7 @@ impl Render for ShortcutsDialog {
                             .truncate()
                             .type_role(TypeRole::Body)
                             .text_color(rgb(if entry.rebindable() { p.text } else { p.muted }))
-                            .child(entry.action),
+                            .child(tr(entry.action)),
                     );
 
                 if is_recording {
@@ -275,7 +277,7 @@ impl Render for ShortcutsDialog {
                             .type_role(TypeRole::Secondary)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(p.accent))
-                            .child("Press keys… (Esc to cancel)"),
+                            .child(tr("Press keys… (Esc to cancel)")),
                     );
                 } else {
                     row_el = row_el.child(
@@ -289,7 +291,7 @@ impl Render for ShortcutsDialog {
                                     icon_button(
                                         SharedString::from(format!("reset-sc-{idx}")),
                                         IconName::RotateCcw,
-                                        "Reset to default",
+                                        tr("Reset to default"),
                                     )
                                     .size(ButtonSize::IconSm)
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -332,14 +334,12 @@ impl Render for ShortcutsDialog {
         let custom_count = self.overrides.len();
         let footer_text = if query.trim().is_empty() {
             if custom_count > 0 {
-                format!(
-                    "{total} shortcuts · {custom_count} customized · Click a rebindable row to record"
-                )
+                trf!("{total} shortcuts · {custom} customized · Click a rebindable row to record", total = total, custom = custom_count)
             } else {
-                format!("{total} shortcuts · Click a rebindable row to record")
+                trf!("{total} shortcuts · Click a rebindable row to record", total = total)
             }
         } else {
-            format!("{shown} of {total} shortcuts")
+            trf!("{shown} of {total} shortcuts", shown = shown, total = total)
         };
         let footer_left = div()
             .type_role(TypeRole::Secondary)
@@ -353,13 +353,13 @@ impl Render for ShortcutsDialog {
             .gap_2()
             .when(custom_count > 0, |d| {
                 d.child(
-                    ghost_button("shortcuts-reset-all", "Reset defaults", None)
+                    ghost_button("shortcuts-reset-all", tr("Reset defaults"), None)
                         .size(ButtonSize::Dialog)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reset_all(cx))),
                 )
             })
             .child(
-                ghost_button("shortcuts-done", "Done", None)
+                ghost_button("shortcuts-done", tr("Done"), None)
                     .size(ButtonSize::Dialog)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx))),
             );
@@ -381,7 +381,7 @@ impl Render for ShortcutsDialog {
                     }
                 });
             },
-            "Keyboard Shortcuts",
+            tr("Keyboard Shortcuts"),
             None,
             body,
             Some(footer_left),

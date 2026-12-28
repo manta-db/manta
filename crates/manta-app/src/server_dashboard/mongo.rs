@@ -1,6 +1,8 @@
 //! MongoDB Server Dashboard dialect (`currentOp`, `serverStatus`, `dbStats`,
 //! collection maintenance commands, and `usersInfo` / role grant & revoke).
 
+use crate::i18n::tr;
+use crate::trf;
 use std::borrow::Cow;
 use std::collections::HashSet;
 
@@ -139,7 +141,7 @@ fn format_collection_cmd(cmd_key: &str, scope: &MaintenanceScope, op_label: &str
         MaintenanceScope::Database => "",
     };
     if coll.is_empty() {
-        return Err(format!("Select a collection to run {op_label}."));
+        return Err(trf!("Select a collection to run {operation}.", operation = op_label));
     }
     let coll_json = serde_json::to_string(coll).map_err(|e| e.to_string())?;
     Ok(format!(r#"db.runCommand({{"{cmd_key}": {coll_json}}})"#))
@@ -291,7 +293,7 @@ impl DashboardDialect for MongoDashboard {
                 .and_then(json_u64)
             {
                 metrics.extra.push((
-                    "Resident RAM".into(),
+                    tr("Resident RAM").into(),
                     format_bytes(resident_mb.saturating_mul(1024 * 1024)),
                 ));
             }
@@ -306,7 +308,7 @@ impl DashboardDialect for MongoDashboard {
                 )
             {
                 metrics.extra.push((
-                    "WT Cache".into(),
+                    tr("WT Cache").into(),
                     format!("{} / {}", format_bytes(used), format_bytes(max)),
                 ));
             }
@@ -317,7 +319,7 @@ impl DashboardDialect for MongoDashboard {
                 let u = ops.get("update").and_then(json_u64).unwrap_or(0);
                 let d = ops.get("delete").and_then(json_u64).unwrap_or(0);
                 metrics.extra.push((
-                    "Op Counters".into(),
+                    tr("Op Counters").into(),
                     format!("Q:{q} I:{i} U:{u} D:{d}"),
                 ));
             }
@@ -327,22 +329,22 @@ impl DashboardDialect for MongoDashboard {
             if let Some(data_bytes) = doc.get("dataSize").and_then(json_u64) {
                 metrics
                     .extra
-                    .push(("DB Data Size".into(), format_bytes(data_bytes)));
+                    .push((tr("DB Data Size").into(), format_bytes(data_bytes)));
             }
             if let Some(storage_bytes) = doc.get("storageSize").and_then(json_u64) {
                 metrics
                     .extra
-                    .push(("Storage Size".into(), format_bytes(storage_bytes)));
+                    .push((tr("Storage Size").into(), format_bytes(storage_bytes)));
             }
             if let Some(index_bytes) = doc.get("indexSize").and_then(json_u64) {
                 metrics
                     .extra
-                    .push(("Index Size".into(), format_bytes(index_bytes)));
+                    .push((tr("Index Size").into(), format_bytes(index_bytes)));
             }
             if let Some(colls) = doc.get("collections").and_then(json_u64) {
                 metrics
                     .extra
-                    .push(("Collections".into(), colls.to_string()));
+                    .push((tr("Collections").into(), colls.to_string()));
             }
         }
 
@@ -402,7 +404,7 @@ impl DashboardDialect for MongoDashboard {
             | MaintenanceOp::RedisSlowLogReset
             | MaintenanceOp::RedisBgSave
             | MaintenanceOp::RedisRewriteAof => {
-                Err(format!("{} is not supported on this engine.", op.label()))
+                Err(trf!("{operation} is not supported on this engine.", operation = op.label()))
             }
         }
     }
@@ -544,7 +546,7 @@ impl DashboardDialect for MongoDashboard {
                         r.get("db").and_then(JsonValue::as_str),
                     ) && !direct_seen.contains(&(role_name.to_string(), db.to_string()))
                     {
-                        lines.push(format!("{role_name} ON {db} (inherited)"));
+                        lines.push(trf!("{role_name} ON {db} (inherited)", role_name = role_name, db = db));
                     }
                 }
             }
@@ -571,11 +573,11 @@ impl DashboardDialect for MongoDashboard {
         privileges: &[Privilege],
     ) -> Result<String, String> {
         if scope != GrantScopeKind::Database {
-            return Err("MongoDB built-in roles are scoped to a database.".into());
+            return Err(tr("MongoDB built-in roles are scoped to a database.").into());
         }
         let active_db = database.trim();
         if active_db.is_empty() {
-            return Err("No active database selected.".into());
+            return Err(tr("No active database selected.").into());
         }
 
         let chosen: Vec<Privilege> = privileges
@@ -584,7 +586,7 @@ impl DashboardDialect for MongoDashboard {
             .filter(|p| MONGO_DB_PRIVILEGES.contains(p))
             .collect();
         if chosen.is_empty() {
-            return Err("Select at least one MongoDB role.".into());
+            return Err(tr("Select at least one MongoDB role.").into());
         }
 
         let user_db = role.host.as_deref().unwrap_or("").trim();
@@ -593,9 +595,7 @@ impl DashboardDialect for MongoDashboard {
         } else if user_db.is_empty() || user_db == active_db {
             "db.runCommand"
         } else {
-            return Err(format!(
-                "Switch to database `{user_db}` to modify this user's roles."
-            ));
+            return Err(trf!("Switch to database `{user_db}` to modify this user's roles.", user_db = user_db));
         };
 
         let cmd_key = match action {

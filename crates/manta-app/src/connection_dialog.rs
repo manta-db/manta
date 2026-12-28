@@ -1,6 +1,8 @@
 //! GPUI-free state of the connection dialog: the engine picker (step 1), the form's tabs
 //! and their markers (step 2), and the Test connection runs.
 
+use crate::i18n::tr;
+use crate::trf;
 use manta_core::MantaError;
 use manta_core::connection::{AccessMode, EngineKind};
 use manta_core::engine_spec::{ConnectionFormKind, EngineSpec};
@@ -83,10 +85,10 @@ pub enum FormTab {
 impl FormTab {
     pub fn label(self) -> &'static str {
         match self {
-            Self::General => "General",
-            Self::Ssh => "Tunnel",
+            Self::General => tr("General"),
+            Self::Ssh => tr("Tunnel"),
             Self::Tls => "TLS",
-            Self::Safety => "Safety",
+            Self::Safety => tr("Safety"),
         }
     }
 }
@@ -282,15 +284,15 @@ pub enum TestResult {
 pub fn test_result(result: &manta_core::Result<TestOutcome>) -> TestResult {
     match result {
         Ok(TestOutcome::Connected { elapsed_ms: 0 }) => {
-            TestResult::Line(ResultTone::Success, "✓ Connected · <1 ms".into())
+            TestResult::Line(ResultTone::Success, tr("✓ Connected · <1 ms").into())
         }
         Ok(TestOutcome::Connected { elapsed_ms }) => TestResult::Line(
             ResultTone::Success,
-            format!("✓ Connected · {elapsed_ms} ms"),
+            trf!("✓ Connected · {elapsed_ms} ms", elapsed_ms = elapsed_ms),
         ),
         Ok(TestOutcome::FileMissing) => TestResult::Line(
             ResultTone::Warning,
-            "File not found — it will be created when you first connect".into(),
+            tr("File not found — it will be created when you first connect").into(),
         ),
         Err(MantaError::SshHostKeyUnknown {
             host,

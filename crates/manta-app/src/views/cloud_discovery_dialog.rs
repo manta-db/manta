@@ -4,6 +4,8 @@
 //! - Tab 2: Quick setup for Google Cloud SQL Auth Proxy, Cloudflare Access (`cloudflared`), and
 //!   SOCKS5 proxy connections.
 
+use manta_app::i18n::{mark, tr};
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _, checkbox_sized};
 use std::collections::HashSet;
@@ -58,22 +60,22 @@ impl TunnelPreset {
         match self {
             Self::CloudSql => "Cloud SQL Auth Proxy",
             Self::CloudflareAccess => "Cloudflare Access",
-            Self::Socks5 => "SOCKS5 Proxy",
+            Self::Socks5 => mark("SOCKS5 Proxy"),
         }
     }
 
     fn target_label(self) -> &'static str {
         match self {
-            Self::CloudSql => "Cloud SQL instance connection name",
-            Self::CloudflareAccess => "Cloudflare Access hostname",
-            Self::Socks5 => "SOCKS5 proxy host",
+            Self::CloudSql => tr("Cloud SQL instance connection name"),
+            Self::CloudflareAccess => tr("Cloudflare Access hostname"),
+            Self::Socks5 => tr("SOCKS5 proxy host"),
         }
     }
 
     fn aux_port_label(self) -> &'static str {
         match self {
-            Self::CloudSql | Self::CloudflareAccess => "Local port",
-            Self::Socks5 => "Proxy port",
+            Self::CloudSql | Self::CloudflareAccess => tr("Local port"),
+            Self::Socks5 => tr("Proxy port"),
         }
     }
 }
@@ -131,7 +133,7 @@ fn format_aws_error(err: &str) -> String {
         || lower.contains("program not found")
         || lower.contains("not found")
     {
-        "AWS CLI (`aws`) not found in PATH. Install AWS CLI v2 and configure credentials first."
+        tr("AWS CLI (`aws`) not found in PATH. Install AWS CLI v2 and configure credentials first.")
             .into()
     } else {
         err.to_string()
@@ -154,28 +156,28 @@ impl CloudDiscoveryDialog {
     ) -> Self {
         let existing_endpoints = collect_existing_endpoints(&store);
         let aws_profile = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("AWS profile (blank = default)")
+            InputState::new(window, cx).placeholder(tr("AWS profile (blank = default)"))
         });
         let aws_region = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Region e.g. us-east-1 (optional)")
+            InputState::new(window, cx).placeholder(tr("Region e.g. us-east-1 (optional)"))
         });
         let conn_name = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Connection name (e.g. Prod Cloud SQL)")
+            InputState::new(window, cx).placeholder(tr("Connection name (e.g. Prod Cloud SQL)"))
         });
         let target_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("project:region:instance (Cloud SQL)")
         });
         let db_host_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("DB host (for SOCKS5, e.g. 10.0.1.5)")
+            InputState::new(window, cx).placeholder(tr("DB host (for SOCKS5, e.g. 10.0.1.5)"))
         });
         let db_port_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("5432");
             s.set_value("5432", window, cx);
             s
         });
-        let db_user_input = cx.new(|cx| InputState::new(window, cx).placeholder("DB username"));
+        let db_user_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("DB username")));
         let db_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Default database (optional)"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("Default database (optional)")));
         let local_or_proxy_port = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("15432");
             s.set_value("15432", window, cx);
@@ -236,7 +238,7 @@ impl CloudDiscoveryDialog {
         let region = self.aws_region.read(cx).value().trim().to_string();
         let store = self.store.clone();
         self.busy_action = Some(BusyAction::Discover);
-        self.status = Some((false, "Querying AWS RDS…".into()));
+        self.status = Some((false, tr("Querying AWS RDS…").into()));
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -269,14 +271,12 @@ impl CloudDiscoveryDialog {
                         d.status = Some((
                             false,
                             if count == 0 {
-                                "No supported RDS/Aurora instances found in this profile/region"
+                                tr("No supported RDS/Aurora instances found in this profile/region")
                                     .into()
                             } else if existing_count > 0 {
-                                format!(
-                                    "Discovered {count} RDS/Aurora instance(s) ({existing_count} already saved)"
-                                )
+                                trf!("Discovered {count} RDS/Aurora instance(s) ({existing} already saved)", count = count, existing = existing_count)
                             } else {
-                                format!("Discovered {count} RDS/Aurora instance(s)")
+                                trf!("Discovered {count} RDS/Aurora instance(s)", count = count)
                             },
                         ));
                     }
@@ -351,11 +351,9 @@ impl CloudDiscoveryDialog {
                             }
                         }
                         let msg = if skipped > 0 {
-                            format!(
-                                "Imported {imported} AWS RDS connection(s) ({skipped} skipped — already exist)"
-                            )
+                            trf!("Imported {count} AWS RDS connection(s) ({skipped} skipped — already exist)", count = imported, skipped = skipped)
                         } else {
-                            format!("Imported {imported} AWS RDS connection(s)")
+                            trf!("Imported {count} AWS RDS connection(s)", count = imported)
                         };
                         d.status = Some((false, msg));
                         if imported > 0 {
@@ -399,7 +397,7 @@ impl CloudDiscoveryDialog {
         if name.is_empty() || target.is_empty() {
             self.status = Some((
                 true,
-                "Enter a connection name and target/proxy address".into(),
+                tr("Enter a connection name and target/proxy address").into(),
             ));
             cx.notify();
             return;
@@ -444,7 +442,7 @@ impl CloudDiscoveryDialog {
             }
             TunnelPreset::Socks5 => {
                 if db_host.is_empty() {
-                    self.status = Some((true, "Enter the target database host for SOCKS5".into()));
+                    self.status = Some((true, tr("Enter the target database host for SOCKS5").into()));
                     cx.notify();
                     return;
                 }
@@ -484,7 +482,7 @@ impl CloudDiscoveryDialog {
                             .update(cx, |s, cx| s.set_value("", window, cx));
                         d.db_name_input
                             .update(cx, |s, cx| s.set_value("", window, cx));
-                        d.status = Some((false, format!("Created connection '{name}'")));
+                        d.status = Some((false, trf!("Created connection '{name}'", name = name)));
                         cx.emit(CloudDiscoveryEvent::ConnectionsChanged);
                     }
                     Err(err) => d.status = Some((true, err)),
@@ -582,7 +580,7 @@ impl Render for CloudDiscoveryDialog {
                                     .flex()
                                     .flex_col()
                                     .gap_1()
-                                    .child(field_label("AWS CLI profile", p.text))
+                                    .child(field_label(tr("AWS CLI profile"), p.text))
                                     .child(
                                         Input::new(&self.aws_profile)
                                             .manta_input(InputSize::Regular),
@@ -594,7 +592,7 @@ impl Render for CloudDiscoveryDialog {
                                     .flex()
                                     .flex_col()
                                     .gap_1()
-                                    .child(field_label("AWS region", p.text))
+                                    .child(field_label(tr("AWS region"), p.text))
                                     .child(
                                         Input::new(&self.aws_region)
                                             .manta_input(InputSize::Regular),
@@ -603,7 +601,7 @@ impl Render for CloudDiscoveryDialog {
                     )
                     .child(
                         checkbox_sized(Checkbox::new("cloud-rds-iam"))
-                            .label("Enable AWS IAM SigV4 token auth for IAM-enabled instances")
+                            .label(tr("Enable AWS IAM SigV4 token auth for IAM-enabled instances"))
                             .checked(self.use_iam_auth)
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 this.use_iam_auth = *checked;
@@ -619,7 +617,7 @@ impl Render for CloudDiscoveryDialog {
                             .child(
                                 primary_button(
                                     "cloud-discover-rds",
-                                    "Discover RDS / Aurora",
+                                    tr("Discover RDS / Aurora"),
                                     Some(IconName::Search),
                                 )
                                 .loading(self.busy_action == Some(BusyAction::Discover))
@@ -632,7 +630,7 @@ impl Render for CloudDiscoveryDialog {
                                 d.child(
                                     ghost_button(
                                         "cloud-import-rds",
-                                        format!("Import Selected ({selected_count})"),
+                                        trf!("Import Selected ({count})", count = selected_count),
                                         Some(IconName::Import),
                                     )
                                     .loading(self.busy_action == Some(BusyAction::Import))
@@ -653,7 +651,7 @@ impl Render for CloudDiscoveryDialog {
                                 .border_color(rgb(p.border))
                                 .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
-                                .child("Requires AWS CLI (`aws`) installed and authenticated. Click Discover RDS / Aurora to scan your account."),
+                                .child(tr("Requires AWS CLI (`aws`) installed and authenticated. Click Discover RDS / Aurora to scan your account.")),
                         )
                     })
                     .when(!self.discovered.is_empty(), |d| {
@@ -663,7 +661,7 @@ impl Render for CloudDiscoveryDialog {
                                 .items_center()
                                 .justify_between()
                                 .child(section_label(
-                                    "Discovered instances",
+                                    tr("Discovered instances"),
                                     Some(self.discovered.len()),
                                     cx,
                                 ))
@@ -672,7 +670,7 @@ impl Render for CloudDiscoveryDialog {
                                         .flex()
                                         .gap_1()
                                         .child(
-                                            ghost_button("rds-select-all", "Select All", None)
+                                            ghost_button("rds-select-all", tr("Select All"), None)
                                                 .disabled(busy)
                                                 .on_click(cx.listener(
                                                     |this, _: &ClickEvent, _, cx| {
@@ -684,7 +682,7 @@ impl Render for CloudDiscoveryDialog {
                                                 )),
                                         )
                                         .child(
-                                            ghost_button("rds-select-none", "None", None)
+                                            ghost_button("rds-select-none", tr("None"), None)
                                                 .disabled(busy)
                                                 .on_click(cx.listener(
                                                     |this, _: &ClickEvent, _, cx| {
@@ -749,7 +747,7 @@ impl Render for CloudDiscoveryDialog {
                                 )
                                 .when(exists, |r| {
                                     r.child(pill(
-                                        "Exists",
+                                        tr("Exists"),
                                         None,
                                         p.warning,
                                         with_alpha(p.warning, 0.14),
@@ -779,7 +777,7 @@ impl Render for CloudDiscoveryDialog {
                             TunnelPreset::ALL.into_iter().map(|preset| {
                                 ghost_button(
                                     SharedString::from(format!("tunnel-preset-{}", preset.label())),
-                                    preset.label(),
+                                    tr(preset.label()),
                                     None,
                                 )
                                 .selected(self.preset == preset)
@@ -793,7 +791,7 @@ impl Render for CloudDiscoveryDialog {
                                             ("db.internal.example.com (Cloudflare Access)", "15433")
                                         }
                                         TunnelPreset::Socks5 => {
-                                            ("127.0.0.1 (SOCKS5 proxy host)", "1080")
+                                            (tr("127.0.0.1 (SOCKS5 proxy host)"), "1080")
                                         }
                                     };
                                     this.target_input
@@ -855,15 +853,15 @@ impl Render for CloudDiscoveryDialog {
                             .child(
                                 div().flex().gap_1().children(
                                     [
-                                        (EnvTag::Local, "Local"),
-                                        (EnvTag::Staging, "Staging"),
-                                        (EnvTag::Prod, "Prod"),
+                                        (EnvTag::Local, mark("Local")),
+                                        (EnvTag::Staging, mark("Staging")),
+                                        (EnvTag::Prod, mark("Prod")),
                                     ]
                                     .into_iter()
                                     .map(|(tag, label)| {
                                         ghost_button(
                                             SharedString::from(format!("cloud-env-{label}")),
-                                            label,
+                                            tr(label),
                                             None,
                                         )
                                         .selected(self.preset_env == tag)
@@ -880,7 +878,7 @@ impl Render for CloudDiscoveryDialog {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(field_label("Connection name", p.text))
+                            .child(field_label(tr("Connection name"), p.text))
                             .child(Input::new(&self.conn_name).manta_input(InputSize::Regular)),
                     )
                     .child(
@@ -923,7 +921,7 @@ impl Render for CloudDiscoveryDialog {
                                         .flex()
                                         .flex_col()
                                         .gap_1()
-                                        .child(field_label("Database host", p.text))
+                                        .child(field_label(tr("Database host"), p.text))
                                         .child(
                                             Input::new(&self.db_host_input)
                                                 .manta_input(InputSize::Regular),
@@ -935,7 +933,7 @@ impl Render for CloudDiscoveryDialog {
                                         .flex()
                                         .flex_col()
                                         .gap_1()
-                                        .child(field_label("DB port", p.text))
+                                        .child(field_label(tr("DB port"), p.text))
                                         .child(
                                             Input::new(&self.db_port_input)
                                                 .manta_input(InputSize::Regular),
@@ -953,7 +951,7 @@ impl Render for CloudDiscoveryDialog {
                                     .flex()
                                     .flex_col()
                                     .gap_1()
-                                    .child(field_label("Username", p.text))
+                                    .child(field_label(tr("Username"), p.text))
                                     .child(
                                         Input::new(&self.db_user_input)
                                             .manta_input(InputSize::Regular),
@@ -965,7 +963,7 @@ impl Render for CloudDiscoveryDialog {
                                     .flex()
                                     .flex_col()
                                     .gap_1()
-                                    .child(field_label("Default database (optional)", p.text))
+                                    .child(field_label(tr("Default database (optional)"), p.text))
                                     .child(
                                         Input::new(&self.db_name_input)
                                             .manta_input(InputSize::Regular),
@@ -978,7 +976,7 @@ impl Render for CloudDiscoveryDialog {
                                 .flex()
                                 .flex_col()
                                 .gap_1()
-                                .child(field_label("Tunnel command preview", p.muted))
+                                .child(field_label(tr("Tunnel command preview"), p.muted))
                                 .child(
                                     div()
                                         .px_2p5()
@@ -999,7 +997,7 @@ impl Render for CloudDiscoveryDialog {
                         div().flex().child(
                             primary_button(
                                 "cloud-create-tunnel-conn",
-                                "Create Connection",
+                                tr("Create Connection"),
                                 Some(IconName::Plus),
                             )
                             .loading(self.busy_action == Some(BusyAction::Create))
@@ -1038,7 +1036,7 @@ impl Render for CloudDiscoveryDialog {
                 )
             });
 
-        let footer_right = ghost_button("cloud-discovery-close", "Close", None)
+        let footer_right = ghost_button("cloud-discovery-close", tr("Close"), None)
             .size(ButtonSize::Dialog)
             .disabled(busy)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1061,7 +1059,7 @@ impl Render for CloudDiscoveryDialog {
                     }
                 });
             },
-            "Cloud Auth & RDS Discovery",
+            tr("Cloud Auth & RDS Discovery"),
             None,
             body,
             None,

@@ -1,6 +1,8 @@
 //! Snowflake Server Dashboard dialect (`INFORMATION_SCHEMA.QUERY_HISTORY`, session context
 //! metrics, and strictly validated `SELECT SYSTEM$CANCEL_QUERY('<query_id>')`).
 
+use crate::i18n::tr;
+use crate::trf;
 use manta_core::driver::QueryResult;
 
 use super::dialect::{DashboardDialect, base_metrics};
@@ -180,10 +182,10 @@ impl DashboardDialect for SnowflakeDashboard {
             };
             metrics.server_version = i_ver.and_then(|i| val_non_empty_str(row, i));
             if let Some(wh) = i_wh.and_then(|i| val_non_empty_str(row, i)) {
-                metrics.extra.push(("Warehouse".into(), wh));
+                metrics.extra.push((tr("Warehouse").into(), wh));
             }
             if let Some(role) = i_role.and_then(|i| val_non_empty_str(row, i)) {
-                metrics.extra.push(("Role".into(), role));
+                metrics.extra.push((tr("Role").into(), role));
             }
         }
         metrics
@@ -212,7 +214,7 @@ impl DashboardDialect for SnowflakeDashboard {
         _scope: &MaintenanceScope,
         _database: &str,
     ) -> Result<String, String> {
-        Err(format!("{} is not supported on Snowflake.", op.label()))
+        Err(trf!("{operation} is not supported on Snowflake.", operation = op.label()))
     }
 }
 

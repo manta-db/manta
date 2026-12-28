@@ -1,3 +1,5 @@
+use crate::i18n::tr;
+use crate::trf;
 use manta_core::connection::EngineKind;
 use manta_core::driver::QueryResult;
 use manta_drivers::sql_util::{quote_ident, quote_qualified};
@@ -104,12 +106,12 @@ impl DashboardDialect for PostgresDashboard {
         metrics.max_connections = val_u64(row, 0);
         metrics.uptime_secs = val_u64(row, 1);
         if let Some(bytes) = val_u64(row, 2) {
-            metrics.extra.push(("DB size".into(), format_bytes(bytes)));
+            metrics.extra.push((tr("DB size").into(), format_bytes(bytes)));
         }
         if let Some(pct) = val_f64(row, 3) {
             metrics
                 .extra
-                .push(("Cache hit".into(), format!("{pct:.1}%")));
+                .push((tr("Cache hit").into(), format!("{pct:.1}%")));
         }
         metrics.server_version = val_non_empty_str(row, 4);
         metrics
@@ -173,7 +175,7 @@ impl DashboardDialect for PostgresDashboard {
                 None => {
                     let db = database.trim();
                     if db.is_empty() {
-                        Err("Database name is required for REINDEX DATABASE.".into())
+                        Err(tr("Database name is required for REINDEX DATABASE.").into())
                     } else {
                         Ok(format!(
                             "REINDEX DATABASE {};",
@@ -194,7 +196,7 @@ impl DashboardDialect for PostgresDashboard {
             | MaintenanceOp::RedisSlowLogReset
             | MaintenanceOp::RedisBgSave
             | MaintenanceOp::RedisRewriteAof => {
-                Err(format!("{} is not supported on this engine.", op.label()))
+                Err(trf!("{operation} is not supported on this engine.", operation = op.label()))
             }
         }
     }
@@ -264,7 +266,7 @@ impl DashboardDialect for PostgresDashboard {
             || match scope {
                 GrantScopeKind::Database => {
                     if database.trim().is_empty() {
-                        return Err("No active database selected.".into());
+                        return Err(tr("No active database selected.").into());
                     }
                     Ok(format!(
                         "DATABASE {}",
@@ -275,7 +277,7 @@ impl DashboardDialect for PostgresDashboard {
                     let tbl = table
                         .map(str::trim)
                         .filter(|t| !t.is_empty())
-                        .ok_or_else(|| "Select a target table.".to_string())?;
+                        .ok_or_else(|| tr("Select a target table.").to_string())?;
                     let (schema, name) = split_object_ref(EngineKind::Postgres, tbl);
                     Ok(format!(
                         "TABLE {}",

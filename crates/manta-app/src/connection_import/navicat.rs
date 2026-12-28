@@ -1,5 +1,7 @@
 //! Navicat `.ncx` XML export importer.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::path::Path;
 
 use manta_core::connection::{ConnectionConfig, EngineKind, EnvTag, ResolvedSecrets, SshConfig, TlsConfig};
@@ -12,7 +14,7 @@ use super::{
 use crate::form::default_port;
 
 pub fn parse_file(path: &Path) -> Result<ScanReport, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read file: {e}"))?;
+    let text = std::fs::read_to_string(path).map_err(|e| trf!("cannot read file: {err}", err = e))?;
     parse_str(&text)
 }
 
@@ -48,10 +50,7 @@ pub fn parse_str(xml: &str) -> Result<ScanReport, String> {
         let Some(engine) = map_supported_engine(conn_type) else {
             report.skipped.push(SkippedEntry {
                 name,
-                reason: format!(
-                    "Unsupported engine ({})",
-                    if conn_type.is_empty() { "unknown" } else { conn_type }
-                ),
+                reason: trf!("Unsupported engine ({engine})", engine = if conn_type.is_empty() { tr("unknown") } else { conn_type }),
             });
             continue;
         };
@@ -66,7 +65,7 @@ pub fn parse_str(xml: &str) -> Result<ScanReport, String> {
             if is_sqlite_memory(raw_path) {
                 report.skipped.push(SkippedEntry {
                     name,
-                    reason: "SQLite connection has no file path".into(),
+                    reason: tr("SQLite connection has no file path").into(),
                 });
                 continue;
             }
@@ -84,7 +83,7 @@ pub fn parse_str(xml: &str) -> Result<ScanReport, String> {
         let Some(host) = node.attr("Host").and_then(non_empty_trimmed) else {
             report.skipped.push(SkippedEntry {
                 name,
-                reason: "Missing server host".into(),
+                reason: tr("Missing server host").into(),
             });
             continue;
         };

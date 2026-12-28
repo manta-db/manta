@@ -6,6 +6,8 @@
 //!   commands with database/table scope, live SQL preview, Read-Only safety gates, Open in Query,
 //!   and inline output display.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use std::cell::Cell;
@@ -165,9 +167,9 @@ impl ServerDashboardView {
         let connection_name = conn.name.clone();
         let search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(if engine.data_model() == DataModel::KeyValue {
-                "Filter by name, address, user…"
+                tr("Filter by name, address, user…")
             } else {
-                "Filter by user, db, state, host or SQL…"
+                tr("Filter by user, db, state, host or SQL…")
             })
         });
         let search_sub = cx.subscribe_in(&search_input, window, |_, _, event, _, cx| {
@@ -176,14 +178,14 @@ impl ServerDashboardView {
             }
         });
         let role_search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Filter users & roles…"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("Filter users & roles…")));
         let role_search_sub = cx.subscribe_in(&role_search, window, |_, _, event, _, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
             }
         });
         let grant_columns_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("col1, col2 (comma-separated)")
+            InputState::new(window, cx).placeholder(tr("col1, col2 (comma-separated)"))
         });
         let grant_cols_sub =
             cx.subscribe_in(&grant_columns_input, window, |this, _, event, _, cx| {
@@ -400,10 +402,10 @@ impl ServerDashboardView {
             meta_bits.push(state_text.clone());
         }
         if let Some(addr) = &sel.client_addr {
-            meta_bits.push(format!("Client: {addr}"));
+            meta_bits.push(trf!("Client: {address}", address = addr));
         }
         if let Some(wait) = &sel.wait_event {
-            meta_bits.push(format!("Wait: {wait}"));
+            meta_bits.push(trf!("Wait: {event}", event = wait));
         }
 
         let header = div()
@@ -432,11 +434,11 @@ impl ServerDashboardView {
                                     .font_family(mono.clone())
                                     .type_role(TypeRole::SectionTitle)
                                     .text_color(rgb(p.text))
-                                    .child(format!("Session #{}", sel.key())),
+                                    .child(trf!("Session #{id}", id = sel.key())),
                             )
                             .when(sel.is_self, |d| {
                                 d.child(pill(
-                                    "self",
+                                    tr("self"),
                                     None,
                                     p.accent,
                                     with_alpha(p.accent, COUNT_CHIP_ALPHA),
@@ -474,7 +476,7 @@ impl ServerDashboardView {
             .child(if full_sql.trim().is_empty() {
                 div()
                     .text_color(rgb(p.muted))
-                    .child("(no active query text)")
+                    .child(tr("(no active query text)"))
                     .into_any_element()
             } else {
                 self.statement(full_sql, cx).into_any_element()
@@ -483,7 +485,7 @@ impl ServerDashboardView {
         let has_sql = !open_sql.trim().is_empty();
         // A key-value session has details here, not a statement that could run.
         let is_statement = !self.is_key_value();
-        let copy_label = if is_statement { "Copy SQL" } else { "Copy details" };
+        let copy_label = if is_statement { tr("Copy SQL") } else { tr("Copy details") };
         let footer = div()
             .flex_none()
             .px_3()
@@ -503,7 +505,7 @@ impl ServerDashboardView {
             )
             .when(is_statement, |d| {
                 d.child(
-                    primary_button("sd-ins-open-query", "Open in Query", Some(IconName::SquareCode))
+                    primary_button("sd-ins-open-query", tr("Open in Query"), Some(IconName::SquareCode))
                         .flex_1()
                         .disabled(!has_sql)
                         .on_click(move |_, _, cx| {
@@ -617,7 +619,7 @@ impl ServerDashboardView {
         self.load_task = cx.spawn(async move |this, cx| {
             let result = job
                 .await
-                .unwrap_or_else(|e| Err(LoadError::Other(format!("background task failed: {e}"))));
+                .unwrap_or_else(|e| Err(LoadError::Other(trf!("background task failed: {err}", err = e))));
             this.update(cx, |view, cx| {
                 if result.is_err() && view.auto_refresh {
                     // Stop polling on error instead of hammering a failing server.
@@ -717,13 +719,23 @@ impl ServerDashboardView {
         self.action_task = cx.spawn(async move |this, cx| {
             let result = job
                 .await
-                .unwrap_or_else(|e| Err(LoadError::Other(format!("background task failed: {e}"))));
+                .unwrap_or_else(|e| Err(LoadError::Other(trf!("background task failed: {err}", err = e))));
             this.update(cx, |view, cx| {
                 view.action_busy = false;
                 match result {
                     Ok(problem) => {
                         view.action_status = Some(match problem {
-                            None => (true, format!("{} sent for session {id}.", action.label())),
+                            None => (
+                                true,
+                                match action {
+                                    SessionAction::CancelQuery => {
+                                        trf!("Cancel query sent for session {id}.", id = id)
+                                    }
+                                    SessionAction::TerminateSession => {
+                                        trf!("Terminate session sent for session {id}.", id = id)
+                                    }
+                                },
+                            ),
                             Some(problem) => (false, problem),
                         });
                         view.refresh_sessions(cx);
@@ -755,7 +767,7 @@ impl ServerDashboardView {
 
     fn current_maintenance_sql(&self) -> Result<String, String> {
         let Some(op) = self.selected_op else {
-            return Err("No maintenance operations available for this engine.".into());
+            return Err(tr("No maintenance operations available for this engine.").into());
         };
         build_maintenance_sql(
             self.engine,
@@ -828,13 +840,13 @@ impl ServerDashboardView {
                 }
             }
             let title = reply
-                .unwrap_or_else(|| format!("Completed in {} ms", started.elapsed().as_millis()));
+                .unwrap_or_else(|| trf!("Completed in {duration} ms", duration = started.elapsed().as_millis()));
             Ok::<_, LoadError>(MaintenanceResult { sql, title, rows })
         });
         self.maint_task = cx.spawn(async move |this, cx| {
             let result = job
                 .await
-                .unwrap_or_else(|e| Err(LoadError::Other(format!("background task failed: {e}"))));
+                .unwrap_or_else(|e| Err(LoadError::Other(trf!("background task failed: {err}", err = e))));
             this.update(cx, |view, cx| {
                 view.maint_busy = false;
                 view.maint_output = Some(result.map_err(|e| e.to_string()));
@@ -888,7 +900,7 @@ impl ServerDashboardView {
         self.roles_task = cx.spawn(async move |this, cx| {
             let res = job
                 .await
-                .unwrap_or_else(|e| Err(LoadError::Other(format!("background task failed: {e}"))));
+                .unwrap_or_else(|e| Err(LoadError::Other(trf!("background task failed: {err}", err = e))));
             this.update(cx, |view, cx| {
                 match res {
                     Ok((list, connected)) => {
@@ -970,7 +982,7 @@ impl ServerDashboardView {
         self.grants_task = cx.spawn(async move |this, cx| {
             let res = job
                 .await
-                .unwrap_or_else(|e| Err(LoadError::Other(format!("background task failed: {e}"))));
+                .unwrap_or_else(|e| Err(LoadError::Other(trf!("background task failed: {err}", err = e))));
             this.update(cx, |view, cx| {
                 view.role_grants = match res {
                     Ok(lines) => Loadable::Ready(lines),
@@ -985,7 +997,7 @@ impl ServerDashboardView {
     fn current_grant_sql(&self, cx: &App) -> Result<String, String> {
         let role = self
             .active_role()
-            .ok_or_else(|| "Select a user or role first.".to_string())?;
+            .ok_or_else(|| tr("Select a user or role first.").to_string())?;
         let table = self
             .grant_table
             .as_deref()
@@ -1045,13 +1057,13 @@ impl ServerDashboardView {
         self.grant_exec_task = cx.spawn(async move |this, cx| {
             let res = job
                 .await
-                .unwrap_or_else(|e| Err(LoadError::Other(format!("background task failed: {e}"))));
+                .unwrap_or_else(|e| Err(LoadError::Other(trf!("background task failed: {err}", err = e))));
             this.update(cx, |view, cx| {
                 view.grant_busy = false;
                 match res {
                     Ok(refused) => {
                         let changed = refused.is_none();
-                        let status = (changed, refused.unwrap_or(format!("Executed: {sql}")));
+                        let status = (changed, refused.unwrap_or(trf!("Executed: {sql}", sql = sql)));
                         view.grant_status = Some(status.clone());
                         if !changed || grants_change_roles(engine) {
                             view.load_roles(Some(status), cx);
@@ -1089,13 +1101,13 @@ impl ServerDashboardView {
         let is_loading = matches!(self.sessions, Loadable::Loading);
 
         let tabs: Vec<(&'static str, &'static str, DashboardSubTab)> = has_sessions
-            .then_some(("sd-tab-sessions", "Sessions", DashboardSubTab::Sessions))
+            .then_some(("sd-tab-sessions", tr("Sessions"), DashboardSubTab::Sessions))
             .into_iter()
-            .chain([("sd-tab-maintenance", "Maintenance", DashboardSubTab::Maintenance)])
+            .chain([("sd-tab-maintenance", tr("Maintenance"), DashboardSubTab::Maintenance)])
             .chain(
                 features
                     .supports_users_roles
-                    .then_some(("sd-tab-users", "Users & Roles", DashboardSubTab::UsersRoles)),
+                    .then_some(("sd-tab-users", tr("Users & Roles"), DashboardSubTab::UsersRoles)),
             )
             .collect();
         let seg = |id: &'static str, label: &'static str, tab: DashboardSubTab| {
@@ -1146,7 +1158,7 @@ impl ServerDashboardView {
         let weak_more = cx.entity().downgrade();
         let tab_menu: Vec<(&'static str, DashboardSubTab)> =
             tabs.iter().map(|&(_, label, tab)| (label, tab)).collect();
-        let more_menu = icon_button("sd-more-actions", IconName::Ellipsis, "More actions")
+        let more_menu = icon_button("sd-more-actions", IconName::Ellipsis, tr("More actions"))
             .size(ButtonSize::IconSm)
             .flex_none()
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
@@ -1167,9 +1179,9 @@ impl ServerDashboardView {
                     let w = weak_more.clone();
                     menu = menu.item(
                         MenuItem::new(if sub_tab == DashboardSubTab::Sessions {
-                            "Find Sessions"
+                            tr("Find Sessions")
                         } else {
-                            "Find Roles"
+                            tr("Find Roles")
                         })
                         .icon(IconName::Search)
                         .checked(search_open)
@@ -1195,9 +1207,9 @@ impl ServerDashboardView {
                     let w = weak_more.clone();
                     menu = menu.item(
                         MenuItem::new(if sub_tab == DashboardSubTab::Sessions {
-                            "Refresh Sessions"
+                            tr("Refresh Sessions")
                         } else {
-                            "Refresh Roles"
+                            tr("Refresh Roles")
                         })
                         .icon(IconName::RefreshCw)
                         .disabled(is_loading || loading_roles)
@@ -1216,7 +1228,7 @@ impl ServerDashboardView {
                 if overflow_inspector {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        MenuItem::new("Inspector")
+                        MenuItem::new(tr("Inspector"))
                             .icon(IconName::PanelRight)
                             .checked(inspector_open)
                             .on_click(move |_, _, cx| {
@@ -1230,7 +1242,7 @@ impl ServerDashboardView {
                 if overflow_active_only {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        MenuItem::new("Active only")
+                        MenuItem::new(tr("Active only"))
                             .checked(active_only)
                             .on_click(move |_, _, cx| {
                                 w.update(cx, |this, cx| {
@@ -1244,7 +1256,7 @@ impl ServerDashboardView {
                 if overflow_auto_refresh {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        MenuItem::new("Auto-refresh (5s)")
+                        MenuItem::new(tr("Auto-refresh (5s)"))
                             .checked(auto_refresh)
                             .on_click(move |_, _, cx| {
                                 w.update(cx, |this, cx| {
@@ -1255,7 +1267,7 @@ impl ServerDashboardView {
                     );
                 }
                 if overflow_read_only {
-                    menu = menu.item(MenuItem::new("Read-only connection").disabled(true));
+                    menu = menu.item(MenuItem::new(tr("Read-only connection")).disabled(true));
                 }
                 menu.separator().item(MenuItem::new(place.clone()).disabled(true))
             });
@@ -1274,7 +1286,7 @@ impl ServerDashboardView {
                 d.child(
                     MantaSwitch::new("sd-active-only")
                         .checked(self.active_only)
-                        .label("Active only")
+                        .label(tr("Active only"))
                         .on_click(cx.listener(|this, checked: &bool, _, cx| {
                             this.active_only = *checked;
                             cx.notify();
@@ -1285,19 +1297,19 @@ impl ServerDashboardView {
                 d.child(
                     MantaSwitch::new("sd-auto-refresh")
                         .checked(self.auto_refresh)
-                        .label("Auto 5s")
+                        .label(tr("Auto 5s"))
                         .on_click(cx.listener(|this, checked: &bool, _, cx| {
                             this.set_auto_refresh(*checked, cx);
                         })),
                 )
             })
             .when(is_inline(SdControl::ReadOnly), |d| {
-                d.child(pill("Read-only", None, p.warning, with_alpha(p.warning, 0.14)))
+                d.child(pill(tr("Read-only"), None, p.warning, with_alpha(p.warning, 0.14)))
             })
             .when(is_inline(SdControl::Refresh), |d| {
                 d.child(match sub_tab {
                     DashboardSubTab::UsersRoles => {
-                        icon_button("sd-roles-refresh", IconName::RefreshCw, "Refresh roles")
+                        icon_button("sd-roles-refresh", IconName::RefreshCw, tr("Refresh roles"))
                             .size(ButtonSize::IconSm)
                             .flex_none()
                             .loading(loading_roles)
@@ -1305,7 +1317,7 @@ impl ServerDashboardView {
                                 this.refresh_roles(cx);
                             }))
                     }
-                    _ => icon_button("sd-refresh", IconName::RefreshCw, "Refresh sessions")
+                    _ => icon_button("sd-refresh", IconName::RefreshCw, tr("Refresh sessions"))
                         .size(ButtonSize::IconSm)
                         .flex_none()
                         .loading(is_loading)
@@ -1316,7 +1328,7 @@ impl ServerDashboardView {
             })
             .when(is_inline(SdControl::Inspector), |d| {
                 d.child(
-                    icon_button("sd-toggle-inspector", IconName::PanelRight, "Toggle Inspector")
+                    icon_button("sd-toggle-inspector", IconName::PanelRight, tr("Toggle Inspector"))
                         .size(ButtonSize::IconSm)
                         .flex_none()
                         .selected(self.inspector_open)
@@ -1371,7 +1383,10 @@ impl ServerDashboardView {
 
         if let Some((id, action, sql, _)) = &self.pending_action {
             let sql_text = sql.clone();
-            let title = format!("{} #{id}?", action.label());
+            let title = match action {
+                SessionAction::CancelQuery => trf!("Cancel query #{id}?", id = id),
+                SessionAction::TerminateSession => trf!("Terminate session #{id}?", id = id),
+            };
             let confirm_bar = div()
                 .flex()
                 .flex_none()
@@ -1406,7 +1421,7 @@ impl ServerDashboardView {
                         ),
                 )
                 .child(
-                    ghost_button("sd-cancel-confirm", "Cancel", None).on_click(cx.listener(
+                    ghost_button("sd-cancel-confirm", tr("Cancel"), None).on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
                             this.pending_action = None;
                             cx.notify();
@@ -1441,7 +1456,7 @@ impl ServerDashboardView {
                             .text_color(rgb(tone))
                             .child(msg.clone()),
                     )
-                    .child(ghost_button("sd-dismiss-status", "Dismiss", None).on_click(
+                    .child(ghost_button("sd-dismiss-status", tr("Dismiss"), None).on_click(
                         cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.action_status = None;
                             cx.notify();
@@ -1451,9 +1466,9 @@ impl ServerDashboardView {
         }
 
         match &self.sessions {
-            Loadable::Loading => root.child(empty_state(p, "Loading sessions…")),
+            Loadable::Loading => root.child(empty_state(p, tr("Loading sessions…"))),
             Loadable::Failed(err) => root.child(error_state(
-                format!("Could not load server sessions: {err}"),
+                trf!("Could not load server sessions: {err}", err = err),
                 "sd-retry-sessions",
                 cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.refresh_sessions(cx);
@@ -1496,12 +1511,12 @@ impl ServerDashboardView {
                     // Redis has more metrics than a narrow pane can show in one line.
                     .when(key_value, |d| d.h_auto().flex_wrap().gap_y_1().py_2())
                     .child(metric_item(
-                        "Active",
+                        tr("Active"),
                         metrics.active_connections.to_string(),
                         p.accent,
                     ))
                     .child(metric_item(
-                        "Connections",
+                        tr("Connections"),
                         match metrics.max_connections {
                             Some(max) => format!("{} / {max}", metrics.total_connections),
                             None => metrics.total_connections.to_string(),
@@ -1510,7 +1525,7 @@ impl ServerDashboardView {
                     ));
                 if let Some(up) = metrics.uptime_secs {
                     metrics_strip = metrics_strip.child(metric_item(
-                        "Uptime",
+                        tr("Uptime"),
                         format_uptime(up),
                         p.text,
                     ));
@@ -1552,16 +1567,16 @@ impl ServerDashboardView {
                     .type_role(TypeRole::ColHeader)
                     .text_color(rgb(p.text))
                     .child(div().w(id_width).child("ID"))
-                    .child(div().w(px(110.)).child("User"))
+                    .child(div().w(px(110.)).child(tr("User")))
                     // A cluster has only one database.
                     .child(match has_nodes {
-                        true => div().w(place_width).child("Node"),
-                        false => div().w(place_width).child("Database"),
+                        true => div().w(place_width).child(tr("Node")),
+                        false => div().w(place_width).child(tr("Database")),
                     })
-                    .child(div().w(px(110.)).child("State"))
-                    .child(div().w(px(76.)).child(if key_value { "Age" } else { "Duration" }))
-                    .child(div().flex_1().min_w_0().child(if key_value { "Client" } else { "Query" }))
-                    .child(div().w(actions_width).text_right().child("Actions"));
+                    .child(div().w(px(110.)).child(tr("State")))
+                    .child(div().w(px(76.)).child(if key_value { tr("Age") } else { tr("Duration") }))
+                    .child(div().flex_1().min_w_0().child(if key_value { tr("Client") } else { tr("Query") }))
+                    .child(div().w(actions_width).text_right().child(tr("Actions")));
 
                 let mut rows_col = div()
                     .id("sd-session-rows")
@@ -1572,7 +1587,7 @@ impl ServerDashboardView {
                     .min_h_0();
 
                 if filtered.is_empty() {
-                    rows_col = rows_col.child(empty_state(p, "No matching sessions."));
+                    rows_col = rows_col.child(empty_state(p, tr("No matching sessions.")));
                 } else {
                     for (idx, s) in filtered.into_iter().enumerate() {
                         let sid = s.key();
@@ -1598,7 +1613,7 @@ impl ServerDashboardView {
                             preview_sql(&s.query, MAX_PREVIEW_CHARS)
                         };
                         let id_label = if is_self {
-                            format!("{} (self)", s.id)
+                            trf!("{id} (self)", id = s.id)
                         } else {
                             s.id.clone()
                         };
@@ -1695,7 +1710,7 @@ impl ServerDashboardView {
                                         .when(!key_value, |d| d.child(
                                             ghost_button(
                                                 SharedString::from(format!("sd-cancel-{sid}")),
-                                                "Cancel",
+                                                tr("Cancel"),
                                                 None,
                                             )
                                             .disabled(disable_actions)
@@ -1714,7 +1729,7 @@ impl ServerDashboardView {
                                         .child(
                                             danger_button(
                                                 SharedString::from(format!("sd-kill-{sid}")),
-                                                "Kill",
+                                                tr("Kill"),
                                                 None,
                                             )
                                             .disabled(disable_actions)
@@ -1775,7 +1790,7 @@ impl ServerDashboardView {
                 .flex_1()
                 .child(empty_state(
                     p,
-                    "No maintenance operations are available for this engine.",
+                    tr("No maintenance operations are available for this engine."),
                 ))
                 .into_any_element();
         };
@@ -1788,7 +1803,7 @@ impl ServerDashboardView {
         for &candidate in &self.ops {
             let active = candidate == op;
             op_pills = op_pills.child(sub_tab_button(
-                SharedString::from(format!("sd-op-{}", candidate.label())),
+                SharedString::from(format!("sd-op-{candidate:?}")),
                 candidate.label(),
                 active,
                 p,
@@ -1816,7 +1831,7 @@ impl ServerDashboardView {
                         div()
                             .type_role(TypeRole::GroupLabel)
                             .text_color(rgb(p.muted))
-                            .child("OPERATION"),
+                            .child(tr("OPERATION")),
                     )
                     .child(op_pills)
                     .child(
@@ -1838,7 +1853,7 @@ impl ServerDashboardView {
             if scope_kind == OpScopeKind::DatabaseOrTable {
                 scope_chips = scope_chips.child(sub_tab_button(
                     "sd-scope-database",
-                    "Whole database",
+                    tr("Whole database"),
                     self.scope_table.is_none(),
                     p,
                     cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1878,13 +1893,13 @@ impl ServerDashboardView {
                                     .type_role(TypeRole::GroupLabel)
                                     .text_color(rgb(p.muted))
                                     .child(if scope_kind == OpScopeKind::TableOnly {
-                                        "TARGET TABLE"
+                                        tr("TARGET TABLE")
                                     } else {
-                                        "SCOPE (DATABASE OR TABLE)"
+                                        tr("SCOPE (DATABASE OR TABLE)")
                                     }),
                             )
                             .child(
-                                ghost_button("sd-reload-tables", "Reload tables", Some(IconName::RefreshCw))
+                                ghost_button("sd-reload-tables", tr("Reload tables"), Some(IconName::RefreshCw))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.load_tables(cx);
                                     })),
@@ -1894,7 +1909,7 @@ impl ServerDashboardView {
                         div()
                             .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
-                            .child("No tables found in this database.")
+                            .child(tr("No tables found in this database."))
                             .into_any_element()
                     } else {
                         scope_chips.into_any_element()
@@ -1921,12 +1936,12 @@ impl ServerDashboardView {
                         div()
                             .type_role(TypeRole::GroupLabel)
                             .text_color(rgb(p.muted))
-                            .child(if self.is_key_value() { "COMMAND PREVIEW" } else { "SQL PREVIEW" }),
+                            .child(if self.is_key_value() { tr("COMMAND PREVIEW") } else { tr("SQL PREVIEW") }),
                     )
                     .child(div().flex_1())
                     .when_some(sql_preview.clone().ok(), |d, sql| {
                         d.child(
-                            ghost_button("sd-maint-open-query", "Open in Query", Some(IconName::SquareCode))
+                            ghost_button("sd-maint-open-query", tr("Open in Query"), Some(IconName::SquareCode))
                                 .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                                     cx.emit(ServerDashboardEvent::OpenInQuery(sql.clone()));
                                 })),
@@ -1968,13 +1983,13 @@ impl ServerDashboardView {
                         .type_role(TypeRole::Body)
                         .text_color(rgb(p.text))
                         .child(if self.is_key_value() {
-                            "Run this command on the live server? It is not limited to one database."
+                            tr("Run this command on the live server? It is not limited to one database.")
                         } else {
-                            "Run this maintenance command against the live database?"
+                            tr("Run this maintenance command against the live database?")
                         }),
                 )
                 .child(
-                    ghost_button("sd-maint-cancel", "Cancel", None).on_click(cx.listener(
+                    ghost_button("sd-maint-cancel", tr("Cancel"), None).on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
                             this.confirm_maintenance = false;
                             cx.notify();
@@ -1982,7 +1997,7 @@ impl ServerDashboardView {
                     )),
                 )
                 .child(
-                    primary_button("sd-maint-confirm-run", "Confirm & run", None)
+                    primary_button("sd-maint-confirm-run", tr("Confirm & run"), None)
                         .loading(self.maint_busy)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.run_maintenance(cx);
@@ -1990,7 +2005,7 @@ impl ServerDashboardView {
                 )
         } else {
             div().flex().items_center().gap_2().child(
-                primary_button("sd-maint-run", format!("Run {}", op.label()), Some(IconName::Play))
+                primary_button("sd-maint-run", trf!("Run {operation}", operation = op.label()), Some(IconName::Play))
                     .disabled(!can_run)
                     .loading(self.maint_busy)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2064,9 +2079,9 @@ impl ServerDashboardView {
         let key_value = self.is_key_value();
         let query = self.role_search.read(cx).value().trim().to_lowercase();
         let left: AnyElement = match &self.roles {
-            Loadable::Loading => empty_state(p, "Loading users & roles…").into_any_element(),
+            Loadable::Loading => empty_state(p, tr("Loading users & roles…")).into_any_element(),
             Loadable::Failed(err) => error_state(
-                format!("Could not load users & roles: {err}"),
+                trf!("Could not load users & roles: {err}", err = err),
                 "sd-retry-roles",
                 cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_roles(cx)),
                 cx,
@@ -2080,7 +2095,7 @@ impl ServerDashboardView {
                     })
                     .collect();
                 if filtered.is_empty() {
-                    empty_state(p, "No matching users or roles").into_any_element()
+                    empty_state(p, tr("No matching users or roles")).into_any_element()
                 } else {
                     div()
                         .id("sd-roles-list")
@@ -2130,9 +2145,11 @@ impl ServerDashboardView {
                                     ))
                                 })
                                 .when(role.missing_on > 0, |d| {
-                                    let nodes = if role.missing_on == 1 { "node" } else { "nodes" };
                                     d.child(pill(
-                                        format!("Missing on {} {nodes}", role.missing_on),
+                                        match role.missing_on {
+                                            1 => tr("Missing on 1 node").to_string(),
+                                            n => trf!("Missing on {count} nodes", count = n),
+                                        },
                                         None,
                                         p.warning,
                                         with_alpha(p.warning, 0.14),
@@ -2171,7 +2188,7 @@ impl ServerDashboardView {
                         .border_color(rgb(p.border))
                         .child(left),
                 )
-                .child(empty_state(p, "Select a user or role to inspect and manage grants"))
+                .child(empty_state(p, tr("Select a user or role to inspect and manage grants")))
                 .into_any_element();
         };
 
@@ -2179,7 +2196,7 @@ impl ServerDashboardView {
             Loadable::Loading => div()
                 .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
-                .child("Loading grants…")
+                .child(tr("Loading grants…"))
                 .into_any_element(),
             Loadable::Failed(e) => error_state(
                 e.to_string(),
@@ -2194,7 +2211,7 @@ impl ServerDashboardView {
             Loadable::Ready(lines) if lines.is_empty() => div()
                 .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
-                .child("No explicit grants returned for this role.")
+                .child(tr("No explicit grants returned for this role."))
                 .into_any_element(),
             Loadable::Ready(lines) => div()
                 .id("sd-role-grants")
@@ -2219,7 +2236,7 @@ impl ServerDashboardView {
             .grant_table
             .clone()
             .or_else(|| self.tables.first().cloned())
-            .unwrap_or_else(|| "Select table…".into());
+            .unwrap_or_else(|| tr("Select table…").into());
         let weak = cx.entity().downgrade();
         let tables_for_menu = self.tables.clone();
         let table_picker = ghost_button("sd-grant-table", active_table, Some(IconName::ChevronDown))
@@ -2282,7 +2299,7 @@ impl ServerDashboardView {
                         div()
                             .type_role(TypeRole::GroupLabel)
                             .text_color(rgb(p.muted))
-                            .child("CURRENT GRANTS"),
+                            .child(tr("CURRENT GRANTS")),
                     )
                     .child(grants_box),
             )
@@ -2300,7 +2317,7 @@ impl ServerDashboardView {
                         div()
                             .type_role(TypeRole::GroupLabel)
                             .text_color(rgb(p.muted))
-                            .child("PREPARE GRANT / REVOKE"),
+                            .child(tr("PREPARE GRANT / REVOKE")),
                     )
                     .child(
                         div()
@@ -2363,7 +2380,7 @@ impl ServerDashboardView {
                                     icon_button(
                                         "sd-reload-tables",
                                         IconName::RefreshCw,
-                                        "Reload table list",
+                                        tr("Reload table list"),
                                     )
                                     .size(ButtonSize::IconSm)
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -2438,7 +2455,7 @@ impl ServerDashboardView {
                                 d.child(
                                     ghost_button(
                                         "sd-grant-open-query",
-                                        "Open in Query",
+                                        tr("Open in Query"),
                                         Some(IconName::SquareCode),
                                     )
                                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
@@ -2475,16 +2492,16 @@ impl ServerDashboardView {
                                     div()
                                         .type_role(TypeRole::Secondary)
                                         .text_color(rgb(p.warning))
-                                        .child("Confirm privilege change?"),
+                                        .child(tr("Confirm privilege change?")),
                                 )
                                 .child(
-                                    danger_button("sd-grant-confirm-yes", "Execute", None)
+                                    danger_button("sd-grant-confirm-yes", tr("Execute"), None)
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.run_grant_sql(cx);
                                         })),
                                 )
                                 .child(
-                                    ghost_button("sd-grant-confirm-no", "Cancel", None)
+                                    ghost_button("sd-grant-confirm-no", tr("Cancel"), None)
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.confirm_grant = false;
                                             cx.notify();
@@ -2508,7 +2525,7 @@ impl ServerDashboardView {
                                         .child(msg.clone()),
                                 )
                                 .child(
-                                    icon_button("sd-dismiss-grant-status", IconName::Close, "Dismiss")
+                                    icon_button("sd-dismiss-grant-status", IconName::Close, tr("Dismiss"))
                                         .size(ButtonSize::IconSm)
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.grant_status = None;

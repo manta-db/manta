@@ -37,6 +37,7 @@ Start with [architecture](features/architecture.md).
 
 ## App
 - [app-shell-and-state](features/app-shell-and-state.md) — startup, global state, panes/tabs, workspace persistence, command palette, shortcuts.
+- [app-languages](features/app-languages.md) — the languages of the app, translation catalogs, how to add a text.
 - [ui-and-themes](features/ui-and-themes.md) — design tokens, theme catalog/runtime, VS Code theme import, components.
 - [server-dashboard](features/server-dashboard.md) — sessions/metrics dashboard.
 - [updater](features/updater.md) — signed manifest, download/stage/apply/relaunch.

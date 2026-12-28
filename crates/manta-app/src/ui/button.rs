@@ -4,6 +4,8 @@
 //! library's `Size` table is replaced by herdr's metrics ([`ButtonSize`]), and
 //! only the variants Manta uses are kept.
 
+use crate::i18n::tr;
+use crate::trf;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Button as BaseButton, StyledExt as _};
 use gpui_kit::component::spinner::Spinner;
@@ -347,8 +349,8 @@ impl MantaButton {
     /// its own Tab stop.
     fn render_split(self, anchor: Anchor, menu: SplitMenu, cx: &App) -> Div {
         let chevron_label = match &self.label {
-            Some(label) => format!("{label} options"),
-            None => "More options".to_string(),
+            Some(label) => trf!("{label} options", label = label),
+            None => tr("More options").to_string(),
         };
         let chevron = MantaButton::new(ElementId::NamedChild(
             Arc::new(self.id.clone()),

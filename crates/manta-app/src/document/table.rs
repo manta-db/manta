@@ -1,5 +1,6 @@
 //! Dynamic top-level document column flattening and staged document mutations.
 
+use crate::i18n::tr;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use manta_core::driver::{
@@ -325,7 +326,7 @@ impl StagedDocumentChanges {
         replacement: JsonValue,
     ) -> Result<(), String> {
         if !replacement.is_object() {
-            return Err("full-document replacement must be a JSON object".into());
+            return Err(tr("full-document replacement must be a JSON object").into());
         }
         let prev = self.full_replaces.insert(row_idx, (id, replacement));
         self.undo_stack
@@ -336,7 +337,7 @@ impl StagedDocumentChanges {
     /// Stages a new document to insert.
     pub fn stage_insert(&mut self, doc: JsonValue) -> Result<usize, String> {
         if !doc.is_object() {
-            return Err("inserted document must be a JSON object".into());
+            return Err(tr("inserted document must be a JSON object").into());
         }
         let idx = self.inserts.len();
         self.inserts.push(doc);
@@ -425,7 +426,7 @@ impl StagedDocumentChanges {
     pub fn to_mutations(&self, projection_active: bool) -> Result<Vec<RowMutation>, String> {
         if projection_active && self.has_full_replace() {
             return Err(
-                "Cannot perform full-document replacement while a Projection is active; clear the projection or edit individual fields instead."
+                tr("Cannot perform full-document replacement while a Projection is active; clear the projection or edit individual fields instead.")
                     .into(),
             );
         }
@@ -495,13 +496,13 @@ impl StagedDocumentChanges {
 fn validate_patch_field_path(field_path: &str) -> Result<(), String> {
     let trimmed = field_path.trim();
     if trimmed.is_empty() {
-        return Err("field path cannot be empty".into());
+        return Err(tr("field path cannot be empty").into());
     }
     if trimmed == "_id" || trimmed.starts_with("_id.") {
-        return Err("cannot modify or unset immutable `_id` field".into());
+        return Err(tr("cannot modify or unset immutable `_id` field").into());
     }
     if trimmed == "document" {
-        return Err("cannot patch reserved synthetic column name `document`".into());
+        return Err(tr("cannot patch reserved synthetic column name `document`").into());
     }
     Ok(())
 }

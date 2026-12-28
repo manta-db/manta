@@ -1,5 +1,7 @@
 //! Google BigQuery Server Dashboard dialect (`INFORMATION_SCHEMA.JOBS_BY_PROJECT`).
 
+use crate::i18n::tr;
+use crate::trf;
 use manta_core::driver::QueryResult;
 
 use super::dialect::{DashboardDialect, base_metrics};
@@ -163,17 +165,17 @@ impl DashboardDialect for BigQueryDashboard {
                 Some(2)
             };
             if let Some(jobs) = i_jobs.and_then(|i| val_u64(row, i)) {
-                metrics.extra.push(("Jobs (24h)".into(), jobs.to_string()));
+                metrics.extra.push((tr("Jobs (24h)").into(), jobs.to_string()));
             }
             if let Some(bytes) = i_bytes.and_then(|i| val_u64(row, i)) {
                 metrics
                     .extra
-                    .push(("Bytes billed (24h)".into(), format_bytes(bytes)));
+                    .push((tr("Bytes billed (24h)").into(), format_bytes(bytes)));
             }
             if let Some(slots) = i_slots.and_then(|i| val_u64(row, i)) {
                 metrics
                     .extra
-                    .push(("Slot ms (24h)".into(), slots.to_string()));
+                    .push((tr("Slot ms (24h)").into(), slots.to_string()));
             }
         }
         metrics
@@ -193,7 +195,7 @@ impl DashboardDialect for BigQueryDashboard {
         _scope: &MaintenanceScope,
         _database: &str,
     ) -> Result<String, String> {
-        Err(format!("{} is not supported on BigQuery.", op.label()))
+        Err(trf!("{operation} is not supported on BigQuery.", operation = op.label()))
     }
 }
 

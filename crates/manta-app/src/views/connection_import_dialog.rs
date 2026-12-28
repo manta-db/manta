@@ -2,6 +2,8 @@
 //! (TablePlus, DBeaver, DataGrip, Sequel Ace, Beekeeper, Navicat) and auto-detecting
 //! connections from a local project folder.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use std::collections::HashMap;
@@ -106,7 +108,7 @@ impl ImportConnectionsDialog {
             InputState::new(window, cx).placeholder("/path/to/your/project")
         });
         let group_override = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Optional group name for imported connections")
+            InputState::new(window, cx).placeholder(tr("Optional group name for imported connections"))
         });
         let folder_sub = cx.subscribe_in(&folder_input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) && this.tab == ImportTab::Project {
@@ -296,7 +298,7 @@ impl ImportConnectionsDialog {
             return;
         }
         let client = self.client;
-        let prompt = format!("Select {} file ({})", client.label(), client.file_hint());
+        let prompt = trf!("Select {client} file ({files})", client = client.label(), files = client.file_hint());
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -343,7 +345,7 @@ impl ImportConnectionsDialog {
                                 dialog.status = Some(err);
                             }
                             Err(err) => {
-                                dialog.status = Some(format!("Import scan failed: {err}"));
+                                dialog.status = Some(trf!("Import scan failed: {err}", err = err));
                             }
                         }
                         cx.notify();
@@ -365,7 +367,7 @@ impl ImportConnectionsDialog {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Select project folder to scan".into()),
+            prompt: Some(tr("Select project folder to scan").into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let path = match rx.await {
@@ -405,7 +407,7 @@ impl ImportConnectionsDialog {
         }
         let raw = self.folder_input.read(cx).value().trim().to_string();
         if raw.is_empty() {
-            self.status = Some("Choose or enter a project folder path first.".into());
+            self.status = Some(tr("Choose or enter a project folder path first.").into());
             cx.notify();
             return;
         }
@@ -444,7 +446,7 @@ impl ImportConnectionsDialog {
                         dialog.apply_report_clone(&report);
                     }
                     Err(err) => {
-                        dialog.status = Some(format!("Project scan failed: {err}"));
+                        dialog.status = Some(trf!("Project scan failed: {err}", err = err));
                     }
                 }
                 cx.notify();
@@ -518,10 +520,10 @@ impl ImportConnectionsDialog {
                         cx.emit(ConnectionImportEvent::Imported(saved));
                     }
                     Ok(Err(err)) => {
-                        dialog.status = Some(format!("Could not save connections: {err}"));
+                        dialog.status = Some(trf!("Could not save connections: {err}", err = err));
                     }
                     Err(err) => {
-                        dialog.status = Some(format!("Import task failed: {err}"));
+                        dialog.status = Some(trf!("Import task failed: {err}", err = err));
                     }
                 }
                 cx.notify();
@@ -538,16 +540,15 @@ fn format_skipped_summary(skipped: &[manta_app::connection_import::SkippedEntry]
     }
     let count = skipped.len();
     let sample: Vec<&str> = skipped.iter().take(3).map(|s| s.name.as_str()).collect();
-    let more = if count > 3 {
-        format!(", +{} more", count - 3)
+    let mut names = sample.join(", ");
+    if count > 3 {
+        names = trf!("{names}, +{count} more", names = names, count = count - 3);
+    }
+    Some(if count == 1 {
+        trf!("Skipped 1 unsupported or incomplete entry ({names})", names = names)
     } else {
-        String::new()
-    };
-    Some(format!(
-        "Skipped {count} unsupported or incomplete {} ({}{more})",
-        if count == 1 { "entry" } else { "entries" },
-        sample.join(", ")
-    ))
+        trf!("Skipped {count} unsupported or incomplete entries ({names})", count = count, names = names)
+    })
 }
 
 fn target_summary(cfg: &ConnectionConfig) -> String {
@@ -581,30 +582,23 @@ impl Render for ImportConnectionsDialog {
             ImportTab::Project => 1,
         };
         let import_label: SharedString = if selected == 1 {
-            "Import 1 connection".into()
+            tr("Import 1 connection").into()
         } else {
-            format!("Import {selected} connections").into()
+            trf!("Import {selected} connections", selected = selected).into()
         };
 
         let body_controls: AnyElement = match self.tab {
             ImportTab::Client => {
                 let path_note = if self.scanning {
-                    "Scanning default client locations…".to_string()
+                    tr("Scanning default client locations…").to_string()
                 } else if self.scanned_paths.is_empty() {
-                    format!(
-                        "No default {} file found on this machine — browse to import an export ({}).",
-                        self.client.label(),
-                        self.client.file_hint()
-                    )
+                    trf!("No default {client} file found on this machine — browse to import an export ({files}).", client = self.client.label(), files = self.client.file_hint())
                 } else {
-                    format!(
-                        "Source: {}",
-                        self.scanned_paths
+                    trf!("Source: {paths}", paths = self.scanned_paths
                             .iter()
                             .map(|p| p.display().to_string())
                             .collect::<Vec<_>>()
-                            .join(", ")
-                    )
+                            .join(", "))
                 };
                 div()
                     .flex()
@@ -653,7 +647,7 @@ impl Render for ImportConnectionsDialog {
                             .child(
                                 ghost_button(
                                     "browse-client-file",
-                                    "Browse file…",
+                                    tr("Browse file…"),
                                     Some(IconName::FolderOpen),
                                 )
                                 .disabled(self.saving)
@@ -684,7 +678,7 @@ impl Render for ImportConnectionsDialog {
                         .child(
                             ghost_button(
                                 "choose-project-folder",
-                                "Choose folder…",
+                                tr("Choose folder…"),
                                 Some(IconName::FolderOpen),
                             )
                             .disabled(self.saving)
@@ -693,7 +687,7 @@ impl Render for ImportConnectionsDialog {
                             })),
                         )
                         .child(
-                            primary_button("scan-project-folder", "Scan", Some(IconName::FolderSearch))
+                            primary_button("scan-project-folder", tr("Scan"), Some(IconName::FolderSearch))
                                 .loading(self.scanning)
                                 .disabled(self.saving)
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -706,7 +700,7 @@ impl Render for ImportConnectionsDialog {
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child(
-                            "Scans .env*, docker-compose*.yml, prisma/schema.prisma, config/database.yml, and SQLite files.",
+                            tr("Scans .env*, docker-compose*.yml, prisma/schema.prisma, config/database.yml, and SQLite files."),
                         ),
                 )
                 .into_any_element(),
@@ -720,19 +714,16 @@ impl Render for ImportConnectionsDialog {
                 .justify_center()
                 .type_role(TypeRole::Body)
                 .text_color(rgb(p.muted))
-                .child("Scanning…")
+                .child(tr("Scanning…"))
                 .into_any_element()
         } else if self.rows.is_empty() {
             let empty_msg = match self.tab {
-                ImportTab::Client => format!(
-                    "No importable connections found for {}.",
-                    self.client.label()
-                ),
+                ImportTab::Client => trf!("No importable connections found for {client}.", client = self.client.label()),
                 ImportTab::Project => {
                     if self.scanned_paths.is_empty() {
-                        "Choose a project folder to detect local database configs.".into()
+                        tr("Choose a project folder to detect local database configs.").into()
                     } else {
-                        "No supported database configurations detected in this folder.".into()
+                        tr("No supported database configurations detected in this folder.").into()
                     }
                 }
             };
@@ -841,14 +832,14 @@ impl Render for ImportConnectionsDialog {
                                 })
                                 .when(needs_pw, |d| {
                                     d.child(pill(
-                                        "Needs password",
+                                        tr("Needs password"),
                                         None,
                                         p.warning,
                                         rgb(composite(p.warning, ACCESS_PILL_ALPHA, p.panel)),
                                     ))
                                 })
                                 .when(exists, |d| {
-                                    d.child(pill("Already saved", None, p.muted, rgb(p.hover)))
+                                    d.child(pill(tr("Already saved"), None, p.muted, rgb(p.hover)))
                                 })
                                 .child(pill(source, None, p.muted, rgb(p.hover))),
                         )
@@ -878,8 +869,8 @@ impl Render for ImportConnectionsDialog {
                             .small()
                             .px_4()
                             .selected_index(tab_idx)
-                            .child(Tab::new().label("From Database Client"))
-                            .child(Tab::new().label("Detect from Project"))
+                            .child(Tab::new().label(tr("From Database Client")))
+                            .child(Tab::new().label(tr("Detect from Project")))
                             .on_click(cx.listener(|this, index: &usize, window, cx| {
                                 let tab = if *index == 1 {
                                     ImportTab::Project
@@ -913,21 +904,17 @@ impl Render for ImportConnectionsDialog {
                                         .type_role(TypeRole::Secondary)
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(p.muted))
-                                        .child(format!(
-                                            "{} found · {} selected",
-                                            self.rows.len(),
-                                            selected
-                                        )),
+                                        .child(trf!("{count} found · {selected} selected", count = self.rows.len(), selected = selected)),
                                 )
                                 .child(div().flex_1())
                                 .child(
-                                    ghost_button("import-select-all", "Select all", None)
+                                    ghost_button("import-select-all", tr("Select all"), None)
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.set_all_selected(true, cx)
                                         })),
                                 )
                                 .child(
-                                    ghost_button("import-select-none", "Select none", None)
+                                    ghost_button("import-select-none", tr("Select none"), None)
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.set_all_selected(false, cx)
                                         })),
@@ -953,7 +940,7 @@ impl Render for ImportConnectionsDialog {
                                     .type_role(TypeRole::Body)
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(p.text))
-                                    .child("Group:"),
+                                    .child(tr("Group:")),
                             )
                             .child(
                                 div()
@@ -1005,7 +992,7 @@ impl Render for ImportConnectionsDialog {
             .items_center()
             .gap_2()
             .child(
-                ghost_button("cancel-import-connections", "Cancel", None)
+                ghost_button("cancel-import-connections", tr("Cancel"), None)
                     .size(ButtonSize::Dialog)
                     .disabled(self.saving)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
@@ -1030,7 +1017,7 @@ impl Render for ImportConnectionsDialog {
                     weak.update(cx, |this, cx| this.cancel(cx)).ok();
                 }
             },
-            "Import & Detect Connections",
+            tr("Import & Detect Connections"),
             Some(header_extra),
             body,
             footer_left,

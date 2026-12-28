@@ -2,6 +2,8 @@
 //! inline edits staged until committed) and a Structure view powered by [`StructureEditor`].
 //! A Schema tab hosts [`StructureEditor`] alone. All driver calls run on the tokio runtime.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _, popover_frame, tooltip_sized};
 use std::borrow::Cow;
@@ -777,7 +779,7 @@ impl TableView {
             let result = match job.await {
                 Ok(result) => result,
                 Err(e) if e.is_cancelled() => return,
-                Err(e) => Err(LoadError::Other(format!("background task failed: {e}"))),
+                Err(e) => Err(LoadError::Other(trf!("background task failed: {err}", err = e))),
             };
             this.update(cx, |view, cx| {
                 done(view, result, cx);
@@ -808,7 +810,7 @@ impl TableView {
                 .objects
                 .into_iter()
                 .next()
-                .ok_or_else(|| LoadError::Other(format!("object not found: {object}")))
+                .ok_or_else(|| LoadError::Other(trf!("object not found: {object}", object = object)))
         });
         self.schema_tasks.push(job.abort_handle());
         Self::on_done(cx, job, |view, result, cx| {
@@ -1605,12 +1607,12 @@ impl TableView {
                     .as_ref()
                     .is_some_and(|p| !p.result.rows.is_empty() && p.result.row_ids.is_empty())
                 {
-                    return Some("Table has no rowid/ctid and no primary key");
+                    return Some(tr("Table has no rowid/ctid and no primary key"));
                 }
                 None
             }
-            Loadable::Loading => Some("Loading the table structure…"),
-            Loadable::Failed(_) => Some("The table structure could not be loaded"),
+            Loadable::Loading => Some(tr("Loading the table structure…")),
+            Loadable::Failed(_) => Some(tr("The table structure could not be loaded")),
         }
     }
 
@@ -1618,8 +1620,8 @@ impl TableView {
     fn insert_blocked(&self) -> Option<&'static str> {
         match &self.schema {
             Loadable::Ready(schema) => insert_block_reason(schema, self.access),
-            Loadable::Loading => Some("Loading the table structure…"),
-            Loadable::Failed(_) => Some("The table structure could not be loaded"),
+            Loadable::Loading => Some(tr("Loading the table structure…")),
+            Loadable::Failed(_) => Some(tr("The table structure could not be loaded")),
         }
     }
 
@@ -1754,7 +1756,7 @@ impl TableView {
                     .collect();
                 Some(InspectorSnapshot {
                     target: InspectorTarget::Draft(draft_id),
-                    row_label: format!("Draft #{draft_id}"),
+                    row_label: trf!("Draft #{id}", id = draft_id),
                     active_col,
                     engine: self.engine,
                     access: self.access,
@@ -1789,7 +1791,7 @@ impl TableView {
                         let vals: Vec<String> = pk.iter().map(|(_, v)| v.to_string()).collect();
                         format!("#{}", vals.join(", "))
                     }
-                    _ => format!("Row {}", self.offset + r as u64 + 1),
+                    _ => trf!("Row {n}", n = self.offset + r as u64 + 1),
                 };
                 let editable_pk = self.editable_row_pk(r);
                 let deleted = row_key
@@ -2069,8 +2071,8 @@ impl TableView {
             return;
         }
         if self.find.is_none() {
-            let query = cx.new(|cx| InputState::new(window, cx).placeholder("Find in page…"));
-            let replace = cx.new(|cx| InputState::new(window, cx).placeholder("Replace with…"));
+            let query = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Find in page…")));
+            let replace = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Replace with…")));
             let subscriptions = [
                 cx.subscribe_in(
                     &query,
@@ -2279,9 +2281,10 @@ impl TableView {
         let Some(find) = &mut self.find else {
             return;
         };
-        let mut status = format!("Replaced {replaced}");
+        let mut status = trf!("Replaced {n}", n = replaced);
         if skipped > 0 {
-            status.push_str(&format!(" · skipped {skipped}"));
+            status.push_str(" · ");
+            status.push_str(&trf!("skipped {n}", n = skipped));
             if let Some(why) = reason {
                 status.push_str(&format!(": {why}"));
             }
@@ -2319,8 +2322,8 @@ impl TableView {
         let has_query = !find.query.read(cx).value().is_empty();
         let count = match find.matches.len() {
             _ if !has_query => String::new(),
-            0 => "No matches".to_string(),
-            n => format!("{} of {n}", find.current + 1),
+            0 => tr("No matches").to_string(),
+            n => trf!("{current} of {total}", current = find.current + 1, total = n),
         };
         let can_replace = has_query
             && !find.matches.is_empty()
@@ -2347,14 +2350,14 @@ impl TableView {
                     icon_button(
                         "find-prev",
                         IconName::ArrowUp,
-                        "Previous match (Shift+Enter)",
+                        tr("Previous match (Shift+Enter)"),
                     )
                     .on_click(cx.listener(
                         |this, _: &ClickEvent, window, cx| this.step_find(-1, window, cx),
                     )),
                 )
                 .child(
-                    icon_button("find-next", IconName::ArrowDown, "Next match (Enter)").on_click(
+                    icon_button("find-next", IconName::ArrowDown, tr("Next match (Enter)")).on_click(
                         cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.step_find(1, window, cx)
                         }),
@@ -2366,14 +2369,14 @@ impl TableView {
                         .child(Input::new(&find.replace).manta_input(InputSize::Regular)),
                 )
                 .child(
-                    ghost_button("find-replace", "Replace", None)
+                    ghost_button("find-replace", tr("Replace"), None)
                         .disabled(!can_replace)
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.replace_found(false, window, cx)
                         })),
                 )
                 .child(
-                    ghost_button("find-replace-all", "Replace All", None)
+                    ghost_button("find-replace-all", tr("Replace All"), None)
                         .disabled(!can_replace)
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.replace_found(true, window, cx)
@@ -2390,7 +2393,7 @@ impl TableView {
                 })
                 .child(div().flex_1())
                 .child(
-                    icon_button("find-close", IconName::X, "Close (Esc)").on_click(
+                    icon_button("find-close", IconName::X, tr("Close (Esc)")).on_click(
                         cx.listener(|this, _: &ClickEvent, window, cx| this.close_find(window, cx)),
                     ),
                 ),
@@ -2455,7 +2458,7 @@ impl TableView {
 
     fn cell_edit_block_reason(&self, row: GridRow, col: usize) -> Option<&'static str> {
         if self.committing {
-            return Some("Committing staged changes…");
+            return Some(tr("Committing staged changes…"));
         }
         let page = self.page.as_ref()?;
         let col_info = page.result.columns.get(col)?;
@@ -2466,7 +2469,7 @@ impl TableView {
                     return Some(reason);
                 }
                 if enriched.is_generated {
-                    return Some("Generated columns are read-only");
+                    return Some(tr("Generated columns are read-only"));
                 }
                 None
             }
@@ -3009,12 +3012,12 @@ impl TableView {
     fn set_copied_status(&mut self, cx: &mut Context<Self>) {
         self.copied_seq = self.copied_seq.wrapping_add(1);
         let seq = self.copied_seq;
-        self.commit_status = Some(CommitStatus::Done("Copied".into()));
+        self.commit_status = Some(CommitStatus::Done(tr("Copied").into()));
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(COPIED_FEEDBACK_DELAY).await;
             this.update(cx, |this, cx| {
                 if this.copied_seq == seq
-                    && matches!(&this.commit_status, Some(CommitStatus::Done(msg)) if msg == "Copied")
+                    && matches!(&this.commit_status, Some(CommitStatus::Done(msg)) if msg == tr("Copied"))
                 {
                     this.commit_status = None;
                     cx.notify();
@@ -3276,7 +3279,7 @@ impl TableView {
                     return;
                 };
                 if self.staged.is_deleted(&pk) {
-                    self.edit_hint = Some("Restore row before editing");
+                    self.edit_hint = Some(tr("Restore row before editing"));
                     return;
                 }
                 let (Some(page), Loadable::Ready(schema), Some(mode)) =
@@ -3287,9 +3290,9 @@ impl TableView {
                 let column = &page.result.columns[col].name;
                 if !column_editable_for_mode(&schema.columns, &mode, column) {
                     self.edit_hint = Some(if matches!(mode, RowIdentityMode::UniqueIndex { .. }) {
-                        "Unique key columns are read-only"
+                        tr("Unique key columns are read-only")
                     } else {
-                        "Primary key columns are read-only"
+                        tr("Primary key columns are read-only")
                     });
                     return;
                 }
@@ -3571,17 +3574,28 @@ impl TableView {
                     view.selected_cell = None;
                     view.show_preview = false;
                     view.commit_status = Some(match unmatched_edits_warning(affected, count) {
-                        Some(warning) => CommitStatus::Warning(format!("Committed. {warning}")),
-                        None => CommitStatus::Done(format!(
-                            "Committed: {count} {} ({affected} row{} affected)",
-                            if count == 1 { "change" } else { "changes" },
-                            if affected == 1 { "" } else { "s" }
-                        )),
+                        Some(warning) => CommitStatus::Warning(trf!("Committed. {warning}", warning = warning)),
+                        None => CommitStatus::Done(match (count, affected) {
+                            (1, 1) => tr("Committed: 1 change (1 row affected)").to_string(),
+                            (1, _) => trf!(
+                                "Committed: 1 change ({rows} rows affected)",
+                                rows = affected
+                            ),
+                            (_, 1) => trf!(
+                                "Committed: {changes} changes (1 row affected)",
+                                changes = count
+                            ),
+                            _ => trf!(
+                                "Committed: {changes} changes ({rows} rows affected)",
+                                changes = count,
+                                rows = affected
+                            ),
+                        }),
                     });
                     view.load_page(cx);
                 }
                 Err(err) => {
-                    view.commit_status = Some(CommitStatus::Failed(format!("Commit failed: {err}")))
+                    view.commit_status = Some(CommitStatus::Failed(trf!("Commit failed: {err}", err = err)))
                 }
             }
         });
@@ -3671,8 +3685,8 @@ impl TableView {
             self.insert_blocked().is_some() || self.committing || self.page.is_none();
         let add_tip = self
             .insert_blocked()
-            .unwrap_or("Insert a new draft row");
-        let add_row_btn = outline_button("table-add-row", "+ Row", None)
+            .unwrap_or(tr("Insert a new draft row"));
+        let add_row_btn = outline_button("table-add-row", tr("+ Row"), None)
             .flex_none()
             .disabled(add_disabled)
             .tooltip(add_tip)
@@ -3695,17 +3709,21 @@ impl TableView {
         let shown_cols = total_cols.saturating_sub(hidden_cols);
         let cols_customized =
             hidden_cols > 0 || pinned_cols > 0 || !self.col_prefs.order.is_empty();
-        let cols_label = if hidden_cols > 0 {
-            format!("Columns {shown_cols}/{total_cols}")
+        let cols_tip = if hidden_cols > 0 {
+            trf!(
+                "Columns {shown}/{total}: show, hide, pin, or jump to columns",
+                shown = shown_cols,
+                total = total_cols
+            )
         } else {
-            "Columns".to_string()
+            tr("Columns: show, hide, pin, or jump to columns").to_string()
         };
         let weak_cols = cx.entity().downgrade();
-        let cols_btn = icon_button("table-columns-btn", IconName::Columns3, "Columns")
+        let cols_btn = icon_button("table-columns-btn", IconName::Columns3, tr("Columns"))
             .flex_none()
             .disabled(total_cols == 0)
             .selected(cols_customized)
-            .tooltip(format!("{cols_label}: show, hide, pin, or jump to columns"));
+            .tooltip(cols_tip);
         let columns_popover = Popover::new("table-columns-popover")
             .anchor(Anchor::TopLeft)
             .open(self.columns_popover_open)
@@ -3761,9 +3779,9 @@ impl TableView {
         let can_export = self.can_export();
         let can_rewind = self.can_rewind();
         let rewind_label = if self.rewind_count > 0 {
-            format!("Rewind ({})", self.rewind_count)
+            trf!("Rewind ({n})", n = self.rewind_count)
         } else {
-            "Rewind".to_string()
+            tr("Rewind").to_string()
         };
         let rewind_label = if manta_app::license::is_pro(cx) {
             rewind_label
@@ -3809,7 +3827,7 @@ impl TableView {
         let inspector_open = self.inspector_open;
         let committing = self.committing;
         let weak_more = cx.entity().downgrade();
-        let more_menu = icon_button("table-more-actions", IconName::Ellipsis, "More actions")
+        let more_menu = icon_button("table-more-actions", IconName::Ellipsis, tr("More actions"))
             .flex_none()
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, window, cx| {
                 if commit_folded && data_mode {
@@ -3817,9 +3835,9 @@ impl TableView {
                     menu = menu
                         .item(
                             MenuItem::new(match deletes_now {
-                                0 => "Commit".to_string(),
-                                1 => "Commit (1 delete)".to_string(),
-                                n => format!("Commit ({n} deletes)"),
+                                0 => tr("Commit").to_string(),
+                                1 => tr("Commit (1 delete)").to_string(),
+                                n => trf!("Commit ({n} deletes)", n = n),
                             })
                             .disabled(committing)
                             .on_click(move |_, window, cx| {
@@ -3830,7 +3848,7 @@ impl TableView {
                         .separator();
                 }
                 if switch_in_menu {
-                    for (label, mode) in [("Data", Mode::Data), ("Structure", Mode::Structure)] {
+                    for (label, mode) in [(tr("Data"), Mode::Data), (tr("Structure"), Mode::Structure)] {
                         let w = weak_more.clone();
                         menu = menu.item(
                             MenuItem::new(label)
@@ -3848,7 +3866,7 @@ impl TableView {
                 if filter_folded {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        MenuItem::new("Filter Rows")
+                        MenuItem::new(tr("Filter Rows"))
                             .icon(IconName::Funnel)
                             .checked(filter_on)
                             .on_click(move |_, _, cx| {
@@ -3863,7 +3881,7 @@ impl TableView {
                 if add_folded {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        MenuItem::new("Add Row")
+                        MenuItem::new(tr("Add Row"))
                             .disabled(add_disabled)
                             .on_click(move |_, window, cx| {
                                 w.update(cx, |this, cx| this.add_empty_row(window, cx)).ok();
@@ -3873,7 +3891,7 @@ impl TableView {
                 if has_staged {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        MenuItem::new("Discard Staged Edits")
+                        MenuItem::new(tr("Discard Staged Edits"))
                             .disabled(committing)
                             .on_click(move |_, _, cx| {
                                 w.update(cx, |this, cx| this.discard(cx)).ok();
@@ -3882,7 +3900,7 @@ impl TableView {
                 }
                 let w = weak_more.clone();
                 menu = menu.item(
-                    MenuItem::new("Refresh")
+                    MenuItem::new(tr("Refresh"))
                         .icon(IconName::RefreshCw)
                         .disabled(committing)
                         .on_click(move |_, _, cx| {
@@ -3891,7 +3909,7 @@ impl TableView {
                 );
                 let w = weak_more.clone();
                 menu = menu.item(
-                    MenuItem::new("Find")
+                    MenuItem::new(tr("Find"))
                         .icon(IconName::Search)
                         .checked(find_open)
                         .disabled(!has_page)
@@ -3908,7 +3926,7 @@ impl TableView {
                 );
                 let w = weak_more.clone();
                 menu = menu.item(
-                    MenuItem::new("Inspector")
+                    MenuItem::new(tr("Inspector"))
                         .icon(IconName::PanelRight)
                         .checked(inspector_open)
                         .on_click(move |_, window, cx| {
@@ -3921,7 +3939,7 @@ impl TableView {
                     let w_sub = weak_more.clone();
                     let rows_sub = copy_rows.clone();
                     let col_sub = in_col.clone();
-                    let copy_label = if range_mode { "Copy Selection" } else { "Copy Selected" };
+                    let copy_label = if range_mode { tr("Copy Selection") } else { tr("Copy Selected") };
                     menu = menu.submenu(copy_label, window, cx, move |sub, _, _| {
                         full_copy_menu_entries(col_sub.as_deref())
                             .into_iter()
@@ -3944,14 +3962,14 @@ impl TableView {
                     });
                 } else {
                     menu = menu.item(
-                        MenuItem::new("Copy Selected")
+                        MenuItem::new(tr("Copy Selected"))
                             .icon(IconName::Copy)
                             .disabled(true),
                     );
                 }
                 let w = weak_more.clone();
                 menu = menu.item(
-                    MenuItem::new("Import…")
+                    MenuItem::new(tr("Import…"))
                         .icon(IconName::Upload)
                         .disabled(!can_import)
                         .on_click(move |_, _, cx| {
@@ -3963,7 +3981,7 @@ impl TableView {
                 );
                 let w = weak_more.clone();
                 menu = menu.item(
-                    MenuItem::new("Export…")
+                    MenuItem::new(tr("Export…"))
                         .icon(IconName::Download)
                         .disabled(!can_export)
                         .on_click(move |_, window, cx| {
@@ -3985,7 +4003,7 @@ impl TableView {
                 menu = menu.separator();
                 let w_density = weak_more.clone();
                 menu.item(
-                    MenuItem::new("Compact Rows")
+                    MenuItem::new(tr("Compact Rows"))
                         .checked(density == GridDensity::Compact)
                         .on_click(move |_, _, cx| {
                             w_density
@@ -3996,7 +4014,7 @@ impl TableView {
             });
 
         let filter_applied = self.filter_applied();
-        let filter_toggle = icon_button("table-filter-toggle", IconName::Funnel, "Filter rows")
+        let filter_toggle = icon_button("table-filter-toggle", IconName::Funnel, tr("Filter rows"))
             .flex_none()
             .selected(self.filter_open || filter_applied)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -4008,14 +4026,15 @@ impl TableView {
             if deletes > 0 {
                 danger_button(
                     "staged-commit",
-                    format!(
-                        "Commit ({deletes} {})",
-                        if deletes == 1 { "delete" } else { "deletes" }
-                    ),
+                    if deletes == 1 {
+                        tr("Commit (1 delete)").to_string()
+                    } else {
+                        trf!("Commit ({n} deletes)", n = deletes)
+                    },
                     None,
                 )
             } else {
-                primary_button("staged-commit", "Commit", None)
+                primary_button("staged-commit", tr("Commit"), None)
             }
             .flex_none()
             .disabled(self.committing)
@@ -4033,8 +4052,8 @@ impl TableView {
                 d.child(segmented_switch(
                     &p,
                     [
-                        toggle("mode-data", "Data", Mode::Data),
-                        toggle("mode-structure", "Structure", Mode::Structure),
+                        toggle("mode-data", tr("Data"), Mode::Data),
+                        toggle("mode-structure", tr("Structure"), Mode::Structure),
                     ],
                 ))
             })
@@ -4077,7 +4096,7 @@ impl TableView {
         let w_asc = weak.clone();
         let n_asc = col_name.clone();
         menu = menu.item(
-            MenuItem::new("Sort Ascending")
+            MenuItem::new(tr("Sort Ascending"))
                 .icon(IconName::ArrowUp)
                 .disabled(committing)
                 .on_click(move |_, _, cx| {
@@ -4091,7 +4110,7 @@ impl TableView {
         let w_desc = weak.clone();
         let n_desc = col_name.clone();
         menu = menu.item(
-            MenuItem::new("Sort Descending")
+            MenuItem::new(tr("Sort Descending"))
                 .icon(IconName::ArrowDown)
                 .disabled(committing)
                 .on_click(move |_, _, cx| {
@@ -4105,7 +4124,7 @@ impl TableView {
         let w_clear = weak.clone();
         let n_clear = col_name.clone();
         menu = menu.item(
-            MenuItem::new("Clear Sort")
+            MenuItem::new(tr("Clear Sort"))
                 .disabled(!is_sorted || committing)
                 .on_click(move |_, _, cx| {
                     w_clear
@@ -4118,7 +4137,7 @@ impl TableView {
         let w_pin = weak.clone();
         let n_pin = col_name.clone();
         menu = menu.item(
-            MenuItem::new(if is_pinned { "Unpin" } else { "Pin Left" })
+            MenuItem::new(if is_pinned { tr("Unpin") } else { tr("Pin Left") })
                 .icon(if is_pinned {
                     IconName::PinOff
                 } else {
@@ -4133,7 +4152,7 @@ impl TableView {
         let w_hide = weak.clone();
         let n_hide = col_name.clone();
         menu = menu.item(
-            MenuItem::new("Hide Column")
+            MenuItem::new(tr("Hide Column"))
                 .disabled(visible_count <= 1)
                 .on_click(move |_, _, cx| {
                     w_hide
@@ -4144,7 +4163,7 @@ impl TableView {
         let w_reset_w = weak.clone();
         let n_reset_w = col_name.clone();
         menu = menu.item(
-            MenuItem::new("Reset Column Width")
+            MenuItem::new(tr("Reset Column Width"))
                 .disabled(!has_custom_width)
                 .on_click(move |_, _, cx| {
                     w_reset_w
@@ -4157,7 +4176,7 @@ impl TableView {
         let w_filter = weak.clone();
         let n_filter = col_name.clone();
         menu = menu.item(
-            MenuItem::new("Filter by Column…")
+            MenuItem::new(tr("Filter by Column…"))
                 .icon(IconName::Funnel)
                 .on_click(move |_, window, cx| {
                     w_filter
@@ -4173,7 +4192,7 @@ impl TableView {
         let w_copy = weak;
         let n_copy = col_name;
         menu.item(
-            MenuItem::new("Copy Column Name")
+            MenuItem::new(tr("Copy Column Name"))
                 .icon(IconName::Copy)
                 .on_click(move |_, _, cx| {
                     w_copy
@@ -4583,10 +4602,10 @@ impl TableView {
             return None;
         }
         if matches!(kind, RichKind::Json | RichKind::Array | RichKind::Binary) {
-            return Some((IconName::Maximize2, "Inspect cell  Space"));
+            return Some((IconName::Maximize2, tr("Inspect cell  Space")));
         }
         if supports_inline_picker(kind) && self.cell_edit_block_reason(row, col).is_none() {
-            return Some((picker_trigger_icon(kind), "Choose value"));
+            return Some((picker_trigger_icon(kind), tr("Choose value")));
         }
         None
     }
@@ -4726,10 +4745,7 @@ impl TableView {
             let preview_target = target.clone();
             let w_preview = weak_menu.clone();
             menu = menu.item(
-                MenuItem::new(format!(
-                    "Preview {} row  {PEEK_SHORTCUT_LABEL}",
-                    target.table
-                ))
+                MenuItem::new(trf!("Preview {table} row  {shortcut}", table = target.table, shortcut = PEEK_SHORTCUT_LABEL))
                 .on_click(
                     move |_, _, cx| {
                         w_preview
@@ -4748,7 +4764,7 @@ impl TableView {
             let open_target = target.clone();
             let w_open = weak_menu.clone();
             menu = menu.item(
-                MenuItem::new(format!("Open {} in new tab", target.table))
+                MenuItem::new(trf!("Open {table} in new tab", table = target.table))
                     .on_click(move |_, _, cx| {
                         w_open
                             .update(cx, |_, cx| {
@@ -4765,7 +4781,7 @@ impl TableView {
             let sub_refs = menu_refs.clone();
             let w_sub = weak_menu.clone();
             menu = menu.submenu(
-                "Referenced by",
+                tr("Referenced by"),
                 window,
                 cx,
                 move |mut sub, _, _| {
@@ -4793,7 +4809,7 @@ impl TableView {
         let w_inspect = weak_menu.clone();
         let w_detail = weak_menu.clone();
         menu = menu
-            .item(MenuItem::new("Inspect cell  Space").on_click(
+            .item(MenuItem::new(tr("Inspect cell  Space")).on_click(
                 move |_, window, cx| {
                     w_inspect
                         .update(cx, |this, cx| {
@@ -4802,7 +4818,7 @@ impl TableView {
                         .ok();
                 },
             ))
-            .item(MenuItem::new("Row detail").on_click(
+            .item(MenuItem::new(tr("Row detail")).on_click(
                 move |_, window, cx| {
                     w_detail
                         .update(cx, |this, cx| {
@@ -4814,7 +4830,7 @@ impl TableView {
             .separator();
         let w_cell = weak_menu.clone();
         menu = menu.item(
-            MenuItem::new(format!("Copy cell  {COPY_SHORTCUT_LABEL}"))
+            MenuItem::new(trf!("Copy cell  {shortcut}", shortcut = COPY_SHORTCUT_LABEL))
                 .on_click(move |_, _, cx| {
                     w_cell
                         .update(cx, |this, cx| {
@@ -4824,11 +4840,11 @@ impl TableView {
                 }),
         );
         let copy_rows_label = if range_mode {
-            "Copy selection as".to_string()
+            tr("Copy selection as").to_string()
         } else if menu_rows.len() > 1 {
-            format!("Copy {} rows", menu_rows.len())
+            trf!("Copy {n} rows", n = menu_rows.len())
         } else {
-            "Copy row".to_string()
+            tr("Copy row").to_string()
         };
         let rows_for_copy = menu_rows.clone();
         let w_copy_rows = weak_menu.clone();
@@ -4862,7 +4878,7 @@ impl TableView {
         }
         if can_duplicate {
             let w_dup = weak_menu.clone();
-            menu = menu.item(MenuItem::new("Duplicate row").on_click(
+            menu = menu.item(MenuItem::new(tr("Duplicate row")).on_click(
                 move |_, window, cx| {
                     w_dup
                         .update(cx, |this, cx| {
@@ -4874,11 +4890,11 @@ impl TableView {
         }
         if can_delete {
             let delete_label = match (all_targets_deleted, menu_rows.len()) {
-                (true, 1) => "Restore row".to_string(),
-                (true, n) => format!("Restore {n} rows"),
-                (false, 1) => format!("Delete row  {DELETE_SHORTCUT_LABEL}"),
+                (true, 1) => tr("Restore row").to_string(),
+                (true, n) => trf!("Restore {n} rows", n = n),
+                (false, 1) => trf!("Delete row  {shortcut}", shortcut = DELETE_SHORTCUT_LABEL),
                 (false, n) => {
-                    format!("Delete {n} rows  {DELETE_SHORTCUT_LABEL}")
+                    trf!("Delete {n} rows  {shortcut}", n = n, shortcut = DELETE_SHORTCUT_LABEL)
                 }
             };
             let w_del = weak_menu.clone();
@@ -4922,7 +4938,7 @@ impl TableView {
         let w_sub = weak_menu.clone();
         let w_rem = weak_menu.clone();
         let col_for_in = col_name.clone();
-        menu.item(MenuItem::new("Inspect cell  Space").on_click(
+        menu.item(MenuItem::new(tr("Inspect cell  Space")).on_click(
             move |_, window, cx| {
                 w_inspect
                     .update(cx, |this, cx| {
@@ -4931,7 +4947,7 @@ impl TableView {
                     .ok();
             },
         ))
-        .item(MenuItem::new("Row detail").on_click(
+        .item(MenuItem::new(tr("Row detail")).on_click(
             move |_, window, cx| {
                 w_detail
                     .update(cx, |this, cx| {
@@ -4942,7 +4958,7 @@ impl TableView {
         ))
         .separator()
         .item(
-            MenuItem::new(format!("Copy cell  {COPY_SHORTCUT_LABEL}"))
+            MenuItem::new(trf!("Copy cell  {shortcut}", shortcut = COPY_SHORTCUT_LABEL))
                 .on_click(move |_, _, cx| {
                     w_cell
                         .update(cx, |this, cx| {
@@ -4951,7 +4967,7 @@ impl TableView {
                         .ok();
                 }),
         )
-        .submenu("Copy row", window, cx, move |sub, _, _| {
+        .submenu(tr("Copy row"), window, cx, move |sub, _, _| {
             full_copy_menu_entries(Some(&col_for_in))
                 .into_iter()
                 .fold(sub, |sub, (label, fmt)| {
@@ -4973,9 +4989,7 @@ impl TableView {
         })
         .separator()
         .item(
-            MenuItem::new(format!(
-                "Remove draft  {DELETE_SHORTCUT_LABEL}"
-            ))
+            MenuItem::new(trf!("Remove draft  {shortcut}", shortcut = DELETE_SHORTCUT_LABEL))
             .on_click(move |_, _, cx| {
                 w_rem
                     .update(cx, |this, cx| this.remove_draft(draft_id, cx))
@@ -5431,36 +5445,36 @@ impl TableView {
                             .flex_none()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(p.text))
-                            .child(format!("{n} rows selected")),
+                            .child(trf!("{n} rows selected", n = n)),
                     )
                     .child(v_sep(&p))
                     .child(
-                        ghost_button("sel-copy-md", "Copy Markdown", None)
+                        ghost_button("sel-copy-md", tr("Copy Markdown"), None)
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.copy_loaded_range(CopyFormat::Markdown, cx)
                             })),
                     )
                     .child(
-                        ghost_button("sel-copy-in", format!("Copy IN({in_col})"), None)
+                        ghost_button("sel-copy-in", trf!("Copy IN({column})", column = in_col), None)
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.copy_loaded_range(CopyFormat::InList, cx)
                             })),
                     )
                     .child(
-                        ghost_button("sel-copy-update", "Copy UPDATE", None)
+                        ghost_button("sel-copy-update", tr("Copy UPDATE"), None)
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.copy_loaded_range(CopyFormat::SqlUpdate, cx)
                             })),
                     )
                     .child(
-                        ghost_button("sel-copy-more", "More", Some(IconName::ChevronDown))
+                        ghost_button("sel-copy-more", tr("More"), Some(IconName::ChevronDown))
                             .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
                                 [
-                                    ("Copy TSV", CopyFormat::Tsv),
-                                    ("Copy CSV", CopyFormat::Csv),
-                                    ("Copy JSON", CopyFormat::Json),
-                                    ("Copy XML", CopyFormat::Xml),
-                                    ("Copy SQL INSERT", CopyFormat::SqlInsert),
+                                    (tr("Copy TSV"), CopyFormat::Tsv),
+                                    (tr("Copy CSV"), CopyFormat::Csv),
+                                    (tr("Copy JSON"), CopyFormat::Json),
+                                    (tr("Copy XML"), CopyFormat::Xml),
+                                    (tr("Copy SQL INSERT"), CopyFormat::SqlInsert),
                                 ]
                                 .into_iter()
                                 .fold(menu, |menu, (label, fmt)| {
@@ -5478,9 +5492,9 @@ impl TableView {
                     )
                     .when(can_delete, |d| {
                         let btn = if all_deleted {
-                            ghost_button("sel-restore-rows", "Restore", None)
+                            ghost_button("sel-restore-rows", tr("Restore"), None)
                         } else {
-                            danger_button("sel-delete-rows", "Delete", Some(IconName::Trash))
+                            danger_button("sel-delete-rows", tr("Delete"), Some(IconName::Trash))
                         };
                         d.child(v_sep(&p)).child(btn.on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| {
@@ -5489,7 +5503,7 @@ impl TableView {
                         )))
                     })
                     .child(
-                        icon_button("sel-clear", IconName::Close, "Clear selection")
+                        icon_button("sel-clear", IconName::Close, tr("Clear selection"))
                             .size(ButtonSize::IconSm)
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.selection.clear();
@@ -5520,14 +5534,14 @@ impl TableView {
         let sql_lines =
             self.staged
                 .preview_sql_with_limit(self.engine, &self.object, self.uses_limit_one());
-        let title = format!(
-            "Commit {deletes} {}?",
-            if deletes == 1 { "delete" } else { "deletes" }
-        );
-        let confirm_label = format!(
-            "Commit ({deletes} {})",
-            if deletes == 1 { "delete" } else { "deletes" }
-        );
+        let (title, confirm_label) = if deletes == 1 {
+            (tr("Commit 1 delete?").to_string(), tr("Commit (1 delete)").to_string())
+        } else {
+            (
+                trf!("Commit {n} deletes?", n = deletes),
+                trf!("Commit ({n} deletes)", n = deletes),
+            )
+        };
 
         let header_extra = div()
             .min_w_0()
@@ -5536,9 +5550,13 @@ impl TableView {
             .type_role(TypeRole::Secondary)
             .text_color(rgb(p.muted))
             .child(format!(
-                "{} · {total} staged {}",
+                "{} · {}",
                 self.object,
-                if total == 1 { "change" } else { "changes" }
+                if total == 1 {
+                    tr("1 staged change").to_string()
+                } else {
+                    trf!("{n} staged changes", n = total)
+                }
             ))
             .into_any_element();
 
@@ -5559,7 +5577,7 @@ impl TableView {
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.danger))
                     .child(
-                        "This commit permanently deletes row(s) from the table. Review the SQL statements below before committing.",
+                        tr("This commit permanently deletes row(s) from the table. Review the SQL statements below before committing."),
                     ),
             )
             .child(
@@ -5592,7 +5610,7 @@ impl TableView {
             .items_center()
             .gap_2()
             .child(
-                ghost_button("delete-commit-cancel", "Cancel", None)
+                ghost_button("delete-commit-cancel", tr("Cancel"), None)
                     .size(ButtonSize::Dialog)
                     .disabled(self.committing)
                     .track_focus(&self.confirm_cancel_focus)
@@ -5675,7 +5693,7 @@ impl TableView {
                 .child(
                     div()
                         .text_color(rgb(p.muted))
-                        .child(format!("Editing {column} — Enter stages, Esc cancels")),
+                        .child(trf!("Editing {column} — Enter stages, Esc cancels", column = column)),
                 )
                 .when_some(self.edit_error.clone(), |d, err| {
                     d.child(div().text_color(rgb(p.danger)).child(err))
@@ -5709,7 +5727,7 @@ impl TableView {
             .page
             .as_ref()
             .and_then(|p| p.result.total_count)
-            .map(|n| format!("{} rows", thousands(n)));
+            .map(|n| trf!("{n} rows", n = thousands(n)));
         match (schema, rows) {
             (Some(schema), Some(rows)) => Some(format!("{schema} · {rows}")),
             (Some(schema), None) => Some(schema.to_string()),
@@ -5727,10 +5745,10 @@ impl TableView {
                     .truncate()
                     .text_color(rgb(p.warning))
                     .tooltip(move |window, cx| {
-                        tooltip_sized(Tooltip::new(format!("Editing disabled: {reason}")))
+                        tooltip_sized(Tooltip::new(trf!("Editing disabled: {reason}", reason = reason)))
                             .build(window, cx)
                     })
-                    .child(format!("Editing disabled: {reason}"))
+                    .child(trf!("Editing disabled: {reason}", reason = reason))
                     .into_any_element(),
             );
         }
@@ -5770,12 +5788,14 @@ impl TableView {
         let offset = self.offset;
         let pages_total = total_pages(total, page_size_n);
         let label = match &self.page {
-            _ if self.loading => "Loading…".to_string(),
+            _ if self.loading => tr("Loading…").to_string(),
             Some(page) => {
-                let cols = page.result.columns.len();
-                let col_word = if cols == 1 { "col" } else { "cols" };
+                let cols = match page.result.columns.len() {
+                    1 => tr("1 col").to_string(),
+                    n => trf!("{n} cols", n = n),
+                };
                 format!(
-                    "{} · {cols} {col_word} · {} ms",
+                    "{} · {cols} · {} ms",
                     page_label(offset, shown, total),
                     page.result.execution_time_ms
                 )
@@ -5786,18 +5806,18 @@ impl TableView {
         let cur_page_size = self.page_size;
         let page_size_btn = ghost_button(
             "table-page-size",
-            format!("{} / page", page_size_label(cur_page_size)),
+            trf!("{n} / page", n = page_size_label(cur_page_size)),
             Some(IconName::ChevronDown),
         )
         .size(ButtonSize::Compact)
         .flex_none()
         .disabled(self.loading || self.committing)
-        .tooltip("Rows per page")
+        .tooltip(tr("Rows per page"))
         .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
             PageSize::ALL.into_iter().fold(menu, |menu, ps| {
                 let w = weak_page_size.clone();
                 menu.item(
-                    MenuItem::new(format!("{} rows", page_size_label(ps)))
+                    MenuItem::new(trf!("{n} rows", n = page_size_label(ps)))
                         .checked(ps == cur_page_size)
                         .on_click(move |_, _, cx| {
                             w.update(cx, |this, cx| this.set_page_size(ps, cx)).ok();
@@ -5841,7 +5861,7 @@ impl TableView {
                     .items_center()
                     .gap_1()
                     .child(
-                        icon_button("page-prev", IconName::ChevronLeft, "Previous page")
+                        icon_button("page-prev", IconName::ChevronLeft, tr("Previous page"))
                             .size(ButtonSize::IconSm)
                             .flex_none()
                             .disabled(!has_prev || self.loading || self.committing)
@@ -5874,7 +5894,7 @@ impl TableView {
                         )
                     })
                     .child(
-                        icon_button("page-next", IconName::ChevronRight, "Next page")
+                        icon_button("page-next", IconName::ChevronRight, tr("Next page"))
                             .size(ButtonSize::IconSm)
                             .flex_none()
                             .disabled(!has_next || self.loading || self.committing)
@@ -5918,7 +5938,7 @@ impl TableView {
             ))
             .when(n > 0 || self.committing, |d| {
                 d.child(if self.committing {
-                    div().flex_none().child("Committing…")
+                    div().flex_none().child(tr("Committing…"))
                 } else {
                     div()
                         .flex_none()
@@ -5926,7 +5946,7 @@ impl TableView {
                         .child(self.staged.summary_label())
                 })
                 .child(
-                    ghost_button("staged-preview-toggle", "Preview SQL", None)
+                    ghost_button("staged-preview-toggle", tr("Preview SQL"), None)
                         .size(ButtonSize::Compact)
                         .flex_none()
                         .selected(self.show_preview)
@@ -5937,7 +5957,7 @@ impl TableView {
                         })),
                 )
                 .child(
-                    ghost_button("staged-discard", "Discard", None)
+                    ghost_button("staged-discard", tr("Discard"), None)
                         .size(ButtonSize::Compact)
                         .flex_none()
                         .disabled(self.committing)
@@ -5961,7 +5981,7 @@ impl TableView {
         let p = palette(cx);
         let body = match &self.page {
             Some(page) if page.result.columns.is_empty() => {
-                empty_state(&p, "No columns").into_any_element()
+                empty_state(&p, tr("No columns")).into_any_element()
             }
             Some(page) => div()
                 .size_full()
@@ -5971,7 +5991,7 @@ impl TableView {
                     d.child(self.render_floating_selection_bar(cx))
                 })
                 .into_any_element(),
-            None if self.loading => empty_state(&p, "Loading rows…").into_any_element(),
+            None if self.loading => empty_state(&p, tr("Loading rows…")).into_any_element(),
             None => div().into_any_element(),
         };
         // Cached, the bar is laid out from this style alone; an error line makes its height
@@ -6071,7 +6091,7 @@ impl TableView {
         }
         match &self.schema {
             Loadable::Loading | Loadable::Ready(_) => {
-                empty_state(&p, "Loading structure…").into_any_element()
+                empty_state(&p, tr("Loading structure…")).into_any_element()
             }
             Loadable::Failed(err) => error_line(&p, err.to_string()).into_any_element(),
         }
@@ -6217,10 +6237,10 @@ fn loaded_cell_edit_block_reason(
         return Some(reason);
     }
     if !pk_present {
-        return Some("Row identity is missing");
+        return Some(tr("Row identity is missing"));
     }
     if is_deleted {
-        return Some("Restore row before editing");
+        return Some(tr("Restore row before editing"));
     }
     let key_locked = match identity_mode {
         Some(mode) => !column_editable_for_mode(schema_columns, mode, &enriched.name),
@@ -6229,14 +6249,14 @@ fn loaded_cell_edit_block_reason(
     if key_locked {
         return Some(
             if matches!(identity_mode, Some(RowIdentityMode::UniqueIndex { .. })) {
-                "Unique key columns are read-only"
+                tr("Unique key columns are read-only")
             } else {
-                "Primary key columns are read-only"
+                tr("Primary key columns are read-only")
             },
         );
     }
     if enriched.is_generated {
-        return Some("Generated columns are read-only");
+        return Some(tr("Generated columns are read-only"));
     }
     None
 }

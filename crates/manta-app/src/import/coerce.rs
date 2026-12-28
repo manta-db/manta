@@ -1,5 +1,6 @@
 //! Coercion from parsed [`RawCell`] values to driver [`Value`] according to target column type.
 
+use crate::trf;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, Utc};
 use manta_core::driver::{ColumnInfo, DataModel, Value};
 
@@ -153,9 +154,7 @@ pub fn coerce_cell_for_model(
             TargetKind::Bool => Ok(Value::Bool(*b)),
             TargetKind::Int => Ok(Value::Int(i64::from(*b))),
             TargetKind::Json => Ok(Value::Json(serde_json::Value::Bool(*b))),
-            TargetKind::DocumentDate => Err(format!(
-                "boolean {b} is not a valid date for column \"{col}\""
-            )),
+            TargetKind::DocumentDate => Err(trf!("boolean {value} is not a valid date for column \"{column}\"", value = b, column = col)),
             _ => Ok(Value::Text(b.to_string())),
         },
         RawCell::Int(i) => match kind {
@@ -164,12 +163,8 @@ pub fn coerce_cell_for_model(
             TargetKind::Float => Ok(Value::Float(*i as f64)),
             TargetKind::ExactNumeric | TargetKind::Text => Ok(Value::Text(i.to_string())),
             TargetKind::Json => Ok(Value::Json(serde_json::Value::from(*i))),
-            TargetKind::DocumentDate => Err(format!(
-                "integer {i} is not a valid date for column \"{col}\""
-            )),
-            TargetKind::Bytes => Err(format!(
-                "integer {i} cannot be stored in binary column \"{col}\""
-            )),
+            TargetKind::DocumentDate => Err(trf!("integer {value} is not a valid date for column \"{column}\"", value = i, column = col)),
+            TargetKind::Bytes => Err(trf!("integer {value} cannot be stored in binary column \"{column}\"", value = i, column = col)),
         },
         RawCell::Float(f) => match kind {
             TargetKind::Float => Ok(Value::Float(*f)),
@@ -177,9 +172,7 @@ pub fn coerce_cell_for_model(
                 if f.fract() == 0.0 && *f >= i64::MIN as f64 && *f <= i64::MAX as f64 {
                     Ok(Value::Int(*f as i64))
                 } else {
-                    Err(format!(
-                        "{f} is not a valid integer for column \"{col}\""
-                    ))
+                    Err(trf!("{value} is not a valid integer for column \"{column}\"", value = f, column = col))
                 }
             }
             TargetKind::ExactNumeric | TargetKind::Text => Ok(Value::Text(f.to_string())),
@@ -187,10 +180,7 @@ pub fn coerce_cell_for_model(
                 .map(serde_json::Value::Number)
                 .map(Value::Json)
                 .unwrap_or_else(|| Value::Text(f.to_string()))),
-            _ => Err(format!(
-                "{f} is not valid for column \"{col}\" ({})",
-                target_col.data_type
-            )),
+            _ => Err(trf!("{value} is not valid for column \"{column}\" ({data_type})", value = f, column = col, data_type = target_col.data_type)),
         },
         RawCell::Json(v) => match kind {
             TargetKind::Json => Ok(Value::Json(v.clone())),
@@ -200,10 +190,7 @@ pub fn coerce_cell_for_model(
                 Ok(Value::Json(v.clone()))
             }
             TargetKind::Text => Ok(Value::Text(v.to_string())),
-            _ => Err(format!(
-                "JSON value is not valid for column \"{col}\" ({})",
-                target_col.data_type
-            )),
+            _ => Err(trf!("JSON value is not valid for column \"{column}\" ({data_type})", column = col, data_type = target_col.data_type)),
         },
         RawCell::Text(raw) => {
             let s = if trim { raw.trim() } else { raw.as_str() };
@@ -215,36 +202,34 @@ pub fn coerce_cell_for_model(
                 TargetKind::DocumentDate => parse_document_date_utc(s)
                     .map(|iso| Value::Json(serde_json::json!({ "$date": iso })))
                     .ok_or_else(|| {
-                        format!("\"{s}\" is not a valid ISO date/datetime for column \"{col}\"")
+                        trf!("\"{value}\" is not a valid ISO date/datetime for column \"{column}\"", value = s, column = col)
                     }),
                 TargetKind::Int => s
                     .trim()
                     .parse::<i64>()
                     .map(Value::Int)
-                    .map_err(|_| format!("\"{s}\" is not a valid integer for column \"{col}\"")),
+                    .map_err(|_| trf!("\"{value}\" is not a valid integer for column \"{column}\"", value = s, column = col)),
                 TargetKind::Float => s
                     .trim()
                     .parse::<f64>()
                     .ok()
                     .filter(|f| f.is_finite())
                     .map(Value::Float)
-                    .ok_or_else(|| format!("\"{s}\" is not a valid number for column \"{col}\"")),
+                    .ok_or_else(|| trf!("\"{value}\" is not a valid number for column \"{column}\"", value = s, column = col)),
                 TargetKind::ExactNumeric => {
                     let t = s.trim();
                     if t.parse::<f64>().is_ok_and(|f| f.is_finite()) {
                         Ok(Value::Text(t.to_string()))
                     } else {
-                        Err(format!(
-                            "\"{s}\" is not a valid decimal for column \"{col}\""
-                        ))
+                        Err(trf!("\"{value}\" is not a valid decimal for column \"{column}\"", value = s, column = col))
                     }
                 }
                 TargetKind::Bool => parse_bool(s)
                     .map(Value::Bool)
-                    .ok_or_else(|| format!("\"{s}\" is not a valid boolean for column \"{col}\"")),
+                    .ok_or_else(|| trf!("\"{value}\" is not a valid boolean for column \"{column}\"", value = s, column = col)),
                 TargetKind::Json => serde_json::from_str::<serde_json::Value>(s)
                     .map(Value::Json)
-                    .map_err(|e| format!("invalid JSON for column \"{col}\": {e}")),
+                    .map_err(|e| trf!("invalid JSON for column \"{column}\": {err}", column = col, err = e)),
                 TargetKind::Bytes => parse_hex_bytes(s)
                     .map(Value::Bytes)
                     .unwrap_or_else(|| Value::Bytes(s.as_bytes().to_vec()))

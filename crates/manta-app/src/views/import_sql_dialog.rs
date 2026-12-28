@@ -1,5 +1,7 @@
 //! Modal dialog for executing `.sql` / `.sql.gz` files against the active database.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use gpui_kit::assets::IconName;
@@ -95,12 +97,12 @@ impl Render for ImportSqlDialog {
         let cont = self.model.continue_on_error;
 
         let submit_btn = if is_prod {
-            danger_button("import-sql-run", "Run SQL", None)
+            danger_button("import-sql-run", tr("Run SQL"), None)
                 .size(ButtonSize::Dialog)
                 .disabled(!can_submit)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.confirm(cx)))
         } else {
-            primary_button("import-sql-run", "Run SQL", None)
+            primary_button("import-sql-run", tr("Run SQL"), None)
                 .size(ButtonSize::Dialog)
                 .disabled(!can_submit)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.confirm(cx)))
@@ -164,7 +166,7 @@ impl Render for ImportSqlDialog {
                                         .type_role(TypeRole::Body)
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(p.text))
-                                        .child("Source file"),
+                                        .child(tr("Source file")),
                                 )
                                 .child(
                                     div()
@@ -216,7 +218,7 @@ impl Render for ImportSqlDialog {
                                         .child(
                                             ghost_button(
                                                 "import-sql-change-file",
-                                                "Change file…",
+                                                tr("Change file…"),
                                                 None,
                                             )
                                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
@@ -236,9 +238,9 @@ impl Render for ImportSqlDialog {
                                         .type_role(TypeRole::Secondary)
                                         .text_color(rgb(p.muted))
                                         .child(if gzip {
-                                            "Preview (first 30 lines, decompressed)"
+                                            tr("Preview (first 30 lines, decompressed)")
                                         } else {
-                                            "Preview (first 30 lines)"
+                                            tr("Preview (first 30 lines)")
                                         }),
                                 )
                                 .child(
@@ -270,7 +272,7 @@ impl Render for ImportSqlDialog {
                                         .type_role(TypeRole::Body)
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(p.text))
-                                        .child("Execution"),
+                                        .child(tr("Execution")),
                                 )
                                 .child(
                                     div()
@@ -317,14 +319,14 @@ impl Render for ImportSqlDialog {
                                                 .child(
                                                     div()
                                                         .type_role(TypeRole::Body)
-                                                        .child("Wrap in a single transaction"),
+                                                        .child(tr("Wrap in a single transaction")),
                                                 ),
                                         )
                                         .child(
                                             div()
                                                 .type_role(TypeRole::Secondary)
                                                 .text_color(rgb(p.muted))
-                                                .child("Dumps often contain their own BEGIN/COMMIT or DDL statements."),
+                                                .child(tr("Dumps often contain their own BEGIN/COMMIT or DDL statements.")),
                                         ),
                                 ),
                         )
@@ -341,7 +343,7 @@ impl Render for ImportSqlDialog {
                                         .type_role(TypeRole::Body)
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(p.text))
-                                        .child("On error"),
+                                        .child(tr("On error")),
                                 )
                                 .child(
                                     div()
@@ -352,7 +354,7 @@ impl Render for ImportSqlDialog {
                                         .overflow_hidden()
                                         .child(
                                             MantaButton::new("import-sql-stop")
-                                                .label("Stop immediately")
+                                                .label(tr("Stop immediately"))
                                                 .ghost()
                                                 .selected(!cont)
                                                 .on_click(cx.listener(
@@ -364,7 +366,7 @@ impl Render for ImportSqlDialog {
                                         )
                                         .child(
                                             MantaButton::new("import-sql-continue")
-                                                .label("Continue on error")
+                                                .label(tr("Continue on error"))
                                                 .ghost()
                                                 .selected(cont)
                                                 .disabled(tx)
@@ -391,10 +393,7 @@ impl Render for ImportSqlDialog {
                                     .border_color(with_alpha(p.danger, 0.45))
                                     .bg(with_alpha(p.danger, 0.11))
                                     .type_role(TypeRole::Secondary)
-                                    .child(format!(
-                                        "Production database: statements will execute against \"{}\" on a dedicated connection (cross-database USE / ATTACH is blocked). Type \"{}\" to confirm.",
-                                        self.model.database, self.model.database
-                                    ))
+                                    .child(trf!("Production database: statements will execute against \"{database}\" on a dedicated connection (cross-database USE / ATTACH is blocked). Type \"{database}\" to confirm.", database = self.model.database))
                                     .child(
                                         div()
                                             .w(px(240.))
@@ -412,7 +411,7 @@ impl Render for ImportSqlDialog {
             .items_center()
             .gap_2()
             .child(
-                ghost_button("import-sql-cancel", "Cancel", None)
+                ghost_button("import-sql-cancel", tr("Cancel"), None)
                     .size(ButtonSize::Dialog)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
             )
@@ -430,7 +429,7 @@ impl Render for ImportSqlDialog {
                     weak.update(cx, |this, cx| this.cancel(cx)).ok();
                 }
             },
-            "Import SQL file",
+            tr("Import SQL file"),
             Some(header_extra),
             body,
             Some(footer_left),

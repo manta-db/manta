@@ -1,5 +1,7 @@
 //! The loaded keys of one scan, shown as a tree or a flat list.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -86,7 +88,7 @@ impl KeyTtl {
         match self {
             Self::Persistent => format_ttl(None),
             Self::Remaining(ms) => format_ttl(Some(ms)),
-            Self::Expired => "expired".into(),
+            Self::Expired => tr("expired").into(),
         }
     }
 }
@@ -109,7 +111,6 @@ impl ScanStatus {
     }
 
     pub fn footer(&self) -> String {
-        let keys = if self.loaded == 1 { "key" } else { "keys" };
         let examined = format_compact_tokens(self.examined.max(self.loaded as u64));
         let scanned = match (self.complete, self.total) {
             // The server may refuse to say how many keys it has.
@@ -117,10 +118,14 @@ impl ScanStatus {
             (true, total) => format_compact_tokens(total),
             (false, total) => format!("{examined}/{}", format_compact_tokens(total)),
         };
-        format!(
-            "{} {keys} · {scanned} scanned",
-            thousands(self.loaded as u64)
-        )
+        match self.loaded {
+            1 => trf!("1 key · {scanned} scanned", scanned = scanned),
+            loaded => trf!(
+                "{count} keys · {scanned} scanned",
+                count = thousands(loaded as u64),
+                scanned = scanned,
+            ),
+        }
     }
 }
 

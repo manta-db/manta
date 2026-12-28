@@ -1,3 +1,4 @@
+use crate::trf;
 use manta_core::connection::EngineKind;
 
 use super::dialect::DashboardDialect;
@@ -68,7 +69,7 @@ impl DashboardDialect for DuckDbDashboard {
             | MaintenanceOp::RedisSlowLogReset
             | MaintenanceOp::RedisBgSave
             | MaintenanceOp::RedisRewriteAof => {
-                Err(format!("{} is not supported on this engine.", op.label()))
+                Err(trf!("{operation} is not supported on this engine.", operation = op.label()))
             }
         }
     }

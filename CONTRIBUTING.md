@@ -71,6 +71,7 @@ The script bumps the seven crate versions and `Cargo.lock`, sets `RELEASE_DATE` 
 - Keep each PR focused on one logical change.
 - Run the tests for every crate you touch before opening a PR.
 - Update the relevant doc under `docs/features/` when changing behavior or invariants.
+- Text that the app shows is translated. Wrap it in `tr` or `trf!` and add it to every catalog in `crates/manta-app/locales/`, as [app-languages.md](docs/features/app-languages.md) explains.
 - `README.md` is the source for the translations in `readme/`. When you change a command, a requirement or a feature there, update the translations too.
 - If you are an AI agent working in this repository, read [`CLAUDE.md`](CLAUDE.md) before making changes.
 

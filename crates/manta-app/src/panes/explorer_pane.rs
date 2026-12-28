@@ -2,6 +2,8 @@
 //! connection rows with drag and drop, 1-click star toggle and `⋯` / right-click menus, the View
 //! options menu, the active database's actions menu, and the connect error / SSH host-key prompt.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _, tooltip_sized};
 
@@ -74,20 +76,20 @@ pub(super) fn render_header_menu(
         let (refresh_shell, k_refresh) = (shell.clone(), k());
         let (reconnect_id, edit_id) = (conn_id.clone(), conn_id.clone());
         let mut menu = menu.item(item(
-            "New Query",
+            tr("New Query"),
             IconName::SquareCode,
             Box::new(|this, _, cx| this.open_query(cx)),
         ));
         if !read_only && features.supports_ddl_editor {
             menu = menu.item(item(
-                "New Table",
+                tr("New Table"),
                 IconName::TableProperties,
                 Box::new(move |this, window, cx| this.open_new_table(k_nt.clone(), None, window, cx)),
             ));
         } else if !read_only && spec.data_model == DataModel::Document {
             let k_nc = k();
             menu = menu.item(item(
-                "New Collection…",
+                tr("New Collection…"),
                 IconName::Plus,
                 Box::new(move |this, window, cx| {
                     this.open_new_collection_modal(k_nc.clone(), window, cx)
@@ -103,7 +105,7 @@ pub(super) fn render_header_menu(
             menu = menu.separator();
             if show_er {
                 menu = menu.item(item(
-                    "View ER Diagram",
+                    tr("View ER Diagram"),
                     IconName::Network,
                     Box::new(move |this, window, cx| {
                         this.open_er_diagram(k_er.clone(), None, window, cx)
@@ -113,9 +115,9 @@ pub(super) fn render_header_menu(
             if show_compare {
                 menu = menu.item(item(
                     if manta_app::license::is_pro(cx) {
-                        "Compare & Sync…"
+                        tr("Compare & Sync…")
                     } else {
-                        "Compare & Sync… · Pro"
+                        tr("Compare & Sync… · Pro")
                     },
                     IconName::GitCompare,
                     Box::new(move |this, window, cx| {
@@ -125,7 +127,7 @@ pub(super) fn render_header_menu(
             }
             if show_transfer {
                 menu = menu.item(item(
-                    "Duplicate / Transfer Tables…",
+                    tr("Duplicate / Transfer Tables…"),
                     IconName::Copy,
                     Box::new(move |this, window, cx| {
                         this.open_database_transfer_dialog(k_dup.clone(), None, window, cx)
@@ -134,7 +136,7 @@ pub(super) fn render_header_menu(
             }
             if show_dashboard {
                 menu = menu.item(item(
-                    "Server Dashboard",
+                    tr("Server Dashboard"),
                     IconName::Server,
                     Box::new(move |this, window, cx| {
                         this.open_server_dashboard(k_srv.clone(), window, cx)
@@ -150,7 +152,7 @@ pub(super) fn render_header_menu(
             menu = menu.separator();
             if show_import {
                 menu = menu.item(item(
-                    "Import file…",
+                    tr("Import file…"),
                     IconName::Upload,
                     Box::new(move |this, window, cx| {
                         this.start_import_picker(k_imp.clone(), None, true, window, cx)
@@ -159,7 +161,7 @@ pub(super) fn render_header_menu(
             }
             if show_backup {
                 menu = menu.item(item(
-                    "Backup database…",
+                    tr("Backup database…"),
                     IconName::HardDriveDownload,
                     Box::new(move |this, window, cx| {
                         this.open_backup_restore_dialog(
@@ -173,7 +175,7 @@ pub(super) fn render_header_menu(
             }
             if show_restore {
                 menu = menu.item(item(
-                    "Restore database…",
+                    tr("Restore database…"),
                     IconName::HardDriveUpload,
                     Box::new(move |this, window, cx| {
                         this.open_backup_restore_dialog(
@@ -189,7 +191,7 @@ pub(super) fn render_header_menu(
         if spec.data_model == DataModel::KeyValue {
             let k_flush = k();
             let flush = item(
-                "Flush Database…",
+                tr("Flush Database…"),
                 IconName::Trash,
                 Box::new(move |this, window, cx| this.open_flush(k_flush.clone(), window, cx)),
             );
@@ -197,14 +199,14 @@ pub(super) fn render_header_menu(
         }
         menu.separator()
             .item(item(
-                "Link SQL folder…",
+                tr("Link SQL folder…"),
                 IconName::Folder,
                 Box::new(move |this, window, cx| {
                     this.link_sql_folder_picker(k_link.clone(), window, cx)
                 }),
             ))
             .item(
-                MenuItem::new("Refresh")
+                MenuItem::new(tr("Refresh"))
                     .icon(IconName::RefreshCw)
                     .on_click(move |_, _, cx| {
                         let key = k_refresh.clone();
@@ -215,17 +217,17 @@ pub(super) fn render_header_menu(
             )
             .separator()
             .item(item(
-                "Reconnect",
+                tr("Reconnect"),
                 IconName::PlugZap,
                 Box::new(move |this, _, cx| this.reconnect(reconnect_id.clone(), cx)),
             ))
             .item(item(
-                "Edit Connection…",
+                tr("Edit Connection…"),
                 IconName::Pencil,
                 Box::new(move |this, window, cx| this.open_edit_form(edit_id.clone(), window, cx)),
             ))
             .item(item(
-                "Connection Hub",
+                tr("Connection Hub"),
                 IconName::Server,
                 Box::new(|this, _, cx| this.open_connection_hub(cx)),
             ))
@@ -568,7 +570,7 @@ pub(super) fn section_header(
                     let (rename_name, add_name, delete_name) =
                         (name.clone(), name.clone(), name.clone());
                     menu.item(
-                        MenuItem::new("Rename…")
+                        MenuItem::new(tr("Rename…"))
                             .icon(IconName::Pencil)
                             .on_click(move |_, window, cx| {
                                 let name = rename_name.clone();
@@ -580,7 +582,7 @@ pub(super) fn section_header(
                             }),
                     )
                     .item(
-                        MenuItem::new("New connection in group")
+                        MenuItem::new(tr("New connection in group"))
                             .icon(IconName::Plus)
                             .on_click(move |_, window, cx| {
                                 let name = add_name.clone();
@@ -592,7 +594,7 @@ pub(super) fn section_header(
                     )
                     .separator()
                     .item(
-                        MenuItem::new("Delete group")
+                        MenuItem::new(tr("Delete group"))
                             .icon(IconName::Trash)
                             .on_click(move |_, window, cx| {
                                 let name = delete_name.clone();
@@ -633,7 +635,7 @@ pub(super) fn section_header(
                         .when_some(into_target.clone(), |d, target| {
                             d.on_drag_move(conn_drop_zone(target, cx))
                         })
-                        .child("Drop connections here"),
+                        .child(tr("Drop connections here")),
                 )
             },
         )
@@ -861,9 +863,9 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
                                     IconName::Star
                                 },
                                 if is_fav {
-                                    "Remove from Favorites"
+                                    tr("Remove from Favorites")
                                 } else {
-                                    "Add to Favorites"
+                                    tr("Add to Favorites")
                                 },
                             )
                             .size(ButtonSize::IconSm)
@@ -884,7 +886,7 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
                             icon_button(
                                 SharedString::from(format!("{prefix}-conn-actions-{}", conn.id)),
                                 IconName::Ellipsis,
-                                "Connection actions",
+                                tr("Connection actions"),
                             )
                             .size(ButtonSize::IconSm)
                             .dropdown_menu(button_menu),
@@ -1004,7 +1006,7 @@ pub(super) fn connection_menu(
         let connect_section = section.clone();
         let (groups, current_group) = (groups.clone(), current_group.clone());
         menu.item(
-            MenuItem::new("Connect")
+            MenuItem::new(tr("Connect"))
                 .icon(IconName::Play)
                 .on_click(move |_, _, cx| {
                     let id = connect_id.clone();
@@ -1014,7 +1016,7 @@ pub(super) fn connection_menu(
                 }),
         )
         .item(
-            MenuItem::new("Reconnect")
+            MenuItem::new(tr("Reconnect"))
                 .icon(IconName::PlugZap)
                 .on_click(move |_, _, cx| {
                     let id = reconnect_id.clone();
@@ -1022,7 +1024,7 @@ pub(super) fn connection_menu(
                 }),
         )
         .item(
-            MenuItem::new("Copy URL")
+            MenuItem::new(tr("Copy URL"))
                 .icon(IconName::Copy)
                 .disabled(!can_copy)
                 .on_click(move |_, _, cx| {
@@ -1031,7 +1033,7 @@ pub(super) fn connection_menu(
                 }),
         )
         .item(
-            MenuItem::new("Duplicate")
+            MenuItem::new(tr("Duplicate"))
                 .icon(IconName::SquarePlus)
                 .on_click(move |_, window, cx| {
                     let id = duplicate_id.clone();
@@ -1043,9 +1045,9 @@ pub(super) fn connection_menu(
         .separator()
         .item(
             MenuItem::new(if is_fav {
-                "Remove from Favorites"
+                tr("Remove from Favorites")
             } else {
-                "Add to Favorites"
+                tr("Add to Favorites")
             })
             .icon(if is_fav {
                 IconName::StarOff
@@ -1059,14 +1061,14 @@ pub(super) fn connection_menu(
         )
         .submenu_with_icon(
             Some(Icon::new(IconName::Folder)),
-            "Move to group",
+            tr("Move to group"),
             window,
             cx,
             move |sub, _, _| {
                 let entries = groups
                     .iter()
                     .map(|g| (g.clone(), Some(g.clone())))
-                    .chain([("Ungrouped".to_string(), None)]);
+                    .chain([(tr("Ungrouped").to_string(), None)]);
                 entries.fold(sub, |sub, (label, target)| {
                     let is_current = match (&target, &current_group) {
                         (Some(t), Some(c)) => t.to_lowercase() == c.to_lowercase(),
@@ -1095,7 +1097,7 @@ pub(super) fn connection_menu(
             },
         )
         .item(
-            MenuItem::new("Edit…")
+            MenuItem::new(tr("Edit…"))
                 .icon(IconName::Pencil)
                 .on_click(move |_, window, cx| {
                     let id = edit_id.clone();
@@ -1105,7 +1107,7 @@ pub(super) fn connection_menu(
         )
         .separator()
         .item(
-            MenuItem::new("Delete…")
+            MenuItem::new(tr("Delete…"))
                 .icon(IconName::Trash)
                 .on_click(move |_, window, cx| {
                     let id = delete_id.clone();
@@ -1121,7 +1123,7 @@ pub(super) fn retry_button(
     id: String,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> MantaButton {
-    ghost_button(SharedString::from(id), "Retry", Some(IconName::RefreshCw)).on_click(on_click)
+    ghost_button(SharedString::from(id), tr("Retry"), Some(IconName::RefreshCw)).on_click(on_click)
 }
 
 /// Inline error for a failed database list, with the SSH host-key prompt when applicable.
@@ -1168,12 +1170,12 @@ pub(super) fn database_error(
                 div()
                     .type_role(TypeRole::Body)
                     .font_weight(FontWeight::MEDIUM)
-                    .child(format!("First connection to SSH host {host}:{port}")),
+                    .child(trf!("First connection to SSH host {host}:{port}", host = host, port = port)),
             )
             .child(
                 div()
                     .text_color(rgb(p.muted))
-                    .child("Its host key is not known yet. Check that this fingerprint matches the server before trusting it:"),
+                    .child(tr("Its host key is not known yet. Check that this fingerprint matches the server before trusting it:")),
             )
             .child(div().font_family(mono_font(cx)).child(fingerprint.clone()))
             .child(
@@ -1182,13 +1184,13 @@ pub(super) fn database_error(
                     .gap_2()
                     .child(
                         MantaButton::new(SharedString::from(format!("{prefix}-trust-host-key-{id}")))
-                            .label("Trust and connect")
+                            .label(tr("Trust and connect"))
                             .primary()
                             .on_click(trust),
                     )
                     .child(
                         MantaButton::new(SharedString::from(format!("{prefix}-cancel-host-key-{id}")))
-                            .label("Cancel")
+                            .label(tr("Cancel"))
                             .ghost()
                             .on_click(cancel),
                     ),
@@ -1204,12 +1206,12 @@ pub(super) fn database_error(
                     .type_role(TypeRole::Body)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(p.warning))
-                    .child(format!("SSH host key changed for {host}:{port}")),
+                    .child(trf!("SSH host key changed for {host}:{port}", host = host, port = port)),
             )
             .child(div().text_color(rgb(p.muted)).child(
-                "The server's host key does not match the one on record. This can happen after \
+                tr("The server's host key does not match the one on record. This can happen after \
                  a server reinstall or when a host has several keys — verify the fingerprint \
-                 with your administrator.",
+                 with your administrator."),
             ))
             .child(div().font_family(mono_font(cx)).child(fingerprint.clone()))
             .child(retry),

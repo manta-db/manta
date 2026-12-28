@@ -103,6 +103,8 @@ Manta, ajanın gönderdiği her ifadeyi (SQL, MongoDB MQL veya Redis komutları)
 
 `Pro` işaretli özellikler için [Manta Pro](https://mantadb.dev/pricing) lisansı gerekir. Tam liste: Data Rewind, Compare & Sync, Query Insights, Encrypted export, Linked Connection Folders. Diğer her şey ücretsizdir.
 
+Uygulama 14 dilde kullanılabilir ve sisteminizin diliyle açılır. Değiştirmek için **Ayarlar → Görünüm** bölümünü açın.
+
 ### Desteklenen veritabanı motorları
 
 | Grup | Motorlar |

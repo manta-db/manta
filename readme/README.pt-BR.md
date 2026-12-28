@@ -103,6 +103,8 @@ O Manta classifica cada instrução do agente (SQL, MongoDB MQL ou comandos Redi
 
 Os recursos marcados com `Pro` exigem uma licença do [Manta Pro](https://mantadb.dev/pricing). Lista completa: Data Rewind, Compare & Sync, Query Insights, Encrypted export, Linked Connection Folders. Todo o resto é gratuito.
 
+O aplicativo tem 14 idiomas e abre no idioma do sistema. Para mudar, abra **Configurações → Aparência**.
+
 ### Bancos de dados compatíveis
 
 | Grupo | Bancos de dados |

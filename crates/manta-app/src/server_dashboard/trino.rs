@@ -1,6 +1,8 @@
 //! Trino and Presto Server Dashboard dialect (`system.runtime.queries`, `system.runtime.nodes`,
 //! and safe `CALL system.runtime.kill_query('<query_id>')`).
 
+use crate::i18n::tr;
+use crate::trf;
 use manta_core::driver::QueryResult;
 
 use super::dialect::{DashboardDialect, base_metrics};
@@ -194,13 +196,13 @@ impl DashboardDialect for TrinoDashboard {
             let total = i_total.and_then(|i| val_u64(row, i));
             let active = i_active.and_then(|i| val_u64(row, i));
             match (active, total) {
-                (Some(a), Some(t)) => metrics.extra.push(("Active nodes".into(), format!("{a}/{t}"))),
-                (Some(a), None) => metrics.extra.push(("Active nodes".into(), a.to_string())),
-                (None, Some(t)) => metrics.extra.push(("Nodes".into(), t.to_string())),
+                (Some(a), Some(t)) => metrics.extra.push((tr("Active nodes").into(), format!("{a}/{t}"))),
+                (Some(a), None) => metrics.extra.push((tr("Active nodes").into(), a.to_string())),
+                (None, Some(t)) => metrics.extra.push((tr("Nodes").into(), t.to_string())),
                 (None, None) => {}
             }
             if let Some(c) = i_coord.and_then(|i| val_u64(row, i)) {
-                metrics.extra.push(("Coordinators".into(), c.to_string()));
+                metrics.extra.push((tr("Coordinators").into(), c.to_string()));
             }
         }
         metrics
@@ -229,7 +231,7 @@ impl DashboardDialect for TrinoDashboard {
         _scope: &MaintenanceScope,
         _database: &str,
     ) -> Result<String, String> {
-        Err(format!("{} is not supported on this engine.", op.label()))
+        Err(trf!("{operation} is not supported on this engine.", operation = op.label()))
     }
 }
 

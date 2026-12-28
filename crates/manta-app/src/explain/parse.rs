@@ -1,5 +1,7 @@
 //! Turns each engine's EXPLAIN output into plan nodes.
 
+use crate::i18n::tr;
+use crate::trf;
 use manta_core::driver::{QueryResult, Value};
 use serde_json::Value as Json;
 
@@ -62,7 +64,7 @@ pub(super) fn first_cell_text(result: &QueryResult) -> Result<String, String> {
         .first()
         .and_then(|row| row.first())
         .map(cell_text)
-        .ok_or_else(|| "The database returned no plan".to_string())
+        .ok_or_else(|| tr("The database returned no plan").to_string())
 }
 
 fn num(node: &Json, key: &str) -> Option<f64> {
@@ -141,11 +143,11 @@ fn says_nothing(v: &Json) -> bool {
 
 pub(super) fn parse_postgres(text: &str) -> Result<Plan, String> {
     let json: Json =
-        serde_json::from_str(text).map_err(|e| format!("Unreadable PostgreSQL plan: {e}"))?;
+        serde_json::from_str(text).map_err(|e| trf!("Unreadable PostgreSQL plan: {err}", err = e))?;
     let top = json.get(0).unwrap_or(&json);
     let root = top
         .get("Plan")
-        .ok_or_else(|| "Unreadable PostgreSQL plan: no \"Plan\"".to_string())?;
+        .ok_or_else(|| tr("Unreadable PostgreSQL plan: no \"Plan\"").to_string())?;
     let analyzed = root.get("Actual Total Time").is_some();
     /// Elapsed time of one node over all its loops, run by `processes` processes at once
     /// (PostgreSQL reports a per-process average under Gather, with one loop per process).
@@ -234,7 +236,7 @@ pub(super) fn parse_postgres(text: &str) -> Result<Plan, String> {
             }
         }
         if let Some(removed) = num(n, "Rows Removed by Filter").filter(|r| *r > 0.0) {
-            details.push(format!("Rows removed by filter: {}", fmt_num(removed)));
+            details.push(trf!("Rows removed by filter: {count}", count = fmt_num(removed)));
         }
         PlanNode {
             op: s("Node Type").unwrap_or("?").to_string(),
@@ -258,7 +260,7 @@ pub(super) fn parse_postgres(text: &str) -> Result<Plan, String> {
     let planning_ms = num(top, "Planning Time");
     let execution_ms = num(top, "Execution Time");
     let summary = match (planning_ms, execution_ms) {
-        (Some(p), Some(e)) => Some(format!("Planning {p:.3} ms · Execution {e:.3} ms")),
+        (Some(p), Some(e)) => Some(trf!("Planning {planning} ms · Execution {execution} ms", planning = format!("{:.3}", p), execution = format!("{:.3}", e))),
         _ => None,
     };
     let mut root = build(root, analyzed, 1.0, f64::INFINITY);
@@ -332,7 +334,7 @@ fn parse_mysql_tree(text: &str) -> Result<Plan, String> {
     }
     close(&mut stack, &mut roots, 0);
     if roots.is_empty() {
-        return Err("The database returned no plan".into());
+        return Err(tr("The database returned no plan").into());
     }
     fn has_actual(n: &PlanNode) -> bool {
         n.total_ms.is_some()
@@ -421,7 +423,7 @@ pub(super) fn parse_sqlite(result: &QueryResult) -> Result<Plan, String> {
         column(result, "parent"),
         column(result, "detail"),
     ) else {
-        return Err("Unreadable SQLite plan".into());
+        return Err(tr("Unreadable SQLite plan").into());
     };
     let int = |v: &Value| match v {
         Value::Int(i) => *i,
@@ -456,7 +458,7 @@ pub(super) fn parse_sqlite(result: &QueryResult) -> Result<Plan, String> {
     }
     let roots = children_of(&rows, 0, 0);
     if roots.is_empty() {
-        return Err("The database returned no plan".into());
+        return Err(tr("The database returned no plan").into());
     }
     fn has_actual(n: &PlanNode) -> bool {
         n.total_ms.is_some()
@@ -697,11 +699,11 @@ pub(super) fn parse_bigquery(result: &QueryResult) -> Result<(Plan, Option<u64>)
         .rows
         .first()
         .and_then(|r| r.get(col_i))
-        .ok_or_else(|| "The database returned no BigQuery plan payload".to_string())?;
+        .ok_or_else(|| tr("The database returned no BigQuery plan payload").to_string())?;
     let json: Json = match cell {
         Value::Json(j) => j.clone(),
         other => serde_json::from_str(&cell_text(other))
-            .map_err(|e| format!("Unreadable BigQuery plan JSON: {e}"))?,
+            .map_err(|e| trf!("Unreadable BigQuery plan JSON: {err}", err = e))?,
     };
 
     let mode = json
@@ -730,18 +732,18 @@ pub(super) fn parse_bigquery(result: &QueryResult) -> Result<(Plan, Option<u64>)
 
     if mode != "query_plan" {
         let root = PlanNode {
-            op: "Dry Run Estimate".into(),
+            op: tr("Dry Run Estimate").into(),
             subject: Some(statement_type),
             metrics: vec![
-                format!("Estimated scan: {formatted_bytes}"),
-                format!("Referenced tables: {}", referenced_tables.len()),
+                trf!("Estimated scan: {size}", size = formatted_bytes),
+                trf!("Referenced tables: {count}", count = referenced_tables.len()),
             ],
             details: referenced_tables,
             ..Default::default()
         };
         let plan = Plan {
             roots: vec![root],
-            summary: Some(format!("Estimated scan {formatted_bytes} (dry run — 0 bytes billed)")),
+            summary: Some(trf!("Estimated scan {size} (dry run — 0 bytes billed)", size = formatted_bytes)),
             analyzed: false,
             ..Default::default()
         };
@@ -755,11 +757,11 @@ pub(super) fn parse_bigquery(result: &QueryResult) -> Result<(Plan, Option<u64>)
         .unwrap_or(&[]);
     if stages.is_empty() {
         let root = PlanNode {
-            op: "Query Plan".into(),
+            op: tr("Query Plan").into(),
             subject: Some(statement_type),
             metrics: vec![
-                format!("Processed: {formatted_bytes}"),
-                format!("Referenced tables: {}", referenced_tables.len()),
+                trf!("Processed: {size}", size = formatted_bytes),
+                trf!("Referenced tables: {count}", count = referenced_tables.len()),
             ],
             details: referenced_tables,
             ..Default::default()
@@ -767,7 +769,7 @@ pub(super) fn parse_bigquery(result: &QueryResult) -> Result<(Plan, Option<u64>)
         return Ok((
             Plan {
                 roots: vec![root],
-                summary: Some(format!("Processed {formatted_bytes}")),
+                summary: Some(trf!("Processed {size}", size = formatted_bytes)),
                 analyzed: true,
                 ..Default::default()
             },
@@ -795,7 +797,7 @@ pub(super) fn parse_bigquery(result: &QueryResult) -> Result<(Plan, Option<u64>)
             .and_then(Json::as_str)
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string)
-            .unwrap_or_else(|| format!("Stage {id}"));
+            .unwrap_or_else(|| trf!("Stage {id}", id = id));
         let input_ids: Vec<String> = stage
             .get("inputStages")
             .and_then(Json::as_array)
@@ -809,19 +811,16 @@ pub(super) fn parse_bigquery(result: &QueryResult) -> Result<(Plan, Option<u64>)
 
         let mut metrics = Vec::new();
         if let Some(rr) = records_read {
-            metrics.push(format!("Records read: {rr}"));
+            metrics.push(trf!("Records read: {count}", count = rr));
         }
         if let Some(rw) = records_written {
-            metrics.push(format!("Records written: {rw}"));
+            metrics.push(trf!("Records written: {count}", count = rw));
         }
         if slot_ms > 0 {
-            metrics.push(format!("Slot ms: {slot_ms}"));
+            metrics.push(trf!("Slot ms: {n}", n = slot_ms));
         }
         if let Some(sb) = shuffle_bytes {
-            metrics.push(format!(
-                "Shuffle output: {}",
-                crate::server_dashboard::format_bytes(sb)
-            ));
+            metrics.push(trf!("Shuffle output: {size}", size = crate::server_dashboard::format_bytes(sb)));
         }
 
         let details: Vec<String> = stage
@@ -929,9 +928,10 @@ pub(super) fn parse_bigquery(result: &QueryResult) -> Result<(Plan, Option<u64>)
         ));
     }
 
-    let mut summary = format!("Processed {formatted_bytes} · {} stages", parsed.len());
+    let mut summary = trf!("Processed {size} · {count} stages", size = formatted_bytes, count = parsed.len());
     if total_slot_ms > 0 {
-        summary.push_str(&format!(" · {total_slot_ms} slot ms"));
+        summary.push_str(" · ");
+        summary.push_str(&trf!("{n} slot ms", n = total_slot_ms));
     }
 
     Ok((
@@ -954,7 +954,7 @@ pub(super) fn mongo_explain_json_text(result: &QueryResult) -> Result<String, St
     let row = result
         .rows
         .first()
-        .ok_or_else(|| "The database returned no MongoDB plan".to_string())?;
+        .ok_or_else(|| tr("The database returned no MongoDB plan").to_string())?;
 
     if let Some(doc_col) = column(result, "document")
         && let Some(cell) = row.get(doc_col)
@@ -974,7 +974,7 @@ pub(super) fn mongo_explain_json_text(result: &QueryResult) -> Result<String, St
         }
     }
 
-    Err("The database returned no MongoDB plan document".into())
+    Err(tr("The database returned no MongoDB plan document").into())
 }
 
 fn json_compact(v: &Json) -> String {
@@ -1113,16 +1113,16 @@ fn parse_mongo_query_doc(doc: &Json, depth: usize) -> Option<(PlanNode, bool, Op
 
         let mut parts = Vec::new();
         if let Some(ms) = exec_ms {
-            parts.push(format!("Execution {} ms", fmt_num(ms)));
+            parts.push(trf!("Execution {time} ms", time = fmt_num(ms)));
         }
         if let Some(n) = n_returned {
-            parts.push(format!("Returned {}", fmt_num(n)));
+            parts.push(trf!("Returned {count}", count = fmt_num(n)));
         }
         if let Some(d) = total_docs {
-            parts.push(format!("Docs {}", fmt_num(d)));
+            parts.push(trf!("Docs {count}", count = fmt_num(d)));
         }
         if let Some(k) = total_keys {
-            parts.push(format!("Keys {}", fmt_num(k)));
+            parts.push(trf!("Keys {count}", count = fmt_num(k)));
         }
         let summary = (!parts.is_empty()).then(|| parts.join(" · "));
 
@@ -1144,7 +1144,7 @@ fn parse_mongo_query_doc(doc: &Json, depth: usize) -> Option<(PlanNode, bool, Op
         .and_then(|qp| qp.get("winningPlan"))
     {
         let node = build_mongo_stage(win, ns, depth);
-        let summary = ns.map(|n| format!("Namespace: {n}"));
+        let summary = ns.map(|n| trf!("Namespace: {name}", name = n));
         return Some((node, false, None, summary));
     }
 
@@ -1238,7 +1238,7 @@ fn parse_mongo_agg_stages(stages: &[Json], depth: usize) -> (Vec<PlanNode>, bool
 /// `executionStats.executionStages`), `aggregate` (`stages`), and sharded (`shards`) plans.
 pub(super) fn parse_mongodb(raw_json: &str) -> Result<Plan, String> {
     let json: Json =
-        serde_json::from_str(raw_json).map_err(|e| format!("Unreadable MongoDB plan: {e}"))?;
+        serde_json::from_str(raw_json).map_err(|e| trf!("Unreadable MongoDB plan: {err}", err = e))?;
 
     // 1. Standard `find` / `count` explain document.
     if let Some((root, analyzed, execution_ms, summary)) = parse_mongo_query_doc(&json, 0) {
@@ -1306,8 +1306,8 @@ pub(super) fn parse_mongodb(raw_json: &str) -> Result<Plan, String> {
 
         if !roots.is_empty() {
             let summary = max_ms
-                .map(|ms| format!("{} shards · Max execution {} ms", roots.len(), fmt_num(ms)))
-                .or_else(|| Some(format!("{} shards", roots.len())));
+                .map(|ms| trf!("{count} shards · Max execution {time} ms", count = roots.len(), time = fmt_num(ms)))
+                .or_else(|| Some(trf!("{count} shards", count = roots.len())));
             return Ok(Plan {
                 roots,
                 summary,
@@ -1318,6 +1318,6 @@ pub(super) fn parse_mongodb(raw_json: &str) -> Result<Plan, String> {
         }
     }
 
-    Err("Unreadable MongoDB plan: missing `executionStats`, `queryPlanner`, `stages`, or `shards`"
+    Err(tr("Unreadable MongoDB plan: missing `executionStats`, `queryPlanner`, `stages`, or `shards`")
         .into())
 }

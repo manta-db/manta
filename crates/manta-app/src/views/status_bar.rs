@@ -1,6 +1,8 @@
 //! The 28px status bar under the main column: location, access policy, agent and approval
 //! counts on the left; usage meters and the command-palette hint on the right.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -32,7 +34,7 @@ pub fn render(shell: &Shell, corners: CornerRadii, cx: &mut Context<Shell>) -> D
     let location = match (conn, database) {
         (Some(c), Some(db)) => format!("{} · {db}", c.name),
         (Some(c), None) => c.name.clone(),
-        (None, _) => "No connection".to_string(),
+        (None, _) => tr("No connection").to_string(),
     };
     let agents = shell.agents.values().filter(|a| a.exit.is_none()).count();
     // Manta approvals reach agents through their trackers; approvals of sessions with no agent
@@ -102,7 +104,7 @@ pub fn render(shell: &Shell, corners: CornerRadii, cx: &mut Context<Shell>) -> D
                             _ => this.open_right_dock_tab(RightDockTab::Approvals, cx),
                         }
                     }))
-                    .child(format!("{needs_you} needs you")),
+                    .child(trf!("{count} needs you", count = needs_you)),
             )
         })
         .child(div().flex_1())
@@ -153,13 +155,13 @@ pub fn render(shell: &Shell, corners: CornerRadii, cx: &mut Context<Shell>) -> D
                     this.open_palette(None, window, cx);
                 }))
                 .child(kbd("Ctrl K", cx))
-                .child("commands"),
+                .child(tr("commands")),
         )
 }
 
 /// `1 agent`, `N agents`.
 fn agents_label(n: usize) -> String {
-    if n == 1 { "1 agent".into() } else { format!("{n} agents") }
+    if n == 1 { tr("1 agent").into() } else { trf!("{count} agents", count = n) }
 }
 
 #[cfg(test)]

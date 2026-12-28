@@ -11,6 +11,8 @@
 //! below its terminal; off-tab and external-MCP approvals surface in a floating toast and in
 //! `RightDock` (`Approvals` tab).
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
 use manta_app::license::ProFeature;
@@ -170,7 +172,7 @@ fn top_banner_corners(
 
 fn render_agent_error_banner(
     shell: &Shell,
-    (tl, tr): (f32, f32),
+    (left, right): (f32, f32),
     cx: &mut Context<Shell>,
 ) -> Option<Div> {
     let err = shell.agent_error.clone()?;
@@ -183,8 +185,8 @@ fn render_agent_error_banner(
             .gap_2()
             .px_3()
             .py_1()
-            .rounded_tl(px(tl))
-            .rounded_tr(px(tr))
+            .rounded_tl(px(left))
+            .rounded_tr(px(right))
             .border_b_1()
             .border_color(rgb(p.border))
             .bg(with_alpha(p.danger, 0.08))
@@ -197,7 +199,7 @@ fn render_agent_error_banner(
                     .child(err),
             )
             .child(
-                icon_button("dismiss-agent-error", IconName::Close, "Dismiss")
+                icon_button("dismiss-agent-error", IconName::Close, tr("Dismiss"))
                     .size(ButtonSize::IconSm)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.agent_error = None;
@@ -219,7 +221,7 @@ fn render_finding_primary_banner(shell: &Shell, cx: &mut Context<Shell>) -> Opti
             .border_color(rgb(p.border))
             .type_role(TypeRole::Body)
             .text_color(rgb(p.muted))
-            .child("Looking for the server to connect to. The CLI opens when it is found…")
+            .child(tr("Looking for the server to connect to. The CLI opens when it is found…"))
     })
 }
 
@@ -242,7 +244,7 @@ fn prompt_hidden_in_tree(sidebar_collapsed: bool, rows: &[TreeRow], conn_id: &st
 /// Points at a failed reconnect's prompt (host-key trust, retry) in the sidebar tree.
 fn render_connect_banner(
     shell: &Shell,
-    (tl, tr): (f32, f32),
+    (left, right): (f32, f32),
     cx: &mut Context<Shell>,
 ) -> Option<Div> {
     let conn = shell
@@ -264,9 +266,9 @@ fn render_connect_banner(
     }
     let text = match err {
         LoadError::HostKeyUnknown { .. } | LoadError::HostKeyMismatch { .. } => {
-            "SSH host key needs review".to_string()
+            tr("SSH host key needs review").to_string()
         }
-        LoadError::Other(msg) => format!("Connection error: {msg}"),
+        LoadError::Other(msg) => trf!("Connection error: {msg}", msg = msg),
     };
     let p = palette(cx);
     let reveal_id = conn.id.clone();
@@ -277,8 +279,8 @@ fn render_connect_banner(
             .gap_2()
             .px_3()
             .py_1()
-            .rounded_tl(px(tl))
-            .rounded_tr(px(tr))
+            .rounded_tl(px(left))
+            .rounded_tr(px(right))
             .border_b_1()
             .border_color(rgb(p.border))
             .bg(with_alpha(p.danger, 0.08))
@@ -293,7 +295,7 @@ fn render_connect_banner(
             )
             .child(
                 div().flex_none().child(
-                    ghost_button("connect-banner-review", "Review", None)
+                    ghost_button("connect-banner-review", tr("Review"), None)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.reveal_connection_in_tree(&reveal_id, cx);
                         })),
@@ -334,11 +336,15 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                 let layouts = worktree.layouts();
                 let body = if !layouts.tabs().is_empty() && layouts.shown_tabs().is_empty() {
                     let n = layouts.settled_count();
-                    empty_view(IconName::SquareCode, "No open tabs".to_string(), cx)
+                    empty_view(IconName::SquareCode, tr("No open tabs").to_string(), cx)
                         .child(
                             ghost_button(
                                 "empty-settled",
-                                format!("{n} settled tab{}", if n == 1 { "" } else { "s" }),
+                                if n == 1 {
+                                    tr("1 settled tab").to_string()
+                                } else {
+                                    trf!("{n} settled tabs", n = n)
+                                },
                                 None,
                             )
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -349,11 +355,11 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                 } else if worktree.tabs.is_empty() {
                     empty_view(
                         IconName::SquareCode,
-                        format!("No open tabs in {} / {}", conn.name, key.database),
+                        trf!("No open tabs in {conn} / {database}", conn = conn.name, database = key.database),
                         cx,
                     )
                     .child(
-                        primary_button("empty-new-query", "New query", Some(IconName::Plus))
+                        primary_button("empty-new-query", tr("New query"), Some(IconName::Plus))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_query(cx))),
                     )
                     .into_any_element()
@@ -447,11 +453,11 @@ fn peek_overlay(shell: &Shell, cx: &mut Context<Shell>) -> Option<Div> {
     let state = shell.agent_state(session)?;
     let p = palette(cx);
     let word = match state {
-        AgentState::Working => "working",
-        AgentState::NeedsYou => "needs you",
-        AgentState::Done => "finished",
-        AgentState::Idle => "idle",
-        AgentState::Exited => "exited",
+        AgentState::Working => tr("working"),
+        AgentState::NeedsYou => tr("needs you"),
+        AgentState::Done => tr("finished"),
+        AgentState::Idle => tr("idle"),
+        AgentState::Exited => tr("exited"),
     };
     let sheet = docked_approval_sheet(shell, session, cx);
     let body = match sheet {
@@ -494,12 +500,12 @@ fn peek_overlay(shell: &Shell, cx: &mut Context<Shell>) -> Option<Div> {
         )
         .child(div().flex_1())
         .child(
-            ghost_button("peek-go-to", "↗ Go To", None).on_click(cx.listener(
+            ghost_button("peek-go-to", tr("↗ Go To"), None).on_click(cx.listener(
                 |this, _: &ClickEvent, window, cx| this.peek_go_to(window, cx),
             )),
         )
         .child(
-            icon_button("peek-close", IconName::Close, "Close").on_click(cx.listener(
+            icon_button("peek-close", IconName::Close, tr("Close")).on_click(cx.listener(
                 |this, _: &ClickEvent, window, cx| this.close_peek(window, cx),
             )),
         );
@@ -551,7 +557,7 @@ fn render_pending_connection(
         ));
 
     let hub_btn = |id: &'static str| {
-        ghost_button(id, "Connection Hub", Some(IconName::Server))
+        ghost_button(id, tr("Connection Hub"), Some(IconName::Server))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_connection_hub(cx)))
     };
 
@@ -568,7 +574,7 @@ fn render_pending_connection(
                 div()
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
-                    .child("Connecting and resolving databases…"),
+                    .child(tr("Connecting and resolving databases…")),
             )
             .child(div().flex().justify_end().child(hub_btn("center-loading-hub")))
             .into_any_element(),
@@ -600,10 +606,10 @@ fn render_pending_connection(
                             div()
                                 .type_role(TypeRole::Body)
                                 .font_weight(FontWeight::MEDIUM)
-                                .child(format!("First connection to SSH host {host}:{port}")),
+                                .child(trf!("First connection to SSH host {host}:{port}", host = host, port = port)),
                         )
                         .child(div().type_role(TypeRole::Secondary).text_color(rgb(p.muted)).child(
-                            "Its host key is not known yet. Verify that this fingerprint matches the server before trusting it:",
+                            tr("Its host key is not known yet. Verify that this fingerprint matches the server before trusting it:"),
                         ))
                         .child(
                             div()
@@ -624,7 +630,7 @@ fn render_pending_connection(
                                 .gap_2()
                                 .child(hub_btn("center-ssh-hub"))
                                 .child(
-                                    ghost_button("center-cancel-host-key", "Cancel", None)
+                                    ghost_button("center-cancel-host-key", tr("Cancel"), None)
                                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                             this.cancel_host_key(id_cancel.clone(), cx);
                                         })),
@@ -632,7 +638,7 @@ fn render_pending_connection(
                                 .child(
                                     primary_button(
                                         "center-trust-host-key",
-                                        "Trust and connect",
+                                        tr("Trust and connect"),
                                         None,
                                     )
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -659,10 +665,10 @@ fn render_pending_connection(
                                 .type_role(TypeRole::Body)
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(p.warning))
-                                .child(format!("SSH host key changed for {host}:{port}")),
+                                .child(trf!("SSH host key changed for {host}:{port}", host = host, port = port)),
                         )
                         .child(div().type_role(TypeRole::Secondary).text_color(rgb(p.muted)).child(
-                            "The server's host key does not match the one on record. Verify the fingerprint with your administrator before retrying.",
+                            tr("The server's host key does not match the one on record. Verify the fingerprint with your administrator before retrying."),
                         ))
                         .child(
                             div()
@@ -687,7 +693,7 @@ fn render_pending_connection(
                                         SharedString::from(format!(
                                             "center-retry-databases-{conn_id}"
                                         )),
-                                        "Retry",
+                                        tr("Retry"),
                                         Some(IconName::RefreshCw),
                                     )
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -718,7 +724,7 @@ fn render_pending_connection(
                                         SharedString::from(format!(
                                             "center-edit-connection-{conn_id}"
                                         )),
-                                        "Edit Connection…",
+                                        tr("Edit Connection…"),
                                         Some(IconName::Pencil),
                                     )
                                     .on_click(cx.listener(
@@ -732,7 +738,7 @@ fn render_pending_connection(
                                         SharedString::from(format!(
                                             "center-retry-databases-{conn_id}"
                                         )),
-                                        "Retry",
+                                        tr("Retry"),
                                         Some(IconName::RefreshCw),
                                     )
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -748,7 +754,7 @@ fn render_pending_connection(
             let id_retry = conn_id.clone();
             empty_view(
                 IconName::Database,
-                format!("No databases found in {}", conn.name),
+                trf!("No databases found in {conn}", conn = conn.name),
                 cx,
             )
             .child(
@@ -760,7 +766,7 @@ fn render_pending_connection(
                     .child(
                         ghost_button(
                             SharedString::from(format!("center-reconnect-{conn_id}")),
-                            "Reconnect",
+                            tr("Reconnect"),
                             Some(IconName::RefreshCw),
                         )
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -774,14 +780,14 @@ fn render_pending_connection(
             let reveal_id = conn_id.clone();
             empty_view(
                 IconName::Database,
-                "Select a database in the sidebar",
+                tr("Select a database in the sidebar"),
                 cx,
             )
             .when(shell.ui_prefs.explorer_collapsed, |d| {
                 d.child(
                     ghost_button(
                         "center-show-databases",
-                        "Show Databases",
+                        tr("Show Databases"),
                         Some(IconName::PanelLeftOpen),
                     )
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -807,13 +813,13 @@ fn tab_label(shell: &Shell, key: &WorktreeKey, tab: &TabState) -> String {
     match &tab.kind {
         TabKind::Agent { agent_session_id } => shell
             .agent_label(agent_session_id)
-            .unwrap_or_else(|| tab.title.clone()),
+            .unwrap_or_else(|| tab.shown_title()),
         TabKind::Cli { .. } => shell
             .cli_tabs
             .get(&(key.clone(), tab.id))
             .map(crate::views::agent_tab::CliTab::label)
-            .unwrap_or_else(|| tab.title.clone()),
-        _ => tab.title.clone(),
+            .unwrap_or_else(|| tab.shown_title()),
+        _ => tab.shown_title(),
     }
 }
 
@@ -908,14 +914,14 @@ fn pane_status(shell: &Shell, tab: &TabState, p: &Palette) -> Option<Stateful<Di
     };
     let state = shell.agent_state(agent_session_id)?;
     let tip = match state {
-        AgentState::Working => "Working",
-        AgentState::NeedsYou => "Needs you",
-        AgentState::Done => "Finished",
-        AgentState::Idle => "Idle",
-        AgentState::Exited => "Exited",
+        AgentState::Working => tr("Working"),
+        AgentState::NeedsYou => tr("Needs you"),
+        AgentState::Done => tr("Finished"),
+        AgentState::Idle => tr("Idle"),
+        AgentState::Exited => tr("Exited"),
     };
     let mark = match state {
-        AgentState::NeedsYou => pill("Needs you", None, p.warning, with_alpha(p.warning, 0.15)),
+        AgentState::NeedsYou => pill(tr("Needs you"), None, p.warning, with_alpha(p.warning, 0.15)),
         state => status_glyph(state, p),
     };
     Some(
@@ -1014,7 +1020,7 @@ fn settled_chip(
                     .ok();
             })
             .trigger(
-                ghost_button("settled-chip", format!("{n} settled"), None)
+                ghost_button("settled-chip", trf!("{n} settled", n = n), None)
                     .border_1()
                     .border_dashed()
                     .border_color(rgb(p.border))
@@ -1083,12 +1089,12 @@ pub fn tab_row(
                 tab_row_button(
                     "tab-row-sidebar-toggle",
                     IconName::PanelLeftOpen,
-                    "Show Sidebar (Ctrl+B)",
+                    tr("Show Sidebar (Ctrl+B)"),
                 )
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_explorer(cx))),
             )
             .child(
-                tab_row_button("tab-row-search", IconName::Search, "Search (Ctrl+K)").on_click(
+                tab_row_button("tab-row-search", IconName::Search, tr("Search (Ctrl+K)")).on_click(
                     cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.open_palette(None, window, cx)
                     }),
@@ -1194,7 +1200,7 @@ pub fn tab_row(
             let (handle, this, key) = (shell.tab_scroll.clone(), cx.entity().downgrade(), key.clone());
             // Same band and button as the "+" (see `plus_slot`), so the two line up.
             div().flex().flex_none().self_end().h(ui_rem(TAB_HEIGHT)).items_center().child(
-                tab_row_button("tab-row-overflow", IconName::ChevronDown, "Hidden tabs")
+                tab_row_button("tab-row-overflow", IconName::ChevronDown, tr("Hidden tabs"))
                     .dropdown_menu(move |mut menu, _, _| {
                         // Read at open time: the user may have scrolled since the last render.
                         let (width, dx) = (handle.bounds().size.width, handle.offset().x);
@@ -1273,11 +1279,11 @@ pub fn tab_row(
     };
     let offset_x = shell.tab_scroll.offset().x;
     let scroll_left = (shown.is_some() && overflowing).then(|| {
-        step_button("tab-row-left", IconName::ChevronLeft, "Scroll tabs left", -1, offset_x >= px(0.))
+        step_button("tab-row-left", IconName::ChevronLeft, tr("Scroll tabs left"), -1, offset_x >= px(0.))
     });
     let scroll_right = (shown.is_some() && overflowing).then(|| {
         let at_end = last_tab_visible(&shell.tab_scroll, tab_count);
-        step_button("tab-row-right", IconName::ChevronRight, "Scroll tabs right", 1, at_end)
+        step_button("tab-row-right", IconName::ChevronRight, tr("Scroll tabs right"), 1, at_end)
     });
     let plus = shown.map(|_| plus_slot(shell, cx));
     let settled_chip = shown
@@ -1607,7 +1613,7 @@ fn layout_tab_item(
                     icon_button(
                         SharedString::from(format!("close-layout-{}", id.0)),
                         IconName::Close,
-                        "Close tab",
+                        tr("Close tab"),
                     )
                     .size(ButtonSize::IconSm)
                     .icon_size(12.)
@@ -1670,7 +1676,7 @@ fn layout_tab_menu(
         let (rename_key, settle_key, others_key, close_key) =
             (key.clone(), key.clone(), key.clone(), key.clone());
         menu.item(
-            MenuItem::new("Rename")
+            MenuItem::new(tr("Rename"))
                 .icon(IconName::Pencil)
                 .on_click(move |_, window, cx| {
                     rename
@@ -1681,21 +1687,21 @@ fn layout_tab_menu(
                 }),
         )
         .item(
-            MenuItem::new("New Tab")
+            MenuItem::new(tr("New Tab"))
                 .icon(IconName::Plus)
                 .on_click(move |_, window, cx| {
                     new.update(cx, |this, cx| this.set_plus_menu_open(true, window, cx))
                         .ok();
                 }),
         )
-        .item(MenuItem::new("Settle").on_click(move |_, window, cx| {
+        .item(MenuItem::new(tr("Settle")).on_click(move |_, window, cx| {
             settle
                 .update(cx, |this, cx| this.settle_layout(&settle_key, id, window, cx))
                 .ok();
         }))
         .separator()
         .item(
-            MenuItem::new("Close Other Tabs")
+            MenuItem::new(tr("Close Other Tabs"))
                 .disabled(!has_others)
                 .on_click(move |_, window, cx| {
                     others
@@ -1705,7 +1711,7 @@ fn layout_tab_menu(
                         .ok();
                 }),
         )
-        .item(MenuItem::new("Close").icon(IconName::Close).on_click(
+        .item(MenuItem::new(tr("Close")).icon(IconName::Close).on_click(
             move |_, window, cx| {
                 close
                     .update(cx, |this, cx| {
@@ -1863,7 +1869,7 @@ fn pane_menu(
         let (close_shell, close_key) = (shell.clone(), key.clone());
         let (others_shell, others_key) = (shell.clone(), key.clone());
         menu.item(
-            MenuItem::new("Move to New Tab")
+            MenuItem::new(tr("Move to New Tab"))
                 .disabled(!has_others)
                 .on_click(move |_, window, cx| {
                     move_shell
@@ -1874,7 +1880,7 @@ fn pane_menu(
                 }),
         )
         .separator()
-        .item(MenuItem::new("Close").icon(IconName::Close).on_click(
+        .item(MenuItem::new(tr("Close")).icon(IconName::Close).on_click(
             move |_, window, cx| {
                 close_shell
                     .update(cx, |shell, cx| {
@@ -1884,7 +1890,7 @@ fn pane_menu(
             },
         ))
         .item(
-            MenuItem::new("Close Others")
+            MenuItem::new(tr("Close Others"))
                 .disabled(!has_others)
                 .on_click(move |_, _, cx| {
                     others_shell
@@ -2300,7 +2306,7 @@ fn pane_header(
                 .child(hover_button(
                     "split-right",
                     IconName::PanelRight,
-                    "Split Right",
+                    tr("Split Right"),
                     "split_right",
                     id,
                     &labels,
@@ -2316,7 +2322,7 @@ fn pane_header(
                 .child(hover_button(
                     "split-down",
                     IconName::PanelBottom,
-                    "Split Down",
+                    tr("Split Down"),
                     "split_down",
                     id,
                     &labels,
@@ -2332,7 +2338,7 @@ fn pane_header(
                 .child(hover_button(
                     "zoom",
                     if zoomed { IconName::Minimize } else { IconName::Maximize },
-                    if zoomed { "Unzoom" } else { "Zoom" },
+                    if zoomed { tr("Unzoom") } else { tr("Zoom") },
                     "zoom_pane",
                     id,
                     &labels,
@@ -2349,7 +2355,7 @@ fn pane_header(
                 .child(hover_button(
                     "close",
                     IconName::Close,
-                    "Close",
+                    tr("Close"),
                     "close_pane",
                     id,
                     &labels,
@@ -2409,20 +2415,20 @@ fn pane_card(
                                 .ui_prefs
                                 .ai_agents
                                 .custom_profile(p)
-                                .map_or_else(|| "Custom".into(), |p| p.name.clone()),
-                            AgentId::AdHocCustom => "Custom".into(),
+                                .map_or_else(|| tr("Custom").into(), |p| p.name.clone()),
+                            AgentId::AdHocCustom => tr("Custom").into(),
                         };
                         match shell.wake_failed.get(&(key.clone(), id)) {
                             Some(err) => wake_failed_view(
-                                format!("Couldn't resume {name}: {err}"),
+                                trf!("Couldn't resume {name}: {err}", name = name, err = err),
                                 key,
                                 id,
                                 cx,
                             ),
-                            None => empty_view(IconName::Bot, format!("Resuming {name}…"), cx),
+                            None => empty_view(IconName::Bot, trf!("Resuming {name}…", name = name), cx),
                         }
                     }
-                    _ => empty_view(IconName::Bot, "This agent is no longer running", cx),
+                    _ => empty_view(IconName::Bot, tr("This agent is no longer running"), cx),
                 }
                 .into_any_element(),
             };
@@ -2440,60 +2446,60 @@ fn pane_card(
         TabKind::Table { .. } | TabKind::Schema { .. } => {
             match shell.tables.get(&(key.clone(), id)) {
                 Some((view, _)) => view.clone().into_any_element(),
-                None => empty_state(&p, "Loading…").into_any_element(),
+                None => empty_state(&p, tr("Loading…")).into_any_element(),
             }
         }
         TabKind::Document { .. } => match shell.documents.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
-            None => empty_state(&p, "Loading…").into_any_element(),
+            None => empty_state(&p, tr("Loading…")).into_any_element(),
         },
         TabKind::KeyValue { .. } => match shell.keyvalues.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
-            None => empty_state(&p, "Loading…").into_any_element(),
+            None => empty_state(&p, tr("Loading…")).into_any_element(),
         },
         TabKind::NewTable { .. } => match shell.new_tables.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
-            None => empty_state(&p, "Loading…").into_any_element(),
+            None => empty_state(&p, tr("Loading…")).into_any_element(),
         },
         TabKind::Query { .. } => match shell.queries.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
-            None => empty_state(&p, "Loading…").into_any_element(),
+            None => empty_state(&p, tr("Loading…")).into_any_element(),
         },
         TabKind::Result { .. } => match shell.results.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
-            None => empty_state(&p, "Loading…").into_any_element(),
+            None => empty_state(&p, tr("Loading…")).into_any_element(),
         },
         TabKind::ErDiagram { .. } => match shell.er_diagrams.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
-            None => empty_state(&p, "Loading…").into_any_element(),
+            None => empty_state(&p, tr("Loading…")).into_any_element(),
         },
         TabKind::Routine { .. } => match shell.routine_views.get(&(key.clone(), id)) {
             Some(view) => view.clone().into_any_element(),
-            None => empty_state(&p, "Loading…").into_any_element(),
+            None => empty_state(&p, tr("Loading…")).into_any_element(),
         },
         TabKind::CompareSync => match shell.compare_syncs.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
             None if !manta_app::license::is_pro(cx) => {
                 pro_gate_panel(ProFeature::CompareSync, None, cx).into_any_element()
             }
-            None => empty_state(&p, "Loading…").into_any_element(),
+            None => empty_state(&p, tr("Loading…")).into_any_element(),
         },
         TabKind::ServerDashboard => match shell.server_dashboards.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
-            None => empty_state(&p, "Loading…").into_any_element(),
+            None => empty_state(&p, tr("Loading…")).into_any_element(),
         },
         TabKind::Cli { label } => match shell.cli_tabs.get(&(key.clone(), id)) {
             Some(cli) => cli.render(cx).into_any_element(),
             None if shell.asleep.contains_key(&(key.clone(), id)) => {
                 match shell.wake_failed.get(&(key.clone(), id)) {
                     Some(err) => {
-                        wake_failed_view(format!("Couldn't start {label}: {err}"), key, id, cx)
+                        wake_failed_view(trf!("Couldn't start {label}: {err}", label = label, err = err), key, id, cx)
                     }
-                    None => empty_view(IconName::Terminal, format!("Starting {label}…"), cx),
+                    None => empty_view(IconName::Terminal, trf!("Starting {label}…", label = label), cx),
                 }
                 .into_any_element()
             }
-            None => empty_view(IconName::Terminal, "CLI session ended", cx).into_any_element(),
+            None => empty_view(IconName::Terminal, tr("CLI session ended"), cx).into_any_element(),
         },
     };
     let target = key.clone();

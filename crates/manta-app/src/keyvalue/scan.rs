@@ -1,5 +1,6 @@
 //! When the key browser scans, and what a page does to the loaded keys.
 
+use crate::i18n::tr;
 use std::time::{Duration, Instant};
 
 use manta_core::keyvalue::{KvBytes, KvScanPage, KvScanRequest, KvType};
@@ -84,10 +85,10 @@ impl KeyScan {
     pub fn notice(&self) -> Option<&'static str> {
         match self.running {
             _ if self.restarts == 0 => None,
-            true => Some("The server may have changed. Scanning again."),
+            true => Some(tr("The server may have changed. Scanning again.")),
             // The list is still the one from before.
             false if self.refresh => None,
-            false => Some("The server may have changed. The keys were scanned again."),
+            false => Some(tr("The server may have changed. The keys were scanned again.")),
         }
     }
 
@@ -224,9 +225,9 @@ impl KeyScan {
             if self.restarts == MAX_RESTARTS {
                 self.restarts = 0;
                 self.error = Some(
-                    "The scan had to start again too often, because the server restarts or \
+                    tr("The scan had to start again too often, because the server restarts or \
                      changes, or its cluster moves slots between the nodes. Try again when that \
-                     has ended."
+                     has ended.")
                         .into(),
                 );
                 self.end(now);

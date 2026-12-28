@@ -1,6 +1,8 @@
 //! GPUI-free logic behind the Query editor: running editor text through the shared execution
 //! policy, the status line, and schema-aware keyword completion.
 
+use crate::i18n::tr;
+use crate::trf;
 use manta_core::classifier::redis::{parse_cli_tokens, session_block_reason};
 use manta_core::connection::{AccessMode, EngineKind};
 use manta_core::driver::{
@@ -17,17 +19,13 @@ pub const SQL_FILE_MAX_BYTES: u64 = 5 * 1024 * 1024;
 pub fn read_sql_file(path: &std::path::Path, max: u64) -> std::result::Result<String, String> {
     let name = path.display();
     let len = std::fs::metadata(path)
-        .map_err(|e| format!("Could not open {name}: {e}"))?
+        .map_err(|e| trf!("Could not open {name}: {err}", name = name, err = e))?
         .len();
     if len > max {
-        return Err(format!(
-            "{name} is {:.1} MB; the editor opens files up to {} MB. Use Import SQL File to run it.",
-            len as f64 / 1_048_576.0,
-            max / 1_048_576
-        ));
+        return Err(trf!("{name} is {size} MB; the editor opens files up to {max} MB. Use Import SQL File to run it.", name = name, size = format!("{:.1}", len as f64 / 1_048_576.0), max = max / 1_048_576));
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("Could not read {name}: {e}"))?;
-    String::from_utf8(bytes).map_err(|_| format!("{name} is not UTF-8 text"))
+    let bytes = std::fs::read(path).map_err(|e| trf!("Could not read {name}: {err}", name = name, err = e))?;
+    String::from_utf8(bytes).map_err(|_| trf!("{name} is not UTF-8 text", name = name))
 }
 
 /// Most rows a read shows; more are cut off and the result is marked truncated.
@@ -127,25 +125,33 @@ impl QueryRun {
         let r = &self.result;
         if self.write {
             return format!(
-                "{} affected · {} ms",
-                plural(r.rows_affected, "row"),
+                "{} · {} ms",
+                rows_affected_text(r.rows_affected),
                 r.execution_time_ms
             );
         }
         let mut line = format!(
             "{} · {} ms",
-            plural(r.rows.len() as u64, "row"),
+            rows_text(r.rows.len()),
             r.execution_time_ms
         );
         if r.truncated {
-            line.push_str(&format!(" · truncated at {}", r.rows.len()));
+            line.push_str(&truncated_text(r.rows.len()));
         }
         line
     }
 }
 
-fn plural(n: u64, noun: &str) -> String {
-    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
+fn rows_text(n: usize) -> String {
+    if n == 1 { tr("1 row").to_string() } else { trf!("{n} rows", n = n) }
+}
+
+fn rows_affected_text(n: u64) -> String {
+    if n == 1 { tr("1 row affected").to_string() } else { trf!("{n} rows affected", n = n) }
+}
+
+fn truncated_text(n: usize) -> String {
+    format!(" · {}", trf!("truncated at {n}", n = n))
 }
 
 /// Runs editor text with the same policy as the agent bridge. A read runs through
@@ -180,10 +186,7 @@ fn check_non_sql(
     if is_read {
         Some(Ok(NonSqlOutcome::Read))
     } else if access == AccessMode::ReadOnly {
-        Some(Err(MantaError::ReadOnlyBlocked(format!(
-            "Connection is Read-Only: mutating {:?} commands are blocked",
-            engine
-        ))))
+        Some(Err(MantaError::ReadOnlyBlocked(trf!("Connection is Read-Only: mutating {engine} commands are blocked", engine = format!("{:?}", engine)))))
     } else if let Some(reason) = session_block {
         Some(Err(MantaError::SessionSwitchBlocked(reason)))
     } else {
@@ -355,21 +358,24 @@ pub struct ScriptRun {
 
 impl ScriptRun {
     pub fn summary(&self) -> String {
-        let stmts = plural(self.statements_executed, "statement");
+        let stmts = match self.statements_executed {
+            1 => tr("1 statement").to_string(),
+            n => trf!("{n} statements", n = n),
+        };
         if let Some(r) = &self.last_result {
             let mut line = format!(
                 "{stmts} · {} · {} ms",
-                plural(r.rows.len() as u64, "row"),
+                rows_text(r.rows.len()),
                 self.execution_time_ms
             );
             if r.truncated {
-                line.push_str(&format!(" · truncated at {}", r.rows.len()));
+                line.push_str(&truncated_text(r.rows.len()));
             }
             line
         } else {
             format!(
-                "{stmts} · {} affected · {} ms",
-                plural(self.total_rows_affected, "row"),
+                "{stmts} · {} · {} ms",
+                rows_affected_text(self.total_rows_affected),
                 self.execution_time_ms
             )
         }
@@ -596,7 +602,7 @@ pub async fn run_script_with_limit(
                 .await
                 .map_err(|e| match e {
                     MantaError::Cancelled => MantaError::Cancelled,
-                    other => MantaError::Driver(format!("Statement #{} failed: {other}", idx + 1)),
+                    other => MantaError::Driver(trf!("Statement #{n} failed: {err}", n = idx + 1, err = other)),
                 })?;
             total_ms += res.execution_time_ms;
             outcomes.push(ScriptResultEntry {
@@ -633,7 +639,7 @@ pub async fn run_script_with_limit(
                 .await
                 .map_err(|e| match e {
                     MantaError::Cancelled => MantaError::Cancelled,
-                    other => MantaError::Driver(format!("Statement #{} failed: {other}", idx + 1)),
+                    other => MantaError::Driver(trf!("Statement #{n} failed: {err}", n = idx + 1, err = other)),
                 })?;
             total_ms += run.result.execution_time_ms;
             total_affected += run.result.rows_affected;

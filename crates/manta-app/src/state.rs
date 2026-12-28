@@ -14,6 +14,8 @@
 //! approval cards, their status line ([`card_status`]) and each worktree's session history
 //! live here too.
 
+use crate::i18n::{mark, tr};
+use crate::trf;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -150,6 +152,25 @@ pub struct TabState {
     pub id: TabId,
     pub kind: TabKind,
     pub title: String,
+}
+
+impl TabState {
+    /// The title to show. The workspace file keeps titles in English, so a fixed default one
+    /// is translated here.
+    pub fn shown_title(&self) -> String {
+        if self.title != self.kind.default_title() {
+            return self.title.clone();
+        }
+        match &self.kind {
+            TabKind::NewTable { .. } => tr("New Table").into(),
+            TabKind::Query { .. } => tr("Query").into(),
+            TabKind::Agent { .. } => tr("Agent").into(),
+            TabKind::ErDiagram { schema: None } => tr("ER Diagram").into(),
+            TabKind::CompareSync => tr("Compare & Sync").into(),
+            TabKind::ServerDashboard => tr("Server Dashboard").into(),
+            _ => self.title.clone(),
+        }
+    }
 }
 
 pub use crate::layout::{
@@ -1032,9 +1053,9 @@ impl RightDockTab {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Inspector => "Inspector",
-            Self::Approvals => "Approvals",
-            Self::History => "History",
+            Self::Inspector => tr("Inspector"),
+            Self::Approvals => tr("Approvals"),
+            Self::History => tr("History"),
         }
     }
 }
@@ -1403,18 +1424,18 @@ pub struct ApprovalRisk {
 impl ApprovalRisk {
     pub fn title(&self) -> &'static str {
         match (self.is_prod, self.destructive) {
-            (true, true) => "Destructive write on Production",
-            (true, false) => "Write approval on Production",
-            (false, true) => "Destructive write approval",
-            (false, false) => "Approval required",
+            (true, true) => tr("Destructive write on Production"),
+            (true, false) => tr("Write approval on Production"),
+            (false, true) => tr("Destructive write approval"),
+            (false, false) => tr("Approval required"),
         }
     }
 
     pub fn approve_label(&self) -> &'static str {
         if self.is_prod {
-            "Approve & Run on PROD"
+            tr("Approve & Run on PROD")
         } else {
-            "Approve & Run"
+            tr("Approve & Run")
         }
     }
 }
@@ -1661,12 +1682,9 @@ pub fn card_status(record: &ApprovalRecord, now_ms: u64) -> String {
                 .waiting_since_ms
                 .unwrap_or(record.request.created_at_ms);
             let waited = now_ms.saturating_sub(since) / 1000;
-            format!(
-                "Agent waiting · {}s",
-                u64::from(record.request.wait_secs).saturating_sub(waited)
-            )
+            trf!("Agent waiting · {secs}s", secs = u64::from(record.request.wait_secs).saturating_sub(waited))
         }
-        ApprovalState::Pending => format!("Agent paused · {}", expiry_text(record, now_ms)),
+        ApprovalState::Pending => trf!("Agent paused · {expiry}", expiry = expiry_text(record, now_ms)),
         state => outcome_text(state),
     }
 }
@@ -1688,7 +1706,7 @@ pub fn waiting_count<'a>(records: impl IntoIterator<Item = &'a ApprovalRecord>) 
 }
 
 /// What the Approvals panel says when it holds no card.
-pub const APPROVALS_EMPTY_TEXT: &str = "No approvals waiting";
+pub const APPROVALS_EMPTY_TEXT: &str = mark("No approvals waiting");
 
 /// One-line summary of an approval for the strip: the statement's first non-empty line
 /// (whitespace collapsed, at most 72 chars), plus the preview's row count when present.
@@ -1707,7 +1725,11 @@ pub fn approval_strip_text(request: &ApprovalRequest) -> String {
         line
     };
     if let Some(p) = &request.preview {
-        out.push_str(&format!(" · {} rows", p.result.rows.len()));
+        let rows = match p.result.rows.len() {
+            1 => tr("1 row").to_string(),
+            n => trf!("{n} rows", n = n),
+        };
+        out.push_str(&format!(" · {rows}"));
     }
     out
 }
@@ -1952,9 +1974,11 @@ pub fn docked_preview_height(rows: usize, header_h: f32, row_h: f32) -> f32 {
 
 /// Label over a docked approval sheet's preview grid; `truncated` marks a capped preview.
 pub fn docked_preview_label(rows: usize, truncated: bool) -> String {
+    if rows == 1 && !truncated {
+        return tr("Preview · 1 row").to_string();
+    }
     let plus = if truncated { "+" } else { "" };
-    let noun = if rows == 1 && !truncated { "row" } else { "rows" };
-    format!("Preview · {rows}{plus} {noun}")
+    trf!("Preview · {n} rows", n = format!("{rows}{plus}"))
 }
 
 /// Maximum height of a docked approval sheet inside a pane of `pane_height_px`: takes at most
@@ -1967,34 +1991,36 @@ pub fn docked_sheet_max_height(pane_height_px: f32) -> f32 {
 /// Time left before a pending card expires, e.g. `Expires in 29:41`.
 pub fn expiry_text(record: &ApprovalRecord, now_ms: u64) -> String {
     let secs = record.expires_at_ms.saturating_sub(now_ms).div_ceil(1000);
-    format!("Expires in {}:{:02}", secs / 60, secs % 60)
+    trf!("Expires in {time}", time = format!("{}:{:02}", secs / 60, secs % 60))
 }
 
 /// Short outcome of an approval, for finished cards and the session history.
 pub fn outcome_text(state: &ApprovalState) -> String {
     match state {
-        ApprovalState::Pending => "Awaiting approval".into(),
-        ApprovalState::Executing { .. } => "Running…".into(),
+        ApprovalState::Pending => tr("Awaiting approval").into(),
+        ApprovalState::Executing { .. } => tr("Running…").into(),
         ApprovalState::Executed { result } => {
-            let n = result.rows_affected;
-            format!("✓ {n} {} affected", if n == 1 { "row" } else { "rows" })
+            match result.rows_affected {
+                1 => tr("✓ 1 row affected").to_string(),
+                n => trf!("✓ {n} rows affected", n = n),
+            }
         }
         ApprovalState::Failed { error } => format!("✗ {error}"),
-        ApprovalState::Rejected { note: Some(note) } => format!("Rejected: {note}"),
-        ApprovalState::Rejected { note: None } => "Rejected".into(),
-        ApprovalState::Expired => "Expired".into(),
-        ApprovalState::Cancelled => "Cancelled".into(),
+        ApprovalState::Rejected { note: Some(note) } => trf!("Rejected: {note}", note = note),
+        ApprovalState::Rejected { note: None } => tr("Rejected").into(),
+        ApprovalState::Expired => tr("Expired").into(),
+        ApprovalState::Cancelled => tr("Cancelled").into(),
     }
 }
 
 /// Human name of a statement kind.
 pub fn statement_kind_label(kind: StatementKind) -> &'static str {
     match kind {
-        StatementKind::Read => "read",
-        StatementKind::Write => "write",
+        StatementKind::Read => tr("read"),
+        StatementKind::Write => tr("write"),
         StatementKind::Ddl => "DDL",
-        StatementKind::SessionSwitch => "session switch",
-        StatementKind::Unknown => "unrecognized statement",
+        StatementKind::SessionSwitch => tr("session switch"),
+        StatementKind::Unknown => tr("unrecognized statement"),
     }
 }
 

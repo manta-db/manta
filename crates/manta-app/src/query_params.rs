@@ -2,6 +2,7 @@
 //! quoted identifiers, comments, dollar-quoted bodies and `::` casts, and bound by inlining
 //! each value as an SQL literal before the text goes through the execution policy.
 
+use crate::trf;
 use std::ops::Range;
 
 use manta_core::connection::EngineKind;
@@ -181,7 +182,7 @@ pub fn bind_params<'a>(
     for p in find_params(engine, sql) {
         let v = value(&p.name)
             .filter(|v| !v.trim().is_empty())
-            .ok_or_else(|| format!("Set a value for :{}", p.name))?;
+            .ok_or_else(|| trf!("Set a value for :{name}", name = p.name))?;
         out.push_str(&sql[last..p.range.start]);
         out.push_str(&literal(engine, v));
         last = p.range.end;

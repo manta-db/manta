@@ -6,6 +6,8 @@
 //! - streams source rows in batches via `DriverAdapter::stream_read` and inserts them into the
 //!   target via `DriverAdapter::execute_write` with progress & cancellation support.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -506,27 +508,21 @@ fn ok_type(target: impl Into<String>) -> MappedType {
 fn array_mapped(original_raw: &str, target: &str) -> MappedType {
     MappedType {
         target_type: target.into(),
-        warning: Some(format!(
-            "Array type `{original_raw}` mapped to `{target}` (serialized as JSON/text)"
-        )),
+        warning: Some(trf!("Array type `{source_type}` mapped to `{target}` (serialized as JSON/text)", source_type = original_raw, target = target)),
     }
 }
 
 fn enum_mapped(original_raw: &str, target: &str) -> MappedType {
     MappedType {
         target_type: target.into(),
-        warning: Some(format!(
-            "`{original_raw}` mapped to `{target}` — allowed values constraint not preserved"
-        )),
+        warning: Some(trf!("`{source_type}` mapped to `{target}` — allowed values constraint not preserved", source_type = original_raw, target = target)),
     }
 }
 
 fn unknown_mapped(original_raw: &str, target: &str, engine_label: &str) -> MappedType {
     MappedType {
         target_type: target.into(),
-        warning: Some(format!(
-            "Unrecognized type `{original_raw}` mapped to `{target}` on {engine_label}"
-        )),
+        warning: Some(trf!("Unrecognized type `{source_type}` mapped to `{target}` on {engine}", source_type = original_raw, target = target, engine = engine_label)),
     }
 }
 
@@ -609,7 +605,7 @@ impl TypeMapper for MySqlTypeMapper {
             CanonicalType::Timestamp { with_tz } => MappedType {
                 target_type: "DATETIME".into(),
                 warning: with_tz.then(|| {
-                    format!("`{original_raw}` mapped to `DATETIME` (timezone offset not stored)")
+                    trf!("`{source_type}` mapped to `DATETIME` (timezone offset not stored)", source_type = original_raw)
                 }),
             },
             CanonicalType::Json { .. } => ok_type("JSON"),
@@ -631,9 +627,7 @@ impl TypeMapper for SqliteTypeMapper {
             CanonicalType::Float | CanonicalType::Double => ok_type("REAL"),
             CanonicalType::Decimal { .. } => MappedType {
                 target_type: "REAL".into(),
-                warning: Some(format!(
-                    "Exact decimal `{original_raw}` mapped to SQLite `REAL` (floating-point)"
-                )),
+                warning: Some(trf!("Exact decimal `{source_type}` mapped to SQLite `REAL` (floating-point)", source_type = original_raw)),
             },
             CanonicalType::Text
             | CanonicalType::VarChar(_)
@@ -749,9 +743,7 @@ impl TypeMapper for ClickHouseTypeMapper {
             CanonicalType::Timestamp { with_tz } => MappedType {
                 target_type: "DateTime64(3)".into(),
                 warning: with_tz.then(|| {
-                    format!(
-                        "`{original_raw}` mapped to `DateTime64(3)` (per-row timezone offset not stored)"
-                    )
+                    trf!("`{source_type}` mapped to `DateTime64(3)` (per-row timezone offset not stored)", source_type = original_raw)
                 }),
             },
             CanonicalType::Uuid => ok_type("UUID"),
@@ -824,7 +816,7 @@ impl TypeMapper for OlapMySqlTypeMapper {
             CanonicalType::Timestamp { with_tz } => MappedType {
                 target_type: "DATETIME".into(),
                 warning: with_tz.then(|| {
-                    format!("`{original_raw}` mapped to `DATETIME` (timezone offset not stored)")
+                    trf!("`{source_type}` mapped to `DATETIME` (timezone offset not stored)", source_type = original_raw)
                 }),
             },
             CanonicalType::Json { .. } => ok_type("JSON"),
@@ -849,9 +841,7 @@ impl TypeMapper for QuestDbTypeMapper {
             CanonicalType::Double => ok_type("DOUBLE"),
             CanonicalType::Decimal { .. } => MappedType {
                 target_type: "DOUBLE".into(),
-                warning: Some(format!(
-                    "Exact decimal `{original_raw}` mapped to QuestDB `DOUBLE` (floating-point)"
-                )),
+                warning: Some(trf!("Exact decimal `{source_type}` mapped to QuestDB `DOUBLE` (floating-point)", source_type = original_raw)),
             },
             CanonicalType::Text
             | CanonicalType::VarChar(_)
@@ -863,9 +853,7 @@ impl TypeMapper for QuestDbTypeMapper {
             CanonicalType::Timestamp { with_tz } => MappedType {
                 target_type: "TIMESTAMP".into(),
                 warning: with_tz.then(|| {
-                    format!(
-                        "`{original_raw}` mapped to `TIMESTAMP` (QuestDB stores UTC timestamps without offset)"
-                    )
+                    trf!("`{source_type}` mapped to `TIMESTAMP` (QuestDB stores UTC timestamps without offset)", source_type = original_raw)
                 }),
             },
             CanonicalType::Uuid => ok_type("UUID"),
@@ -908,9 +896,7 @@ impl TypeMapper for TrinoTypeMapper {
                 let elem_type = self.render_type(element, original_raw).target_type;
                 let target = format!("ARRAY({elem_type})");
                 MappedType {
-                    warning: Some(format!(
-                        "Array type `{original_raw}` mapped to `{target}` (verify array literal formatting on transfer)"
-                    )),
+                    warning: Some(trf!("Array type `{source_type}` mapped to `{target}` (verify array literal formatting on transfer)", source_type = original_raw, target = target)),
                     target_type: target,
                 }
             }
@@ -925,9 +911,7 @@ impl TypeMapper for DruidTypeMapper {
         match canonical {
             CanonicalType::Bool => MappedType {
                 target_type: "BIGINT".into(),
-                warning: Some(format!(
-                    "Boolean `{original_raw}` mapped to Druid `BIGINT` (stored as 0/1)"
-                )),
+                warning: Some(trf!("Boolean `{source_type}` mapped to Druid `BIGINT` (stored as 0/1)", source_type = original_raw)),
             },
             CanonicalType::SmallInt | CanonicalType::Int | CanonicalType::BigInt => {
                 ok_type("BIGINT")
@@ -936,9 +920,7 @@ impl TypeMapper for DruidTypeMapper {
             CanonicalType::Double => ok_type("DOUBLE"),
             CanonicalType::Decimal { .. } => MappedType {
                 target_type: "DOUBLE".into(),
-                warning: Some(format!(
-                    "Exact decimal `{original_raw}` mapped to Druid `DOUBLE` (floating-point)"
-                )),
+                warning: Some(trf!("Exact decimal `{source_type}` mapped to Druid `DOUBLE` (floating-point)", source_type = original_raw)),
             },
             CanonicalType::Text
             | CanonicalType::VarChar(_)
@@ -948,16 +930,12 @@ impl TypeMapper for DruidTypeMapper {
             | CanonicalType::Uuid => ok_type("VARCHAR"),
             CanonicalType::Binary => MappedType {
                 target_type: "VARCHAR".into(),
-                warning: Some(format!(
-                    "Binary type `{original_raw}` mapped to Druid `VARCHAR` (encoded text)"
-                )),
+                warning: Some(trf!("Binary type `{source_type}` mapped to Druid `VARCHAR` (encoded text)", source_type = original_raw)),
             },
             CanonicalType::Timestamp { with_tz } => MappedType {
                 target_type: "TIMESTAMP".into(),
                 warning: with_tz.then(|| {
-                    format!(
-                        "`{original_raw}` mapped to Druid `TIMESTAMP` (stored as UTC milliseconds)"
-                    )
+                    trf!("`{source_type}` mapped to Druid `TIMESTAMP` (stored as UTC milliseconds)", source_type = original_raw)
                 }),
             },
             CanonicalType::Json { .. } => ok_type("COMPLEX<json>"),
@@ -987,9 +965,7 @@ impl TypeMapper for PinotTypeMapper {
             CanonicalType::Timestamp { with_tz } => MappedType {
                 target_type: "TIMESTAMP".into(),
                 warning: with_tz.then(|| {
-                    format!(
-                        "`{original_raw}` mapped to Pinot `TIMESTAMP` (stored as epoch milliseconds without offset)"
-                    )
+                    trf!("`{source_type}` mapped to Pinot `TIMESTAMP` (stored as epoch milliseconds without offset)", source_type = original_raw)
                 }),
             },
             CanonicalType::Json { .. } => ok_type("JSON"),
@@ -1028,9 +1004,7 @@ impl TypeMapper for SnowflakeTypeMapper {
             CanonicalType::Json { .. } => ok_type("VARIANT"),
             CanonicalType::Array { .. } => MappedType {
                 target_type: "ARRAY".into(),
-                warning: Some(format!(
-                    "Array type `{original_raw}` mapped to `ARRAY` (verify array literal formatting on transfer)"
-                )),
+                warning: Some(trf!("Array type `{source_type}` mapped to `ARRAY` (verify array literal formatting on transfer)", source_type = original_raw)),
             },
             CanonicalType::Enum => enum_mapped(original_raw, "VARCHAR"),
             CanonicalType::Unknown(_) => unknown_mapped(original_raw, "VARCHAR", "Snowflake"),
@@ -1061,9 +1035,7 @@ impl TypeMapper for BigQueryTypeMapper {
                 let elem_type = self.render_type(element, original_raw).target_type;
                 let target = format!("ARRAY<{elem_type}>");
                 MappedType {
-                    warning: Some(format!(
-                        "Array type `{original_raw}` mapped to `{target}` (verify array literal formatting on transfer)"
-                    )),
+                    warning: Some(trf!("Array type `{source_type}` mapped to `{target}` (verify array literal formatting on transfer)", source_type = original_raw, target = target)),
                     target_type: target,
                 }
             }
@@ -1103,9 +1075,7 @@ impl TypeMapper for DatabricksTypeMapper {
                 let elem_type = self.render_type(element, original_raw).target_type;
                 let target = format!("ARRAY<{elem_type}>");
                 MappedType {
-                    warning: Some(format!(
-                        "Array type `{original_raw}` mapped to `{target}` (verify array literal formatting on transfer)"
-                    )),
+                    warning: Some(trf!("Array type `{source_type}` mapped to `{target}` (verify array literal formatting on transfer)", source_type = original_raw, target = target)),
                     target_type: target,
                 }
             }
@@ -1153,27 +1123,22 @@ pub fn build_transfer_plan(
     if_not_exists: bool,
 ) -> Result<TransferPlan, String> {
     if !type_mapper(dst_engine).is_supported() {
-        return Err(format!(
-            "{} does not support table transfer.",
-            dst_engine.spec().label
-        ));
+        return Err(trf!("{engine} does not support table transfer.", engine = dst_engine.spec().label));
     }
     let target_trimmed = target_table_ref.trim();
     if target_trimmed.is_empty() {
-        return Err("Enter a target table name.".into());
+        return Err(tr("Enter a target table name.").into());
     }
     let writable_cols: Vec<_> = source.columns.iter().filter(|c| !c.is_generated).collect();
     if writable_cols.is_empty() {
-        return Err("Source table has no writable columns to copy.".into());
+        return Err(tr("Source table has no writable columns to copy.").into());
     }
 
     let mut columns = Vec::with_capacity(writable_cols.len());
     let mut warnings = Vec::new();
     let skipped_generated = source.columns.len() - writable_cols.len();
     if skipped_generated > 0 {
-        warnings.push(format!(
-            "Skipped {skipped_generated} generated column(s) — only writable columns are copied."
-        ));
+        warnings.push(trf!("Skipped {count} generated column(s) — only writable columns are copied.", count = skipped_generated));
     }
 
     let mut col_defs = Vec::with_capacity(writable_cols.len());
@@ -1232,25 +1197,25 @@ pub fn validate_transfer_target(
     copy_data: bool,
 ) -> Result<(), String> {
     if !create_table && !copy_data {
-        return Err("Select at least one of 'Create table' or 'Copy data'.".into());
+        return Err(tr("Select at least one of 'Create table' or 'Copy data'.").into());
     }
     if dst_access == AccessMode::ReadOnly {
-        return Err("Target connection is read-only.".into());
+        return Err(tr("Target connection is read-only.").into());
     }
     if dst_db.trim().is_empty() {
-        return Err("Select a target database.".into());
+        return Err(tr("Select a target database.").into());
     }
     if dst_object.trim().is_empty() {
-        return Err("Enter a target table name.".into());
+        return Err(tr("Enter a target table name.").into());
     }
     if src_conn_id == dst_conn_id
         && src_db == dst_db
         && src_object.eq_ignore_ascii_case(dst_object.trim())
     {
-        return Err("Target table cannot be the exact same table as the source.".into());
+        return Err(tr("Target table cannot be the exact same table as the source.").into());
     }
     if dst_env == EnvTag::Prod && prod_confirm.trim() != dst_db.trim() {
-        return Err(format!("Type target database name `{dst_db}` to confirm."));
+        return Err(trf!("Type target database name `{database}` to confirm.", database = dst_db));
     }
     Ok(())
 }
@@ -1293,12 +1258,12 @@ pub async fn run_table_transfer(
     let start = Instant::now();
     if req.create_table {
         if progress.cancel.load(Ordering::SeqCst) {
-            return Err("Transfer cancelled.".into());
+            return Err(tr("Transfer cancelled.").into());
         }
         req.dst_driver
             .execute_write(&req.dst_database, &req.plan.create_ddl)
             .await
-            .map_err(|e| format!("Failed to create target table: {e}"))?;
+            .map_err(|e| trf!("Failed to create target table: {err}", err = e))?;
     }
 
     if !req.copy_data {
@@ -1350,7 +1315,7 @@ pub async fn run_table_transfer(
 
     while let Some(batch) = rx.recv().await {
         if progress.cancel.load(Ordering::SeqCst) {
-            write_err = Some("Transfer cancelled.".into());
+            write_err = Some(tr("Transfer cancelled.").into());
             break;
         }
         let rows = match batch {
@@ -1363,7 +1328,7 @@ pub async fn run_table_transfer(
                     })
                     .collect();
                 if indices.len() != target_col_names.len() {
-                    write_err = Some("Source stream columns did not match table schema.".into());
+                    write_err = Some(tr("Source stream columns did not match table schema.").into());
                     break;
                 }
                 col_indices = Some(indices);
@@ -1372,12 +1337,12 @@ pub async fn run_table_transfer(
             ReadBatch::Rows(rows) => rows,
         };
         let Some(indices) = col_indices.as_ref() else {
-            write_err = Some("Source stream sent rows before columns.".into());
+            write_err = Some(tr("Source stream sent rows before columns.").into());
             break;
         };
         for chunk in rows.chunks(TRANSFER_INSERT_BATCH) {
             if progress.cancel.load(Ordering::SeqCst) {
-                write_err = Some("Transfer cancelled.".into());
+                write_err = Some(tr("Transfer cancelled.").into());
                 break;
             }
             let mut sql = format!("INSERT INTO {dst_qualified} ({cols_clause}) VALUES ");
@@ -1397,9 +1362,7 @@ pub async fn run_table_transfer(
             }
             sql.push(';');
             if let Err(e) = req.dst_driver.execute_write(&req.dst_database, &sql).await {
-                write_err = Some(format!(
-                    "Failed after copying {rows_copied} row(s): {e}"
-                ));
+                write_err = Some(trf!("Failed after copying {count} row(s): {err}", count = rows_copied, err = e));
                 break;
             }
             rows_copied += chunk.len() as u64;
@@ -1413,11 +1376,11 @@ pub async fn run_table_transfer(
 
     let read_res = read_task
         .await
-        .map_err(|e| format!("Source read task failed: {e}"))?;
+        .map_err(|e| trf!("Source read task failed: {err}", err = e))?;
     if let Some(err) = write_err {
         return Err(err);
     }
-    read_res.map_err(|e| format!("Source read failed: {e}"))?;
+    read_res.map_err(|e| trf!("Source read failed: {err}", err = e))?;
 
     Ok(TransferSummary {
         rows_copied,
@@ -1603,7 +1566,7 @@ pub async fn run_multi_table_transfer(
                 progress.set(idx, MultiTableTransferStatus::Failed(e.clone()));
                 errors.push((table.name.clone(), e.clone()));
                 if !req.continue_on_error {
-                    return Err(format!("Table `{}`: {e}", table.name));
+                    return Err(trf!("Table `{table}`: {err}", table = table.name, err = e));
                 }
                 continue;
             }
@@ -1667,17 +1630,17 @@ pub async fn run_multi_table_transfer(
                 progress.set(idx, MultiTableTransferStatus::Failed(e.clone()));
                 errors.push((table.name.clone(), e.clone()));
                 if progress.cancel.load(Ordering::SeqCst) {
-                    return Err("Transfer cancelled.".into());
+                    return Err(tr("Transfer cancelled.").into());
                 }
                 if !req.continue_on_error {
-                    return Err(format!("Table `{}`: {e}", table.name));
+                    return Err(trf!("Table `{table}`: {err}", table = table.name, err = e));
                 }
             }
         }
     }
 
     if progress.cancel.load(Ordering::SeqCst) {
-        return Err("Transfer cancelled.".into());
+        return Err(tr("Transfer cancelled.").into());
     }
 
     Ok(MultiTableTransferSummary {

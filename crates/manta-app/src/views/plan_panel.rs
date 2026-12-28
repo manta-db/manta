@@ -2,6 +2,8 @@
 //! three views. The diagram draws tinted cards in a top-down tree joined by curved
 //! connectors; Tree is an indented list with every condition; Raw is the engine's own output.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use std::cell::Cell;
 use std::ops::Range;
@@ -277,7 +279,7 @@ impl PlanPanel {
             .border_color(rgb(p.border))
             .type_role(TypeRole::Secondary)
             .child(
-                icon_button("plan-zoom-out", IconName::ZoomOut, "Zoom out")
+                icon_button("plan-zoom-out", IconName::ZoomOut, tr("Zoom out"))
                     .size(ButtonSize::IconSm)
                     .on_click(
                         cx.listener(|this, _: &ClickEvent, _, cx| this.zoom_by(-ZOOM_STEP, cx)),
@@ -288,11 +290,11 @@ impl PlanPanel {
                     .label(format!("{:.0}%", self.zoom * 100.))
                     .ghost()
                     .size(ButtonSize::Compact)
-                    .tooltip("Reset to 100%")
+                    .tooltip(tr("Reset to 100%"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.zoom_by(0., cx))),
             )
             .child(
-                icon_button("plan-zoom-in", IconName::ZoomIn, "Zoom in")
+                icon_button("plan-zoom-in", IconName::ZoomIn, tr("Zoom in"))
                     .size(ButtonSize::IconSm)
                     .on_click(
                         cx.listener(|this, _: &ClickEvent, _, cx| this.zoom_by(ZOOM_STEP, cx)),
@@ -302,10 +304,10 @@ impl PlanPanel {
             .child(
                 MantaButton::new("plan-zoom-fit")
                     .icon(Icon::new(IconName::Maximize2))
-                    .label("Fit")
+                    .label(tr("Fit"))
                     .ghost()
                     .size(ButtonSize::Compact)
-                    .tooltip("Show the whole plan")
+                    .tooltip(tr("Show the whole plan"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.fit(cx))),
             )
     }
@@ -335,14 +337,14 @@ impl PlanPanel {
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_tab(tab, cx)))
         };
         let mut items = vec![
-            segment("plan-tab-diagram", "Diagram".into(), PlanTab::Diagram),
-            segment("plan-tab-tree", "Tree".into(), PlanTab::Tree),
-            segment("plan-tab-raw", "Raw".into(), PlanTab::Raw),
+            segment("plan-tab-diagram", tr("Diagram").into(), PlanTab::Diagram),
+            segment("plan-tab-tree", tr("Tree").into(), PlanTab::Tree),
+            segment("plan-tab-raw", tr("Raw").into(), PlanTab::Raw),
         ];
         if self.history.has_baseline() {
             let label = match self.comparison.as_ref().map(PlanComparison::notable_change_count) {
-                Some(n) if n > 0 => format!("Compare ({n})"),
-                _ => "Compare".into(),
+                Some(n) if n > 0 => trf!("Compare ({count})", count = n),
+                _ => tr("Compare").into(),
             };
             items.push(segment("plan-tab-compare", label, PlanTab::Compare));
         }
@@ -353,9 +355,9 @@ impl PlanPanel {
         let p = palette(cx);
         let current_pinned = self.history.is_current_pinned();
         let copy_tip = if self.tab == PlanTab::Compare {
-            "Copy comparison summary"
+            tr("Copy comparison summary")
         } else {
-            "Copy the plan"
+            tr("Copy the plan")
         };
         sub_strip_frame(&p)
             .overflow_hidden()
@@ -369,16 +371,16 @@ impl PlanPanel {
                         IconName::Pin
                     }))
                     .label(if current_pinned {
-                        "Pinned"
+                        tr("Pinned")
                     } else {
-                        "Pin baseline"
+                        tr("Pin baseline")
                     })
                     .ghost()
                     .selected(current_pinned)
                     .tooltip(if current_pinned {
-                        "Unpin baseline (resume comparing with previous run)"
+                        tr("Unpin baseline (resume comparing with previous run)")
                     } else {
-                        "Pin current plan as baseline for future Explain runs"
+                        tr("Pin current plan as baseline for future Explain runs")
                     })
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.toggle_pin_current(cx)
@@ -390,7 +392,7 @@ impl PlanPanel {
                         .min_w_0()
                         .truncate()
                         .text_color(rgb(p.muted))
-                        .child("Run EXPLAIN again to compare"),
+                        .child(tr("Run EXPLAIN again to compare")),
                 )
             })
             .when_some(self.plan.summary.clone(), |d, summary| {
@@ -690,32 +692,33 @@ impl PlanPanel {
         if let Some(own) = node.self_ms {
             let share = node.weight.map(|w| format!(" · {}", fmt_share(w)));
             time.push(row(
-                "Self",
+                tr("Self"),
                 format!("{}{}", fmt_ms(own), share.unwrap_or_default()),
             ));
         }
         if let Some(total) = node.total_ms {
-            time.push(row("Total (incl. children)", fmt_ms(total)));
+            time.push(row(tr("Total (incl. children)"), fmt_ms(total)));
         }
         if let Some(loops) = node.loops {
-            time.push(row("Loops", fmt_rows(loops)));
+            time.push(row(tr("Loops"), fmt_rows(loops)));
         }
         let mut counts = Vec::new();
         if let Some(est) = node.est_rows {
-            counts.push(row("Estimated", fmt_rows(est)));
+            counts.push(row(tr("Estimated"), fmt_rows(est)));
         }
         if let Some(actual) = node.actual_rows {
-            counts.push(row("Actual", fmt_rows(actual)));
+            counts.push(row(tr("Actual"), fmt_rows(actual)));
         }
         if node.never_executed() {
-            counts.push(row("Never executed", "0 loops".into()));
+            counts.push(row(tr("Never executed"), tr("0 loops").into()));
         }
         let misestimate = node.misestimate.map(|m| {
-            format!(
-                "{:.0}× {} than estimated",
-                m.factor.round(),
-                if m.under { "more" } else { "fewer" }
-            )
+            let factor = format!("{:.0}", m.factor.round());
+            if m.under {
+                trf!("{factor}× more than estimated", factor = factor)
+            } else {
+                trf!("{factor}× fewer than estimated", factor = factor)
+            }
         });
         let other: Vec<_> = node
             .metrics
@@ -752,7 +755,7 @@ impl PlanPanel {
                                 .child(node.op.clone()),
                         )
                         .child(
-                            icon_button("plan-detail-close", IconName::Close, "Close details")
+                            icon_button("plan-detail-close", IconName::Close, tr("Close details"))
                                 .size(ButtonSize::IconSm)
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.select(None, window, cx)
@@ -763,27 +766,27 @@ impl PlanPanel {
                     d.child(div().text_color(rgb(p.muted)).child(subject))
                 })
                 .when(!time.is_empty(), |d| {
-                    d.child(heading("TIME")).children(time)
+                    d.child(heading(tr("TIME"))).children(time)
                 })
                 .when(!counts.is_empty() || misestimate.is_some(), |d| {
-                    d.child(heading("ROWS"))
+                    d.child(heading(tr("ROWS")))
                         .children(counts)
                         .when_some(misestimate, |d, text| {
                             d.child(div().py(px(2.)).text_color(rgb(p.danger)).child(text))
                         })
                 })
                 .when_some(node.cost, |d, (a, b)| {
-                    d.child(heading("COST")).child(row(
-                        "Startup..total",
+                    d.child(heading(tr("COST"))).child(row(
+                        tr("Startup..total"),
                         format!("{}..{}", fmt_cost(a), fmt_cost(b)),
                     ))
                 })
                 .when(!node.details.is_empty(), |d| {
-                    d.child(heading("CONDITIONS"))
+                    d.child(heading(tr("CONDITIONS")))
                         .children(node.details.iter().map(block))
                 })
                 .when(!other.is_empty(), |d| {
-                    d.child(heading("OTHER")).children(other)
+                    d.child(heading(tr("OTHER"))).children(other)
                 }),
         )
     }
@@ -956,17 +959,17 @@ impl PlanPanel {
         let p = palette(cx);
         let mono = mono_font(cx);
         let (Some(base), Some(cur)) = (&self.history.baseline, &self.history.current) else {
-            return empty_state(&p, "Run Explain twice to compare plans").into_any_element();
+            return empty_state(&p, tr("Run Explain twice to compare plans")).into_any_element();
         };
         if self.history.waiting_for_next_run() {
             return empty_state(
                 &p,
-                "Baseline pinned — edit your query and run Explain again to compare",
+                tr("Baseline pinned — edit your query and run Explain again to compare"),
             )
             .into_any_element();
         }
         let Some(cmp) = &self.comparison else {
-            return empty_state(&p, "Run Explain twice to compare plans").into_any_element();
+            return empty_state(&p, tr("Run Explain twice to compare plans")).into_any_element();
         };
 
         let verdict_color = |v: DeltaVerdict| match v {
@@ -1058,24 +1061,24 @@ impl PlanPanel {
                     let (row_bg, tag): (Option<u32>, Option<(String, u32)>) = match &row.diff {
                         NodeDiff::Removed => (
                             Some(composite(p.danger, 0.10, p.panel)),
-                            Some(("removed".into(), p.danger)),
+                            Some((tr("removed").into(), p.danger)),
                         ),
                         NodeDiff::Added => (
                             Some(composite(p.success, 0.10, p.panel)),
-                            Some(("added".into(), p.success)),
+                            Some((tr("added").into(), p.success)),
                         ),
                         NodeDiff::OpChanged {
                             metric_delta: Some(d),
                             ..
                         } => (
                             Some(composite(p.warning, 0.10, p.panel)),
-                            Some((format!("op · {}", d.badge()), verdict_color(d.verdict))),
+                            Some((trf!("op · {change}", change = d.badge()), verdict_color(d.verdict))),
                         ),
                         NodeDiff::OpChanged {
                             metric_delta: None, ..
                         } => (
                             Some(composite(p.warning, 0.10, p.panel)),
-                            Some(("op changed".into(), p.warning)),
+                            Some((tr("op changed").into(), p.warning)),
                         ),
                         NodeDiff::MetricChanged(d) => (
                             None,
@@ -1143,7 +1146,12 @@ impl PlanPanel {
                 .collect()
         };
 
-        let base_tag = if base.pinned { "Pinned" } else { "Previous" };
+        let base_time = &base.snapshot.captured_label;
+        let base_title = if base.pinned {
+            trf!("BASELINE (Pinned · {time})", time = base_time)
+        } else {
+            trf!("BASELINE (Previous · {time})", time = base_time)
+        };
         let base_header = div()
             .flex_none()
             .flex()
@@ -1159,10 +1167,7 @@ impl PlanPanel {
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(p.muted))
-                    .child(format!(
-                        "BASELINE ({base_tag} · {})",
-                        base.snapshot.captured_label
-                    )),
+                    .child(base_title),
             )
             .child(div().flex_1())
             .child(
@@ -1172,20 +1177,20 @@ impl PlanPanel {
                     } else {
                         IconName::Pin
                     }))
-                    .label(if base.pinned { "Unpin" } else { "Pin" })
+                    .label(if base.pinned { tr("Unpin") } else { tr("Pin") })
                     .ghost()
                     .selected(base.pinned)
                     .tooltip(if base.pinned {
-                        "Unpin this baseline"
+                        tr("Unpin this baseline")
                     } else {
-                        "Lock this baseline across future Explain runs"
+                        tr("Lock this baseline across future Explain runs")
                     })
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.toggle_pin_baseline(cx)
                     })),
             )
             .child(
-                icon_button("plan-compare-clear-base", IconName::X, "Clear baseline")
+                icon_button("plan-compare-clear-base", IconName::X, tr("Clear baseline"))
                     .size(ButtonSize::IconSm)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.clear_baseline(cx)
@@ -1207,7 +1212,7 @@ impl PlanPanel {
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(p.text))
-                    .child(format!("CURRENT ({})", cur.captured_label)),
+                    .child(trf!("CURRENT ({time})", time = cur.captured_label)),
             );
 
         let left_col = div()

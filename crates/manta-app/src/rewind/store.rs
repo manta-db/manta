@@ -1,6 +1,8 @@
 //! Encrypted local SQLite storage (`<data_dir>/manta/rewind.db`) for Data Rewind snapshots
 //! with automatic 7-day TTL, 50-per-table, and 32 MiB global retention caps.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -206,7 +208,7 @@ impl RewindStore {
     pub fn load_payload(&self, id: i64) -> Result<RewindPayload, String> {
         let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let Some(conn) = guard.as_ref() else {
-            return Err("rewind store is unavailable".into());
+            return Err(tr("rewind store is unavailable").into());
         };
         let blob: Vec<u8> = conn
             .query_row(
@@ -214,9 +216,9 @@ impl RewindStore {
                 params![id],
                 |r| r.get(0),
             )
-            .map_err(|e| format!("load rewind snapshot {id}: {e}"))?;
+            .map_err(|e| trf!("load rewind snapshot {id}: {err}", id = id, err = e))?;
         let plain = self.key.open(&blob)?;
-        serde_json::from_slice(&plain).map_err(|e| format!("decode rewind payload: {e}"))
+        serde_json::from_slice(&plain).map_err(|e| trf!("decode rewind payload: {err}", err = e))
     }
 
     /// Deletes all stored snapshots belonging to `connection_id`.

@@ -1,6 +1,8 @@
 //! The sidebar tree: sections, connections, their databases and each database's objects as one
 //! virtual list over `db_tree` rows. Rows reuse the Connections list and `database_panel` builders.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use std::collections::HashMap;
 
 use gpui_kit::assets::IconName;
@@ -463,7 +465,7 @@ impl Shell {
                 Some(conn) => section_connection_row(self, p, section, conn, depth, r.open, cx),
                 None => div().into_any_element(),
             },
-            RowKind::Connecting { .. } => note(depth, "Connecting…", p),
+            RowKind::Connecting { .. } => note(depth, tr("Connecting…"), p),
             RowKind::ConnError { conn_id } => match self.databases.get(conn_id) {
                 // The center card carries the selected connection's prompt while nothing of it
                 // is open there (`prompt_in_panel`); the tree then shows a one-line status.
@@ -477,8 +479,8 @@ impl Shell {
                         ) =>
                 {
                     let label = match err {
-                        LoadError::HostKeyUnknown { .. } => "SSH host key",
-                        _ => "Connection error",
+                        LoadError::HostKeyUnknown { .. } => tr("SSH host key"),
+                        _ => tr("Connection error"),
                     };
                     row(depth)
                         .gap_1p5()
@@ -494,7 +496,7 @@ impl Shell {
                 _ => div().into_any_element(),
             },
             RowKind::Database { section, key } => self.tree_database_row(r, section, key, p, cx),
-            RowKind::LoadingObjects { .. } => note(depth, "Loading objects…", p),
+            RowKind::LoadingObjects { .. } => note(depth, tr("Loading objects…"), p),
             RowKind::ObjectsError { key } => {
                 let err = match self.objects.get(key) {
                     Some(Loadable::Failed(err)) => err.to_string(),
@@ -541,11 +543,11 @@ impl Shell {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .child("No tables or views"),
+                            .child(tr("No tables or views")),
                     )
                     .when(can_new_table, |d| {
                         d.child(
-                            icon_button("new-table-empty", IconName::Plus, "New table")
+                            icon_button("new-table-empty", IconName::Plus, tr("New table"))
                                 .size(ButtonSize::IconSm)
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     this.focus.focus(window, cx);
@@ -571,7 +573,7 @@ impl Shell {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .child(format!("Couldn't load routines: {err}")),
+                            .child(trf!("Couldn't load routines: {err}", err = err)),
                     )
                     .into_any_element()
             }
@@ -651,7 +653,7 @@ impl Shell {
                 });
                 let new_table = (kind == "table" && can_new_table).then(|| {
                     let (target, schema) = (key.clone(), schema.clone());
-                    icon_button("new-table", IconName::Plus, "New table")
+                    icon_button("new-table", IconName::Plus, tr("New table"))
                         .size(ButtonSize::IconSm)
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             cx.stop_propagation();
@@ -696,7 +698,7 @@ impl Shell {
                 .py_1()
                 .type_role(TypeRole::Micro)
                 .text_color(rgb(p.muted))
-                .child("Only searching open databases")
+                .child(tr("Only searching open databases"))
                 .into_any_element(),
         }
     }
@@ -751,8 +753,8 @@ impl Shell {
         let empty = keys == Some(0);
         let tabs_label = match tabs {
             0 => None,
-            1 => Some("1 tab".to_string()),
-            n => Some(format!("{n} tabs")),
+            1 => Some(tr("1 tab").to_string()),
+            n => Some(trf!("{n} tabs", n = n)),
         };
         row(r.depth)
             .id("database")
@@ -826,7 +828,7 @@ impl Shell {
                             .invisible()
                             .group_hover(ROW_GROUP, |s| s.visible())
                             .child(
-                                icon_button("new-query", IconName::Plus, "New query")
+                                icon_button("new-query", IconName::Plus, tr("New query"))
                                     .size(ButtonSize::IconSm)
                                     .on_click(cx.listener(
                                         move |this, _: &ClickEvent, window, cx| {
@@ -839,7 +841,7 @@ impl Shell {
                                     )),
                             )
                             .child(
-                                icon_button("actions", IconName::Ellipsis, "Database actions")
+                                icon_button("actions", IconName::Ellipsis, tr("Database actions"))
                                     .size(ButtonSize::IconSm)
                                     .dropdown_menu(menu()),
                             ),
@@ -881,7 +883,7 @@ impl Shell {
                 .invisible()
                 .group_hover(ROW_GROUP, |s| s.visible())
                 .child(
-                    icon_button("open-data", IconName::Rows3, "Open Data")
+                    icon_button("open-data", IconName::Rows3, tr("Open Data"))
                         .size(ButtonSize::IconSm)
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             cx.stop_propagation();
@@ -895,7 +897,7 @@ impl Shell {
                     icon_button(
                         "open-structure",
                         IconName::Columns3Cog,
-                        "Open Structure",
+                        tr("Open Structure"),
                     )
                     .size(ButtonSize::IconSm)
                     .on_click(cx.listener(

@@ -6,6 +6,8 @@
 //! zebra rows; cells in the mono font with numbers right-aligned and NULL italic muted;
 //! staged cells get the accent tint with an inset border; the selected row is `selected`.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _, checkbox_sized, tooltip_sized};
 use std::cell::{Cell, RefCell};
@@ -2166,7 +2168,7 @@ impl ColumnsPopover {
     pub fn new(items: Vec<ColumnPopoverItem>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Find column…")
+                .placeholder(tr("Find column…"))
                 .clean_on_escape()
         });
         let subscription = cx.subscribe(
@@ -2250,29 +2252,29 @@ impl Render for ColumnsPopover {
             .border_color(rgb(p.border))
             .child(quick_btn(
                 "cols-pop-show-all",
-                "Show All",
-                "Show all columns",
+                tr("Show All"),
+                tr("Show all columns"),
                 visible_count == total_count,
                 ColumnsPopoverEvent::ShowAll,
             ))
             .child(quick_btn(
                 "cols-pop-pin-pk",
-                "Pin PK",
-                "Pin primary key columns to left",
+                tr("Pin PK"),
+                tr("Pin primary key columns to left"),
                 !has_pk,
                 ColumnsPopoverEvent::PinPrimaryKeys,
             ))
             .child(quick_btn(
                 "cols-pop-hide-null",
-                "Hide NULL",
-                "Hide columns that are all NULL on this page",
+                tr("Hide NULL"),
+                tr("Hide columns that are all NULL on this page"),
                 visible_count <= 1,
                 ColumnsPopoverEvent::HideAllNullOnPage,
             ))
             .child(quick_btn(
                 "cols-pop-reset",
-                "Reset",
-                "Reset column widths, order, pins, and visibility",
+                tr("Reset"),
+                tr("Reset column widths, order, pins, and visibility"),
                 false,
                 ColumnsPopoverEvent::ResetLayout,
             ));
@@ -2293,7 +2295,7 @@ impl Render for ColumnsPopover {
                         .type_role(TypeRole::Secondary)
                         .text_center()
                         .text_color(rgb(p.muted))
-                        .child("No matching columns"),
+                        .child(tr("No matching columns")),
                 )
             })
             .children(filtered.into_iter().map(|idx| {
@@ -2309,19 +2311,19 @@ impl Render for ColumnsPopover {
                 let (can_up, can_down) =
                     popover_row_move_bounds(&self.items, idx, search_active);
                 let up_tip = if search_active {
-                    "Clear search to reorder"
+                    tr("Clear search to reorder")
                 } else {
-                    "Move column up"
+                    tr("Move column up")
                 };
                 let down_tip = if search_active {
-                    "Clear search to reorder"
+                    tr("Clear search to reorder")
                 } else {
-                    "Move column down"
+                    tr("Move column down")
                 };
                 let pin_tip = if pinned {
-                    "Unpin from left"
+                    tr("Unpin from left")
                 } else {
-                    "Pin to left"
+                    tr("Pin to left")
                 };
 
                 div()
@@ -2453,9 +2455,9 @@ impl Render for ColumnsPopover {
                     .justify_between()
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
-                    .child(format!("{visible_count} of {total_count} visible"))
+                    .child(trf!("{visible} of {total} visible", visible = visible_count, total = total_count))
                     .when(pinned_count > 0, |d| {
-                        d.child(format!("{pinned_count} pinned"))
+                        d.child(trf!("{n} pinned", n = pinned_count))
                     }),
             )
     }

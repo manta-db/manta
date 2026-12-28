@@ -1,5 +1,7 @@
 //! Actions on one key: what their forms send, and what to say when that fails.
 
+use crate::i18n::tr;
+use crate::trf;
 use chrono::{DateTime, Duration, TimeZone};
 use manta_core::keyvalue::{
     KvApplyOutcome, KvBytes, KvKeyChange, KvOp, KvType, MAX_TTL_SECS, MAYBE_SAVED,
@@ -31,10 +33,10 @@ impl TtlUnit {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Seconds => "Seconds",
-            Self::Minutes => "Minutes",
-            Self::Hours => "Hours",
-            Self::Days => "Days",
+            Self::Seconds => tr("Seconds"),
+            Self::Minutes => tr("Minutes"),
+            Self::Hours => tr("Hours"),
+            Self::Days => tr("Days"),
         }
     }
 
@@ -53,11 +55,21 @@ pub fn parse_ttl(input: &str, unit: TtlUnit) -> Result<u64, String> {
     let most = MAX_TTL_SECS / unit.secs();
     let number = input.trim().parse().ok();
     let number: u64 = number.filter(|n| (1..=most).contains(n)).ok_or_else(|| {
-        format!(
-            "The TTL must be a whole number from 1 to {} {}.",
-            thousands(most),
-            unit.label().to_lowercase()
-        )
+        let most = thousands(most);
+        match unit {
+            TtlUnit::Seconds => {
+                trf!("The TTL must be a whole number from 1 to {most} seconds.", most = most)
+            }
+            TtlUnit::Minutes => {
+                trf!("The TTL must be a whole number from 1 to {most} minutes.", most = most)
+            }
+            TtlUnit::Hours => {
+                trf!("The TTL must be a whole number from 1 to {most} hours.", most = most)
+            }
+            TtlUnit::Days => {
+                trf!("The TTL must be a whole number from 1 to {most} days.", most = most)
+            }
+        }
     })?;
     Ok(number * unit.secs() * 1000)
 }
@@ -72,8 +84,12 @@ where
         .ok()
         .and_then(Duration::try_milliseconds);
     match ttl.and_then(|ttl| now.checked_add_signed(ttl)) {
-        Some(at) => format!("Expires on {}", at.format("%Y-%m-%d at %H:%M:%S")),
-        None => format!("Expires in {} years", thousands(ttl_ms / YEAR_MS)),
+        Some(at) => trf!(
+            "Expires on {date} at {time}",
+            date = at.format("%Y-%m-%d"),
+            time = at.format("%H:%M:%S"),
+        ),
+        None => trf!("Expires in {count} years", count = thousands(ttl_ms / YEAR_MS)),
     }
 }
 
@@ -91,7 +107,7 @@ pub fn name_text(format: TextFormat, name: &KvBytes) -> Result<String, String> {
     match format {
         TextFormat::Hex => Ok(text.replace('\n', " ")),
         TextFormat::Text | TextFormat::Json if text.contains(char::is_control) => {
-            Err("This name has characters that only Hex can show.".into())
+            Err(tr("This name has characters that only Hex can show.").into())
         }
         TextFormat::Text | TextFormat::Json => Ok(text),
     }
@@ -100,7 +116,7 @@ pub fn name_text(format: TextFormat, name: &KvBytes) -> Result<String, String> {
 pub fn parse_name(format: TextFormat, input: &str) -> Result<KvBytes, String> {
     let name = parse_text(format, input)?;
     if name.0.is_empty() {
-        return Err("The key needs a name.".into());
+        return Err(tr("The key needs a name.").into());
     }
     Ok(name)
 }
@@ -135,7 +151,7 @@ impl NewKey<'_> {
             return Err(SaveBlock::TooLarge.message().into());
         }
         let field = || match self.field {
-            "" => Err("A field needs a name."),
+            "" => Err(tr("A field needs a name.")),
             field => Ok(KvBytes(field.into())),
         };
         let first = match self.kv_type {
@@ -175,13 +191,13 @@ impl NewKey<'_> {
             KvType::Json => {
                 // As `kv_apply` checks it, which is stricter than the check of the format.
                 serde_json::from_str::<serde_json::Value>(self.text)
-                    .map_err(|e| format!("This is not valid JSON: {e}."))?;
+                    .map_err(|e| trf!("This is not valid JSON: {err}.", err = e))?;
                 KvOp::SetJson {
                     old: None,
                     new: self.text.into(),
                 }
             }
-            KvType::Other(_) => return Err("Manta cannot create keys of this type.".into()),
+            KvType::Other(_) => return Err(tr("Manta cannot create keys of this type.").into()),
         };
         let mut ops = vec![first];
         if !self.ttl.trim().is_empty() {
@@ -220,26 +236,26 @@ pub fn read_command(name: &KvBytes, kv_type: &KvType) -> String {
 /// Why text cannot be pasted into a box with one line, which would drop its line breaks and tabs.
 pub fn paste_refusal(text: &str) -> Option<&'static str> {
     text.contains(DROPPED_BY_INPUT)
-        .then_some("Not pasted: the text has a line break or a tab, and this box would drop it.")
+        .then_some(tr("Not pasted: the text has a line break or a tab, and this box would drop it."))
 }
 
 /// What sending the same change again does, for a user who does not know whether it was saved.
 fn again(change: &KvKeyChange) -> &'static str {
     match &change.ops[..] {
         _ if change.expected.is_none() => {
-            "If the key was created, trying again is refused, but with another name it creates a \
-             second key."
+            tr("If the key was created, trying again is refused, but with another name it creates a \
+             second key.")
         }
         [KvOp::Rename { .. }] => {
-            "If the key was renamed, it has the new name, and trying again changes nothing."
+            tr("If the key was renamed, it has the new name, and trying again changes nothing.")
         }
-        [KvOp::SetTtl { ttl_ms: Some(_) }] => "Trying again sets the same TTL, counted from then.",
+        [KvOp::SetTtl { ttl_ms: Some(_) }] => tr("Trying again sets the same TTL, counted from then."),
         [KvOp::SetTtl { ttl_ms: None }] => {
-            "Trying again removes the TTL, also one that someone has set since."
+            tr("Trying again removes the TTL, also one that someone has set since.")
         }
         _ => {
-            "If the key was deleted, trying again deletes nothing, unless someone has created it \
-             again."
+            tr("If the key was deleted, trying again deletes nothing, unless someone has created it \
+             again.")
         }
     }
 }
@@ -256,7 +272,10 @@ pub fn failure(
         Ok(KvApplyOutcome::Applied) => return None,
         Ok(KvApplyOutcome::Conflict { reason }) => {
             let (first, rest) = reason.split_at(reason.chars().next().map_or(0, char::len_utf8));
-            format!("{}{rest}. Nothing was changed.", first.to_uppercase())
+            trf!(
+                "{reason}. Nothing was changed.",
+                reason = format!("{}{rest}", first.to_uppercase()),
+            )
         }
         Err(error) => error,
     };
@@ -265,12 +284,12 @@ pub fn failure(
     let Some(again) = sent.map(again).or(*earlier) else {
         return Some(error);
     };
-    let before = match unknown {
-        true => "",
-        false => " An earlier try may have worked.",
-    };
     *earlier = Some(again);
-    Some(format!("{}.{before} {again}", error.trim_end_matches('.')))
+    let error = error.trim_end_matches('.');
+    Some(match unknown {
+        true => format!("{error}. {again}"),
+        false => format!("{error}. {} {again}", tr("An earlier try may have worked.")),
+    })
 }
 
 #[cfg(test)]

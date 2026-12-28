@@ -1,6 +1,8 @@
 //! GPUI-free Built-in MCP Server state: persisted settings, atomic `0600` token storage,
 //! connection metadata projection, and client configuration snippet generators.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -97,16 +99,16 @@ impl McpClientPreset {
 
     pub fn hint(self) -> &'static str {
         match self {
-            Self::ClaudeDesktop => "Paste into claude_desktop_config.json",
-            Self::Cursor => "Paste into ~/.cursor/mcp.json (or .cursor/mcp.json)",
-            Self::ClaudeCode => "Run in your terminal to register Manta with Claude Code",
-            Self::Codex => "Paste into ~/.codex/config.toml",
-            Self::AntigravityCli => "Run in your terminal to register Manta with Antigravity (agy)",
-            Self::Windsurf => "Paste into ~/.codeium/windsurf/mcp_config.json",
-            Self::VsCode => "Paste into .vscode/mcp.json (GitHub Copilot / VS Code)",
-            Self::GeminiCli => "Paste into ~/.gemini/settings.json",
-            Self::OpenCode => "Paste into opencode.json",
-            Self::Zed => "Paste into Zed settings.json",
+            Self::ClaudeDesktop => tr("Paste into claude_desktop_config.json"),
+            Self::Cursor => tr("Paste into ~/.cursor/mcp.json (or .cursor/mcp.json)"),
+            Self::ClaudeCode => tr("Run in your terminal to register Manta with Claude Code"),
+            Self::Codex => tr("Paste into ~/.codex/config.toml"),
+            Self::AntigravityCli => tr("Run in your terminal to register Manta with Antigravity (agy)"),
+            Self::Windsurf => tr("Paste into ~/.codeium/windsurf/mcp_config.json"),
+            Self::VsCode => tr("Paste into .vscode/mcp.json (GitHub Copilot / VS Code)"),
+            Self::GeminiCli => tr("Paste into ~/.gemini/settings.json"),
+            Self::OpenCode => tr("Paste into opencode.json"),
+            Self::Zed => tr("Paste into Zed settings.json"),
         }
     }
 }
@@ -152,7 +154,7 @@ fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
 fn write_token_atomic(path: &Path, token: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         ensure_private_dir(dir)
-            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+            .map_err(|e| trf!("cannot create {path}: {err}", path = dir.display(), err = e))?;
     }
     let tmp = path.with_file_name(format!("mcp_token.{}.tmp", uuid::Uuid::new_v4()));
     let mut opts = std::fs::OpenOptions::new();
@@ -164,18 +166,18 @@ fn write_token_atomic(path: &Path, token: &str) -> Result<(), String> {
     }
     let mut file = opts
         .open(&tmp)
-        .map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
+        .map_err(|e| trf!("cannot create {path}: {err}", path = tmp.display(), err = e))?;
     if let Err(e) = file
         .write_all(token.as_bytes())
         .and_then(|_| file.sync_all())
     {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("cannot write {}: {e}", tmp.display()));
+        return Err(trf!("cannot write {path}: {err}", path = tmp.display(), err = e));
     }
     drop(file);
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("cannot persist {}: {e}", path.display()));
+        return Err(trf!("cannot persist {path}: {err}", path = path.display(), err = e));
     }
     Ok(())
 }

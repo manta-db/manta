@@ -1,6 +1,7 @@
 //! GPUI-free connection organization: filtering, grouping, favorites, tags, and
 //! deduplication fingerprints.
 
+use crate::i18n::tr;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
@@ -225,7 +226,7 @@ pub fn build_sections<'a>(
         }
         return vec![ConnectionSection {
             key: UNGROUPED_SECTION_KEY.to_string(),
-            title: "Favorites".to_string(),
+            title: tr("Favorites").to_string(),
             kind: SectionKind::Ungrouped,
             show_header: false,
             items: matched,
@@ -239,7 +240,7 @@ pub fn build_sections<'a>(
     if has_favorites {
         sections.push(ConnectionSection {
             key: FAVORITES_SECTION_KEY.to_string(),
-            title: "Favorites".to_string(),
+            title: tr("Favorites").to_string(),
             kind: SectionKind::Favorites,
             show_header: true,
             items: favorites,
@@ -251,7 +252,7 @@ pub fn build_sections<'a>(
             if !matched.is_empty() {
                 sections.push(ConnectionSection {
                     key: UNGROUPED_SECTION_KEY.to_string(),
-                    title: "Ungrouped".to_string(),
+                    title: tr("Ungrouped").to_string(),
                     kind: SectionKind::Ungrouped,
                     show_header: false,
                     items: matched,
@@ -307,7 +308,7 @@ pub fn build_sections<'a>(
             if !untagged.is_empty() {
                 sections.push(ConnectionSection {
                     key: UNTAGGED_SECTION_KEY.to_string(),
-                    title: "Untagged".to_string(),
+                    title: tr("Untagged").to_string(),
                     kind: SectionKind::Ungrouped,
                     show_header: true,
                     items: untagged,
@@ -354,7 +355,7 @@ pub fn build_sections<'a>(
             if !ungrouped.is_empty() {
                 sections.push(ConnectionSection {
                     key: UNGROUPED_SECTION_KEY.to_string(),
-                    title: "Ungrouped".to_string(),
+                    title: tr("Ungrouped").to_string(),
                     kind: SectionKind::Ungrouped,
                     show_header: has_favorites || has_named_groups,
                     items: ungrouped,

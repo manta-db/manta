@@ -1,5 +1,6 @@
 //! Shared pane and modal chrome primitives, coloured from the active palette.
 
+use crate::i18n::tr;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -252,18 +253,18 @@ pub fn partition_toolbar_actions(
 /// Lowercase environment label shown next to its colour.
 pub fn env_label(tag: EnvTag) -> &'static str {
     match tag {
-        EnvTag::Local => "local",
-        EnvTag::Staging => "staging",
-        EnvTag::Prod => "prod",
+        EnvTag::Local => tr("local"),
+        EnvTag::Staging => tr("staging"),
+        EnvTag::Prod => tr("prod"),
     }
 }
 
 /// Access-mode label shown in the status strips.
 pub fn access_mode_label(mode: AccessMode) -> &'static str {
     match mode {
-        AccessMode::ReadOnly => "read-only",
-        AccessMode::ApprovalRequired => "approval required",
-        AccessMode::AutoApprove => "auto-approve",
+        AccessMode::ReadOnly => tr("read-only"),
+        AccessMode::ApprovalRequired => tr("approval required"),
+        AccessMode::AutoApprove => tr("auto-approve"),
     }
 }
 
@@ -512,7 +513,7 @@ pub fn modal_shell(
                         .when_some(header_extra, |d, extra| d.child(extra)),
                 )
                 .child(
-                    icon_button(close_id, IconName::Close, "Close")
+                    icon_button(close_id, IconName::Close, tr("Close"))
                         .disabled(!allow_esc)
                         .on_click(move |_, window, cx| {
                             if allow_esc {

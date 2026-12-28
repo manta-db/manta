@@ -1,6 +1,7 @@
 //! Amazon Athena DDL dialect (double-quoted identifiers, Iceberg `TBLPROPERTIES`, and
 //! `ADD COLUMN` / `DROP COLUMN` / `RENAME COLUMN`).
 
+use crate::i18n::{mark, tr};
 use manta_core::engine_spec::DdlSyncGroup;
 use manta_drivers::sql_util::quote_ident;
 
@@ -11,7 +12,7 @@ use crate::compare::schema_diff::SchemaDiff;
 use crate::compare::schema_sql::{CompiledSyncScript, cross_engine_readonly_script};
 use crate::schema_edit::{ColumnDraft, SchemaCapabilities, SchemaEditorState};
 
-const NOTE_ATHENA_DDL: &str = "Athena DDL updates the Glue Data Catalog immediately (Iceberg)";
+const NOTE_ATHENA_DDL: &str = mark("Athena DDL updates the Glue Data Catalog immediately (Iceberg)");
 
 pub struct AthenaDdl;
 
@@ -61,7 +62,7 @@ impl DdlDialect for AthenaDdl {
     }
 
     fn ddl_note(&self) -> &'static str {
-        NOTE_ATHENA_DDL
+        tr(NOTE_ATHENA_DDL)
     }
 
     fn default_pk_type(&self) -> &'static str {
@@ -86,19 +87,19 @@ impl DdlDialect for AthenaDdl {
     }
 
     fn alter_column_def_locked_reason(&self) -> Option<&'static str> {
-        Some("Athena/Glue does not uniformly support in-place column type edits")
+        Some(tr("Athena/Glue does not uniformly support in-place column type edits"))
     }
 
     fn alter_column_def_unsupported_reason(&self) -> Option<&'static str> {
-        Some("Athena/Glue does not uniformly support in-place column type edits")
+        Some(tr("Athena/Glue does not uniformly support in-place column type edits"))
     }
 
     fn alter_fk_locked_reason(&self) -> Option<&'static str> {
-        Some("Amazon Athena does not support foreign key constraints")
+        Some(tr("Amazon Athena does not support foreign key constraints"))
     }
 
     fn alter_fk_unsupported_reason(&self) -> Option<&'static str> {
-        Some("Amazon Athena does not support foreign key constraints")
+        Some(tr("Amazon Athena does not support foreign key constraints"))
     }
 
     fn build_create_table(

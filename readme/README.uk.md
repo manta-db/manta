@@ -103,6 +103,8 @@ Manta класифікує кожну команду агента (SQL, MongoDB 
 
 Для функцій із позначкою `Pro` потрібна ліцензія [Manta Pro](https://mantadb.dev/pricing). Повний список: Data Rewind, Compare & Sync, Query Insights, Encrypted export, Linked Connection Folders. Усе інше безкоштовне.
 
+Застосунок доступний 14 мовами й запускається мовою системи. Змінити мову можна в розділі **Налаштування → Вигляд**.
+
 ### Підтримувані СУБД
 
 | Група | СУБД |

@@ -1,5 +1,7 @@
 //! How runs read in the History drawer: day headers, times, durations, outcomes and previews.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::fmt::Display;
 
 use chrono::{DateTime, Days, TimeZone};
@@ -26,9 +28,9 @@ where
     let day = local(at_ms, tz);
     let today = local(now_ms, tz).date_naive();
     if day.date_naive() == today {
-        "TODAY".into()
+        tr("TODAY").into()
     } else if Some(day.date_naive()) == today.checked_sub_days(Days::new(1)) {
-        "YESTERDAY".into()
+        tr("YESTERDAY").into()
     } else {
         day.format("%a %-d %b %Y").to_string()
     }
@@ -64,20 +66,20 @@ pub fn fmt_duration(ms: u64) -> String {
 /// The Clear shown question: `Delete 1 run shown?`, `Delete 37 runs shown?`.
 pub fn clear_prompt(count: u64) -> String {
     if count == 1 {
-        "Delete 1 run shown?".into()
+        tr("Delete 1 run shown?").into()
     } else {
-        format!("Delete {count} runs shown?")
+        trf!("Delete {count} runs shown?", count = count)
     }
 }
 
 /// `12 rows`, `1 row`, `4 affected`, `plan`, or the error's first line.
 pub fn outcome_text(outcome: &Outcome) -> String {
     match outcome {
-        Outcome::Rows(1) => "1 row".into(),
-        Outcome::Rows(n) => format!("{n} rows"),
-        Outcome::Affected(n) => format!("{n} affected"),
-        Outcome::Done => "done".into(),
-        Outcome::Plan => "plan".into(),
+        Outcome::Rows(1) => tr("1 row").into(),
+        Outcome::Rows(n) => trf!("{n} rows", n = n),
+        Outcome::Affected(n) => trf!("{n} affected", n = n),
+        Outcome::Done => tr("done").into(),
+        Outcome::Plan => tr("plan").into(),
         Outcome::Error(message) => message
             .lines()
             .map(str::trim)
@@ -91,9 +93,9 @@ pub fn outcome_text(outcome: &Outcome) -> String {
 pub fn source_tag(source: Source) -> Option<&'static str> {
     match source {
         Source::Query => None,
-        Source::Explain => Some("Explain"),
-        Source::ExplainAnalyze => Some("Explain Analyze"),
-        Source::Schema => Some("Schema"),
+        Source::Explain => Some(tr("Explain")),
+        Source::ExplainAnalyze => Some(tr("Explain Analyze")),
+        Source::Schema => Some(tr("Schema")),
     }
 }
 

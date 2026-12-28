@@ -2,6 +2,8 @@
 //! Bar, Line, Area, and Scatter plots over the query result (up to 50,000 rows) with native
 //! GPUI canvas rendering and 2x PNG export.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
@@ -39,7 +41,7 @@ impl ChartPanel {
             result: QueryResult::default(),
             spec: None,
             columns: Vec::new(),
-            data: Err("No data to plot".into()),
+            data: Err(tr("No data to plot").into()),
             export_prompt: None,
         };
         panel.set_result(result);
@@ -72,7 +74,7 @@ impl ChartPanel {
         self.spec = next_spec;
         self.data = match next_spec {
             Some(spec) => build_chart_data(&result, &spec),
-            None => Err("Query result has no numeric column to plot.".into()),
+            None => Err(tr("Query result has no numeric column to plot.").into()),
         };
         self.result = result;
     }
@@ -130,10 +132,10 @@ impl ChartPanel {
                             .file_name()
                             .and_then(|s| s.to_str())
                             .unwrap_or("chart.png");
-                        cx.emit(ChartStatusMessage(false, format!("Saved {name}")));
+                        cx.emit(ChartStatusMessage(false, trf!("Saved {file}", file = name)));
                     }
                     Err(err) => {
-                        cx.emit(ChartStatusMessage(true, format!("Chart export failed: {err}")));
+                        cx.emit(ChartStatusMessage(true, trf!("Chart export failed: {err}", err = err)));
                     }
                 }
                 cx.notify();
@@ -149,7 +151,7 @@ impl Render for ChartPanel {
         let mono = mono_font(cx);
 
         let Some(spec) = self.spec else {
-            return empty_state(&p, "Run a query with at least one numeric column to plot charts")
+            return empty_state(&p, tr("Run a query with at least one numeric column to plot charts"))
                 .into_any_element();
         };
 
@@ -226,12 +228,8 @@ impl Render for ChartPanel {
             });
 
         let meta_note = match &self.data {
-            Ok(d) if d.downsampled => format!(
-                "{} pts (sampled from {} rows)",
-                thousands(d.points.len() as u64),
-                thousands(d.total_rows as u64)
-            ),
-            Ok(d) => format!("{} pts", thousands(d.points.len() as u64)),
+            Ok(d) if d.downsampled => trf!("{points} pts (sampled from {rows} rows)", points = thousands(d.points.len() as u64), rows = thousands(d.total_rows as u64)),
+            Ok(d) => trf!("{points} pts", points = thousands(d.points.len() as u64)),
             Err(_) => String::new(),
         };
 
@@ -245,7 +243,7 @@ impl Render for ChartPanel {
             })
             .child(div().flex_1())
             .child(
-                ghost_button("chart-export-png", "Export PNG…", Some(IconName::Download))
+                ghost_button("chart-export-png", tr("Export PNG…"), Some(IconName::Download))
                     .flex_none()
                     .loading(self.export_prompt.is_some())
                     .disabled(self.data.is_err() || self.export_prompt.is_some())

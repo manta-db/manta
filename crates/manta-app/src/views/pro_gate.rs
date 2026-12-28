@@ -1,6 +1,8 @@
 //! The Pro gate: the small `Pro` mark on gated entries, the panel that stands in for a gated
 //! feature, and the modal that shows the panel when a gated action is started.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -41,9 +43,9 @@ fn gate_body<V: 'static>(
         _ => None,
     };
     let (buy_label, buy_url) = if matches!(status, LicenseStatus::Lapsed(_)) {
-        ("Renew", RENEW_URL)
+        (tr("Renew"), RENEW_URL)
     } else {
-        ("Buy Pro", BUY_URL)
+        (tr("Buy Pro"), BUY_URL)
     };
     div()
         .p(ui_rem(18.))
@@ -54,13 +56,13 @@ fn gate_body<V: 'static>(
             div()
                 .type_role(TypeRole::SectionTitle)
                 .text_color(rgb(p.text))
-                .child(format!("{} is part of Manta Pro", feature.title())),
+                .child(trf!("{feature} is part of Manta Pro", feature = tr(feature.title()))),
         )
         .child(
             div()
                 .type_role(TypeRole::Body)
                 .text_color(rgb(p.muted))
-                .child(feature.blurb()),
+                .child(tr(feature.blurb())),
         )
         .when_some(invalid_msg, |d, msg| {
             d.child(
@@ -84,7 +86,7 @@ fn gate_body<V: 'static>(
                         })),
                 )
                 .child(
-                    ghost_button("pro-gate-enter-key", "Enter license key", None)
+                    ghost_button("pro-gate-enter-key", tr("Enter license key"), None)
                         .size(ButtonSize::Dialog)
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             after(this, window, cx);
@@ -135,7 +137,7 @@ pub fn render(state: &ProGateModal, window: &Window, cx: &mut Context<Shell>) ->
                 shell.update(cx, |this, cx| this.close_pro_gate(window, cx)).ok();
             }
         },
-        "Manta Pro",
+        tr("Manta Pro"),
         None,
         gate_body(state.feature, Shell::close_pro_gate, None, cx),
         None,

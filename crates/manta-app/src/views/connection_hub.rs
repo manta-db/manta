@@ -2,6 +2,8 @@
 //! connection cards with 1-click connect (auto-resolving the initial database), plus
 //! `+ New Connection` and `Import / Detect…` actions.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
 use manta_app::ui::menu::{DropdownMenuExt as _, MenuItem};
@@ -52,13 +54,13 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                             div()
                                 .type_role(TypeRole::PageTitle)
                                 .text_color(rgb(p.text))
-                                .child("Connection Hub"),
+                                .child(tr("Connection Hub")),
                         )
                         .child(
                             div()
                                 .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
-                                .child("Select a saved database connection or add a new one"),
+                                .child(tr("Select a saved database connection or add a new one")),
                         ),
                 ),
         )
@@ -75,7 +77,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                     .child(
                         outline_button(
                             "hub-open-data-file",
-                            "Open Data File…",
+                            tr("Open Data File…"),
                             Some(IconName::File),
                         )
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -85,7 +87,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                     .child(
                         outline_button(
                             "hub-import-connections",
-                            "Import / Detect…",
+                            tr("Import / Detect…"),
                             Some(IconName::Import),
                         )
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -93,14 +95,14 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                         })),
                     )
                     .child(
-                        outline_button("hub-tools-menu", "Tools", Some(IconName::Settings))
+                        outline_button("hub-tools-menu", tr("Tools"), Some(IconName::Settings))
                             .dropdown_caret(true)
                             .dropdown_menu(move |menu, _, _| {
                                 let weak_cloud = weak_cloud.clone();
                                 let weak_prof = weak_prof.clone();
                                 let weak_bundle = weak_bundle.clone();
                                 menu.item(
-                                    MenuItem::new("Cloud / RDS Discovery…")
+                                    MenuItem::new(tr("Cloud / RDS Discovery…"))
                                         .icon(IconName::Globe)
                                         .on_click(move |_, window, cx| {
                                             weak_cloud
@@ -111,7 +113,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                                         }),
                                 )
                                 .item(
-                                    MenuItem::new("Credential & SSH Profiles…")
+                                    MenuItem::new(tr("Credential & SSH Profiles…"))
                                         .icon(IconName::KeyRound)
                                         .on_click(move |_, window, cx| {
                                             weak_prof
@@ -122,7 +124,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                                         }),
                                 )
                                 .item(
-                                    MenuItem::new("Team Sync & .manta Bundles…")
+                                    MenuItem::new(tr("Team Sync & .manta Bundles…"))
                                         .icon(IconName::Folder)
                                         .on_click(move |_, window, cx| {
                                             weak_bundle
@@ -137,7 +139,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                     .child(
                         primary_button(
                             "hub-new-connection",
-                            "New Connection",
+                            tr("New Connection"),
                             Some(IconName::Plus),
                         )
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -148,9 +150,9 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
         });
 
     let body = match &shell.connections {
-        Loadable::Loading => empty_state(&p, "Loading connections…").into_any_element(),
+        Loadable::Loading => empty_state(&p, tr("Loading connections…")).into_any_element(),
         Loadable::Failed(err) => error_state(
-            format!("Could not read connections: {err}"),
+            trf!("Could not read connections: {err}", err = err),
             "hub-retry-connections",
             cx.listener(|this, _: &ClickEvent, _, cx| this.reload_connections(cx)),
             cx,
@@ -158,7 +160,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
         .into_any_element(),
         Loadable::Ready(list) if list.is_empty() => empty_view(
             IconName::Database,
-            "No saved connections yet — create one or import from TablePlus, DBeaver, DataGrip, or local project files",
+            tr("No saved connections yet — create one or import from TablePlus, DBeaver, DataGrip, or local project files"),
             cx,
         )
         .child(
@@ -171,7 +173,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                 .child(
                     primary_button(
                         "hub-empty-new-connection",
-                        "New Connection",
+                        tr("New Connection"),
                         Some(IconName::Plus),
                     )
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -181,7 +183,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                 .child(
                     ghost_button(
                         "hub-empty-import-connections",
-                        "Import / Detect…",
+                        tr("Import / Detect…"),
                         Some(IconName::Import),
                     )
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -191,7 +193,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                 .child(
                     ghost_button(
                         "hub-empty-manta-bundle",
-                        "Team / .manta…",
+                        tr("Team / .manta…"),
                         Some(IconName::Folder),
                     )
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -201,7 +203,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                 .child(
                     ghost_button(
                         "hub-empty-open-data-file",
-                        "Open Data File…",
+                        tr("Open Data File…"),
                         Some(IconName::File),
                     )
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -211,7 +213,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                 .child(
                     ghost_button(
                         "hub-empty-cloud-discovery",
-                        "Cloud / RDS…",
+                        tr("Cloud / RDS…"),
                         Some(IconName::Globe),
                     )
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -221,7 +223,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                 .child(
                     ghost_button(
                         "hub-empty-profiles",
-                        "Profiles…",
+                        tr("Profiles…"),
                         Some(IconName::KeyRound),
                     )
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -234,16 +236,16 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
             let favorites: Vec<&ConnectionConfig> = list.iter().filter(|c| c.favorite).collect();
             let others: Vec<&ConnectionConfig> = list.iter().filter(|c| !c.favorite).collect();
             let saved_heading = if favorites.is_empty() {
-                "Saved Connections"
+                tr("Saved Connections")
             } else {
-                "Other Connections"
+                tr("Other Connections")
             };
             div()
                 .flex()
                 .flex_col()
                 .gap_5()
                 .when(!favorites.is_empty(), |d| {
-                    d.child(connection_section(shell, "Favorites", &favorites, cx))
+                    d.child(connection_section(shell, tr("Favorites"), &favorites, cx))
                 })
                 .when(!others.is_empty(), |d| {
                     d.child(connection_section(shell, saved_heading, &others, cx))
@@ -408,9 +410,9 @@ fn connection_card(
                                             IconName::Star
                                         },
                                         if is_fav {
-                                            "Remove from Favorites"
+                                            tr("Remove from Favorites")
                                         } else {
-                                            "Add to Favorites"
+                                            tr("Add to Favorites")
                                         },
                                     )
                                     .size(ButtonSize::IconSm)
@@ -431,7 +433,7 @@ fn connection_card(
                                     icon_button(
                                         SharedString::from(format!("hub-edit-{}", conn.id)),
                                         IconName::Pencil,
-                                        "Edit connection…",
+                                        tr("Edit connection…"),
                                     )
                                     .size(ButtonSize::IconSm)
                                     .on_click(cx.listener(

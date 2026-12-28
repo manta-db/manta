@@ -1,5 +1,7 @@
 //! GPUI-free models for the Import Data and Import SQL dialogs.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::collections::BTreeMap;
 
 use manta_core::connection::{EngineKind, EnvTag};
@@ -435,19 +437,19 @@ impl ImportDataModel {
 
     fn validate_inferred_cols(&self) -> Option<String> {
         if self.inferred_cols.is_empty() {
-            return Some("At least one column is required".into());
+            return Some(tr("At least one column is required").into());
         }
         let mut seen: Vec<&str> = Vec::new();
         for c in &self.inferred_cols {
             let cn = c.name.trim();
             if cn.is_empty() {
-                return Some("Column names cannot be empty".into());
+                return Some(tr("Column names cannot be empty").into());
             }
             if c.data_type.trim().is_empty() {
-                return Some(format!("Column \"{cn}\" needs a type"));
+                return Some(trf!("Column \"{name}\" needs a type", name = cn));
             }
             if seen.iter().any(|s| s.eq_ignore_ascii_case(cn)) {
-                return Some(format!("Duplicate column name \"{cn}\""));
+                return Some(trf!("Duplicate column name \"{name}\"", name = cn));
             }
             seen.push(cn);
         }
@@ -455,20 +457,15 @@ impl ImportDataModel {
     }
 
     pub fn validation_error(&self) -> Option<String> {
-        let noun = if self.is_document_engine() {
-            "collection"
-        } else {
-            "table"
-        };
-        let noun_cap = if self.is_document_engine() {
-            "Collection"
-        } else {
-            "Table"
-        };
+        let is_document = self.is_document_engine();
         match self.target_mode {
             TargetMode::Existing => {
                 if self.selected_table_schema().is_none() {
-                    return Some(format!("Select a target {noun}"));
+                    return Some(if is_document {
+                        tr("Select a target collection").into()
+                    } else {
+                        tr("Select a target table").into()
+                    });
                 }
                 if self.is_document_raw_mode() {
                     // Raw JSON/NDJSON documents require no column mapping.
@@ -478,15 +475,13 @@ impl ImportDataModel {
                     }
                 } else {
                     if self.mapped_count() == 0 {
-                        return Some("Map at least one source column".into());
+                        return Some(tr("Map at least one source column").into());
                     }
                     let mut seen: Vec<&str> = Vec::new();
                     for m in &self.mappings {
                         if let Some(target) = m.target_column.as_deref() {
                             if seen.iter().any(|s| s.eq_ignore_ascii_case(target)) {
-                                return Some(format!(
-                                    "Column \"{target}\" is mapped more than once"
-                                ));
+                                return Some(trf!("Column \"{name}\" is mapped more than once", name = target));
                             }
                             seen.push(target);
                         }
@@ -496,14 +491,22 @@ impl ImportDataModel {
             TargetMode::New => {
                 let name = self.new_table_name.trim();
                 if name.is_empty() {
-                    return Some(format!("Enter a {noun} name"));
+                    return Some(if is_document {
+                        tr("Enter a collection name").into()
+                    } else {
+                        tr("Enter a table name").into()
+                    });
                 }
                 let target_ref = object_ref(self.engine, self.new_schema.as_deref(), name);
                 if self.tables.iter().any(|t| {
                     object_ref(self.engine, t.schema.as_deref(), &t.name)
                         .eq_ignore_ascii_case(&target_ref)
                 }) {
-                    return Some(format!("{noun_cap} \"{target_ref}\" already exists"));
+                    return Some(if is_document {
+                        trf!("Collection \"{name}\" already exists", name = target_ref)
+                    } else {
+                        trf!("Table \"{name}\" already exists", name = target_ref)
+                    });
                 }
                 if !self.is_document_raw_mode()
                     && let Some(err) = self.validate_inferred_cols()
@@ -515,7 +518,7 @@ impl ImportDataModel {
         if self.env_tag == EnvTag::Prod {
             let expected = self.prod_confirm_target();
             if self.prod_confirm.trim() != expected {
-                return Some(format!("Type \"{expected}\" to confirm Prod import"));
+                return Some(trf!("Type \"{name}\" to confirm Prod import", name = expected));
             }
         }
         None
@@ -532,7 +535,7 @@ impl ImportDataModel {
         let format = match self.probe.kind {
             ImportFileKind::Data(fmt) => fmt,
             ImportFileKind::Sql { .. } => {
-                return Err("File is a SQL script, not a data file".into());
+                return Err(tr("File is a SQL script, not a data file").into());
             }
         };
 
@@ -541,7 +544,7 @@ impl ImportDataModel {
                 TargetMode::Existing => {
                     let schema = self
                         .selected_table_schema()
-                        .ok_or_else(|| "Select a target collection".to_string())?;
+                        .ok_or_else(|| tr("Select a target collection").to_string())?;
                     object_ref(self.engine, schema.schema.as_deref(), &schema.name)
                 }
                 TargetMode::New => object_ref(
@@ -582,7 +585,7 @@ impl ImportDataModel {
                 TargetMode::Existing => {
                     let schema = self
                         .selected_table_schema()
-                        .ok_or_else(|| "Select a target collection".to_string())?;
+                        .ok_or_else(|| tr("Select a target collection").to_string())?;
                     object_ref(self.engine, schema.schema.as_deref(), &schema.name)
                 }
                 TargetMode::New => object_ref(
@@ -632,7 +635,7 @@ impl ImportDataModel {
             TargetMode::Existing => {
                 let schema = self
                     .selected_table_schema()
-                    .ok_or_else(|| "Select a target table".to_string())?;
+                    .ok_or_else(|| tr("Select a target table").to_string())?;
                 let target = object_ref(self.engine, schema.schema.as_deref(), &schema.name);
                 let mut mapped = Vec::new();
                 for m in &self.mappings {
@@ -740,14 +743,11 @@ impl ImportSqlModel {
 
     pub fn build_request(&self) -> Result<SqlImportRequest, String> {
         if !self.can_submit() {
-            return Err(format!(
-                "Type \"{}\" to confirm Prod SQL import",
-                self.database
-            ));
+            return Err(trf!("Type \"{database}\" to confirm Prod SQL import", database = self.database));
         }
         let gzip = match self.probe.kind {
             super::ImportFileKind::Sql { gzip } => gzip,
-            _ => return Err("Selected file is not a SQL script".into()),
+            _ => return Err(tr("Selected file is not a SQL script").into()),
         };
         Ok(SqlImportRequest {
             path: self.probe.path.clone(),

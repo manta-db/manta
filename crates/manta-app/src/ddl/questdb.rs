@@ -1,6 +1,7 @@
 //! QuestDB DDL dialect implementation (double-quoted identifiers, `TIMESTAMP(...) PARTITION BY DAY`,
 //! and `ADD`/`DROP`/`RENAME COLUMN`).
 
+use crate::i18n::{mark, tr};
 use manta_core::connection::EngineKind;
 use manta_core::engine_spec::DdlSyncGroup;
 use manta_drivers::sql_util::quote_ident;
@@ -10,7 +11,7 @@ use crate::compare::schema_diff::SchemaDiff;
 use crate::compare::schema_sql::{CompiledSyncScript, cross_engine_readonly_script};
 use crate::schema_edit::{ColumnDraft, SchemaCapabilities, SchemaEditorState};
 
-const NOTE_QUESTDB_DDL: &str = "QuestDB DDL commits immediately (non-transactional)";
+const NOTE_QUESTDB_DDL: &str = mark("QuestDB DDL commits immediately (non-transactional)");
 
 pub struct QuestDbDdl;
 
@@ -93,7 +94,7 @@ impl DdlDialect for QuestDbDdl {
     }
 
     fn ddl_note(&self) -> &'static str {
-        NOTE_QUESTDB_DDL
+        tr(NOTE_QUESTDB_DDL)
     }
 
     fn default_pk_type(&self) -> &'static str {
@@ -118,23 +119,23 @@ impl DdlDialect for QuestDbDdl {
     }
 
     fn alter_limitation_banner(&self) -> Option<&'static str> {
-        Some("QuestDB ALTER TABLE supports ADD COLUMN, DROP COLUMN, and RENAME COLUMN only.")
+        Some(tr("QuestDB ALTER TABLE supports ADD COLUMN, DROP COLUMN, and RENAME COLUMN only."))
     }
 
     fn alter_column_def_locked_reason(&self) -> Option<&'static str> {
-        Some("QuestDB does not support altering column definitions in-place")
+        Some(tr("QuestDB does not support altering column definitions in-place"))
     }
 
     fn alter_column_def_unsupported_reason(&self) -> Option<&'static str> {
-        Some("QuestDB does not support altering column definitions")
+        Some(tr("QuestDB does not support altering column definitions"))
     }
 
     fn alter_fk_locked_reason(&self) -> Option<&'static str> {
-        Some("QuestDB does not support foreign key constraints")
+        Some(tr("QuestDB does not support foreign key constraints"))
     }
 
     fn alter_fk_unsupported_reason(&self) -> Option<&'static str> {
-        Some("QuestDB does not support foreign key constraints")
+        Some(tr("QuestDB does not support foreign key constraints"))
     }
 
     fn build_create_table(
