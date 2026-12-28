@@ -1610,7 +1610,6 @@ mod tests {
     struct Nodes {
         ports: Vec<u16>,
         mocks: Vec<Mock>,
-        listeners: Vec<tokio::task::JoinHandle<()>>,
         view: View,
     }
 
@@ -1624,12 +1623,8 @@ mod tests {
             }
             // A scan visits them in this order.
             servers.sort_by_key(|(port, ..)| *port);
-            let (mut ports, mut mocks, mut listeners) = (Vec::new(), Vec::new(), Vec::new());
-            for (port, mock, listener) in servers {
-                ports.push(port);
-                mocks.push(mock);
-                listeners.push(listener);
-            }
+            let (ports, mocks): (Vec<_>, Vec<_>) =
+                servers.into_iter().map(|(port, mock, _)| (port, mock)).unzip();
             let size = 16384 / primaries;
             let node = |(i, port): (usize, &u16)| {
                 let last = if i + 1 == primaries { 16383 } else { (i + 1) * size - 1 };
@@ -1649,7 +1644,7 @@ mod tests {
             for (port, mock) in ports.iter().zip(&mocks) {
                 mock.join(*port, &view);
             }
-            Self { ports, mocks, listeners, view }
+            Self { ports, mocks, view }
         }
 
         async fn connect(&self) -> RedisDriver {
@@ -2580,7 +2575,7 @@ mod tests {
         let nodes = Nodes::new(2, 1).await;
         let drv = nodes.connect().await;
         nodes.mocks[0].insert(&key_in(0, 2), "string", "1");
-        nodes.listeners[1].abort();
+        nodes.mocks[1].stop();
         nodes.mocks[1].hang_up_after("CLUSTER SLOTS");
         let page = drv.kv_scan("db0", all(None, 1)).await.unwrap();
         nodes.fail_over(1, 2);
@@ -2638,7 +2633,7 @@ mod tests {
         let nodes = Nodes::new(2, 0).await;
         let drv = nodes.connect().await;
         drv.kv_describe("db0", &bytes(&key_in(1, 2))).await.unwrap();
-        nodes.listeners[1].abort();
+        nodes.mocks[1].stop();
         nodes.mocks[1].hang_up_after("CLUSTER SLOTS");
         let error = error_of(&drv, "FLUSHDB").await;
         let ran = format!("`FLUSHDB` ran on 127.0.0.1:{}", nodes.ports[0]);
@@ -2670,7 +2665,7 @@ mod tests {
     /// `node` is gone, together with the connections to it.
     async fn stop(nodes: &Nodes, drv: &RedisDriver, node: usize) {
         let Pool::Cluster(cluster) = &drv.pool else { panic!() };
-        nodes.listeners[node].abort();
+        nodes.mocks[node].stop();
         nodes.mocks[node].hang_up_after("PING");
         let address = ("127.0.0.1".to_string(), nodes.ports[node]);
         let _ = cluster.on(&address, &cmd("PING"), false).await;
@@ -2695,7 +2690,7 @@ mod tests {
             assert_eq!(found(&page), [key_in(0, 2)]);
             let set = format!("SET {} 1", key_in(1, 2));
             drv.execute_write("db0", &set).await.unwrap();
-            assert_eq!((ours.sent(1, &set), used(&other).len()), (1, 0));
+            assert_eq!((ours.sent(1, &set), used(&other)), (1, Vec::new()));
         }
     }
 

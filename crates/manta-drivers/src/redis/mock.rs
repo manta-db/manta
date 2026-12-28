@@ -75,6 +75,7 @@ pub(super) struct Mock {
     ids: Arc<Mutex<Option<&'static str>>>,
     /// Every key is refused, as a node does that does not reach most of the others.
     down: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
     connections: Arc<AtomicUsize>,
     open_connections: Arc<AtomicUsize>,
 }
@@ -128,6 +129,11 @@ impl Mock {
 
     pub fn refuse_every_key(&self) {
         self.down.store(true, Ordering::SeqCst);
+    }
+
+    /// Closes every new connection. The port stays taken: the mock of another test could get it.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
     }
 
     pub fn holds(&self, key: &str) -> bool {
@@ -486,6 +492,9 @@ pub(super) async fn spawn_mock_redis() -> (u16, Mock, tokio::task::JoinHandle<()
     let server = mock.clone();
     let handle = tokio::spawn(async move {
         while let Ok((sock, _)) = listener.accept().await {
+            if server.stopped.load(Ordering::SeqCst) {
+                continue;
+            }
             let number = server.connections.fetch_add(1, Ordering::SeqCst);
             server.open_connections.fetch_add(1, Ordering::SeqCst);
             let server = server.clone();
