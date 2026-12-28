@@ -289,8 +289,8 @@ impl Views {
             Some(view) => Ok(view),
             None if let Some((foreign, in_settings)) = self.foreign() => {
                 let advice = match in_settings {
-                    true => "Check the nodes in the connection settings, then connect again",
-                    false => "Connect again",
+                    true => format!("Check the nodes in the connection settings, then {CONNECT_AGAIN}"),
+                    false => format!("You have to {CONNECT_AGAIN}"),
                 };
                 let mut why = vec![
                     foreign,
@@ -325,7 +325,7 @@ impl Views {
         match (self.answers.first(), silent) {
             (Some(view), Some((silent, _))) => Err(MantaError::Connection(format!(
                 "{} does not know enough of the cluster that is open, and {} does not answer, \
-                 so this may be another cluster. Connect again",
+                 so this may be another cluster. You have to {CONNECT_AGAIN}",
                 name(&view.address),
                 name(silent)
             ))),
@@ -497,9 +497,11 @@ fn may_have_moved(e: &MantaError) -> bool {
     was_not_sent(e) || matches!(e, MantaError::Driver(text) if down(text))
 }
 
-/// The open connection cannot find its cluster any more.
+/// Part of the error of a connection that cannot find its cluster any more.
+const CONNECT_AGAIN: &str = "connect again";
+
 fn needs_new_connection(e: &MantaError) -> bool {
-    matches!(e, MantaError::Connection(m) if m.contains("onnect again"))
+    matches!(e, MantaError::Connection(m) if m.contains(CONNECT_AGAIN))
 }
 
 fn nothing_written(e: MantaError) -> MantaError {
@@ -1657,7 +1659,7 @@ impl Pool {
 pub(super) fn only_db_0(db: u32, cluster: &Cluster) -> Result<&Cluster> {
     match db {
         0 => Ok(cluster),
-        _ => Err(MantaError::QueryRejected("A cluster has only database 0".into())),
+        _ => Err(MantaError::QueryRejected("Manta supports only database 0 of a cluster".into())),
     }
 }
 
@@ -2796,7 +2798,7 @@ mod tests {
         ] {
             let error = error.to_string();
             let seed = format!("127.0.0.1:{} belongs to another cluster", other.ports[0]);
-            assert!(error.contains(&seed) && error.contains("onnect again"), "{error}");
+            assert!(error.contains(&seed) && error.contains(CONNECT_AGAIN), "{error}");
         }
         assert!(drv.execute_read("db0", &get, None).await.is_err());
         assert_eq!((used(&other).len(), before), (0, Some("0".into())));
@@ -2985,7 +2987,7 @@ mod tests {
             };
             let error = error.unwrap_err().to_string();
             assert_eq!(error.contains(MAYBE_SAVED), maybe_saved, "{step}: {error}");
-            assert_eq!(error.contains("onnect again"), !maybe_saved, "{step}: {error}");
+            assert_eq!(error.contains(CONNECT_AGAIN), !maybe_saved, "{step}: {error}");
             let unwritten = matches!(step, "SET" | "save") && !maybe_saved;
             assert_eq!(error.contains("nothing was written"), unwritten, "{step}: {error}");
             assert_eq!(used(&other).len(), 0);
