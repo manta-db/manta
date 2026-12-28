@@ -36,6 +36,14 @@ Local build:
 1. Linux deps: `build-essential pkg-config libxkbcommon-x11-dev libx11-xcb-dev libvulkan-dev libdbus-1-dev libfontconfig-dev libfreetype-dev`. macOS needs the Xcode CLT. Windows needs the VS C++ Build Tools.
 2. Run `cargo build -p manta-app -p manta-cli`, then `target/debug/manta-app`. Build both, so `manta` sits beside `manta-app`. Without it, agent tabs warn and agents cannot reach the DB.
 3. Source builds on Linux create `~/.local/share/applications/manta.desktop` and a 256px icon on first launch (`ensure_linux_desktop_entry` in `main.rs`), unless a system `manta.desktop` exists.
+   To install every icon size by hand, so launchers, docks and Wayland match app id `manta` (`Exec=manta-app` expects the binary on `PATH`):
+   ```bash
+   for s in 16 24 32 48 64 128 256 512; do
+     install -Dm644 crates/manta-app/assets/logo/desktop/manta-$s.png \
+       ~/.local/share/icons/hicolor/${s}x${s}/apps/manta.png
+   done
+   install -Dm644 crates/manta-app/assets/logo/manta.desktop ~/.local/share/applications/manta.desktop
+   ```
 4. Dev profile: `debug = "line-tables-only"` for workspace crates and `debug = false` for deps, which keeps test binaries small.
 
 Cargo features:
@@ -70,7 +78,7 @@ Installers:
 
 ## Invariants & gotchas
 
-- **Pinned runners.** Release jobs name exact images (`ubuntu-22.04`, `ubuntu-22.04-arm`, `macos-26`, `windows-2025`), never `*-latest`. Linux binaries run only on glibc >= the build host's; `ubuntu-latest` moving to 26.04 (glibc 2.43) shipped a v0.1.0 that would not start on Ubuntu 24.04. The `Check glibc floor` step (`max=2.35`) fails the job if that happens again. Raise `max` only on purpose, and update the README's glibc line with it.
+- **Pinned runners.** Release jobs name exact images (`ubuntu-22.04`, `ubuntu-22.04-arm`, `macos-26`, `windows-2025`), never `*-latest`. Linux binaries run only on glibc >= the build host's; `ubuntu-latest` moving to 26.04 (glibc 2.43) shipped a v0.1.0 that would not start on Ubuntu 24.04. The `Check glibc floor` step (`max=2.35`) fails the job if that happens again. Raise `max` only on purpose, and update the glibc line in `README.md` and every `readme/README.*.md` with it.
 - **Pinned actions.** Third-party actions are pinned by commit SHA with the tag in a comment. Bump the SHA and the comment together.
 - **Hard-coded path.** `scripts/release.sh` and the `license guard` step in `release.yml` both point at `crates/manta-app/src/license/mod.rs` (`RELEASE_DATE`). If that file moves, `perl -i` on a missing file only warns (exit 0), so `release.sh` silently skips the bump, and the guard's `grep -oP ... "$f"` exits 2 under `set -euo pipefail`, failing tag builds. `CONTRIBUTING.md` cites the path too.
 - The tag must equal the `manta-app` crate version, and `RELEASE_DATE` must be within ±7 days of the tag commit date.
@@ -96,7 +104,7 @@ Installers:
 ## Common changes
 
 - **New release artifact**: add the build step in `release.yml`, upload it in that job's `upload-artifact` paths, and add a key pattern in `update-manifest.sh` if the updater should offer it. Then teach `update/install.rs`/`stage.rs` the key (see `updater.md`).
-- **New Linux runtime dependency**: add it to all three `overrides` blocks in `nfpm.yaml` (deb package name, rpm soname, arch package). Add any build dep to the apt lists in both workflows and to the README.
+- **New Linux runtime dependency**: add it to all three `overrides` blocks in `nfpm.yaml` (deb package name, rpm soname, arch package). Add any build dep to the apt lists in both workflows, to `README.md` and to every `readme/README.*.md`.
 - **New engine feature**: add the feature to `manta-drivers/Cargo.toml` and include it in `default` if it should ship. CI builds the default features only.
 - **Bump vendored crate**: follow the replay rule in `vendor/PATCHES.md`.
 - **Cut a release candidate**: `scripts/release.sh 0.2.0-rc.1`, then push `main`, wait for CI, and push `v0.2.0-rc.1`. It publishes as a GitHub pre-release, which only the Beta update channel sees.
