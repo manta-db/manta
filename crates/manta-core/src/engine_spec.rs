@@ -2318,10 +2318,7 @@ const REDIS_EXTRA_FIELDS: &[ExtraFieldSpec] = &[
         id: "key_separator",
         label: "Key separator (optional)",
         placeholder: ":",
-        help: Some(
-            "Splits key names into folders. Key tabs that are open keep the separator they started \
-             with.",
-        ),
+        help: Some("Splits key names into folders."),
         kind: CloudFieldKind::Text,
         required: false,
         default_value: None,

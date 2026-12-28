@@ -91,7 +91,7 @@ pub(super) fn folder_menu(
     path: String,
 ) -> impl Fn(Menu, &mut Window, &mut Context<Menu>) -> Menu + 'static {
     move |menu, _, cx| {
-        // The separator that made the folders of this tab, also if the setting has changed since.
+        // The separator that made the folders of this tab.
         let Ok((pattern, block)) = view.read_with(cx, |view, cx| {
             let pattern = folder_pattern(&path, view.scan.list.separator());
             let block = view.delete_block(&pattern, cx);
