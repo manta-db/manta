@@ -1299,7 +1299,7 @@ pub(super) fn append_redis_connection(
     };
     option("-h", dial_host.to_string());
     option("-p", port.to_string());
-    option("-n", manta_drivers::redis::parse_db_index(db).to_string());
+    option("-n", manta_drivers::redis::parse_db_index(db)?.to_string());
 
     if let Some(pw) = secrets.password.as_deref().filter(|p| !p.is_empty()) {
         env.push(("REDISCLI_AUTH".to_string(), pw.to_string()));

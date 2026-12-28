@@ -69,11 +69,8 @@ pub fn is_read_only_redis_command(tokens: &[String]) -> bool {
     manta_core::classifier::redis::is_read_only_redis_tokens(tokens)
 }
 
-fn default_db_index(cfg: &ConnectionConfig) -> u32 {
-    cfg.default_database
-        .as_deref()
-        .map(parse_db_index)
-        .unwrap_or(0)
+fn db_index(name: &str) -> Result<u32> {
+    parse_db_index(name).map_err(MantaError::QueryRejected)
 }
 
 /// Async adapter for Redis and the servers that speak its protocol.
@@ -95,10 +92,11 @@ impl RedisDriver {
         secrets: &ResolvedSecrets,
         ssh: Arc<SshTunnelManager>,
     ) -> Result<Self> {
+        let default_db = db_index(cfg.default_database.as_deref().unwrap_or_default())?;
         let drv = Self {
             engine: cfg.engine,
             pool: Pool::new(Connector::new(cfg, secrets, &ssh).await?).await?,
-            default_db: default_db_index(cfg),
+            default_db,
             topology: cfg.kv_topology(),
             key_separator: cfg.key_separator().into(),
             capabilities: Default::default(),
@@ -112,11 +110,11 @@ impl RedisDriver {
         Ok(drv)
     }
 
-    fn db_index(&self, database: &str) -> u32 {
+    fn db_index(&self, database: &str) -> Result<u32> {
         if database.trim().is_empty() {
-            self.default_db
+            Ok(self.default_db)
         } else {
-            parse_db_index(database)
+            db_index(database)
         }
     }
 }
@@ -219,7 +217,7 @@ impl DriverAdapter for RedisDriver {
     }
 
     async fn get_schema(&self, database: &str, object: Option<&str>) -> Result<SchemaSummary> {
-        let db_idx = self.db_index(database);
+        let db_idx = self.db_index(database)?;
 
         if let Some(obj) = object {
             return Ok(SchemaSummary {
@@ -296,7 +294,7 @@ impl DriverAdapter for RedisDriver {
 
     async fn fetch_page(&self, database: &str, req: PageRequest) -> Result<QueryResult> {
         let start = Instant::now();
-        let db_idx = self.db_index(database);
+        let db_idx = self.db_index(database)?;
 
         let pattern = key_pattern(&req.object, req.filter.as_deref());
         let mut keys = self.all_names(db_idx, &pattern, SCAN_LIMIT).await?;
@@ -358,7 +356,7 @@ impl DriverAdapter for RedisDriver {
             )));
         }
         let args = parse_cli_args(query.trim())?;
-        self.pool.typed(self.db_index(database), &args, false, limit).await
+        self.pool.typed(self.db_index(database)?, &args, false, limit).await
     }
 
     /// Rows come in the order of the scan: sorting them would need every row in memory.
@@ -375,7 +373,7 @@ impl DriverAdapter for RedisDriver {
                     return Ok(0);
                 }
                 let pattern = key_pattern(&object, filter.as_deref());
-                return self.stream_keys(self.db_index(database), pattern, batch, &tx).await;
+                return self.stream_keys(self.db_index(database)?, pattern, batch, &tx).await;
             }
             ReadSource::Query(command) => self.execute_read(database, &command, None).await?,
         };
@@ -403,7 +401,7 @@ impl DriverAdapter for RedisDriver {
             return Err(MantaError::SessionSwitchBlocked(reason));
         }
         let args = parse_cli_args(statement.trim())?;
-        let mut qr = self.pool.typed(self.db_index(database), &args, true, None).await?;
+        let mut qr = self.pool.typed(self.db_index(database)?, &args, true, None).await?;
         qr.rows_affected = 1;
         Ok(qr)
     }
@@ -419,7 +417,7 @@ impl DriverAdapter for RedisDriver {
         _table: &str,
         mutations: &[RowMutation],
     ) -> Result<u64> {
-        self.apply_rows(self.db_index(database), mutations).await
+        self.apply_rows(self.db_index(database)?, mutations).await
     }
 
     async fn kv_capabilities(&self) -> Result<KvCapabilities> {
@@ -487,11 +485,11 @@ impl DriverAdapter for RedisDriver {
     }
 
     async fn kv_scan(&self, database: &str, req: KvScanRequest) -> Result<KvScanPage> {
-        self.scan_page(self.db_index(database), &req).await
+        self.scan_page(self.db_index(database)?, &req).await
     }
 
     async fn kv_read(&self, database: &str, req: KvReadRequest) -> Result<KvValuePage> {
-        self.read_page(self.db_index(database), &req).await
+        self.read_page(self.db_index(database)?, &req).await
     }
 
     async fn kv_describe(
@@ -499,19 +497,19 @@ impl DriverAdapter for RedisDriver {
         database: &str,
         key: &KvBytes,
     ) -> Result<Option<(KvKeyInfo, Option<u64>)>> {
-        self.describe_key(self.db_index(database), key).await
+        self.describe_key(self.db_index(database)?, key).await
     }
 
     async fn kv_apply(&self, database: &str, change: KvKeyChange) -> Result<KvApplyOutcome> {
-        self.apply_change(self.db_index(database), change).await
+        self.apply_change(self.db_index(database)?, change).await
     }
 
     async fn kv_delete(&self, database: &str, keys: &[KvBytes]) -> Result<u64> {
-        self.delete_keys(self.db_index(database), keys).await
+        self.delete_keys(self.db_index(database)?, keys).await
     }
 
     async fn kv_dump(&self, database: &str, keys: &[KvBytes]) -> Result<Vec<KvDumpEntry>> {
-        self.dump_keys(self.db_index(database), keys).await
+        self.dump_keys(self.db_index(database)?, keys).await
     }
 
     async fn kv_restore(
@@ -520,15 +518,15 @@ impl DriverAdapter for RedisDriver {
         entries: &[KvDumpEntry],
         replace: bool,
     ) -> Result<KvRestoreOutcome> {
-        self.restore_keys(self.db_index(database), entries, replace).await
+        self.restore_keys(self.db_index(database)?, entries, replace).await
     }
 
     async fn kv_primary(&self, database: &str) -> Result<Option<String>> {
-        self.pool.current_primary(self.db_index(database)).await
+        self.pool.current_primary(self.db_index(database)?).await
     }
 
     fn kv_server_changes(&self, database: &str) -> u64 {
-        self.pool.changes(self.db_index(database))
+        self.db_index(database).map_or(0, |db| self.pool.changes(db))
     }
 
     async fn kv_names_everywhere(
@@ -536,7 +534,7 @@ impl DriverAdapter for RedisDriver {
         database: &str,
         name: KvBytes,
     ) -> Result<Vec<(KvBytes, Option<String>)>> {
-        self.pool.names_everywhere(self.db_index(database), name).await
+        self.pool.names_everywhere(self.db_index(database)?, name).await
     }
 
     async fn close(&self) -> Result<()> {
@@ -1017,7 +1015,7 @@ mod tests {
     #[tokio::test]
     async fn execute_write_rejects_session_commands() {
         let (drv, _mock, _server) = connect_mock().await;
-        for cmd in ["SELECT 3", "MULTI", "WATCH a", "SUBSCRIBE c", "BLPOP q 0"] {
+        for cmd in ["SELECT 3", "MULTI", "WATCH a", "SUBSCRIBE c", "BLPOP q 0", "PSYNC ? -1"] {
             assert!(
                 matches!(
                     drv.execute_write("db0", cmd).await,
@@ -1026,6 +1024,18 @@ mod tests {
                 "{cmd}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn nothing_runs_in_database_0_for_an_unknown_name() {
+        let (drv, mock, _server) = connect_mock().await;
+        let sent = mock.log().len();
+        for name in ["orders", "Db3", "1 0", "db4294967296"] {
+            let write = drv.execute_write(name, "SET a 1").await;
+            assert!(matches!(write, Err(MantaError::QueryRejected(_))), "{name}: {write:?}");
+            assert!(drv.kv_delete(name, &[KvBytes("a".into())]).await.is_err(), "{name}");
+        }
+        assert_eq!(mock.log().len(), sent);
     }
 
     #[tokio::test]

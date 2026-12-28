@@ -398,14 +398,21 @@ pub fn parse_node(node: &str, default_port: u16) -> std::result::Result<(String,
         })
 }
 
-/// Parses a Redis database label (`"db0"`, `"0"`, `""`) into its numeric DB index.
-pub fn parse_db_index(db: &str) -> u32 {
+/// Parses a Redis database label (`"db0"`, `"0"`, `""`) into its numeric DB index. Any other name
+/// is an error, so that nothing meant for it runs in database 0.
+pub fn parse_db_index(db: &str) -> std::result::Result<u32, String> {
     let trimmed = db.trim();
     let num = trimmed
         .strip_prefix("db")
         .or_else(|| trimmed.strip_prefix("DB"))
         .unwrap_or(trimmed);
-    num.parse::<u32>().unwrap_or(0)
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    let digits = num.bytes().all(|b| b.is_ascii_digit());
+    num.parse().ok().filter(|_| digits).ok_or_else(|| {
+        format!("“{trimmed}” is not a database here. Use a number, or db and a number, such as db0")
+    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -622,6 +629,17 @@ mod tests {
             key: bytes(key),
             expected: None,
             ops,
+        }
+    }
+
+    #[test]
+    fn an_unknown_database_name_is_not_database_0() {
+        for (name, index) in [("", 0), (" ", 0), ("0", 0), ("db0", 0), ("DB3", 3), (" db15 ", 15)] {
+            assert_eq!(parse_db_index(name), Ok(index), "{name:?}");
+        }
+        for name in ["orders", "Db3", "1 0", "db", "db-1", "db+1", "db4294967296", "3x"] {
+            let error = parse_db_index(name).unwrap_err();
+            assert!(error.contains(&format!("“{name}”")), "{error}");
         }
     }
 

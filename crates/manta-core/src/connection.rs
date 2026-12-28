@@ -643,7 +643,7 @@ impl ConnectionConfig {
         match topology {
             KvTopology::Standalone => return problems,
             KvTopology::Cluster => {
-                if parse_db_index(self.default_database.as_deref().unwrap_or_default()) != 0 {
+                if parse_db_index(self.default_database.as_deref().unwrap_or_default()) != Ok(0) {
                     problems.push(("database", format!("Manta supports only database 0 of a {label}")));
                 }
             }
@@ -1071,7 +1071,7 @@ mod tests {
             let problems = found(cluster, &|c| c.default_database = Some(database.into()));
             assert_eq!(problems, [], "{database}");
         }
-        for database in ["1", "db1", " db15 "] {
+        for database in ["1", "db1", " db15 ", "orders"] {
             let set = |c: &mut ConnectionConfig| c.default_database = Some(database.into());
             let problems = found(cluster, &set);
             assert_eq!((problems.len(), problems[0].0), (1, "database"), "{database}");
