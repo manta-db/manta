@@ -7217,7 +7217,8 @@ impl Shell {
                     && let Loadable::Ready(list) = &mut shell.connections
                     && let Some(slot) = list.iter_mut().find(|c| c.id == updated.id)
                 {
-                    *slot = updated;
+                    // Other settings that differ are for `reload_connections`, which applies them.
+                    slot.favorite = updated.favorite;
                 }
                 cx.notify();
             })
