@@ -76,6 +76,8 @@ pub(super) struct Mock {
     /// Every key is refused, as a node does that does not reach most of the others.
     down: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
+    /// `master_replid` and `master_replid2`. Without them, all servers tell the same.
+    history: Arc<Mutex<Option<(&'static str, &'static str)>>>,
     connections: Arc<AtomicUsize>,
     open_connections: Arc<AtomicUsize>,
 }
@@ -129,6 +131,10 @@ impl Mock {
 
     pub fn refuse_every_key(&self) {
         self.down.store(true, Ordering::SeqCst);
+    }
+
+    pub fn set_history(&self, id: &'static str, id2: &'static str) {
+        *self.history.lock().unwrap() = Some((id, id2));
     }
 
     /// Closes every new connection. The port stays taken: the mock of another test could get it.
@@ -538,6 +544,11 @@ async fn serve(server: Mock, sock: TcpStream, number: usize) {
         }
         let line = toks.join(" ");
         let mut answer = take_line(&server.answers, &line).map(String::into_bytes);
+        if answer.is_none() && line == "INFO replication" {
+            let (id, id2) = server.history.lock().unwrap().unwrap_or(("same", "0"));
+            let text = format!("role:master\r\nmaster_replid:{id}\r\nmaster_replid2:{id2}\r\n");
+            answer = Some(bulk(text.as_bytes()));
+        }
         let scripted = server.script.lock().unwrap().as_mut().and_then(|script| script(&toks));
         if let Some((reply, delay)) = scripted {
             tokio::time::sleep(delay).await;

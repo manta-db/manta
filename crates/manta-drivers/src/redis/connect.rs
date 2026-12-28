@@ -30,6 +30,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long to wait for a failover before every Sentinel is asked once more.
 const FAILOVER_WAIT: Duration = Duration::from_secs(1);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a known replication ID is used before it is read again.
+const ID_AGE: Duration = Duration::from_secs(60);
 
 /// How servers refuse a login, without the parts that can repeat what the client sent.
 const LOGIN_REFUSALS: [&str; 7] = [
@@ -79,8 +81,26 @@ pub(super) struct Connector {
 
 pub(super) type Address = (String, u16);
 
-/// The address of the primary that Sentinel named last. Always `None` without Sentinel.
-pub(super) type Primary = Arc<Mutex<Option<Address>>>;
+/// The primary that Sentinel named last. Always `None` without Sentinel.
+pub(super) type Primary = Arc<Mutex<Option<InUse>>>;
+
+#[derive(Clone)]
+pub(super) struct InUse {
+    pub address: Address,
+    history: History,
+    read_at: Instant,
+}
+
+/// The replication IDs of a primary, or why they are not known.
+type History = std::result::Result<Ids, String>;
+
+/// After a failover, the new primary has an ID of its own and tells the one of the old primary as
+/// the second. A server of another group knows neither.
+#[derive(Clone)]
+struct Ids {
+    own: String,
+    before: String,
+}
 
 /// A connection and the task that drives it.
 #[derive(Clone)]
@@ -95,6 +115,7 @@ struct Driven {
 struct Named {
     primary: Address,
     sentinel: Address,
+    history: History,
 }
 
 impl Connector {
@@ -166,6 +187,17 @@ impl Connector {
     /// Asks one Sentinel after the other, and connects to the primary it names. During a failover
     /// none of them may lead to one, so all are asked twice, unless that would take too long.
     async fn open_primary(&self, db: u32) -> Result<(Address, Driven)> {
+        self.open_successor(db, None).await
+    }
+
+    /// Like [`Self::open_primary`], but a server other than the one `in_use` must continue its
+    /// data: a Sentinel in the settings can belong to other servers whose primary has the same
+    /// name.
+    async fn open_successor(
+        &self,
+        db: u32,
+        in_use: Option<&InUse>,
+    ) -> Result<(Address, Driven)> {
         let started = Instant::now();
         let deadline = started + self.limits.total;
         let mut waited = false;
@@ -174,6 +206,7 @@ impl Connector {
             let mut unknown = false;
             // The servers that were named, and why each cannot be used.
             let mut unusable: HashMap<Address, String> = HashMap::new();
+            let mut of_others = 0;
             for sentinel in self.seeds() {
                 let why = match self.ask(&sentinel, deadline).await {
                     Err(e) => error_text(e),
@@ -184,9 +217,16 @@ impl Connector {
                     Ok(Some(primary)) => {
                         if !unusable.contains_key(&primary) {
                             match self.open_if_primary(&primary, db, deadline).await {
-                                Ok(opened) => {
-                                    let named = Named { primary: primary.clone(), sentinel };
-                                    return Ok((primary, Driven { named: Some(named), ..opened }));
+                                Ok((opened, history)) => {
+                                    let why = in_use.and_then(|p| p.is_not(&primary, &history));
+                                    let Some(why) = why else {
+                                        let named =
+                                            Named { primary: primary.clone(), sentinel, history };
+                                        let opened = Driven { named: Some(named), ..opened };
+                                        return Ok((primary, opened));
+                                    };
+                                    of_others += 1;
+                                    unusable.insert(primary.clone(), why);
                                 }
                                 // The other Sentinels know no other password.
                                 Err(e @ MantaError::Auth(_)) => return Err(e),
@@ -199,7 +239,9 @@ impl Connector {
                 };
                 failures.push(format!("{}:{}: {why}", sentinel.0, sentinel.1));
             }
-            if waited || unusable.is_empty() || started.elapsed() > self.limits.first_round {
+            // Waiting does not change whose data a server has.
+            let useless = unusable.len() == of_others;
+            if waited || useless || started.elapsed() > self.limits.first_round {
                 let name = self.master_name();
                 let what = match unknown && unusable.is_empty() {
                     true => format!("Unknown master name “{name}”"),
@@ -262,27 +304,34 @@ impl Connector {
         }
     }
 
-    /// Opens a connection to `primary`, unless the server says that it is none.
+    /// Opens a connection to `primary`, unless the server says that it is none, and reads its
+    /// replication IDs.
     async fn open_if_primary(
         &self,
         primary: &Address,
         db: u32,
         deadline: Instant,
-    ) -> Result<Driven> {
+    ) -> Result<(Driven, History)> {
         let (host, port) = primary;
         let addr = format!("{host}:{port}");
         let connect = async {
             let opened = self.handshake(host.clone(), &addr, db, true).await?;
-            let reply = run(opened.conn.clone(), &cmd("ROLE"))
-                .await
-                .map_err(|e| hide_password(redis_error(e), &self.secrets))?;
+            let role = cmd("ROLE");
+            // Both are sent at once.
+            let (role, history) =
+                tokio::join!(run(opened.conn.clone(), &role), history(opened.conn.clone()));
+            let reply = role.map_err(|e| hide_password(redis_error(e), &self.secrets))?;
+            let history = match history {
+                Ok((_, ids)) => ids,
+                Err(e) => Err(error_text(hide_password(e, &self.secrets))),
+            };
             let role = match reply {
                 Value::Array(parts) => parts.into_iter().next().unwrap_or(Value::Nil),
                 other => other,
             };
             let role: String = from_redis_value(role).map_err(|e| redis_error(e.into()))?;
             match role.as_str() {
-                "master" => Ok(opened),
+                "master" => Ok((opened, history)),
                 _ => Err(MantaError::Connection(format!("its role is {role}, not master"))),
             }
         };
@@ -563,9 +612,17 @@ impl Server {
 
     /// Opens a connection, and forgets the shared ones to a server that is no longer the primary.
     async fn open(&self, db: u32) -> Result<Driven> {
-        let opened = self.connector.open(db).await?;
+        let in_use = lock(&self.primary).clone();
+        let opened = match in_use {
+            Some(in_use) => self.connector.open_successor(db, Some(&in_use)).await?.1,
+            None => self.connector.open(db).await?,
+        };
         if let Some(named) = &opened.named {
-            *lock(&self.primary) = Some(named.primary.clone());
+            *lock(&self.primary) = Some(InUse {
+                address: named.primary.clone(),
+                history: named.history.clone(),
+                read_at: Instant::now(),
+            });
             let same = |c: &Driven| c.named.as_ref().is_some_and(|n| n.primary == named.primary);
             lock(&self.shared).retain(|_, c| same(c));
         }
@@ -592,6 +649,26 @@ impl Server {
             result = self.attempt(db, true, &send).await?;
         }
         result.map_err(redis_error)
+    }
+
+    /// Reads the replication ID again if it is old. A primary takes a new one when it gets its
+    /// first replica, also after it was without any for an hour. This goes along with another
+    /// command, so nobody waits for it alone.
+    async fn refresh_history(&self, used: &Driven) {
+        let Some(named) = &used.named else { return };
+        let same = |primary: &&mut InUse| primary.address == named.primary;
+        match lock(&self.primary).as_mut().filter(same) {
+            Some(primary) if primary.read_at.elapsed() >= ID_AGE => {
+                primary.read_at = Instant::now();
+            }
+            _ => return,
+        }
+        // One that was demoted has the ID of the new primary.
+        if let Ok((true, ids)) = history(used.conn.clone()).await
+            && let Some(primary) = lock(&self.primary).as_mut().filter(same)
+        {
+            primary.history = ids;
+        }
     }
 
     /// Calls `send` with the connection of `db`, and forgets that connection if it fails. A read
@@ -624,10 +701,56 @@ impl Server {
             driver: used.driver.id(),
             armed: is_read,
         };
-        let result = send(used.conn).await;
+        let (result, ()) = tokio::join!(send(used.conn.clone()), self.refresh_history(&used));
         forget.armed = result.as_ref().is_err_and(connection_failed);
         Ok(result)
     }
+}
+
+impl InUse {
+    /// Why a server at `address` with this `history` does not count as the same primary after a
+    /// failover.
+    fn is_not(&self, address: &Address, history: &History) -> Option<String> {
+        if *address == self.address {
+            return None;
+        }
+        let name = |(host, port): &Address| format!("{host}:{port}");
+        let shown = name(&self.address);
+        let unknown = |address: &Address, why: &str| {
+            format!(
+                "it is not known whether it continues the data of {shown}, which is open, because \
+                 the replication ID of {} cannot be read: {why}",
+                name(address)
+            )
+        };
+        let why = match (&self.history, history) {
+            (Ok(old), Ok(new)) if [&new.own, &new.before].contains(&&old.own) => return None,
+            (Ok(_), Ok(_)) => {
+                format!("it does not continue the data of {shown}, which is open")
+            }
+            (Err(why), _) => unknown(&self.address, why),
+            (_, Err(why)) => unknown(address, why),
+        };
+        Some(format!(
+            "{why}. A Sentinel in the settings may belong to other servers. Check the list, then \
+             connect again"
+        ))
+    }
+}
+
+/// Whether the server is a primary, and its replication IDs.
+async fn history(conn: MultiplexedConnection) -> Result<(bool, History)> {
+    let mut info = cmd("INFO");
+    let reply = run(conn, info.arg("replication")).await.map_err(redis_error)?;
+    let text: String = from_redis_value(reply).map_err(|e| redis_error(e.into()))?;
+    let field = |name: &str| {
+        let value = text.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(':'));
+        value.unwrap_or_default().trim().to_string()
+    };
+    let ids = Ids { own: field("master_replid"), before: field("master_replid2") };
+    let known = !ids.own.is_empty();
+    let missing = || "INFO replication does not tell it".to_string();
+    Ok((field("role") == "master", known.then_some(ids).ok_or_else(missing)))
 }
 
 /// The user decides about the write again, because the new primary may lack the last changes.
@@ -793,6 +916,7 @@ mod tests {
 
     use super::*;
     use crate::redis::RedisDriver;
+    use crate::redis::cluster::Pool;
     use crate::redis::mock::{Mock, closed_port, scan_reply, spawn_mock_redis};
     use crate::redis::tests::connect_with;
 
@@ -1004,6 +1128,172 @@ mod tests {
             assert_eq!((sent(&old, "GET"), sent(&new, "GET")), (usize::from(i > 2), 1), "{i}");
             assert_eq!((sent(&old, command), sent(&new, command)), (before, 0));
             drv.execute_write("db0", "SET a 1").await.unwrap();
+        }
+    }
+
+    type Step = for<'a> fn(&'a RedisDriver) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
+
+    /// What a user can do, each in its own way to the server.
+    const STEPS: [(&str, Step); 6] = [
+        ("FLUSHDB", |d| Box::pin(async { d.execute_write("db0", "FLUSHDB").await.map(drop) })),
+        ("a save", |d| Box::pin(async { save(d).await.map(drop) })),
+        ("a delete", |d| Box::pin(async { d.kv_delete("db0", &[bytes("a")]).await.map(drop) })),
+        ("a read", |d| {
+            Box::pin(async { d.execute_read("db0", "GET user:1", None).await.map(drop) })
+        }),
+        ("a scan", |d| {
+            Box::pin(async {
+                let pattern = bytes("*");
+                let req = KvScanRequest { pattern, type_filter: None, cursor: None, target: 9 };
+                d.kv_scan("db0", req).await.map(drop)
+            })
+        }),
+        ("kv_primary", |d| Box::pin(async { d.kv_primary("db0").await.map(drop) })),
+    ];
+
+    /// What `mock` was asked, without the check of a new connection.
+    fn used(mock: &Mock) -> Vec<Vec<String>> {
+        let checks = ["CLIENT SETNAME manta", "ROLE", "INFO replication"];
+        let mut commands = mock.commands();
+        commands.retain(|c| !checks.contains(&&*c.join(" ")));
+        commands
+    }
+
+    /// Closes the shared connection.
+    async fn lose_connection(drv: &RedisDriver, server: &Mock) {
+        server.hang_up_after("PING");
+        drv.execute_read("db0", "PING", None).await.unwrap();
+        while drv.pool.is_connected(0) {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The name `mymaster` is so common that a Sentinel left from other settings knows it too.
+    #[tokio::test]
+    async fn servers_of_another_group_get_no_command() {
+        for (name, step) in STEPS {
+            for lost in [false, true] {
+                let (own_port, own, _) = spawn_mock_redis().await;
+                let (other_port, other, _) = spawn_mock_redis().await;
+                other.set_history("other", "0");
+                let (first, sentinel) = sentinel_for(own_port).await;
+                let (second, _) = sentinel_for(other_port).await;
+                let drv = connect(&[first, second]).await.unwrap();
+                always(&sentinel, "SENTINEL", "-ERR broken\r\n");
+                if lost {
+                    lose_connection(&drv, &own).await;
+                }
+                for _ in 0..2 {
+                    let result = step(&drv).await;
+                    assert_eq!(used(&other), Vec::<Vec<String>>::new(), "{name}, {lost}");
+                    // An open connection still reads from the server that is shown.
+                    if !lost && matches!(name, "a read" | "a scan") {
+                        result.unwrap();
+                        continue;
+                    }
+                    let error = result.unwrap_err().to_string();
+                    let shown = format!("not continue the data of 127.0.0.1:{own_port}");
+                    for text in [&shown, &format!("127.0.0.1:{other_port}"), "connect again"] {
+                        assert!(error.contains(text), "{name}: {error}");
+                    }
+                }
+                // It works again when the own Sentinel does.
+                name_primary(&sentinel, "127.0.0.1", own_port);
+                drv.execute_write("db0", "SET a 1").await.unwrap();
+                assert_eq!((own.value("a"), used(&other).len()), ("1".into(), 0));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sentinel_of_another_group_does_not_hide_the_next_one() {
+        let (old_port, _old, _) = spawn_mock_redis().await;
+        let (new_port, new, _) = spawn_mock_redis().await;
+        let (other_port, other, _) = spawn_mock_redis().await;
+        other.set_history("other", "0");
+        let (first, gone) = sentinel_for(old_port).await;
+        let (second, _) = sentinel_for(other_port).await;
+        let (third, _) = sentinel_for(new_port).await;
+        let drv = connect(&[first, second, third]).await.unwrap();
+        always(&gone, "SENTINEL", "-ERR broken\r\n");
+        assert_eq!(save(&drv).await.unwrap(), KvApplyOutcome::Applied);
+        assert_eq!((new.value("user:1"), used(&other).len()), ("bob".into(), 0));
+    }
+
+    #[tokio::test]
+    async fn a_failover_is_known_by_its_replication_id() {
+        let (port, server, _) = spawn_mock_redis().await;
+        server.set_history("one", "0");
+        let (own, sentinel) = sentinel_for(port).await;
+        let drv = connect(&[own]).await.unwrap();
+        // The last one was not seen when it happened twice.
+        for (id, id2, fits) in [("two", "one", true), ("three", "two", true), ("x", "y", false)] {
+            let (port, server, _) = spawn_mock_redis().await;
+            server.set_history(id, id2);
+            name_primary(&sentinel, "127.0.0.1", port);
+            let error = drv.execute_write("db0", "SET a 1").await.unwrap_err().to_string();
+            let text = if fits { "no longer the primary" } else { "does not continue" };
+            assert!(error.contains(text), "{error}");
+            assert_eq!(drv.execute_write("db0", "SET a 1").await.is_ok(), fits);
+            assert_eq!(server.commands().iter().any(|c| c[0] == "SET"), fits);
+        }
+    }
+
+    /// The first replica gives a primary a new ID, and a restart does so too.
+    #[tokio::test]
+    async fn a_primary_that_changes_its_id_can_fail_over() {
+        for restarts in [false, true] {
+            let (old_port, old, _) = spawn_mock_redis().await;
+            let (new_port, new, _) = spawn_mock_redis().await;
+            old.set_history("one", "0");
+            new.set_history("three", "two");
+            let (port, sentinel) = sentinel_for(old_port).await;
+            let drv = connect(&[port]).await.unwrap();
+            old.set_history("two", "0");
+            if restarts {
+                lose_connection(&drv, &old).await;
+            } else {
+                let Pool::One(server) = &drv.pool else { panic!() };
+                let minute_ago = Instant::now().checked_sub(ID_AGE).unwrap();
+                lock(&server.primary).as_mut().unwrap().read_at = minute_ago;
+            }
+            for _ in 0..3 {
+                get(&drv, "user:1").await;
+            }
+            assert_eq!(old.times("INFO replication"), 2);
+            name_primary(&sentinel, "127.0.0.1", new_port);
+            assert_eq!(save(&drv).await.unwrap(), KvApplyOutcome::Applied);
+            assert_eq!(new.value("user:1"), "bob");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_primary_without_a_readable_id_is_refused() {
+        for unreadable in ["old", "new", "empty"] {
+            let (old_port, old, _) = spawn_mock_redis().await;
+            let (new_port, new, _) = spawn_mock_redis().await;
+            match unreadable {
+                "old" => always(&old, "INFO", "-NOPERM no info\r\n"),
+                "new" => always(&new, "INFO", "-NOPERM no info\r\n"),
+                _ => always(&new, "INFO", "$0\r\n\r\n"),
+            }
+            let (port, sentinel) = sentinel_for(old_port).await;
+            let drv = connect(&[port]).await.unwrap();
+            drv.execute_write("db0", "SET a 1").await.unwrap();
+            name_primary(&sentinel, "127.0.0.1", new_port);
+            for (name, step) in STEPS.into_iter().filter(|(name, _)| *name != "a read") {
+                let result = step(&drv).await;
+                assert_eq!(used(&new), Vec::<Vec<String>>::new(), "{name}, {unreadable}");
+                if name == "a scan" {
+                    result.unwrap();
+                    continue;
+                }
+                let error = result.unwrap_err().to_string();
+                for text in [&format!(":{old_port}"), &format!(":{new_port}"), "replication ID"] {
+                    assert!(error.contains(text), "{error}");
+                }
+                assert_eq!(error.contains("NOPERM no info"), unreadable != "empty", "{error}");
+            }
         }
     }
 

@@ -94,7 +94,7 @@ pub(super) struct Cursor<'a> {
 }
 
 fn server_name(primary: &Primary) -> Option<String> {
-    lock(primary).as_ref().map(|(host, port)| format!("{host}:{port}"))
+    lock(primary).as_ref().map(|p| format!("{}:{}", p.address.0, p.address.1))
 }
 
 impl<'a> Cursor<'a> {
