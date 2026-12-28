@@ -49,7 +49,8 @@ fn source_texts() -> BTreeMap<String, String> {
     rust_files(&src, &mut files);
     let mut texts = BTreeMap::new();
     for file in files.iter().filter(|f| !f.ends_with("i18n.rs")) {
-        let source = std::fs::read_to_string(file).unwrap();
+        // Git on Windows may check the sources out with CRLF, which rustc reads as LF.
+        let source = std::fs::read_to_string(file).unwrap().replace("\r\n", "\n");
         for call in ["tr(", "trf!(", "mark("] {
             for (at, _) in source.match_indices(call) {
                 let before = source[..at].chars().next_back();
