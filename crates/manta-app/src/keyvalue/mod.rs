@@ -7,12 +7,15 @@ use std::time::Duration;
 
 use manta_core::connection::{ConnectionConfig, EnvTag};
 use manta_core::driver::{DriverAdapter, QueryResult, Value};
-use manta_core::keyvalue::{KvBytes, KvScanRequest, KvType, MAYBE_SAVED, deleted_despite};
+use manta_core::keyvalue::{
+    KvApplyOutcome, KvBytes, KvScanRequest, KvType, MAYBE_SAVED, deleted_despite,
+};
 use manta_core::{MantaError, Result};
 use manta_drivers::manager::ConnectionManager;
 
 use crate::connection_edit::classify_change;
 use crate::grid::thousands;
+use crate::history::Outcome;
 
 pub mod action;
 pub mod backup;
@@ -381,6 +384,20 @@ pub fn flush_history(database: &str, keys: Option<u64>, lost: bool) -> String {
         (false, Some(keys)) => format!("# Flushed {database}, which had {}", key_count(keys, false)),
         (false, None) => format!("# Flushed {database}"),
         (true, _) => format!("# Flush of {database}, result unknown. {}", flush_unknown(keys)),
+    }
+}
+
+/// The result of a save of `count` changes for the history. `None` if nothing was saved.
+pub fn save_history(
+    saved: &std::result::Result<KvApplyOutcome, String>,
+    count: u64,
+) -> Option<Outcome> {
+    match saved {
+        Ok(KvApplyOutcome::Applied) => Some(Outcome::Affected(count)),
+        Err(error) if error.contains(MAYBE_SAVED) => {
+            Some(Outcome::Error("The result is unknown.".into()))
+        }
+        Ok(KvApplyOutcome::Conflict { .. }) | Err(_) => None,
     }
 }
 
@@ -1181,6 +1198,19 @@ mod tests {
             );
         }
         assert_eq!(progress_text(1), "Deleted 1 key so far.");
+    }
+
+    #[test]
+    fn a_save_with_an_unknown_result_is_in_the_history() {
+        let applied = Ok(KvApplyOutcome::Applied);
+        assert_eq!(save_history(&applied, 2), Some(Outcome::Affected(2)));
+        let unknown = Err(format!("connection error: closed. {MAYBE_SAVED}"));
+        let outcome = Some(Outcome::Error("The result is unknown.".into()));
+        assert_eq!(save_history(&unknown, 2), outcome);
+        let conflict = Ok(KvApplyOutcome::Conflict { reason: "gone".into() });
+        for nothing in [conflict, Err("NOPERM".into())] {
+            assert_eq!(save_history(&nothing, 2), None, "nothing was changed");
+        }
     }
 
     #[test]

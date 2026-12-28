@@ -8,7 +8,7 @@ use gpui_kit::*;
 use manta_app::history::{NewRun, Outcome, Source};
 use manta_app::keyvalue::staged::refusal;
 use manta_app::keyvalue::{
-    DeleteEnd, DeleteJob, DeleteResult, driver_for, flush_history, run_delete,
+    DeleteEnd, DeleteJob, DeleteResult, driver_for, flush_history, run_delete, save_history,
 };
 use manta_app::state::now_ms;
 use manta_core::connection::ConnectionConfig;
@@ -79,16 +79,7 @@ impl Writer {
                     "Background save failed: {e}. The change {MAYBE_SAVED}"
                 ))
             },
-            move |outcome| {
-                let result = match outcome {
-                    Ok(KvApplyOutcome::Applied) => Outcome::Affected(count),
-                    Err(error) if error.contains(MAYBE_SAVED) => {
-                        Outcome::Error("The result is unknown.".into())
-                    }
-                    _ => return None,
-                };
-                Some((summary.get()?.clone(), result))
-            },
+            move |saved| Some((summary.get()?.clone(), save_history(saved, count)?)),
             cx,
         )
     }
