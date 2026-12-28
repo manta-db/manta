@@ -654,6 +654,18 @@ pub trait DriverAdapter: Send + Sync {
         Ok(None)
     }
 
+    /// The names for a question that every server with keys of `database` must answer, and who
+    /// answers each: `name`, or for a cluster one like it for each primary. Fails if a primary
+    /// cannot be asked.
+    async fn kv_names_everywhere(
+        &self,
+        database: &str,
+        name: KvBytes,
+    ) -> Result<Vec<(KvBytes, Option<String>)>> {
+        let _ = database;
+        Ok(vec![(name, None)])
+    }
+
     /// Topology and optional server features.
     async fn kv_capabilities(&self) -> Result<KvCapabilities> {
         Err(MantaError::Unsupported("key-value access".into()))

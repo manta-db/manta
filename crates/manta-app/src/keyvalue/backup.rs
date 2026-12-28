@@ -20,10 +20,12 @@ use flate2::bufread::GzDecoder;
 use flate2::write::GzEncoder;
 use manta_core::MantaError;
 use manta_core::driver::{DriverAdapter, Value};
-use manta_core::keyvalue::{KvBytes, KvDumpEntry, KvRestoreOutcome, KvScanRequest, MAYBE_SAVED};
+use manta_core::keyvalue::{
+    KvBytes, KvDumpEntry, KvRestoreOutcome, KvScanRequest, KvTopology, MAYBE_SAVED,
+};
 use serde::{Deserialize, Serialize};
 
-use super::{check_primary, key_count};
+use super::{check_primary, key_count, wait_for_cluster};
 use crate::backup::{BackupError, BackupProgress, RestoreOptions, sibling_temp_path};
 use crate::grid::thousands;
 
@@ -279,6 +281,7 @@ pub(crate) async fn back_up(
     let (mut names, mut cursor, mut more) = (Vec::<KvBytes>::new(), None, true);
     let mut size = FIRST_BATCH;
     let mut too_large = TooLarge::default();
+    let mut restarts = 0;
     loop {
         while more && names.len() < size {
             stopped()?;
@@ -296,6 +299,8 @@ pub(crate) async fn back_up(
             names.extend(keys.filter(|key| seen.insert(key.clone())));
             cursor = page.next_cursor;
             more = cursor.is_some() || page.restart;
+            restarts = if page.restart { restarts + 1 } else { 0 };
+            wait_for_cluster(restarts, || cancel.load(Ordering::Relaxed)).await;
         }
         if names.is_empty() {
             break;
@@ -735,22 +740,28 @@ async fn explain(driver: &dyn DriverAdapter, header: &BackupHeader, why: &str) -
     if !wrong_version(why) {
         return format!("The server refused the data: {why}.");
     }
-    let server = driver
-        .kv_capabilities()
-        .await
-        .map(|c| c.server_version)
-        .unwrap_or_default();
-    format!(
-        "The server cannot read the data of this file: {why}. The file comes from {} {}, and this \
-         server is {} {server}. Use a server of the same engine with the same or a newer version.",
-        header.engine,
-        header.server_version,
-        driver.engine().spec().label,
-    )
+    let capabilities = driver.kv_capabilities().await;
+    let from = format!(
+        "The server cannot read the data of this file: {why}. The file comes from {} {}",
+        header.engine, header.server_version,
+    );
+    match capabilities {
+        // The version is that of any node.
+        Ok(c) if c.topology == KvTopology::Cluster => format!(
+            "{from}. Every node of the cluster must be of the same engine with the same or a newer \
+             version."
+        ),
+        capabilities => format!(
+            "{from}, and this server is {} {}. Use a server of the same engine with the same or a \
+             newer version.",
+            driver.engine().spec().label,
+            capabilities.map(|c| c.server_version).unwrap_or_default(),
+        ),
+    }
 }
 
-/// Asks the server whether it can read `sample`: it checks the data first and then stores no key
-/// whose time is over. Only a replica that accepts writes keeps the new key, hidden as expired. The
+/// Asks the server, or every primary of a cluster, whether it can read `sample`: it checks the data
+/// first and then stores no key whose time is over. Only a replica that accepts writes keeps the new key, hidden as expired. The
 /// delete removes it, but the key stays there if no delete follows, because a later question is
 /// refused or the restore is cancelled. `REPLACE` would delete the key.
 ///
@@ -767,22 +778,31 @@ async fn try_sample(
     name.0
         .extend_from_slice(format!(":manta-check-{}", uuid::Uuid::new_v4()).as_bytes());
     let payload = KvBytes(sample.payload).to_token();
-    let command = format!("RESTORE {} 1 {payload} ABSTTL", name.to_token());
-    let Err(e) = driver.execute_write(database, &command).await else {
-        return Ok(());
+    let unanswered = |why: &str| {
+        let why = why.trim_end_matches('.');
+        format!("The server could not be asked whether it can read the file: {why}.")
     };
-    let why = e.to_string();
-    if matches!(e, MantaError::Driver(_)) || why.contains("NOPERM") {
-        return Err(explain(driver, header, &why).await);
+    let names = driver.kv_names_everywhere(database, name).await;
+    for (name, node) in names.map_err(|e| unanswered(&e.to_string()))? {
+        let command = format!("RESTORE {} 1 {payload} ABSTTL", name.to_token());
+        let Err(e) = driver.execute_write(database, &command).await else {
+            continue;
+        };
+        let mut why = e.to_string();
+        let refused = matches!(e, MantaError::Driver(_)) || why.contains("NOPERM");
+        // The driver says that the change may have been saved, but there is none.
+        if !refused && why.contains(MAYBE_SAVED) {
+            why = "the connection was lost before it answered".into();
+        }
+        if let Some(node) = node.filter(|node| !why.contains(node)) {
+            why = format!("{} ({node})", why.trim_end_matches('.'));
+        }
+        return Err(match refused {
+            true => explain(driver, header, &why).await,
+            false => unanswered(&why),
+        });
     }
-    // The driver says that the change may have been saved, but there is none.
-    let why = match why.contains(MAYBE_SAVED) {
-        true => "the connection was lost before it answered",
-        false => why.trim_end_matches('.'),
-    };
-    Err(format!(
-        "The server could not be asked whether it can read the file: {why}."
-    ))
+    Ok(())
 }
 
 /// Writes the keys of `input` to `database`. The whole file is checked before anything changes.
@@ -962,7 +982,7 @@ mod tests {
     use manta_core::driver::{
         CellEdit, DriverCapabilities, PageRequest, QueryResult, SchemaSummary,
     };
-    use manta_core::keyvalue::{KvCapabilities, KvKeyInfo, KvScanPage, KvTopology, KvType};
+    use manta_core::keyvalue::{KvCapabilities, KvKeyInfo, KvScanPage, KvType};
 
     use super::*;
 
@@ -1002,6 +1022,8 @@ mod tests {
         refuses_time: bool,
         /// The answers to `kv_primary`, one by one. The last one stays.
         primaries: Mutex<Vec<&'static str>>,
+        /// The primaries, if this is a cluster. Without a port, one cannot be reached.
+        nodes: Vec<&'static str>,
     }
 
     impl Server {
@@ -1047,7 +1069,10 @@ mod tests {
         {
             Box::pin(async {
                 Ok(KvCapabilities {
-                    topology: KvTopology::Standalone,
+                    topology: match self.nodes.is_empty() {
+                        true => KvTopology::Standalone,
+                        false => KvTopology::Cluster,
+                    },
                     server_version: "8.2.1".into(),
                     acl: true,
                     hash_field_ttl: true,
@@ -1055,6 +1080,30 @@ mod tests {
                     memory_usage: true,
                 })
             })
+        }
+        /// The names end with the number of the node.
+        fn kv_names_everywhere<'a, 'b, 'c>(
+            &'a self,
+            _: &'b str,
+            name: KvBytes,
+        ) -> Answer<'c, Vec<(KvBytes, Option<String>)>>
+        where
+            'a: 'c,
+            'b: 'c,
+            Self: 'c,
+        {
+            let of_node = |(i, node): (usize, &&str)| match node.contains(':') {
+                true => {
+                    let name = [&name.0[..], i.to_string().as_bytes()].concat();
+                    Ok((KvBytes(name), Some(node.to_string())))
+                }
+                false => Err(MantaError::Connection(format!("{node} cannot be asked"))),
+            };
+            let names = match self.nodes.is_empty() {
+                true => Ok(vec![(name.clone(), None)]),
+                false => self.nodes.iter().enumerate().map(of_node).collect(),
+            };
+            Box::pin(async { names })
         }
         fn kv_primary<'a, 'b, 'c>(&'a self, _: &'b str) -> Answer<'c, Option<String>>
         where
@@ -1925,6 +1974,47 @@ mod tests {
         assert_eq!(writes.len(), 1);
         assert!(writes[0].starts_with("RESTORE b:"), "the smallest one");
         assert_eq!(target.entries().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn clean_asks_every_node_of_a_cluster() {
+        let folder = Folder::new();
+        folder.backup(&Server::many(3)).await.unwrap();
+        let target = |nodes, refusal: &'static str| {
+            let mut target = Server::many(5);
+            target.nodes = nodes;
+            // The second node refuses.
+            target.on_command = Some(Box::new(move |_, command| {
+                let name = command.strip_prefix("RESTORE ")?.split(' ').next()?;
+                name.trim_matches('"').ends_with('1').then(|| {
+                    Err(MantaError::Driver(refusal.into()))
+                })
+            }));
+            target
+        };
+        let no_rights = "NOPERM User x has no permissions to run the 'restore' command";
+        for refusal in [WRONG_VERSION, no_rights] {
+            let target = target(vec!["h1:7001", "h2:7002", "h3:7003"], refusal);
+            let (text, _) = message(folder.restore(&target, &clean()).await);
+            assert!(text.contains(refusal) && text.contains("(h2:7002)"), "{text}");
+            assert!(text.contains("No key was deleted."), "{text}");
+            assert!(!text.contains("this server is"), "the version of any node: {text}");
+            assert_eq!(target.entries().len(), 5);
+            assert!(target.writes().iter().all(|c| c.starts_with("RESTORE ")));
+        }
+        let target = target(vec!["h1:7001", "h2"], "");
+        let (text, _) = message(folder.restore(&target, &clean()).await);
+        assert!(text.contains("h2 cannot be asked"), "{text}");
+        assert!(text.contains("No key was deleted."), "{text}");
+        assert_eq!(target.entries().len(), 5);
+
+        // All accept.
+        let mut target = Server::many(5);
+        target.nodes = vec!["h1:7001", "h2:7002"];
+        folder.restore(&target, &clean()).await.unwrap();
+        let writes = target.writes();
+        assert!(writes[0].starts_with("RESTORE ") && writes[1].starts_with("RESTORE "));
+        assert_eq!(writes[2], "FLUSHDB ASYNC");
     }
 
     #[tokio::test]

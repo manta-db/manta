@@ -47,7 +47,7 @@ mod scan;
 use cluster::Pool;
 use connect::{Connector, hide_password, redis_error};
 use reply::info_rows;
-use scan::VALUE_BATCH;
+use scan::{MAX_RESTARTS, VALUE_BATCH, cluster_changed};
 
 const SCAN_LIMIT: usize = 2_000;
 const SCHEMA_KEYS: usize = 5_000;
@@ -234,8 +234,17 @@ impl DriverAdapter for RedisDriver {
             cursor: None,
             target: SCHEMA_KEYS,
         };
-        // A scan that has to start again found nothing. The next look at the schema does.
-        let mut keys = self.scan_names(db_idx, &scan).await?.keys;
+        let mut restarts = 0;
+        let mut keys = loop {
+            let names = self.scan_names(db_idx, &scan).await?;
+            if !names.restart {
+                break names.keys;
+            }
+            restarts += 1;
+            if restarts > MAX_RESTARTS {
+                return Err(cluster_changed());
+            }
+        };
         keys.truncate(SCHEMA_KEYS);
         let mut prefixes: BTreeMap<String, usize> = BTreeMap::new();
         let separator = self.key_separator.as_bytes();
@@ -488,6 +497,14 @@ impl DriverAdapter for RedisDriver {
 
     async fn kv_primary(&self, database: &str) -> Result<Option<String>> {
         self.pool.current_primary(self.db_index(database)).await
+    }
+
+    async fn kv_names_everywhere(
+        &self,
+        database: &str,
+        name: KvBytes,
+    ) -> Result<Vec<(KvBytes, Option<String>)>> {
+        self.pool.names_everywhere(self.db_index(database), name).await
     }
 
     async fn close(&self) -> Result<()> {

@@ -83,6 +83,8 @@ impl KeyScan {
         match self.running {
             _ if self.restarts == 0 => None,
             true => Some("The cluster changed. Scanning again."),
+            // The list is still the one from before.
+            false if self.refresh => None,
             false => Some("The cluster changed. The keys were scanned again."),
         }
     }
@@ -118,7 +120,9 @@ impl KeyScan {
     }
 
     pub fn stop(&mut self, now: Instant) {
-        self.refresh = false;
+        if std::mem::take(&mut self.refresh) {
+            self.restarts = 0;
+        }
         self.stopped = true;
         self.end(now);
     }
@@ -370,6 +374,23 @@ mod tests {
         assert_eq!(scan.list.status().loaded, 5_500);
         scan.retry();
         assert_eq!(asks(&mut scan), FROM_THE_START);
+    }
+
+    #[test]
+    fn a_restart_that_brought_no_page_is_not_called_done() {
+        let ends: [fn(&mut KeyScan); 3] = [
+            |scan| scan.stop(Instant::now()),
+            |scan| assert!(!scan.show(false, Instant::now())),
+            |scan| assert_eq!(answer(scan, Err("gone".into())), Loaded::Nothing),
+        ];
+        for end in ends {
+            let mut scan = loaded();
+            scan.load_more(500);
+            answer(&mut scan, Ok(KvScanPage { restart: true, ..page(0..0, None) }));
+            assert!(scan.notice().is_some());
+            end(&mut scan);
+            assert_eq!((scan.running(), scan.notice()), (false, None));
+        }
     }
 
     #[test]

@@ -225,6 +225,10 @@ impl Connector {
         nodes
     }
 
+    pub fn hide_password(&self, e: MantaError) -> MantaError {
+        hide_password(e, &self.secrets)
+    }
+
     fn master_name(&self) -> &str {
         match &self.cfg.engine_options {
             Some(EngineOptions::Redis { sentinel_master: Some(name), .. }) => name.trim(),
@@ -1426,8 +1430,17 @@ mod tests {
             };
             format!("*2\r\n{}{}", range(0, 8191, ports[0]), range(8192, 16383, ports[1]))
         };
-        always(&first_mock, "CLUSTER", slots("localhost"));
-        always(&second_mock, "CLUSTER", slots("localhost"));
+        let announce = |mock: &Mock, slots: String| {
+            mock.script(move |c| match c[..] {
+                [ref name, ref what] if name == "CLUSTER" => {
+                    let reply = if what == "SLOTS" { slots.clone() } else { bulk("") };
+                    Some((reply.into(), Duration::ZERO))
+                }
+                _ => None,
+            });
+        };
+        announce(&first_mock, slots("localhost"));
+        announce(&second_mock, slots("localhost"));
         let connect = async |ca: &tempfile::NamedTempFile| {
             let mut cfg = ConnectionConfig::new("c", EngineKind::Redis, EnvTag::Local);
             cfg.host = Some("localhost".into());
@@ -1448,7 +1461,7 @@ mod tests {
         let error = connect(&other_ca).await.err().unwrap().to_string();
         assert!(error.contains("TLS handshake failed"), "{error}");
         // The certificate is right for the first node, and wrong for the address that it announces.
-        always(&first_mock, "CLUSTER", slots("127.0.0.1"));
+        announce(&first_mock, slots("127.0.0.1"));
         let error = connect(&ca).await.err().unwrap().to_string();
         for text in ["TLS handshake failed", &format!("127.0.0.1:{}", ports[1])] {
             assert!(error.contains(text), "{error}");

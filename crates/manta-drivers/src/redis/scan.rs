@@ -452,9 +452,9 @@ fn grid_cell(items: KvItems, cap: usize) -> Value {
 }
 
 /// How often a list or an export starts again because the slots of a cluster changed.
-const MAX_RESTARTS: usize = 3;
+pub(super) const MAX_RESTARTS: usize = 3;
 
-fn cluster_changed() -> MantaError {
+pub(super) fn cluster_changed() -> MantaError {
     MantaError::Connection(
         "the cluster moved slots to other nodes, so this scan could miss keys. Start again when \
          the move has ended"

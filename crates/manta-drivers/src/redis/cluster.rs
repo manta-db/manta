@@ -1,6 +1,7 @@
 //! Redis Cluster: the slot map, one [`Server`] for each node, and which node gets a command.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
@@ -49,9 +50,21 @@ fn known_host(host: &str, asked: &Address) -> String {
     if matches!(host, "" | "?") { asked.0.clone() } else { host.into() }
 }
 
+/// A primary, in the words of `CLUSTER SLOTS`: `CLUSTER NODES` can tell another host for it, so
+/// only the ID says that both mean the same node.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Node {
+    address: Address,
+    id: String,
+}
+
 /// Which primary serves which slots.
-#[derive(Debug, Default, PartialEq, Hash)]
-struct SlotMap(Vec<(u16, u16, Address)>);
+#[derive(Debug, Clone, Default)]
+struct SlotMap {
+    /// Of the newest primary in it. Each takeover gets a higher one.
+    epoch: u64,
+    ranges: Vec<(u16, u16, Node)>,
+}
 
 impl SlotMap {
     /// Reads the reply to `CLUSTER SLOTS` of the node `asked`.
@@ -73,26 +86,41 @@ impl SlotMap {
                 node.next().and_then(|host| from_redis_value(host).ok()).flatten();
             let port = node.next().and_then(|port| from_redis_value(port).ok());
             let host = known_host(host.as_deref().unwrap_or_default(), asked);
-            map.push((from, to, (host, port.ok_or_else(unexpected)?)));
+            let address = (host, port.ok_or_else(unexpected)?);
+            let id = node.next().and_then(|id| from_redis_value(id).ok()).unwrap_or_default();
+            map.push((from, to, Node { address, id }));
         }
         map.sort();
-        Ok(Self(map))
+        Ok(Self { epoch: 0, ranges: map })
     }
 
     fn owner(&self, slot: u16) -> Option<&Address> {
-        self.0.iter().find(|(from, to, _)| (*from..=*to).contains(&slot)).map(|(.., node)| node)
+        let mut ranges = self.ranges.iter();
+        ranges.find(|(from, to, _)| (*from..=*to).contains(&slot)).map(|(.., node)| &node.address)
     }
 
-    fn primaries(&self) -> Vec<Address> {
-        let mut nodes: Vec<Address> = self.0.iter().map(|(.., node)| node.clone()).collect();
+    fn primaries(&self) -> Vec<Node> {
+        let mut nodes: Vec<Node> = self.ranges.iter().map(|(.., node)| node.clone()).collect();
         nodes.sort();
         nodes.dedup();
         nodes
     }
 
+    fn addresses(&self) -> Vec<Address> {
+        self.primaries().into_iter().map(|node| node.address).collect()
+    }
+
+    /// The IDs of the primaries.
+    fn ids(&self) -> BTreeSet<&str> {
+        self.ranges.iter().map(|(.., node)| &*node.id).collect()
+    }
+
+    /// The same for all nodes that agree, also if they announce no host.
     fn digest(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
-        self.hash(&mut hasher);
+        for (from, to, node) in &self.ranges {
+            (from, to, &node.id).hash(&mut hasher);
+        }
         hasher.finish()
     }
 }
@@ -101,15 +129,18 @@ impl SlotMap {
 #[derive(Debug, Clone, PartialEq)]
 struct NodeLine {
     id: String,
-    address: Address,
+    /// The node that was asked.
+    is_me: bool,
     is_primary: bool,
+    /// The node that was asked does not reach this one.
+    fails: bool,
     epoch: u64,
     slots: Vec<(u16, u16)>,
     /// The nodes that slots of this one are moving to. Only the node that was asked tells them.
     moving_to: Vec<String>,
 }
 
-fn parse_nodes(text: &str, asked: &Address) -> Vec<NodeLine> {
+fn parse_nodes(text: &str) -> Vec<NodeLine> {
     let line = |line: &str| {
         let parts: Vec<&str> = line.split(' ').collect();
         let (mut slots, mut moving_to) = (Vec::new(), Vec::new());
@@ -123,11 +154,12 @@ fn parse_nodes(text: &str, asked: &Address) -> Vec<NodeLine> {
                 }
             }
         }
+        let has = |name: &str| parts.get(2).is_some_and(|f| f.split(',').any(|f| f == name));
         Some(NodeLine {
             id: parts.first()?.to_string(),
-            // `host:port@bus,hostname`
-            address: address(parts.get(1)?.split('@').next()?, asked)?,
-            is_primary: parts.get(2)?.split(',').any(|flag| flag == "master"),
+            is_me: has("myself"),
+            is_primary: has("master"),
+            fails: has("fail") || has("fail?"),
             epoch: parts.get(6)?.parse().ok()?,
             slots,
             moving_to,
@@ -135,6 +167,96 @@ fn parse_nodes(text: &str, asked: &Address) -> Vec<NodeLine> {
     };
     text.lines().filter_map(line).collect()
 }
+
+/// What one node says about the cluster.
+struct View {
+    map: SlotMap,
+    nodes: Vec<NodeLine>,
+}
+
+impl View {
+    fn is_of(&self, id: &str) -> bool {
+        self.nodes.iter().any(|node| node.is_me && node.id == id)
+    }
+
+    /// The nodes that keys of the one that was asked are moving to.
+    fn moving_to(&self) -> impl Iterator<Item = &String> {
+        self.nodes.iter().flat_map(|node| &node.moving_to)
+    }
+}
+
+/// What the nodes that answered say, with the newest view first. A node that is cut off from the
+/// others still believes in an old state.
+struct Views {
+    answers: Vec<View>,
+    failed: Vec<(Address, MantaError)>,
+}
+
+impl Views {
+    /// Fails if no node answered.
+    fn newest(&mut self) -> Result<&View> {
+        // The other nodes know no other password.
+        let login = self.failed.iter().position(|(_, e)| matches!(e, MantaError::Auth(_)));
+        match self.answers.first() {
+            Some(view) => Ok(view),
+            None if let Some(i) = login => Err(self.failed.remove(i).1),
+            None => Err(no_map(self.failed.drain(..).map(|(_, e)| error_text(e)).collect())),
+        }
+    }
+
+    fn of(&self, id: &str) -> Option<&View> {
+        self.answers.iter().find(|view| view.is_of(id))
+    }
+
+    /// Fails unless each primary has answered and all agree who the primaries are. Otherwise a
+    /// command for every primary could miss one.
+    fn agree(&self) -> Result<()> {
+        let Some(newest) = self.answers.first() else { return Ok(()) };
+        let refuse = |why: String| Err(MantaError::Connection(why));
+        let primaries = newest.map.primaries();
+        for node in &primaries {
+            if self.of(&node.id).is_none() {
+                let why = self.failed.iter().find(|(failed, _)| *failed == node.address);
+                let why = why.map_or("it did not answer", |(_, e)| match e {
+                    MantaError::Connection(m) | MantaError::Auth(m) | MantaError::Driver(m) => m,
+                    _ => "it did not answer",
+                });
+                let node = name(&node.address);
+                let why = why.strip_prefix(&format!("{node}: ")).unwrap_or(why);
+                return refuse(format!("the primary {node} cannot be asked: {why}"));
+            }
+        }
+        let ids = newest.map.ids();
+        let counts = |view: &&View| {
+            view.map.epoch == newest.map.epoch || ids.iter().any(|id| view.is_of(id))
+        };
+        for view in self.answers.iter().filter(counts) {
+            if view.map.ids() != ids {
+                return refuse(
+                    "the nodes of the cluster do not agree yet which of them are primaries. Try \
+                     again in a moment"
+                        .into(),
+                );
+            }
+            if view.moving_to().any(|to| !ids.contains(&**to)) {
+                return refuse(NEW_NODE.into());
+            }
+            let fails = |p: &&Node| view.nodes.iter().any(|node| node.fails && node.id == p.id);
+            let lost = primaries.iter().find(fails);
+            if let Some(lost) = lost {
+                let lost = name(&lost.address);
+                return refuse(format!(
+                    "a part of the cluster does not reach the primary {lost}, so a replica may be \
+                     about to replace it. Try again in a moment"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+const NEW_NODE: &str = "the cluster is moving keys to a node that has no slots yet. Try again in a \
+                        moment";
 
 /// Whether a node of `now` serves slots that another one served in `before`, although it was a
 /// replica then or is new. Slots that move between primaries lose nothing, but a replica may lack
@@ -153,6 +275,8 @@ fn replica_took_over(before: &[NodeLine], now: &[NodeLine]) -> bool {
 enum Redirect {
     Moved(Address),
     Ask(Address),
+    /// The node does not say where. It may be cut off from the others.
+    Down,
 }
 
 fn redirect(text: &str, asked: &Address) -> Option<Redirect> {
@@ -164,6 +288,7 @@ fn redirect(text: &str, asked: &Address) -> Option<Redirect> {
     let kind = match words.next()? {
         "MOVED" => Redirect::Moved,
         "ASK" => Redirect::Ask,
+        "CLUSTERDOWN" => return Some(Redirect::Down),
         _ => return None,
     };
     address(words.nth(1)?, asked).map(kind)
@@ -221,6 +346,12 @@ fn was_not_sent(e: &MantaError) -> bool {
     matches!(e, MantaError::Connection(m) if !m.contains(MAYBE_SAVED))
 }
 
+/// The node did not run the command, and another one may serve its slot now.
+fn may_have_moved(e: &MantaError) -> bool {
+    let down = |text: &str| text.starts_with("CLUSTERDOWN") && !text.contains(MAYBE_SAVED);
+    was_not_sent(e) || matches!(e, MantaError::Driver(text) if down(text))
+}
+
 fn nothing_written(e: MantaError) -> MantaError {
     match e {
         MantaError::Connection(m) if !m.contains(MAYBE_SAVED) => {
@@ -254,12 +385,28 @@ fn goes_on(cmd: &Cmd) -> bool {
     scans && !is(args.nth(1), b"0")
 }
 
+/// `name` with a number in the part that chooses the slot. The start stays the same, because the
+/// rights of a user can depend on it.
+fn in_another_slot(name: &KvBytes, n: u32) -> KvBytes {
+    let name = &name.0;
+    let tag = name.iter().position(|byte| *byte == b'{').and_then(|open| {
+        let len = name[open + 1..].iter().position(|byte| *byte == b'}')?;
+        (len > 0).then_some((open + 1, open + 1 + len))
+    });
+    let n = n.to_string();
+    KvBytes(match tag {
+        Some((from, to)) => [&name[..from], n.as_bytes(), &name[to..]].concat(),
+        None => [&name[..], b":", n.as_bytes()].concat(),
+    })
+}
+
 /// Where a scan of the whole cluster goes on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct ClusterCursor {
+    /// The ID of a primary.
     pub node: String,
     pub cursor: u64,
-    /// The primaries that come after `node`.
+    /// The IDs of the primaries that come after `node`.
     pub remaining: Vec<String>,
     /// Of the slot map when the scan began.
     pub map_hash: u64,
@@ -314,7 +461,7 @@ impl Cluster {
         };
         let deadline = tokio::time::Instant::now() + cluster.connector.limits.total;
         let (seed, map) = cluster.ask_for_map(cluster.connector.seeds(), deadline).await?;
-        cluster.keep(map);
+        cluster.keep(map, true);
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         let limit = cluster.connector.limits.primary.min(left);
         let ping = async |node: Address| {
@@ -322,7 +469,7 @@ impl Cluster {
             within(limit, &name(&node), cluster.on(&node, &ping, false)).await
         };
         let mut pings: FuturesUnordered<_> =
-            cluster.map().primaries().into_iter().map(ping).collect();
+            cluster.map().addresses().into_iter().map(ping).collect();
         let mut failures = Vec::new();
         let reached = loop {
             match pings.next().await {
@@ -348,7 +495,7 @@ impl Cluster {
         let deadline = tokio::time::Instant::now() + connector.limits.total;
         let mut failures = Vec::new();
         for seed in connector.seeds() {
-            match slots_from(connector, &Server::new(connector.for_node(&seed)), &seed, deadline)
+            match view_from(connector, &Server::new(connector.for_node(&seed)), &seed, deadline)
                 .await
             {
                 Ok(_) => return Ok(seed),
@@ -380,12 +527,22 @@ impl Cluster {
         nodes.entry(node.clone()).or_insert_with(open).clone()
     }
 
-    fn keep(&self, map: SlotMap) -> Arc<SlotMap> {
-        let map = Arc::new(map);
-        let primaries = map.primaries();
-        lock(&self.nodes).retain(|node, _| primaries.contains(node));
-        *lock(&self.map) = map.clone();
-        map
+    /// Uses `map` from now on. An older one, whose answer came late, counts only if `all` nodes
+    /// agree about it, because somebody has set up the cluster again.
+    fn keep(&self, map: SlotMap, all: bool) {
+        let primaries = map.addresses();
+        let mut known = lock(&self.map);
+        if all || map.epoch >= known.epoch {
+            *known = Arc::new(map);
+            lock(&self.nodes).retain(|node, _| primaries.contains(node));
+        }
+    }
+
+    /// The primaries, first those with an open connection.
+    fn connected_first(&self) -> Vec<Address> {
+        let mut nodes = self.map().addresses();
+        nodes.sort_by_key(|node| !self.server(node).is_connected(0));
+        nodes
     }
 
     /// The first map that one of `nodes` gives, and that node.
@@ -396,8 +553,8 @@ impl Cluster {
     ) -> Result<(Address, SlotMap)> {
         let mut failures = Vec::new();
         for node in nodes {
-            match slots_from(&self.connector, &self.server(&node), &node, deadline).await {
-                Ok(map) => return Ok((node, map)),
+            match view_from(&self.connector, &self.server(&node), &node, deadline).await {
+                Ok(view) => return Ok((node, view.map)),
                 // The other nodes know no other password.
                 Err(e @ MantaError::Auth(_)) => return Err(e),
                 Err(e) => failures.push(error_text(e)),
@@ -406,16 +563,69 @@ impl Cluster {
         Err(no_map(failures))
     }
 
-    /// Reads the map again, from `first` or from the nodes with an open connection before the
-    /// others, and from those of the settings at last.
-    async fn fetch(&self, first: Option<Address>) -> Result<Arc<SlotMap>> {
-        let mut known = self.map().primaries();
-        known.sort_by_key(|node| !self.server(node).is_connected(0));
-        let mut asked = HashSet::new();
-        let nodes = first.into_iter().chain(known).chain(self.connector.seeds());
-        let nodes = nodes.filter(|node| asked.insert(node.clone())).collect();
+    /// What the primaries say about the cluster now, and those that they name. The nodes of the
+    /// settings are asked too if no other answers, or for `everyone`.
+    async fn look(&self, everyone: bool) -> Views {
         let deadline = tokio::time::Instant::now() + self.connector.limits.total;
-        Ok(self.keep(self.ask_for_map(nodes, deadline).await?.1))
+        let mut views = Views { answers: Vec::new(), failed: Vec::new() };
+        let mut asked = HashSet::new();
+        let mut next = self.map().addresses();
+        if everyone {
+            next.extend(self.connector.seeds());
+        }
+        loop {
+            next.retain(|node| asked.insert(node.clone()));
+            if next.is_empty() {
+                break;
+            }
+            let ask = |node: Address| async move {
+                let server = self.server(&node);
+                (view_from(&self.connector, &server, &node, deadline).await, node)
+            };
+            for (view, node) in join_all(next.drain(..).map(ask)).await {
+                match view {
+                    Ok(view) => views.answers.push(view),
+                    Err(e) => views.failed.push((node, e)),
+                }
+            }
+            next = views.answers.iter().flat_map(|view| view.map.addresses()).collect();
+            if views.answers.is_empty() {
+                next = self.connector.seeds();
+            }
+        }
+        views.answers.sort_by_key(|view| Reverse(view.map.epoch));
+        views
+    }
+
+    /// The views of the nodes, of which the newest is kept. With `agreed`, it fails if a command
+    /// for every primary could miss one.
+    async fn views(&self, agreed: bool) -> Result<Views> {
+        let mut views = self.look(agreed).await;
+        let epoch = views.newest()?.map.epoch;
+        // Without the newer nodes, those that are cut off would seem to be right.
+        let agreed = agreed || epoch < self.map().epoch;
+        if agreed {
+            views.agree()?;
+        }
+        self.keep(views.newest()?.map.clone(), agreed);
+        Ok(views)
+    }
+
+    /// Reads the map again, from the node that another one `named`, or from all.
+    async fn fetch(&self, named: Option<Address>) -> Result<Arc<SlotMap>> {
+        if let Some(node) = named {
+            let deadline = tokio::time::Instant::now() + self.connector.limits.total;
+            let server = self.server(&node);
+            let view = view_from(&self.connector, &server, &node, deadline).await;
+            if let Ok(View { map, .. }) = view
+                && map.epoch >= self.map().epoch
+            {
+                self.keep(map, false);
+                return Ok(self.map());
+            }
+        }
+        self.views(false).await?;
+        Ok(self.map())
     }
 
     /// The node that serves `slot` now that `old` does not. Reads the map again, unless another
@@ -424,12 +634,12 @@ impl Cluster {
         &self,
         slot: u16,
         old: Option<&Address>,
-        first: Option<Address>,
+        named: Option<Address>,
     ) -> Result<Address> {
         let _one = self.refreshing.lock().await;
         let mut map = self.map();
         if map.owner(slot) == old {
-            map = self.fetch(first).await?;
+            map = self.fetch(named).await?;
         }
         map.owner(slot).cloned().ok_or_else(|| unserved(slot))
     }
@@ -455,6 +665,11 @@ impl Cluster {
             Err(e) => e,
         };
         let next = match &error {
+            // The node may be gone or cut off, and its replica may have taken over.
+            e if may_have_moved(e) => match self.new_owner(slot, Some(&node), None).await {
+                Ok(next) if next != node => next,
+                _ => return Err(plain_error(error)),
+            },
             MantaError::Driver(text) => match redirect(text, &node) {
                 Some(Redirect::Moved(to)) => self.new_owner(slot, Some(&node), Some(to)).await?,
                 Some(Redirect::Ask(to)) if !is_write => {
@@ -465,11 +680,6 @@ impl Cluster {
                     };
                 }
                 _ => return Err(plain_error(error)),
-            },
-            // The node may be gone, and its replica may have taken over.
-            _ if was_not_sent(&error) => match self.new_owner(slot, Some(&node), None).await {
-                Ok(next) if next != node => next,
-                _ => return Err(error),
             },
             _ => return Err(error),
         };
@@ -503,16 +713,23 @@ impl Cluster {
 
     /// Runs a command at one node, no matter which.
     async fn any(&self, cmd: &Cmd, is_write: bool) -> Result<Value> {
-        let mut nodes = self.map().primaries();
-        nodes.sort_by_key(|node| !self.server(node).is_connected(0));
-        let mut last = None;
-        for node in nodes {
-            match self.on(&node, cmd, is_write).await {
-                Err(e) if was_not_sent(&e) => last = Some(e),
-                reply => return reply.map_err(plain_error),
+        let run = |node| async move { self.on(&node, cmd, is_write).await };
+        self.first_of(run).await.map_err(plain_error)
+    }
+
+    /// The result of `run` at the first node that it reaches.
+    async fn first_of<T, F>(&self, run: impl Fn(Address) -> F) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        let mut last = no_map(Vec::new());
+        for node in self.connected_first() {
+            match run(node).await {
+                Err(e) if was_not_sent(&e) => last = e,
+                result => return result,
             }
         }
-        Err(last.unwrap_or_else(|| no_map(Vec::new())))
+        Err(last)
     }
 
     /// Sends each command to the node that serves its key, and returns the replies in the order of
@@ -526,7 +743,10 @@ impl Cluster {
         }
         if slots.iter().all(Option::is_none) {
             debug_assert!(!is_write, "a pipeline without keys may be sent twice");
-            return self.keyless_pipeline(pipe).await;
+            let run = |node: Address| async move {
+                self.server(&node).read_pipe(0, pipe).await.map_err(|e| at(&node, e))
+            };
+            return self.first_of(run).await;
         }
         let mut replies = vec![Value::Nil; commands.len()];
         let mut left: Vec<usize> = (0..commands.len()).collect();
@@ -616,6 +836,16 @@ impl Cluster {
                                 Err(e) => return Err(e),
                             }
                         }
+                        Some(Redirect::Down) if !again => {
+                            let slot = slots[i].unwrap_or_default();
+                            if !std::mem::replace(&mut map_is_read, true) {
+                                let _ = self.new_owner(slot, Some(&node), None).await;
+                            }
+                            match self.map().owner(slot) {
+                                Some(next) if *next != node => left.push(i),
+                                _ => replies[i] = text.map_or(reply, |text| refused(&plain(text))),
+                            }
+                        }
                         Some(Redirect::Ask(to)) if !is_write => {
                             asked.entry(to.clone()).or_default().push(i);
                         }
@@ -633,19 +863,6 @@ impl Cluster {
             left.sort();
         }
         Ok(replies)
-    }
-
-    async fn keyless_pipeline(&self, pipe: &Pipeline) -> Result<Vec<Value>> {
-        let mut nodes = self.map().primaries();
-        nodes.sort_by_key(|node| !self.server(node).is_connected(0));
-        let mut last = no_map(Vec::new());
-        for node in nodes {
-            match self.server(&node).read_pipe(0, pipe).await {
-                Err(e) if was_not_sent(&e) => last = at(&node, e),
-                replies => return replies,
-            }
-        }
-        Err(last)
     }
 
     /// A new connection to the node that serves `key`, for a save.
@@ -668,32 +885,52 @@ impl Cluster {
     /// Whether a save of `key` that ended with `e` can start again, because the key belongs to
     /// another node and nothing was saved.
     pub async fn moved(&self, key: &KvBytes, e: &MantaError) -> Result<bool> {
+        let MantaError::Driver(text) = e else { return Ok(false) };
         let slot = slot_of(&key.0);
-        let node = self.owner(slot).await?;
-        match e {
-            MantaError::Driver(text) => match redirect(text, &node) {
-                Some(Redirect::Moved(to)) if to != node => {
-                    self.new_owner(slot, Some(&node), Some(to)).await.map_err(nothing_written)?;
-                    Ok(true)
-                }
-                // Another command has read the map meanwhile.
-                Some(Redirect::Moved(_)) => Ok(true),
-                _ => Ok(false),
-            },
+        let node = self.map().owner(slot).cloned();
+        match redirect(text, &node.clone().unwrap_or_default()) {
+            Some(Redirect::Moved(to)) if Some(&to) != node.as_ref() => {
+                let next = self.new_owner(slot, node.as_ref(), Some(to)).await;
+                next.map(|_| true).map_err(nothing_written)
+            }
+            // Another command has read the map meanwhile.
+            Some(Redirect::Moved(_)) => Ok(true),
+            Some(Redirect::Down) => {
+                let next = self.new_owner(slot, node.as_ref(), None).await;
+                Ok(next.is_ok_and(|next| Some(next) != node))
+            }
             _ => Ok(false),
         }
     }
 
-    /// Runs `cmd` at every primary that the cluster has now.
+    /// Runs `cmd` at every primary that the cluster has now. A write runs only if it can miss none.
     async fn every(&self, cmd: &Cmd, is_write: bool) -> Result<Vec<(Address, Result<Value>)>> {
-        // An old map could name a node that is a replica now.
-        let map = self.fetch(None).await;
-        let nodes = map.map_err(|e| if is_write { nothing_written(e) } else { e })?.primaries();
-        let run = nodes.into_iter().map(|node| async {
+        let views = self.views(is_write).await;
+        let mut views = views.map_err(|e| if is_write { nothing_written(e) } else { e })?;
+        let run = views.newest()?.map.addresses().into_iter().map(|node| async {
             let reply = self.on(&node, cmd, is_write).await;
             (node, reply)
         });
         Ok(join_all(run).await)
+    }
+
+    /// `name` or a name like it for each primary, in one of its slots.
+    async fn names_everywhere(&self, name: KvBytes) -> Result<Vec<(KvBytes, Option<String>)>> {
+        let map = self.views(true).await?.newest()?.map.clone();
+        let mut left: HashSet<Address> = map.addresses().into_iter().collect();
+        let mut names = Vec::new();
+        let others = (0..u32::MAX).map(|n| in_another_slot(&name, n));
+        for name in std::iter::once(name.clone()).chain(others) {
+            if let Some(node) = map.owner(slot_of(&name.0))
+                && left.remove(node)
+            {
+                names.push((name, Some(self::name(node))));
+            }
+            if left.is_empty() {
+                break;
+            }
+        }
+        Ok(names)
     }
 
     /// The number of keys, or `None` if a node does not tell.
@@ -780,9 +1017,14 @@ impl Cluster {
                      for it. Use redis-cli with the address of the right node"
                 ))
             }
-            // The cluster passes a message on to every node.
-            ("PING" | "ECHO" | "TIME" | "LOLWUT" | "COMMAND" | "PUBLISH", _)
-            | ("ACL", "CAT" | "WHOAMI") => one(self.any(&cmd, is_write).await),
+            // The cluster passes a message on to every node, but not from one that is cut off.
+            ("PUBLISH", _) => {
+                self.views(false).await.map_err(error)?;
+                one(self.any(&cmd, is_write).await)
+            }
+            ("PING" | "ECHO" | "LOLWUT" | "COMMAND", _) | ("ACL", "CAT" | "WHOAMI") => {
+                one(self.any(&cmd, is_write).await)
+            }
             _ => {
                 let replies = finished(&first, self.every(&cmd, is_write).await?, is_write)?;
                 Ok(match first.as_str() {
@@ -802,48 +1044,25 @@ impl Cluster {
                         });
                         Replies::One(Value::Array(keys.collect()))
                     }
+                    // A restore asks whether all its keys have expired.
+                    "TIME" => {
+                        let time = |(_, time): &(Address, Value)| {
+                            from_redis_value::<(u64, u64)>(time.clone()).ok()
+                        };
+                        let latest = replies.into_iter().max_by_key(time);
+                        Replies::One(latest.map_or(Value::Nil, |(_, time)| time))
+                    }
                     _ => Replies::All(replies),
                 })
             }
         }
     }
 
-    /// The lines of `CLUSTER NODES` as `node` tells them.
-    async fn nodes_from(&self, node: &Address) -> Result<Vec<NodeLine>> {
-        let server = self.server(node);
-        let ask = async {
-            let reply = server.read(0, cmd("CLUSTER").arg("NODES")).await;
-            reply.map_err(|e| at(node, e))
-        };
-        let reply = within(self.connector.limits.sentinel, &name(node), ask).await?;
-        let text: String = from_redis_value(reply).map_err(|e| redis_error(e.into()))?;
-        Ok(parse_nodes(&text, node))
-    }
-
     /// Changes when a replica has taken over slots, which may lack the last writes. It stays the
     /// same when slots move between primaries.
     pub async fn takeovers(&self) -> Result<String> {
         let mut seen = self.seen.lock().await;
-        let primaries = self.fetch(None).await?.primaries();
-        let views = join_all(primaries.iter().map(|node| self.nodes_from(node))).await;
-        let mut error = None;
-        // A node that is cut off from the others still believes in an old state. Each takeover
-        // gets a higher epoch.
-        let mut newest: Option<(u64, Vec<NodeLine>)> = None;
-        for view in views {
-            match view {
-                Ok(nodes) => {
-                    let epoch = nodes.iter().map(|node| node.epoch).max().unwrap_or(0);
-                    if newest.as_ref().is_none_or(|(best, _)| epoch > *best) {
-                        newest = Some((epoch, nodes));
-                    }
-                }
-                Err(e) => error = Some(e),
-            }
-        }
-        let Some((_, nodes)) = newest else {
-            return Err(error.unwrap_or_else(|| no_map(Vec::new())));
-        };
+        let nodes = self.views(false).await?.answers.remove(0).nodes;
         if replica_took_over(&seen.nodes, &nodes) {
             seen.takeovers += 1;
         }
@@ -851,44 +1070,35 @@ impl Cluster {
         Ok(seen.takeovers.to_string())
     }
 
-    /// Where keys of `node` are moving to now.
-    async fn moving_to(&self, node: &Address) -> Result<Vec<Address>> {
-        let nodes = self.nodes_from(node).await?;
-        let to: HashSet<&String> = nodes.iter().flat_map(|line| &line.moving_to).collect();
-        Ok(nodes.iter().filter(|n| to.contains(&n.id)).map(|n| n.address.clone()).collect())
-    }
-
     /// The start of a scan. A node comes before those that its keys are moving to: in the other
     /// order, a key could leave a node that is not scanned yet for one that already is. Nodes that
     /// do not answer come last, so that the keys of the others are found first.
     async fn first_cursor(&self) -> Result<ClusterCursor> {
-        let map = self.fetch(None).await?;
-        let primaries = map.primaries();
-        let moves = join_all(primaries.iter().map(|node| self.moving_to(node))).await;
+        let mut views = self.views(false).await?;
+        let map = views.newest()?.map.clone();
         let (mut left, mut silent) = (Vec::new(), Vec::new());
-        for (node, moves) in primaries.into_iter().zip(moves) {
-            match moves {
-                Ok(moves) => left.push((node, moves)),
-                Err(MantaError::Connection(_)) => silent.push(name(&node)),
-                Err(e) => return Err(e),
+        for Node { id, .. } in map.primaries() {
+            match views.of(&id) {
+                Some(view) => left.push((id, view)),
+                None => silent.push(id),
             }
+        }
+        if left.iter().any(|(_, view)| view.moving_to().any(|to| !map.ids().contains(&**to))) {
+            return Err(MantaError::Connection(NEW_NODE.into()));
         }
         let mut order = Vec::new();
         while !left.is_empty() {
-            let receives = |node: &Address| left.iter().any(|(_, moves)| moves.contains(node));
-            let Some(next) = left.iter().position(|(node, _)| !receives(node)) else {
+            let receives = |id: &String| left.iter().any(|(_, v)| v.moving_to().any(|to| to == id));
+            let Some(next) = left.iter().position(|(id, _)| !receives(id)) else {
                 return Err(MantaError::Driver(
                     "the cluster is moving slots between its nodes in both directions, so a scan \
                      could miss keys. Try again when the move has ended"
                         .into(),
                 ));
             };
-            order.push(name(&left.remove(next).0));
+            order.push(left.remove(next).0);
         }
         order.extend(silent);
-        if order.is_empty() {
-            return Err(no_map(Vec::new()));
-        }
         let node = order.remove(0);
         Ok(ClusterCursor { node, cursor: 0, remaining: order, map_hash: map.digest() })
     }
@@ -912,12 +1122,11 @@ impl Cluster {
     async fn scan_from(&self, mut position: ClusterCursor, req: &KvScanRequest) -> Result<Names> {
         let start = Instant::now();
         let mut page = Names::default();
+        let restart = || Names { restart: true, ..Names::default() };
         let mut found = HashSet::new();
         let done = 'nodes: loop {
-            // Only for splitting: the name was made from an address.
-            let node = address(&position.node, &Address::default()).ok_or_else(|| {
-                MantaError::QueryRejected(format!("'{}' is not a node", position.node))
-            })?;
+            let known = self.map().primaries().into_iter().find(|node| node.id == position.node);
+            let Some(Node { address: node, .. }) = known else { return Ok(restart()) };
             let at_node = position.cursor.to_string();
             let mut cursor = Cursor::new(Some(&at_node), SCAN_COUNT, Place::Fixed)?;
             loop {
@@ -925,6 +1134,14 @@ impl Cluster {
                     // The caller gets the keys of the other nodes first. The next page tells why
                     // this one does not answer.
                     Err(MantaError::Connection(_)) if !page.keys.is_empty() => break 'nodes false,
+                    Err(e @ MantaError::Connection(_)) => {
+                        // Its replica may have taken over.
+                        let map = self.fetch(None).await;
+                        return match map.is_ok_and(|map| map.digest() != position.map_hash) {
+                            true => Ok(restart()),
+                            false => Err(e),
+                        };
+                    }
                     reply => reply?,
                 };
                 page.examined += cursor.count as u64;
@@ -938,12 +1155,17 @@ impl Cluster {
                 }
             }
             position.cursor = cursor.at;
+            // Keys may have left this node for one that was scanned before the move began. This
+            // node knows of the move before the others do.
+            let deadline = tokio::time::Instant::now() + self.connector.limits.total;
+            let view = view_from(&self.connector, &self.server(&node), &node, deadline).await?;
+            let missed = |to: &String| !position.remaining.contains(to);
+            if view.map.digest() != position.map_hash
+                || position.cursor == 0 && view.moving_to().any(missed)
+            {
+                return Ok(restart());
+            }
             if position.cursor == 0 {
-                // Keys may have left this node for one that was scanned before the move began.
-                let moves = self.moving_to(&node).await?;
-                if moves.iter().any(|to| !position.remaining.contains(&name(to))) {
-                    return Ok(Names { restart: true, ..Names::default() });
-                }
                 if position.remaining.is_empty() {
                     break true;
                 }
@@ -953,29 +1175,32 @@ impl Cluster {
                 break false;
             }
         };
-        if self.fetch(None).await?.digest() != position.map_hash {
-            return Ok(Names { restart: true, ..Names::default() });
-        }
         page.next = (!done).then(|| position.encode());
         Ok(page)
     }
 }
 
-/// The slot map that `node` gives before `deadline`.
-async fn slots_from(
+/// What `node` says about the cluster before `deadline`.
+async fn view_from(
     connector: &Connector,
     server: &Server,
     node: &Address,
     deadline: tokio::time::Instant,
-) -> Result<SlotMap> {
+) -> Result<View> {
     let addr = name(node);
     let left = deadline.saturating_duration_since(tokio::time::Instant::now());
     if left.is_zero() {
         let why = format!("{addr}: not asked, because the time was up");
         return Err(MantaError::Connection(why));
     }
-    let ask = async { server.read(0, cmd("CLUSTER").arg("SLOTS")).await };
-    let reply = match within(connector.limits.sentinel.min(left), &addr, ask).await {
+    let ask = async {
+        // A move that ends between the two replies is in the second one.
+        let nodes = server.read(0, cmd("CLUSTER").arg("NODES")).await;
+        let slots = server.read(0, cmd("CLUSTER").arg("SLOTS")).await?;
+        Ok((nodes?, slots))
+    };
+    let reply = within(connector.limits.sentinel.min(left), &addr, ask).await;
+    let (nodes, slots) = match reply.map_err(|e| connector.hide_password(e)) {
         Err(e @ MantaError::Auth(_)) => return Err(e),
         Err(MantaError::Driver(m)) if m.contains("cluster support disabled") => {
             return Err(MantaError::Driver(format!(
@@ -983,14 +1208,20 @@ async fn slots_from(
             )));
         }
         Err(e) => return Err(MantaError::Connection(format!("{addr}: {}", error_text(e)))),
-        Ok(reply) => reply,
+        Ok(replies) => replies,
     };
-    let map = SlotMap::parse(reply, node)?;
-    if map.0.is_empty() {
+    let mut map = SlotMap::parse(slots, node)?;
+    if map.ranges.is_empty() {
         let why = format!("{addr}: the node knows no slots. It may not have joined the cluster");
         return Err(MantaError::Driver(why));
     }
-    Ok(map)
+    let nodes: String = from_redis_value(nodes)
+        .map_err(|_| MantaError::Driver("the reply to CLUSTER NODES is unexpected".into()))?;
+    let nodes = parse_nodes(&nodes);
+    // A node without slots can have a higher epoch and leave the cluster.
+    let serving = nodes.iter().filter(|node| !node.slots.is_empty());
+    map.epoch = serving.map(|node| node.epoch).max().unwrap_or(0);
+    Ok(View { map, nodes })
 }
 
 fn no_map(failures: Vec<String>) -> MantaError {
@@ -1039,7 +1270,7 @@ fn finished(
     if done.is_empty() && failed.iter().all(|(_, e)| e.to_string() == first.to_string()) {
         return Err(failed.remove(0).1);
     }
-    let lost = failed.iter().any(|(_, e)| matches!(e, MantaError::Connection(_)));
+    let connection = failed.iter().any(|(_, e)| matches!(e, MantaError::Connection(_)));
     let why: Vec<String> = failed
         .into_iter()
         .map(|(node, e)| {
@@ -1056,13 +1287,13 @@ fn finished(
             let done = done.join(", ");
             let text = format!("`{command}` ran on {done}, but not on every node. {why}");
             // The screens treat it like a change whose result is not known.
-            match is_write && !lost {
+            match is_write && !text.contains(MAYBE_SAVED) {
                 true => format!("{text}. Some of the change {MAYBE_SAVED}"),
                 false => text,
             }
         }
     };
-    Err(if lost { MantaError::Connection(text) } else { MantaError::Driver(text) })
+    Err(if connection { MantaError::Connection(text) } else { MantaError::Driver(text) })
 }
 
 /// The servers of one connection.
@@ -1173,6 +1404,30 @@ impl Pool {
         }
     }
 
+    /// See [`DriverAdapter::kv_names_everywhere`](manta_core::driver::DriverAdapter).
+    pub async fn names_everywhere(
+        &self,
+        db: u32,
+        name: KvBytes,
+    ) -> Result<Vec<(KvBytes, Option<String>)>> {
+        match self {
+            Self::One(_) => Ok(vec![(name, None)]),
+            Self::Cluster(cluster) => only_db_0(db, cluster)?.names_everywhere(name).await,
+        }
+    }
+
+    /// The refusal of a write to `key`, with the node that serves it.
+    pub fn refused_at(&self, key: &KvBytes, why: String) -> String {
+        let node = match self {
+            Self::One(_) => None,
+            Self::Cluster(cluster) => cluster.owner_name(key),
+        };
+        match node {
+            Some(node) if !why.contains(&node) => format!("{why} ({node})"),
+            _ => why,
+        }
+    }
+
     /// Whether every key of `keys` is in the same slot, if that matters.
     pub fn share_a_slot<'a>(&self, keys: impl IntoIterator<Item = &'a KvBytes>) -> bool {
         let mut slots = keys.into_iter().map(|key| slot_of(&key.0));
@@ -1225,6 +1480,7 @@ mod tests {
     struct Nodes {
         ports: Vec<u16>,
         mocks: Vec<Mock>,
+        listeners: Vec<tokio::task::JoinHandle<()>>,
         view: View,
     }
 
@@ -1232,13 +1488,18 @@ mod tests {
         async fn new(primaries: usize, extra: usize) -> Self {
             let mut servers = Vec::new();
             for _ in 0..primaries + extra {
-                let (port, mock, _) = spawn_mock_redis().await;
-                mock.clear();
-                servers.push((port, mock));
+                let server = spawn_mock_redis().await;
+                server.1.clear();
+                servers.push(server);
             }
             // A scan visits them in this order.
-            servers.sort_by_key(|(port, _)| *port);
-            let (ports, mocks): (Vec<u16>, Vec<Mock>) = servers.into_iter().unzip();
+            servers.sort_by_key(|(port, ..)| *port);
+            let (mut ports, mut mocks, mut listeners) = (Vec::new(), Vec::new(), Vec::new());
+            for (port, mock, listener) in servers {
+                ports.push(port);
+                mocks.push(mock);
+                listeners.push(listener);
+            }
             let size = 16384 / primaries;
             let node = |(i, port): (usize, &u16)| {
                 let last = if i + 1 == primaries { 16383 } else { (i + 1) * size - 1 };
@@ -1258,7 +1519,7 @@ mod tests {
             for (port, mock) in ports.iter().zip(&mocks) {
                 mock.join(*port, &view);
             }
-            Self { ports, mocks, view }
+            Self { ports, mocks, listeners, view }
         }
 
         async fn connect(&self) -> RedisDriver {
@@ -1278,6 +1539,19 @@ mod tests {
                 nodes[to].replica_of = None;
                 nodes[from].replica_of = Some(nodes[to].port);
             });
+        }
+
+        /// `node` no longer reaches the others. It keeps what it believes, and refuses every key.
+        fn cut_off(&self, node: usize) {
+            self.stay_behind(node);
+            self.mocks[node].refuse_every_key();
+        }
+
+        /// `node` does not hear of what [`Self::change`] changes from now on.
+        fn stay_behind(&self, node: usize) {
+            let old = View::default();
+            *old.lock().unwrap() = self.view.lock().unwrap().clone();
+            self.mocks[node].join(self.ports[node], &old);
         }
 
         fn sent(&self, node: usize, line: &str) -> usize {
@@ -1386,11 +1660,11 @@ mod tests {
     fn node_lines_are_read_with_moves_and_flags() {
         let text = "a :7000@17000,host myself,master - 0 0 3 connected 0-5 9 [9->-b] [77-<-b]\n\
                     b h2:7001@17001 slave,fail? a 0 0 4 connected\n";
-        let nodes = parse_nodes(text, &("h1".into(), 7000));
-        assert_eq!(nodes[0].address, ("h1".to_string(), 7000));
+        let nodes = parse_nodes(text);
         assert_eq!((&nodes[0].slots, nodes[0].epoch), (&vec![(0, 5), (9, 9)], 3));
         assert_eq!(nodes[0].moving_to, ["b"]);
         assert!(nodes[0].is_primary && !nodes[1].is_primary);
+        assert!(nodes[0].is_me && !nodes[0].fails && !nodes[1].is_me && nodes[1].fails);
     }
 
     #[tokio::test]
@@ -1814,8 +2088,8 @@ mod tests {
             let next = page.next_cursor.map(|c| ClusterCursor::decode(&c).unwrap().node);
             (page.restart, next)
         };
-        let first = format!("127.0.0.1:{}", nodes.ports[0]);
-        let second = format!("127.0.0.1:{}", nodes.ports[1]);
+        let first = format!("id{}", nodes.ports[0]);
+        let second = format!("id{}", nodes.ports[1]);
         for key in [key_in(0, 2), key_in(1, 2)] {
             drv.execute_write("db0", &format!("SET {key} 1")).await.unwrap();
         }
@@ -1894,6 +2168,361 @@ mod tests {
         // The same refusal of all nodes is that of one server.
         nodes.mocks.iter().for_each(|mock| mock.answer_once("FLUSHDB", "-ERR syntax"));
         assert!(error_of(&drv, "FLUSHDB").await.ends_with("ERR syntax"));
+    }
+
+    /// Three primaries, and the replica of the first has taken over while the first was cut off.
+    async fn after_a_cut() -> (Nodes, RedisDriver) {
+        let nodes = Nodes::new(3, 1).await;
+        nodes.change(|nodes| nodes[3].replica_of = Some(nodes[0].port));
+        let drv = nodes.connect().await;
+        // An open connection to the node that is cut off then.
+        drv.kv_describe("db0", &bytes(&key_in(0, 3))).await.unwrap();
+        nodes.cut_off(0);
+        nodes.fail_over(0, 3);
+        (nodes, drv)
+    }
+
+    #[tokio::test]
+    async fn a_change_for_every_primary_follows_the_newest_view() {
+        let (nodes, drv) = after_a_cut().await;
+        let key = key_in(0, 3);
+        nodes.mocks[3].insert(&key, "string", "1");
+        let flushed = drv.execute_write("db0", "FLUSHDB").await.unwrap();
+        let mut ports = nodes.ports[1..].to_vec();
+        ports.sort();
+        let ran: Vec<String> = ports.iter().map(|port| format!("OK|127.0.0.1:{port}")).collect();
+        assert_eq!(rows(&flushed), ran);
+        assert!(!nodes.mocks[3].holds(&key));
+        assert_eq!(nodes.sent(0, "FLUSHDB"), 0);
+        // The same for a question.
+        assert_eq!(rows(&drv.execute_read("db0", "INFO", Some(1)).await.unwrap()).len(), 3);
+        assert_eq!(nodes.sent(0, "INFO"), 0);
+        // A message would reach nobody else.
+        let (nodes, drv) = after_a_cut().await;
+        let _ = drv.execute_write("db0", "PUBLISH c m").await;
+        assert_eq!(nodes.sent(0, "PUBLISH c m"), 0);
+        assert_eq!((1..4).map(|node| nodes.sent(node, "PUBLISH c m")).sum::<usize>(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_change_that_could_miss_a_primary_is_refused() {
+        let flushes = |nodes: &Nodes| (0..4).map(|node| nodes.sent(node, "FLUSHDB")).sum::<usize>();
+        let refused = async |nodes: &Nodes, drv: &RedisDriver, why: &str| {
+            let error = error_of(drv, "FLUSHDB").await;
+            assert!(error.contains(why) && error.contains("nothing was written"), "{error}");
+            assert!(!error.contains(MAYBE_SAVED), "{error}");
+            assert_eq!(flushes(nodes), 0, "{why}");
+        };
+        // The new primary cannot be asked.
+        let (nodes, drv) = after_a_cut().await;
+        let dead = closed_port().await;
+        nodes.change(|nodes| nodes[3].port = dead);
+        refused(&nodes, &drv, &dead.to_string()).await;
+
+        // One primary has not heard of the takeover.
+        let nodes = Nodes::new(3, 1).await;
+        let drv = nodes.connect().await;
+        nodes.stay_behind(2);
+        nodes.fail_over(0, 3);
+        refused(&nodes, &drv, "do not agree").await;
+        nodes.mocks[2].join(nodes.ports[2], &nodes.view);
+        drv.execute_write("db0", "FLUSHDB").await.unwrap();
+
+        // The first keys of a node that has no slots yet.
+        let nodes = Nodes::new(3, 1).await;
+        let drv = nodes.connect().await;
+        nodes.change(|nodes| nodes[1].moving = vec![(6000, nodes[3].port)]);
+        refused(&nodes, &drv, "has no slots yet").await;
+
+        // Nobody has taken over yet, but the others no longer reach a primary.
+        let nodes = Nodes::new(3, 1).await;
+        let drv = nodes.connect().await;
+        let seen = nodes.ports[..3].iter().enumerate().map(|(i, port)| {
+            let flags = if i == 0 { "master,fail?" } else { "master" };
+            let (from, to) = (i * 5461, if i == 2 { 16383 } else { i * 5461 + 5460 });
+            format!("id{port} 127.0.0.1:{port}@1 {flags} - 0 0 {} connected {from}-{to}\n", i + 1)
+        });
+        let seen: String = seen.collect();
+        let me = format!("id{0} 127.0.0.1:{0}@1 ", nodes.ports[1]);
+        let seen = seen.replace(&me, &format!("{me}myself,"));
+        let reply = format!("${}\r\n{seen}", seen.len());
+        always(&nodes.mocks[1], "CLUSTER NODES".into(), reply);
+        refused(&nodes, &drv, "does not reach").await;
+    }
+
+    #[tokio::test]
+    async fn a_node_that_is_cut_off_does_not_hide_the_new_owner() {
+        let (nodes, drv) = after_a_cut().await;
+        let key = key_in(0, 3);
+        let incr = format!("INCR {key}");
+        drv.execute_write("db0", &incr).await.unwrap();
+        assert_eq!((nodes.sent(0, &incr), nodes.sent(3, &incr)), (1, 1));
+        assert_eq!(nodes.mocks[3].value(&key), "1");
+        let page = drv.kv_scan("db0", all(None, 100)).await.unwrap();
+        assert_eq!(found(&page), std::slice::from_ref(&key));
+
+        // A pipeline and a save as well.
+        let (nodes, drv) = after_a_cut().await;
+        nodes.mocks[3].insert(&key, "string", "old");
+        assert!(drv.kv_describe("db0", &bytes(&key)).await.unwrap().is_some());
+        assert_eq!(nodes.sent(0, &format!("TYPE {key}")), 2);
+        let (nodes, drv) = after_a_cut().await;
+        nodes.mocks[3].insert(&key, "string", "old");
+        let saved = drv.kv_apply("db0", set_string(&key)).await.unwrap();
+        assert_eq!((saved, nodes.sent(0, "EXEC")), (KvApplyOutcome::Applied, 0));
+        assert_eq!(nodes.mocks[3].value(&key), "new");
+
+        // Without another owner, nothing is sent again.
+        let nodes = Nodes::new(2, 0).await;
+        let drv = nodes.connect().await;
+        nodes.mocks[0].refuse_every_key();
+        let incr = format!("INCR {}", key_in(0, 2));
+        let error = error_of(&drv, &incr).await;
+        assert!(error.contains("CLUSTERDOWN") && error.contains("did not run"), "{error}");
+        assert_eq!(nodes.sent(0, &incr) + nodes.sent(1, &incr), 1);
+    }
+
+    #[tokio::test]
+    async fn a_change_that_ran_on_some_nodes_may_have_been_saved() {
+        let nodes = Nodes::new(1, 0).await;
+        let drv = nodes.connect().await;
+        let Pool::Cluster(cluster) = &drv.pool else { panic!() };
+        let dead = ("127.0.0.1".to_string(), closed_port().await);
+        let refused = cluster.on(&dead, &cmd("FLUSHDB"), true).await;
+        assert!(was_not_sent(refused.as_ref().unwrap_err()));
+        let done = (("127.0.0.1".to_string(), nodes.ports[0]), Ok(Value::Okay));
+        let error = finished("FLUSHDB", vec![done, (dead, refused)], true).unwrap_err();
+        assert!(error.to_string().contains(MAYBE_SAVED), "{error}");
+    }
+
+    /// `cluster-preferred-endpoint-type` changes one of the two replies about the nodes.
+    #[tokio::test]
+    async fn a_scan_works_while_nodes_announce_other_hosts() {
+        for host in ["localhost", "?", ""] {
+            let nodes = Nodes::new(2, 0).await;
+            nodes.mocks.iter().for_each(|mock| mock.announce(host));
+            for (part, mock) in nodes.mocks.iter().enumerate() {
+                mock.insert(&key_in(part, 2), "string", "1");
+            }
+            let options = EngineOptions::Redis {
+                topology: KvTopology::Cluster,
+                extra_nodes: vec![format!("localhost:{}", nodes.ports[0])],
+                sentinel_master: None,
+                sentinel_uses_auth: false,
+                key_separator: None,
+            };
+            let secrets = ResolvedSecrets::default();
+            let drv = connect_with(closed_port().await, secrets, Some(options)).await.unwrap();
+            let before = drv.kv_primary("db0").await.unwrap();
+            nodes.change(|nodes| nodes[1].moving = vec![(9000, nodes[0].port)]);
+            let page = drv.kv_scan("db0", all(None, 100)).await.unwrap();
+            assert_eq!((found(&page).len(), page.restart), (2, false), "{host}");
+            assert_eq!(drv.kv_primary("db0").await.unwrap(), before, "{host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn time_is_asked_of_every_primary() {
+        let nodes = Nodes::new(2, 0).await;
+        let drv = nodes.connect().await;
+        nodes.mocks[1].answer_once("TIME", "*2\r\n$4\r\n2000\r\n$1\r\n7");
+        let time = drv.execute_read("db0", "TIME", None).await.unwrap();
+        assert_eq!(rows(&time), ["0|2000", "1|7"]);
+        assert_eq!((nodes.sent(0, "TIME"), nodes.sent(1, "TIME")), (1, 1));
+        let dead = closed_port().await;
+        nodes.change(|nodes| nodes[1].port = dead);
+        let error = drv.execute_read("db0", "TIME", None).await.unwrap_err().to_string();
+        assert!(error.contains(&dead.to_string()), "{error}");
+    }
+
+    #[tokio::test]
+    async fn every_primary_gets_a_name_of_its_own() {
+        let nodes = Nodes::new(3, 0).await;
+        // One node has a single slot.
+        nodes.change(|nodes| {
+            nodes[0].slots = vec![(7, 7)];
+            nodes[1].slots = vec![(0, 6), (8, 10922)];
+        });
+        let drv = nodes.connect().await;
+        for start in ["user:1:check", "a{b}c:check", "a{}c:check", "a{b:check"] {
+            let names = drv.kv_names_everywhere("db0", bytes(start)).await.unwrap();
+            assert!(names.iter().any(|(name, _)| *name == bytes(start)), "{names:?}");
+            let mut asked: Vec<String> = Vec::new();
+            for (name, node) in names {
+                let part = start.split('{').next().unwrap();
+                assert!(name.display().starts_with(part), "{name:?}");
+                let command = format!("SET {} 1", name.to_token());
+                drv.execute_write("db0", &command).await.unwrap();
+                let holds = nodes.mocks.iter().position(|mock| mock.holds(&name.display()));
+                let port = nodes.ports[holds.unwrap()];
+                assert_eq!(node, Some(format!("127.0.0.1:{port}")));
+                asked.extend(node);
+            }
+            asked.sort();
+            asked.dedup();
+            assert_eq!(asked.len(), 3, "{start}");
+        }
+        let dead = closed_port().await;
+        nodes.change(|nodes| nodes[1].port = dead);
+        let error = drv.kv_names_everywhere("db0", bytes("a")).await.unwrap_err().to_string();
+        assert!(error.contains(&dead.to_string()), "{error}");
+
+        let (single, mock, _) = spawn_mock_redis().await;
+        let drv = connect_with(single, ResolvedSecrets::default(), None).await.unwrap();
+        let before = mock.commands().len();
+        let names = drv.kv_names_everywhere("db0", bytes("a")).await.unwrap();
+        assert_eq!((names, mock.commands().len()), (vec![(bytes("a"), None)], before));
+    }
+
+    #[tokio::test]
+    async fn a_refused_key_of_a_restore_names_its_node() {
+        let nodes = Nodes::new(2, 0).await;
+        let drv = nodes.connect().await;
+        let refusal = &b"-ERR DUMP payload version or checksum are wrong\r\n"[..];
+        let refuse = |c: &[String]| (c[0] == "RESTORE").then(|| (refusal.to_vec(), NO_DELAY));
+        nodes.mocks[1].script(refuse);
+        let key = bytes(&key_in(1, 2));
+        let entry = KvDumpEntry { key, expire_at_ms: None, payload: b"x".into() };
+        let outcome = drv.kv_restore("db0", &[entry], false).await.unwrap();
+        let why = &outcome.failed[0].1;
+        assert!(why.starts_with("ERR DUMP payload version"), "{why}");
+        assert!(why.ends_with(&format!("(127.0.0.1:{})", nodes.ports[1])), "{why}");
+    }
+
+    #[tokio::test]
+    async fn an_older_map_does_not_replace_a_newer_one() {
+        let (nodes, drv) = after_a_cut().await;
+        let key = key_in(0, 3);
+        let incr = format!("INCR {key}");
+        drv.execute_write("db0", &incr).await.unwrap();
+        let Pool::Cluster(cluster) = &drv.pool else { panic!() };
+        let new_primary = ("127.0.0.1".to_string(), nodes.ports[3]);
+        let slot = slot_of(key.as_bytes());
+        assert_eq!(cluster.map().owner(slot), Some(&new_primary));
+        cluster.fetch(Some(("127.0.0.1".into(), nodes.ports[0]))).await.unwrap();
+        assert_eq!(cluster.map().owner(slot), Some(&new_primary));
+        // Only the node that is behind answers.
+        let dead = closed_port().await;
+        nodes.change(|nodes| nodes.iter_mut().for_each(|node| node.port = dead));
+        for mock in &nodes.mocks[1..] {
+            always(mock, "CLUSTER SLOTS".into(), "-LOADING Redis is loading".into());
+        }
+        let error = drv.kv_primary("db0").await.unwrap_err().to_string();
+        assert!(error.contains("cannot be asked"), "{error}");
+        assert!(drv.kv_scan("db0", all(None, 10)).await.is_err());
+    }
+
+    /// Epochs can only fall when somebody has set up the cluster again.
+    #[tokio::test]
+    async fn a_new_cluster_at_the_old_addresses_is_used() {
+        let nodes = Nodes::new(2, 0).await;
+        nodes.change(|nodes| nodes[1].epoch = 50);
+        let drv = nodes.connect().await;
+        nodes.change(|nodes| {
+            let slots = std::mem::take(&mut nodes[1].slots);
+            nodes[0].slots.extend(slots);
+        });
+        drv.execute_write("db0", &format!("SET {} 1", key_in(1, 2))).await.unwrap();
+        assert!(nodes.mocks[0].holds(&key_in(1, 2)));
+    }
+
+    /// The other nodes hear later that a move has ended.
+    #[tokio::test]
+    async fn the_scanned_node_tells_whether_its_slots_moved() {
+        let nodes = Nodes::new(2, 0).await;
+        let drv = nodes.connect().await;
+        for (part, mock) in nodes.mocks.iter().enumerate() {
+            mock.insert(&key_in(part, 2), "string", "1");
+        }
+        let page = drv.kv_scan("db0", all(None, 1)).await.unwrap();
+        nodes.stay_behind(0);
+        nodes.change(|nodes| {
+            nodes[0].slots.push((8192, 9000));
+            nodes[1].slots = vec![(9001, 16383)];
+        });
+        // The open connection to the node that is behind comes first.
+        let page = drv.kv_scan("db0", all(page.next_cursor, 100)).await.unwrap();
+        assert!(page.restart, "{page:?}");
+    }
+
+    #[tokio::test]
+    async fn a_scan_starts_again_when_a_replica_replaces_a_dead_node() {
+        let nodes = Nodes::new(2, 1).await;
+        let drv = nodes.connect().await;
+        nodes.mocks[0].insert(&key_in(0, 2), "string", "1");
+        nodes.listeners[1].abort();
+        nodes.mocks[1].hang_up_after("CLUSTER SLOTS");
+        let page = drv.kv_scan("db0", all(None, 1)).await.unwrap();
+        nodes.fail_over(1, 2);
+        let next = drv.kv_scan("db0", all(page.next_cursor, 1)).await.unwrap();
+        assert!(next.restart, "{next:?}");
+    }
+
+    #[tokio::test]
+    async fn keys_that_move_to_an_empty_node_stop_a_scan() {
+        let nodes = Nodes::new(2, 1).await;
+        let drv = nodes.connect().await;
+        nodes.change(|nodes| nodes[1].moving = vec![(9000, nodes[2].port)]);
+        let error = drv.kv_scan("db0", all(None, 1)).await.unwrap_err().to_string();
+        assert!(error.contains("has no slots yet"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_schema_waits_for_a_scan_that_finds_the_map_unchanged() {
+        let nodes = Nodes::new(2, 0).await;
+        let drv = nodes.connect().await;
+        nodes.mocks[0].insert("user:1", "string", "1");
+        // The slots change during the first two scans.
+        let view = nodes.view.clone();
+        let mut scans = 0;
+        nodes.mocks[1].script(move |c| {
+            if c[0] == "SCAN" {
+                scans += 1;
+                if scans <= 2 {
+                    let mut nodes = view.lock().unwrap();
+                    nodes[1].slots[0].0 += 1;
+                    nodes[0].slots[0].1 += 1;
+                }
+            }
+            None
+        });
+        let schema = drv.get_schema("db0", None).await.unwrap();
+        let names: Vec<&str> = schema.objects.iter().map(|object| &*object.name).collect();
+        assert_eq!(names, ["*", "user:*"]);
+    }
+
+    #[tokio::test]
+    async fn a_node_that_repeats_the_password_is_not_quoted() {
+        let nodes = Nodes::new(1, 0).await;
+        let refusal = "-ERR no, user default pass s3cret-word".to_string();
+        always(&nodes.mocks[0], "CLUSTER SLOTS".into(), refusal);
+        let secrets =
+            ResolvedSecrets { password: Some("s3cret-word".into()), ..Default::default() };
+        let error = connect_with(nodes.ports[0], secrets, Some(options(&[]))).await.err().unwrap();
+        assert!(!error.to_string().contains("s3cret-word"), "{error}");
+    }
+
+    /// The node stops between the question about the primaries and the change.
+    #[tokio::test]
+    async fn a_node_that_stops_before_a_change_leaves_a_half_done_one() {
+        let nodes = Nodes::new(2, 0).await;
+        let drv = nodes.connect().await;
+        drv.kv_describe("db0", &bytes(&key_in(1, 2))).await.unwrap();
+        nodes.listeners[1].abort();
+        nodes.mocks[1].hang_up_after("CLUSTER SLOTS");
+        let error = error_of(&drv, "FLUSHDB").await;
+        let ran = format!("`FLUSHDB` ran on 127.0.0.1:{}", nodes.ports[0]);
+        assert!(error.contains(&ran) && error.contains(MAYBE_SAVED), "{error}");
+        assert_eq!((nodes.sent(0, "FLUSHDB"), nodes.sent(1, "FLUSHDB")), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_lost_save_is_not_called_not_run() {
+        let nodes = Nodes::new(2, 0).await;
+        nodes.change(|nodes| nodes[1].slots.clear());
+        let drv = nodes.connect().await;
+        let lost = MantaError::Connection(format!("the change {MAYBE_SAVED}"));
+        assert!(!drv.pool.moved(&bytes(&key_in(1, 2)), &lost).await.unwrap());
     }
 
     #[tokio::test]

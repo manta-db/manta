@@ -20,7 +20,7 @@ use manta_core::driver::{
 };
 use manta_core::keyvalue::{
     KvApplyOutcome, KvBytes, KvDumpEntry, KvItems, KvKeyChange, KvOp, KvReadRequest, KvScanRequest,
-    KvTopology, KvType, KvValuePage, deleted_despite, parse_node,
+    KvTopology, KvType, KvValuePage, MAYBE_SAVED, deleted_despite, parse_node,
 };
 use manta_drivers::redis::{RedisDriver, resolve_primary};
 use manta_drivers::ssh::SshTunnelManager;
@@ -56,11 +56,18 @@ async fn connect_to((host, port): (String, u16), user: Option<&str>) -> RedisDri
 }
 
 async fn connect_with(cfg: &ConnectionConfig, secrets: &ResolvedSecrets) -> RedisDriver {
+    try_connect(cfg, secrets).await.expect("connect")
+}
+
+async fn try_connect(
+    cfg: &ConnectionConfig,
+    secrets: &ResolvedSecrets,
+) -> manta_core::Result<RedisDriver> {
     let ssh = Arc::new(SshTunnelManager::new(
         Vec::new(),
         std::env::temp_dir().join("manta-redis-live-kh"),
     ));
-    RedisDriver::connect(cfg, secrets, ssh).await.expect("connect")
+    RedisDriver::connect(cfg, secrets, ssh).await
 }
 
 /// What happens on the server while a save is under way.
@@ -1344,8 +1351,11 @@ async fn live_sentinel_failover() {
         reply.is_ok_and(|r| format!("{:?}", r.rows).contains(&format!("{role:?}")))
     };
     let becomes_replica = async |server: &(String, u16)| {
+        let mut cfg = ConnectionConfig::new("redis-live", EngineKind::Redis, EnvTag::Local);
+        (cfg.host, cfg.port) = (Some(server.0.clone()), Some(server.1));
         eventually("the old primary is not demoted", async || {
-            let old = connect_to(server.clone(), None).await;
+            // It drops new clients too at the moment of the demotion.
+            let old = try_connect(&cfg, &ResolvedSecrets::default()).await.ok()?;
             has_role(&old, "slave").await.then_some(())
         })
         .await;
@@ -1391,7 +1401,10 @@ async fn live_sentinel_failover() {
         }
     };
     let (old, (restored, error)) = tokio::join!(fail_over(), restore);
-    assert!(error.contains("was not written"), "{error}");
+    // Refused by the old primary, sent to no server because none could be found (which the question
+    // for the time tells without "nothing was written"), or sent without an answer.
+    let known = ["was not written", "Sentinel led to no primary", MAYBE_SAVED];
+    assert!(known.iter().any(|text| error.contains(text)), "{error}");
     assert_eq!(primary, Some(format!("{}:{}", old.0, old.1)));
     assert_ne!(drv.kv_primary(DB).await.unwrap(), primary);
     becomes_replica(&old).await;

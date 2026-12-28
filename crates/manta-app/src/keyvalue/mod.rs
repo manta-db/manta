@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use manta_core::connection::EnvTag;
 use manta_core::driver::{DriverAdapter, QueryResult, Value};
@@ -140,6 +141,7 @@ pub async fn delete_matching(
 ) -> Result<u64> {
     let mut deleted = 0;
     let mut cursor = None;
+    let mut restarts = 0;
     let mut stopped = move |deleted| {
         progress(deleted);
         stop.load(Ordering::SeqCst)
@@ -183,6 +185,21 @@ pub async fn delete_matching(
             stopped(deleted);
             return Ok(deleted);
         }
+        restarts = if page.restart { restarts + 1 } else { 0 };
+        wait_for_cluster(restarts, || stopped(deleted)).await;
+    }
+}
+
+/// Waits after the scan of a cluster had to start again `restarts` times in a row, longer each
+/// time, because a slot can move for minutes. Ends when `stopped`.
+pub(crate) async fn wait_for_cluster(restarts: u32, mut stopped: impl FnMut() -> bool) {
+    const STEP: Duration = Duration::from_millis(50);
+    let steps = if restarts == 0 { 0 } else { (1 << restarts.min(5)).min(20) };
+    for _ in 0..steps {
+        if stopped() {
+            return;
+        }
+        tokio::time::sleep(STEP).await;
     }
 }
 
@@ -310,7 +327,8 @@ pub fn flush_history(database: &str, keys: Option<u64>, lost: bool) -> String {
     }
 }
 
-/// How many keys a flush deleted whose answer never came: all or none.
+/// How many keys a flush deleted that did not end well. A single server deletes all or none, but
+/// the nodes of a cluster can differ.
 pub fn flush_unknown(keys: Option<u64>) -> String {
     let of = keys.map_or(String::new(), |keys| format!(" of {}", thousands(keys)));
     format!("At least 0{of} keys were deleted.")
@@ -895,6 +913,21 @@ mod tests {
         (driver.pages[0].next_cursor, driver.pages[0].restart) = (None, true);
         assert_eq!(driver.run(|_| false).await.0.unwrap(), 2);
         assert_eq!(*driver.cursors.lock().unwrap(), [None, None]);
+    }
+
+    #[tokio::test]
+    async fn a_scan_that_starts_again_waits_longer_each_time() {
+        let waits = async |restarts, stopped| {
+            let started = std::time::Instant::now();
+            wait_for_cluster(restarts, || stopped).await;
+            started.elapsed()
+        };
+        let short = Duration::from_millis(40);
+        assert!(waits(0, false).await < short);
+        let (first, second) = (waits(1, false).await, waits(2, false).await);
+        assert!(first >= 2 * short && second >= first + short, "{first:?} {second:?}");
+        assert!(waits(30, false).await >= Duration::from_secs(1));
+        assert!(waits(30, true).await < short);
     }
 
     #[tokio::test]

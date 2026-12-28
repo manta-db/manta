@@ -971,7 +971,10 @@ impl RedisDriver {
             match refusal(&reply) {
                 None => outcome.restored += 1,
                 Some(why) if why.starts_with("BUSYKEY") => outcome.skipped += 1,
-                Some(why) => outcome.failed.push((entry.key.clone(), why)),
+                Some(why) => {
+                    let why = self.pool.refused_at(&entry.key, why);
+                    outcome.failed.push((entry.key.clone(), why));
+                }
             }
         }
         Ok(outcome)

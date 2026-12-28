@@ -68,6 +68,11 @@ pub(super) struct Mock {
     metadata_batch: Arc<AtomicUsize>,
     /// The own port and the view of a node in cluster mode.
     cluster: Arc<Mutex<Option<(u16, View)>>>,
+    /// The host of every node in `CLUSTER SLOTS` and `MOVED`, if it is not the address that
+    /// `CLUSTER NODES` tells.
+    endpoint: Arc<Mutex<Option<&'static str>>>,
+    /// Every key is refused, as a node does that does not reach most of the others.
+    down: Arc<AtomicBool>,
     connections: Arc<AtomicUsize>,
     open_connections: Arc<AtomicUsize>,
 }
@@ -110,6 +115,14 @@ impl Mock {
         *self.cluster.lock().unwrap() = Some((port, view.clone()));
     }
 
+    pub fn announce(&self, host: &'static str) {
+        *self.endpoint.lock().unwrap() = Some(host);
+    }
+
+    pub fn refuse_every_key(&self) {
+        self.down.store(true, Ordering::SeqCst);
+    }
+
     pub fn holds(&self, key: &str) -> bool {
         self.store.lock().unwrap().contains_key(key)
     }
@@ -122,6 +135,7 @@ impl Mock {
     fn cluster_reply(&self, args: &[Vec<u8>], asking: bool) -> Option<Vec<u8>> {
         let (port, view) = self.cluster.lock().unwrap().clone()?;
         let nodes = view.lock().unwrap();
+        let host = self.endpoint.lock().unwrap().unwrap_or("127.0.0.1");
         let args: Vec<KvBytes> = args.iter().cloned().map(KvBytes).collect();
         let word = |i: usize| args.get(i).map(|a| a.display().to_uppercase()).unwrap_or_default();
         match (word(0).as_str(), word(1).as_str()) {
@@ -133,9 +147,9 @@ impl Mock {
                             format!(":{from}\r\n").into_bytes(),
                             format!(":{to}\r\n").into_bytes(),
                             array(&[
-                                bulk(b"127.0.0.1"),
+                                bulk(host.as_bytes()),
                                 format!(":{}\r\n", node.port).into_bytes(),
-                                bulk(b"id"),
+                                bulk(format!("id{}", node.port).as_bytes()),
                             ]),
                         ]));
                     }
@@ -178,12 +192,15 @@ impl Mock {
             let refusal = &b"-CROSSSLOT Keys in request don't hash to the same slot\r\n"[..];
             return Some(refusal.to_vec());
         }
+        if self.down.load(Ordering::SeqCst) {
+            return Some(b"-CLUSTERDOWN The cluster is down\r\n".to_vec());
+        }
         let number = (0..).find(|n| Slot::new(*n) == Some(first)).unwrap();
         let serves = |node: &&MockNode| node.slots.iter().any(|(a, b)| (*a..=*b).contains(&number));
         match nodes.iter().find(serves) {
             Some(node) if node.port == port || asking => None,
             Some(node) => {
-                Some(format!("-MOVED {number} 127.0.0.1:{}\r\n", node.port).into_bytes())
+                Some(format!("-MOVED {number} {host}:{}\r\n", node.port).into_bytes())
             }
             None => Some(b"-CLUSTERDOWN Hash slot not served\r\n".to_vec()),
         }
