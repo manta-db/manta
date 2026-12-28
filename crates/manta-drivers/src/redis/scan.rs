@@ -13,8 +13,8 @@ use manta_core::{MantaError, Result};
 use tokio::sync::mpsc::Sender;
 
 use super::apply::{FIELD_TTL_COMMANDS, field_ttl_command, field_ttls};
-use super::cluster::{Cluster, Pool, only_db_0};
-use super::connect::{Primary, lock, other_server, redis_error};
+use super::cluster::{Pool, only_db_0};
+use super::connect::{Process, other_server, redis_error};
 use super::reply::{bytes_cell, json, object};
 use super::{COLLECTION_ITEM_CAP, RedisDriver, missing_key};
 
@@ -41,37 +41,8 @@ pub(super) const VALUE_BATCH: usize = 100;
 const WHOLE_COUNT: usize = 1000;
 
 type Pair = (Vec<u8>, Vec<u8>);
-
-/// Who answers the commands of a cursor, which means nothing on another server.
-pub(super) enum Place<'a> {
-    /// The primary that Sentinel named last, if there is one.
-    Primary(&'a Primary),
-    /// The node of a cluster that serves this key.
-    Owner(&'a Cluster, &'a KvBytes),
-    /// The caller sends every command to the same server.
-    Fixed,
-}
-
-impl Place<'_> {
-    fn server(&self) -> Option<String> {
-        match self {
-            Self::Primary(primary) => server_name(primary),
-            Self::Owner(cluster, key) => cluster.owner_name(key),
-            Self::Fixed => None,
-        }
-    }
-
-    fn has_changed(&self) -> MantaError {
-        match self {
-            Self::Primary(_) | Self::Fixed => other_server(),
-            Self::Owner(..) => MantaError::Connection(
-                "the cluster moved this key to another node, so reading it cannot go on. Refresh \
-                 to start again"
-                    .into(),
-            ),
-        }
-    }
-}
+/// A reply and the process that sent it.
+type Sent = (Reply, Process);
 
 /// What one round of a scan found.
 #[derive(Default)]
@@ -81,70 +52,52 @@ pub(super) struct Names {
     pub next: Option<String>,
     /// How many keys the server looked at.
     pub examined: u64,
-    /// The slots of the cluster changed. The scan must start again, because it could miss keys.
+    /// Another server process answered, or the slots of the cluster changed. The scan must start
+    /// again, because it could miss keys.
     pub restart: bool,
 }
 
 /// A position on the server and the size of the next step.
-pub(super) struct Cursor<'a> {
+pub(super) struct Cursor {
     pub at: u64,
     pub count: usize,
     /// Names already returned: a `SCAN` command may repeat one.
     seen: HashSet<Vec<u8>>,
-    /// Where the commands go, and where they went when the scan began.
-    place: Place<'a>,
-    server: Option<String>,
-    /// Whether nothing was scanned yet.
-    fresh: bool,
+    /// The server process that the position belongs to, or `None` before its first reply. Each has
+    /// its own order of keys, so a position means nothing to another one.
+    pub process: Option<Process>,
 }
 
-fn server_name(primary: &Primary) -> Option<String> {
-    lock(primary).as_ref().map(|p| format!("{}:{}", p.address.0, p.address.1))
+/// The two parts of a `next_cursor`: the position, and the process that it belongs to.
+fn split(cursor: &str) -> Result<(&str, Process)> {
+    let parts = cursor.split_once('@').map(|(at, process)| (at, process.into()));
+    parts.ok_or_else(|| not_a_position(cursor))
 }
 
-impl<'a> Cursor<'a> {
-    pub fn new(cursor: Option<&str>, count: usize, place: Place<'a>) -> Result<Self> {
-        let server = place.server();
-        let fresh = cursor.is_none();
-        let mut at = cursor.unwrap_or("0");
-        if let Some((position, began_at)) = at.split_once('@') {
-            if server.as_deref() != Some(began_at) {
-                return Err(place.has_changed());
-            }
-            at = position;
-        }
-        Ok(Self {
-            at: at.parse().map_err(|_| {
-                MantaError::QueryRejected(format!(
-                    "'{}' is not a position to read from",
-                    cursor.unwrap_or_default()
-                ))
-            })?,
-            count,
-            seen: HashSet::new(),
-            place,
-            server,
-            fresh,
-        })
+pub(super) fn not_a_position(text: &str) -> MantaError {
+    MantaError::QueryRejected(format!("'{text}' is not a position to read from"))
+}
+
+impl Cursor {
+    /// `cursor` comes from [`Self::text`].
+    pub fn new(cursor: Option<&str>, count: usize) -> Result<Self> {
+        let Some(cursor) = cursor else { return Ok(Self::at(0, None, count)) };
+        let (at, process) = split(cursor)?;
+        Ok(Self::at(at.parse().map_err(|_| not_a_position(at))?, Some(process), count))
     }
 
-    /// Whether the first command has to be sent again, because another server became the primary
-    /// meanwhile. The reply may come from the old one.
-    fn begins_again(&mut self) -> bool {
-        let now = self.place.server();
-        let again = self.fresh && self.server != now;
-        if again {
-            self.server = now;
-        }
-        again
+    pub fn at(at: u64, process: Option<Process>, count: usize) -> Self {
+        Self { at, count, seen: HashSet::new(), process }
     }
 
-    /// The position for a later scan. With Sentinel, it also names the server that it belongs to.
-    fn text(&self) -> String {
-        match &self.server {
-            Some(server) => format!("{}@{server}", self.at),
-            None => self.at.to_string(),
-        }
+    /// Whether a reply from `process` belongs to this position. The first reply decides.
+    pub fn accepts(&mut self, process: &Process) -> bool {
+        self.process.get_or_insert_with(|| process.clone()) == process
+    }
+
+    /// `at` as the position for a later read.
+    fn text(&self, at: impl std::fmt::Display) -> String {
+        format!("{at}@{}", self.process.as_deref().unwrap_or_default())
     }
 
     /// The `SCAN` for the next names that `req` asks for.
@@ -172,17 +125,7 @@ impl<'a> Cursor<'a> {
         reply: Reply,
         name: impl Fn(&T) -> &Vec<u8>,
     ) -> Result<Vec<T>> {
-        let now = self.place.server();
-        let changed = self.server.is_some() && self.server != now;
-        if changed && !matches!(self.place, Place::Owner(..) if self.fresh) {
-            return Err(self.place.has_changed());
-        }
         let (next, mut items): (u64, Vec<T>) = parse(reply)?;
-        // A whole collection in one reply is right, whichever node of the cluster sent it.
-        if changed && next != 0 {
-            return Err(self.place.has_changed());
-        }
-        (self.server, self.fresh) = (now, false);
         self.at = next;
         if items.len() < FEW_MATCHES && self.count < MAX_SCAN_COUNT {
             self.count = (self.count * 2).min(MAX_SCAN_COUNT);
@@ -196,7 +139,7 @@ impl<'a> Cursor<'a> {
 struct Loader<'a> {
     key: &'a KvBytes,
     filter: Option<&'a str>,
-    cursor: Cursor<'a>,
+    cursor: Cursor,
     /// The last stream entry that was read.
     last_id: Option<String>,
     items: KvItems,
@@ -212,7 +155,6 @@ impl<'a> Loader<'a> {
         cursor: Option<&str>,
         filter: Option<&'a str>,
         count: usize,
-        pool: &'a Pool,
     ) -> Result<Self> {
         let (items, usual) = match kv_type {
             KvType::String => (KvItems::String(KvBytes(Vec::new())), 1024 * 1024),
@@ -224,19 +166,15 @@ impl<'a> Loader<'a> {
             KvType::Json => (KvItems::Json(String::new()), 1),
             KvType::Other(_) => (KvItems::Unsupported, 1),
         };
-        let is_stream = *kv_type == KvType::Stream;
-        let mut loader = Self {
-            key,
-            filter,
-            cursor: Cursor::new(
-                cursor.filter(|_| !is_stream),
-                if count == 0 { usual } else { count },
-                pool.place(Some(key)),
-            )?,
-            last_id: cursor.filter(|_| is_stream).map(String::from),
-            items,
-            more: false,
+        let count = if count == 0 { usual } else { count };
+        let (cursor, last_id) = match cursor {
+            Some(cursor) if *kv_type == KvType::Stream => {
+                let (id, process) = split(cursor)?;
+                (Cursor::at(0, Some(process), count), Some(id.to_string()))
+            }
+            cursor => (Cursor::new(cursor, count)?, None),
         };
+        let mut loader = Self { key, filter, cursor, last_id, items, more: false };
         if let KvItems::List { start, .. } = &mut loader.items {
             *start = loader.cursor.at;
         }
@@ -301,15 +239,20 @@ impl<'a> Loader<'a> {
     /// Adds the reply to [`Self::command`], unless the reply to a `PTTL` sent after it says that the
     /// key is gone. Returns whether the key is still there. Without this check, a key that expires
     /// between two parts looks complete: the server answers with an empty last part.
-    fn accept_if_alive(&mut self, part: Reply, pttl: Reply) -> Result<bool> {
-        if parse::<i64>(pttl)? == GONE {
+    fn accept_if_alive(&mut self, part: Sent, pttl: Sent) -> Result<bool> {
+        if parse::<i64>(pttl.0)? == GONE {
             return Ok(false);
         }
         self.accept(part)?;
         Ok(true)
     }
 
-    fn accept(&mut self, reply: Reply) -> Result<()> {
+    /// All parts must come from the same process.
+    fn accept(&mut self, (reply, from): Sent) -> Result<()> {
+        let reply: Reply = parse(reply)?;
+        if !self.cursor.accepts(&from) {
+            return Err(other_server());
+        }
         let (before, scans) = (self.len(), self.scans());
         match &mut self.items {
             KvItems::String(value) => value.0 = parse(reply)?,
@@ -369,9 +312,8 @@ impl<'a> Loader<'a> {
 
     fn next_cursor(&self) -> Option<String> {
         self.more.then(|| match &self.last_id {
-            Some(id) => id.clone(),
-            None if self.scans() => self.cursor.text(),
-            None => self.cursor.at.to_string(),
+            Some(id) => self.cursor.text(id),
+            None => self.cursor.text(self.cursor.at),
         })
     }
 }
@@ -456,13 +398,14 @@ fn grid_cell(items: KvItems, cap: usize) -> Value {
     }
 }
 
-/// How often a list or an export starts again because the slots of a cluster changed.
+/// How often a list or an export starts again because another process answered, or the slots of a
+/// cluster changed.
 pub(super) const MAX_RESTARTS: usize = 3;
 
-pub(super) fn cluster_changed() -> MantaError {
+pub(super) fn scan_broken() -> MantaError {
     MantaError::Connection(
-        "the cluster moved slots to other nodes, so this scan could miss keys. Start again when \
-         the move has ended"
+        "another server may have answered, the server was restarted, or the cluster moved slots to \
+         other nodes, so this scan could miss keys. Start again when that has ended"
             .into(),
     )
 }
@@ -474,22 +417,31 @@ impl RedisDriver {
         db: u32,
         req: &KvScanRequest,
     ) -> Result<Names> {
-        if let Pool::Cluster(cluster) = &self.pool {
-            return only_db_0(db, cluster)?.scan_names(req).await;
-        }
+        let server = match &self.pool {
+            Pool::One(server) => server,
+            Pool::Cluster(cluster) => return only_db_0(db, cluster)?.scan_names(req).await,
+        };
         let start = Instant::now();
-        let mut cursor = Cursor::new(req.cursor.as_deref(), SCAN_COUNT, self.pool.place(None))?;
-        let (mut keys, mut examined) = (Vec::new(), 0);
-        loop {
-            let reply = self.pool.read(db, &cursor.scan_command(req)).await?;
-            if cursor.begins_again() {
-                continue;
-            }
-            examined += cursor.count as u64;
-            keys.extend(cursor.scanned(reply, |key| key)?.into_iter().map(KvBytes));
-            if cursor.at == 0 || keys.len() >= req.target || start.elapsed() >= TIME_BUDGET {
-                let next = (cursor.at != 0).then(|| cursor.text());
-                return Ok(Names { keys, next, examined, restart: false });
+        let mut begins = req.cursor.is_none();
+        'scan: loop {
+            let mut cursor = Cursor::new(req.cursor.as_deref(), SCAN_COUNT)?;
+            let (mut keys, mut examined) = (Vec::new(), 0);
+            loop {
+                let (reply, from) = server.read_from(db, &cursor.scan_command(req)).await?;
+                if !cursor.accepts(&from) {
+                    // Nobody has seen the first keys yet, so they are looked for again without a
+                    // word.
+                    if std::mem::take(&mut begins) {
+                        continue 'scan;
+                    }
+                    return Ok(Names { restart: true, ..Names::default() });
+                }
+                examined += cursor.count as u64;
+                keys.extend(cursor.scanned(reply, |key| key)?.into_iter().map(KvBytes));
+                if cursor.at == 0 || keys.len() >= req.target || start.elapsed() >= TIME_BUDGET {
+                    let next = (cursor.at != 0).then(|| cursor.text(cursor.at));
+                    return Ok(Names { keys, next, examined, restart: false });
+                }
             }
         }
     }
@@ -513,7 +465,7 @@ impl RedisDriver {
             if names.restart {
                 restarts += 1;
                 if restarts > MAX_RESTARTS {
-                    return Err(cluster_changed());
+                    return Err(scan_broken());
                 }
                 keys.clear();
                 req.cursor = None;
@@ -583,8 +535,15 @@ impl RedisDriver {
     }
 
     pub(super) async fn scan_page(&self, db: u32, req: &KvScanRequest) -> Result<KvScanPage> {
-        let Names { keys, next: next_cursor, examined, restart } = self.scan_names(db, req).await?;
+        let Names { keys, next: mut next_cursor, examined, mut restart } =
+            self.scan_names(db, req).await?;
+        let changes = self.pool.changes(db);
         let (keys, mut total) = self.describe(db, keys, false).await?;
+        // A process that lacks some of the keys leaves them out, and after the last page no later
+        // scan notices it.
+        if self.pool.changes(db) != changes {
+            (next_cursor, restart) = (None, true);
+        }
         if let Pool::Cluster(cluster) = &self.pool {
             total = cluster.key_count().await;
         }
@@ -618,7 +577,6 @@ impl RedisDriver {
             req.cursor.as_deref(),
             req.filter.as_deref(),
             req.count,
-            &self.pool,
         )?;
         let target = loader.cursor.count;
         let page = loader.command();
@@ -639,21 +597,21 @@ impl RedisDriver {
         }
         // Last, so that a key that is still there was there for the whole pipeline.
         pipe.cmd("PTTL").arg(&key.0);
-        let mut replies = self.pool.read_pipe(db, &pipe).await?;
-        let ttl: i64 = parse(replies.pop().unwrap_or(Reply::Nil))?;
+        let mut replies = self.pool.read_pipe_from(db, &pipe).await?;
+        let ttl: i64 = parse(replies.pop().unwrap_or_default().0)?;
         if ttl == GONE {
             return Err(missing_key(key));
         }
         let mut replies = replies.into_iter();
-        let mut next = || replies.next().unwrap_or(Reply::Nil);
-        let encoding = parse(next()).ok();
-        let memory_bytes = if has_memory { parse(next()).ok() } else { None };
-        let mut total_len = if length.is_some() { parse(next())? } else { 0 };
+        let mut next = || replies.next().unwrap_or_default();
+        let encoding = parse(next().0).ok();
+        let memory_bytes = if has_memory { parse(next().0).ok() } else { None };
+        let mut total_len = if length.is_some() { parse(next().0)? } else { 0 };
         if page.is_some() {
             loader.accept(next())?;
         }
         if let KvItems::Stream { groups, .. } = &mut loader.items {
-            *groups = stream_groups(next()).unwrap_or_default();
+            *groups = stream_groups(next().0).unwrap_or_default();
         }
 
         if loader.scans() {
@@ -694,8 +652,8 @@ impl RedisDriver {
         };
         let mut pipe = pipe();
         pipe.ignore_errors().add_command(command).cmd("PTTL").arg(&loader.key.0);
-        let mut replies = self.pool.read_pipe(db, &pipe).await?.into_iter();
-        let mut next = || replies.next().unwrap_or(Reply::Nil);
+        let mut replies = self.pool.read_pipe_from(db, &pipe).await?.into_iter();
+        let mut next = || replies.next().unwrap_or_default();
         loader.accept_if_alive(next(), next())
     }
 
@@ -746,7 +704,7 @@ impl RedisDriver {
         pipe.ignore_errors();
         let mut reads = Vec::new();
         for info in keys {
-            let loader = Loader::new(&info.key, &info.kv_type, None, None, count, &self.pool)?;
+            let loader = Loader::new(&info.key, &info.kv_type, None, None, count)?;
             let replies = match (&info.kv_type, loader.command()) {
                 (KvType::String, _) => {
                     pipe.cmd("GET").arg(&info.key.0);
@@ -766,11 +724,11 @@ impl RedisDriver {
             reads.push((info, loader, replies));
         }
         let replies =
-            if pipe.is_empty() { Vec::new() } else { self.pool.read_pipe(db, &pipe).await? };
+            if pipe.is_empty() { Vec::new() } else { self.pool.read_pipe_from(db, &pipe).await? };
         let mut replies = replies.into_iter();
         let mut rows = Vec::new();
         for (info, loader, count) in reads {
-            let first: Vec<Reply> = replies.by_ref().take(count).collect();
+            let first: Vec<Sent> = replies.by_ref().take(count).collect();
             let value = if first.is_empty() {
                 Value::Text(format!("<{}>", info.kv_type.as_redis()))
             } else {
@@ -804,13 +762,13 @@ impl RedisDriver {
         &self,
         db: u32,
         mut loader: Loader<'_>,
-        first: Vec<Reply>,
+        first: Vec<Sent>,
         cap: usize,
     ) -> Result<Option<Value>> {
         let mut first = first.into_iter();
-        let value = first.next().unwrap_or(Reply::Nil);
+        let value = first.next().unwrap_or_default();
         let Some(pttl) = first.next() else {
-            return Ok(parse::<Option<Vec<u8>>>(value)?.map(bytes_cell));
+            return Ok(parse::<Option<Vec<u8>>>(value.0)?.map(bytes_cell));
         };
         let mut alive = loader.accept_if_alive(value, pttl)?;
         while alive && loader.more && loader.len() < cap {
@@ -835,21 +793,22 @@ impl RedisDriver {
             cursor: None,
             target: SCAN_COUNT,
         };
-        // A cluster tells only whether a replica took over since the last question.
-        let mut server = match self.pool {
-            Pool::Cluster(_) => self.pool.current_primary(db).await?,
-            Pool::One(_) => None,
+        // A cluster tells whether a replica took over since the last question.
+        let takeovers = async || match self.pool {
+            Pool::Cluster(_) => self.pool.current_primary(db).await,
+            Pool::One(_) => Ok(None),
         };
+        let before = takeovers().await?;
         let (mut sent, mut restarts) = (0, 0);
         loop {
             let scan = async {
                 let names = self.scan_names(db, &req).await?;
-                // Before `describe`, which leaves out the keys that a new primary lacks.
-                let named_by = self.pool.place(None).server();
+                // Before `describe`, which leaves out the keys that another process lacks.
+                let changes = self.pool.changes(db);
                 let keys = self.describe(db, names.keys, true).await?.0;
-                Ok::<_, MantaError>((keys, names.next, names.restart, named_by))
+                Ok::<_, MantaError>((keys, names.next, names.restart, changes))
             };
-            let (keys, next, restart, named_by) = tokio::select! {
+            let (keys, next, restart, changes) = tokio::select! {
                 _ = tx.closed() => return Ok(sent),
                 page = scan => page?,
             };
@@ -857,12 +816,11 @@ impl RedisDriver {
                 restarts += 1;
                 // The rows that were sent cannot be taken back.
                 if sent > 0 || restarts > MAX_RESTARTS {
-                    return Err(cluster_changed());
+                    return Err(scan_broken());
                 }
                 req.cursor = None;
                 continue;
             }
-            server = server.or(named_by);
             for keys in keys.chunks(batch.clamp(1, VALUE_BATCH)) {
                 let rows = tokio::select! {
                     _ = tx.closed() => return Ok(sent),
@@ -875,13 +833,9 @@ impl RedisDriver {
                 sent += count;
             }
             req.cursor = next;
-            // Without a cursor, no later scan notices that the last values came from a new primary,
-            // which may lack some of the keys.
-            let now = match self.pool {
-                Pool::Cluster(_) => self.pool.current_primary(db).await?,
-                Pool::One(_) => self.pool.place(None).server(),
-            };
-            if server != now {
+            // Without a cursor, no later scan notices that the last values came from another
+            // process, which may lack some of the keys.
+            if self.pool.changes(db) != changes || takeovers().await? != before {
                 return Err(other_server());
             }
             if req.cursor.is_none() {
@@ -1003,10 +957,10 @@ mod tests {
             tokio::join!(drv.kv_scan("db0", scan("rare:*")), drv.kv_read("db1", filtered));
         assert!(start.elapsed() < Duration::from_millis(1500), "{:?}", start.elapsed());
         let page = page.unwrap();
-        assert_eq!(page.next_cursor.as_deref(), Some("1"));
+        assert_eq!(page.next_cursor, mock.cursor("1"));
         assert!(page.examined > 0);
         assert!(page.examined <= page.total_keys);
-        assert_eq!(value.unwrap().next_cursor.as_deref(), Some("1"));
+        assert_eq!(value.unwrap().next_cursor, mock.cursor("1"));
     }
 
     #[tokio::test]
@@ -1041,7 +995,7 @@ mod tests {
         req.target = 2;
         req.type_filter = Some(KvType::Hash);
         let page = drv.kv_scan("db0", req.clone()).await.unwrap();
-        assert_eq!(page.next_cursor.as_deref(), Some("77"));
+        assert_eq!(page.next_cursor, mock.cursor("77"));
         req.cursor = page.next_cursor;
         drv.kv_scan("db0", req).await.unwrap();
         for cursor in [0, 77] {
@@ -1079,13 +1033,18 @@ mod tests {
     #[tokio::test]
     async fn a_broken_cursor_is_an_error() {
         let (drv, mock, _server) = connect_mock().await;
-        let mut req = scan("*");
-        req.cursor = Some("x1".into());
-        assert!(matches!(drv.kv_scan("db0", req).await, Err(MantaError::QueryRejected(_))));
+        for cursor in [Some("7".into()), mock.cursor("x1")] {
+            let mut req = scan("*");
+            req.cursor = cursor;
+            let Err(MantaError::QueryRejected(m)) = drv.kv_scan("db0", req).await else {
+                panic!("not refused");
+            };
+            assert!(!m.contains("run-"), "{m}");
+        }
         assert_eq!(counts(&mock, "SCAN"), [0; 0]);
         for key in ["user:1", "user:2", "session:abc", "big_set", "board"] {
             let mut req = read(key);
-            req.cursor = Some("-1".into());
+            req.cursor = mock.cursor("-1");
             let res = drv.kv_read("db0", req).await;
             assert!(matches!(res, Err(MantaError::QueryRejected(_))), "{key}: {res:?}");
         }
@@ -1211,7 +1170,7 @@ mod tests {
             };
             sizes.push(part.0.len());
             if sizes.len() == 1 {
-                assert_eq!(page.next_cursor.as_deref(), Some("1048576"));
+                assert_eq!(page.next_cursor, mock.cursor("1048576"));
             }
             req.cursor = page.next_cursor;
             if req.cursor.is_none() {
@@ -1317,7 +1276,7 @@ mod tests {
             page.items,
             KvItems::ZSet(members.map(|(m, s)| (bytes(m), s.to_string())).to_vec())
         );
-        assert_eq!(page.next_cursor.as_deref(), Some("8"));
+        assert_eq!(page.next_cursor, mock.cursor("8"));
         assert_eq!(mock.times("ZSCAN board 0 MATCH *x* COUNT 2"), 1);
     }
 
@@ -1326,16 +1285,16 @@ mod tests {
         let (drv, mock, _server) = connect_mock().await;
         let mut req = read("big");
         req.count = 2;
-        req.cursor = Some("4".into());
+        req.cursor = mock.cursor("4");
         let page = drv.kv_read("db0", req).await.unwrap();
         assert!(matches!(page.items, KvItems::List { start: 4, ref items } if items.len() == 2));
-        assert_eq!(page.next_cursor.as_deref(), Some("6"));
+        assert_eq!(page.next_cursor, mock.cursor("6"));
         assert_eq!(mock.times("LRANGE big 4 5"), 1);
 
         let mut req = read("events");
         req.count = 1;
         let page = drv.kv_read("db0", req.clone()).await.unwrap();
-        assert_eq!(page.next_cursor.as_deref(), Some("1-0"));
+        assert_eq!(page.next_cursor, mock.cursor("1-0"));
         req.cursor = page.next_cursor;
         drv.kv_read("db0", req).await.unwrap();
         assert_eq!(mock.times("XREVRANGE events (1-0 - COUNT 1"), 1);
@@ -1647,5 +1606,160 @@ mod tests {
                 matches!(rx.recv().await, Some(ReadBatch::Rows(r)) if r[0][0] == Value::Int(i))
             );
         }
+    }
+
+    /// The connection ends without a reply to `line`, and `process` answers from then on.
+    fn restart_at(mock: &Mock, line: &str, process: Option<&str>) {
+        mock.set_process(process);
+        mock.hang_up_instead_of_replying(line);
+    }
+
+    async fn export(drv: &RedisDriver, object: &str) -> Result<u64, MantaError> {
+        let (tx, mut rx) = mpsc::channel(100);
+        let source = ReadSource::Object { object: object.into(), filter: None, sort: Vec::new() };
+        let read = drv.stream_read("db0", source, 10, tx);
+        tokio::join!(read, async { while rx.recv().await.is_some() {} }).0
+    }
+
+    /// Each process has its own order of keys, so the rest of the scan would lack some of them.
+    #[tokio::test]
+    async fn a_scan_starts_again_when_another_process_answers() {
+        for (process, restarts) in [(None, true), (Some("another"), true), (Some("same"), false)] {
+            let (drv, mock, _server) = connect_mock().await;
+            mock.set_process(Some("same"));
+            answer_in_turn(&mock, "SCAN", vec![scan_reply(7, &[b"user:1"])]);
+            let mut req = scan("*");
+            req.target = 1;
+            // The first connection was opened before the name of the process was set.
+            mock.hang_up_instead_of_replying("SCAN 0 MATCH * COUNT 500");
+            req.cursor = drv.kv_scan("db0", req.clone()).await.unwrap().next_cursor;
+            assert!(req.cursor.is_some());
+            restart_at(&mock, "SCAN 7 MATCH * COUNT 500", process);
+            let page = drv.kv_scan("db0", req.clone()).await.unwrap();
+            assert_eq!((page.restart, page.next_cursor.is_none()), (restarts, restarts));
+            // From the start, it works.
+            req.cursor = None;
+            let page = drv.kv_scan("db0", req.clone()).await.unwrap();
+            assert!(!page.restart);
+            // Without a name, the same connection still counts as the same process.
+            req.cursor = page.next_cursor;
+            assert!(!drv.kv_scan("db0", req).await.unwrap().restart);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_page_starts_again_without_a_word() {
+        let (drv, mock, _server) = connect_mock().await;
+        let replies = vec![
+            scan_reply(7, &[b"board"]),
+            scan_reply(9, &[b"cfg"]),
+            scan_reply(9, &[b"user:1"]),
+            scan_reply(0, &[b"user:2"]),
+        ];
+        answer_in_turn(&mock, "SCAN", replies);
+        restart_at(&mock, "SCAN 7 MATCH * COUNT 1000", Some("another"));
+        let page = drv.kv_scan("db0", scan("*")).await.unwrap();
+        let keys: Vec<String> = page.keys.iter().map(|k| k.key.display()).collect();
+        // The second reply was lost, and the third belongs to the old position.
+        assert_eq!((page.restart, keys), (false, vec!["user:2".to_string()]));
+    }
+
+    /// The names are complete, but a process without the last writes would leave some of them out.
+    #[tokio::test]
+    async fn keys_are_not_described_by_another_process() {
+        let (drv, mock, _server) = connect_mock().await;
+        restart_at(&mock, "TYPE user:1", Some("another"));
+        assert!(drv.kv_scan("db0", scan("user:1")).await.unwrap().restart);
+        assert_eq!(drv.kv_scan("db0", scan("user:1")).await.unwrap().keys.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_value_is_not_read_from_two_processes() {
+        for (key, kind, line) in [
+            ("h", "hash", "HSCAN h 7 COUNT 2"),
+            ("s", "set", "SSCAN s 7 COUNT 2"),
+            ("big", "list", "LRANGE big 2 3"),
+        ] {
+            let (drv, mock, _server) = connect_mock().await;
+            mock.insert(key, kind, "a");
+            mock.script(|c| {
+                ["HSCAN", "SSCAN"]
+                    .contains(&c[0].as_str())
+                    .then(|| (scan_reply(7, &[b"a", b"b", b"c", b"d"]), NO_DELAY))
+            });
+            let mut req = read(key);
+            req.count = 2;
+            req.cursor = drv.kv_read("db0", req.clone()).await.unwrap().next_cursor;
+            assert!(req.cursor.is_some(), "{key}");
+            restart_at(&mock, line, Some("another"));
+            let error = drv.kv_read("db0", req.clone()).await.unwrap_err().to_string();
+            assert!(error.contains("Refresh to start again"), "{key}: {error}");
+            assert!(!error.contains("another\"") && !error.contains("run-"), "{error}");
+            req.cursor = None;
+            drv.kv_read("db0", req).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_export_fails_when_another_process_answers() {
+        // At the second part of a value, and at the only one of the last key.
+        for (object, line) in
+            [("user:2", "HSCAN user:2 7 COUNT 2000"), ("user:1", "GET user:1")]
+        {
+            let (drv, mock, _server) = connect_mock().await;
+            answer_in_turn(
+                &mock,
+                "HSCAN",
+                vec![scan_reply(7, &[b"a", b"b"]), scan_reply(0, &[b"c", b"d"])],
+            );
+            restart_at(&mock, line, Some("another"));
+            let error = export(&drv, object).await.unwrap_err().to_string();
+            assert!(error.contains("start again"), "{object}: {error}");
+            assert_eq!(export(&drv, object).await.unwrap(), 1);
+        }
+    }
+
+    /// Only the shared connection of a database counts, not each new one.
+    #[tokio::test]
+    async fn changes_of_the_process_are_counted_for_each_database() {
+        let (drv, mock, _server) = connect_mock().await;
+        assert_eq!(drv.kv_server_changes("db0"), 0);
+        mock.hang_up_instead_of_replying("GET a");
+        drv.execute_read("db0", "GET a", None).await.unwrap();
+        assert_eq!(drv.kv_server_changes("db0"), 0);
+        restart_at(&mock, "GET a", None);
+        drv.execute_read("db0", "GET a", None).await.unwrap();
+        drv.execute_read("db1", "GET a", None).await.unwrap();
+        assert_eq!((drv.kv_server_changes("db0"), drv.kv_server_changes("db1")), (1, 0));
+    }
+
+    /// A server can have been updated, or be another one.
+    #[tokio::test]
+    async fn another_process_is_asked_for_its_features() {
+        let (drv, mock, _server) = connect_mock().await;
+        let version = async || drv.kv_capabilities().await.unwrap().server_version;
+        mock.answer_once("INFO server", "$19\r\nredis_version:6.2.0");
+        assert_eq!(version().await, "6.2.0");
+        mock.hang_up_instead_of_replying("GET a");
+        drv.execute_read("db0", "GET a", None).await.unwrap();
+        assert_eq!(version().await, "6.2.0");
+        restart_at(&mock, "GET a", Some("another"));
+        drv.execute_read("db0", "GET a", None).await.unwrap();
+        assert_eq!(version().await, "8.0.1");
+    }
+
+    #[tokio::test]
+    async fn a_closed_driver_opens_no_connection() {
+        let (drv, mock, _server) = connect_mock().await;
+        drv.close().await.unwrap();
+        let errors = [
+            drv.execute_write("db0", "SET a 1").await.map(drop),
+            drv.execute_read("db1", "GET a", None).await.map(drop),
+            drv.kv_delete("db0", &[bytes("user:1")]).await.map(drop),
+        ];
+        for error in errors {
+            assert!(error.unwrap_err().to_string().contains("was closed"));
+        }
+        assert_eq!((mock.connections(), mock.holds("a"), mock.holds("user:1")), (1, false, true));
     }
 }

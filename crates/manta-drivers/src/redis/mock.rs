@@ -78,6 +78,8 @@ pub(super) struct Mock {
     stopped: Arc<AtomicBool>,
     /// `master_replid` and `master_replid2`. Without them, all servers tell the same.
     history: Arc<Mutex<Option<(&'static str, &'static str)>>>,
+    /// The `run_id`, or `None` for a user who may not run `INFO`.
+    process: Arc<Mutex<Option<String>>>,
     connections: Arc<AtomicUsize>,
     open_connections: Arc<AtomicUsize>,
 }
@@ -135,6 +137,16 @@ impl Mock {
 
     pub fn set_history(&self, id: &'static str, id2: &'static str) {
         *self.history.lock().unwrap() = Some((id, id2));
+    }
+
+    /// Another process answers from now on. The open connections stay until a test ends them.
+    pub fn set_process(&self, id: Option<&str>) {
+        *self.process.lock().unwrap() = id.map(String::from);
+    }
+
+    /// The `next_cursor` for the position `at`.
+    pub fn cursor(&self, at: &str) -> Option<String> {
+        Some(format!("{at}@{}", self.process.lock().unwrap().as_ref()?))
     }
 
     /// Closes every new connection. The port stays taken: the mock of another test could get it.
@@ -481,6 +493,7 @@ pub(super) async fn spawn_mock_redis() -> (u16, Mock, tokio::task::JoinHandle<()
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let mock = Mock::default();
+    mock.set_process(Some(&format!("run-{port}")));
     {
         let mut m = mock.store.lock().unwrap();
         m.insert("user:1".into(), ("string".into(), 120, "alice".into()));
@@ -529,9 +542,20 @@ async fn serve(server: Mock, sock: TcpStream, number: usize) {
     let mut held = (Vec::new(), 0);
     let mut asking = false;
     let mut reader = BufReader::new(sock);
+    let mut identified = false;
     while let Some(args) = read_command(&mut reader).await {
         let toks: Vec<String> =
             args.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+        // Every connection begins with this question. It is not in the log, and no test plans its
+        // reply.
+        if toks.join(" ") == "INFO server" && !std::mem::replace(&mut identified, true) {
+            let reply = match &*server.process.lock().unwrap() {
+                Some(id) => bulk(format!("# Server\r\nrun_id:{id}\r\n").as_bytes()),
+                None => b"-NOPERM this user has no permissions to run the 'info' command\r\n".to_vec(),
+            };
+            let _ = reader.get_mut().write_all(&reply).await;
+            continue;
+        }
         let from_cluster = server.cluster_reply(&args, std::mem::take(&mut asking));
         server.raw.lock().unwrap().push(args);
         let cmd = toks.first().map(|s| s.to_ascii_uppercase()).unwrap_or_default();

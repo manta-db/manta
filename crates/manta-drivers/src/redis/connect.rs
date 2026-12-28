@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -78,17 +79,21 @@ pub(super) struct Connector {
     tunnel: Option<ActiveTunnel>,
     /// The tasks that drive the open connections.
     drivers: Mutex<Vec<AbortHandle>>,
+    /// Set for good by [`Self::close`], also for the nodes of a cluster.
+    closed: Arc<AtomicBool>,
     pub(super) limits: Limits,
 }
 
 pub(super) type Address = (String, u16);
 
-/// The primary that Sentinel named last. Always `None` without Sentinel.
-pub(super) type Primary = Arc<Mutex<Option<InUse>>>;
+/// Names one run of a server: its `run_id`. If the server does not tell it, the name stands for one
+/// connection. It is never part of a text for the user.
+pub(super) type Process = Arc<str>;
 
+/// The primary that Sentinel named last.
 #[derive(Clone)]
-pub(super) struct InUse {
-    pub address: Address,
+struct InUse {
+    address: Address,
     history: History,
     read_at: Instant,
 }
@@ -109,6 +114,7 @@ struct Ids {
 struct Driven {
     conn: MultiplexedConnection,
     driver: AbortHandle,
+    process: Process,
     named: Option<Named>,
 }
 
@@ -141,7 +147,16 @@ impl Connector {
             secrets: self.secrets.clone(),
             tunnel: None,
             drivers: Mutex::default(),
+            closed: self.closed.clone(),
             limits: LIMITS,
+        }
+    }
+
+    /// Ends the open connections. No new one can be opened after that.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        for driver in lock(&self.drivers).drain(..) {
+            driver.abort();
         }
     }
 
@@ -161,6 +176,7 @@ impl Connector {
             cfg: cfg.clone(),
             secrets: secrets.clone(),
             drivers: Mutex::default(),
+            closed: Arc::default(),
             limits: LIMITS,
         })
     }
@@ -183,7 +199,7 @@ impl Connector {
             Some(t) => format!("127.0.0.1:{}", t.local_port()),
             None => format!("{host}:{port}"),
         };
-        within(CONNECT_TIMEOUT, &addr, self.handshake(host, &addr, db, true)).await
+        within(CONNECT_TIMEOUT, &addr, self.handshake(host, &addr, Some(db), true)).await
     }
 
     /// Asks one Sentinel after the other, and connects to the primary it names. During a failover
@@ -302,7 +318,7 @@ impl Connector {
         );
         let addr = format!("{}:{}", sentinel.0, sentinel.1);
         let exchange = async {
-            let conn = self.handshake(sentinel.0.clone(), &addr, 0, login).await?.conn;
+            let conn = self.handshake(sentinel.0.clone(), &addr, None, login).await?.conn;
             let mut question = cmd("SENTINEL");
             question.arg("GET-MASTER-ADDR-BY-NAME").arg(self.master_name());
             let reply = run(conn, &question).await;
@@ -327,7 +343,7 @@ impl Connector {
         let (host, port) = primary;
         let addr = format!("{host}:{port}");
         let connect = async {
-            let opened = self.handshake(host.clone(), &addr, db, true).await?;
+            let opened = self.handshake(host.clone(), &addr, Some(db), true).await?;
             let role = cmd("ROLE");
             // Both are sent at once.
             let (role, history) =
@@ -382,8 +398,18 @@ impl Connector {
         )))
     }
 
-    /// TCP (or TLS), `AUTH` if `login`, `SELECT` and `CLIENT SETNAME`.
-    async fn handshake(&self, host: String, addr: &str, db: u32, login: bool) -> Result<Driven> {
+    /// TCP (or TLS), `AUTH` if `login`, `SELECT`, `CLIENT SETNAME` and the question for the
+    /// process. A Sentinel has no `db`, and its process does not matter.
+    async fn handshake(
+        &self,
+        host: String,
+        addr: &str,
+        db: Option<u32>,
+        login: bool,
+    ) -> Result<Driven> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(was_closed());
+        }
         let tcp = TcpStream::connect(addr)
             .await
             .map_err(|e| MantaError::Connection(format!("Connect failed ({addr}): {e}")))?;
@@ -421,22 +447,35 @@ impl Connector {
         let driver = tokio::spawn(driver).abort_handle();
         {
             let mut drivers = lock(&self.drivers);
+            // `close` sets the mark before it takes the list.
+            if self.closed.load(Ordering::SeqCst) {
+                driver.abort();
+                return Err(was_closed());
+            }
             drivers.retain(|d| !d.is_finished());
             drivers.push(driver.clone());
         }
         let mut naming = conn.clone();
+        let asking = conn.clone();
         let select = async {
             match db {
-                0 => Ok(()),
-                _ => ::redis::cmd("SELECT").arg(db).exec_async(&mut conn).await,
+                None | Some(0) => Ok(()),
+                Some(db) => ::redis::cmd("SELECT").arg(db).exec_async(&mut conn).await,
             }
         };
         // The dashboard finds Manta's own connections by this name.
         let mut name = ::redis::cmd("CLIENT");
         name.arg("SETNAME").arg("manta");
-        // Both are sent at once. `SELECT` goes first, so it gets the refusal of a server that
+        let process = async {
+            match db {
+                Some(_) => run(asking, cmd("INFO").arg("server")).await.ok(),
+                None => None,
+            }
+        };
+        // All are sent at once. `SELECT` goes first, so it gets the refusal of a server that
         // closes the connection.
-        let (selected, named) = tokio::join!(select, name.exec_async(&mut naming));
+        let (selected, named, info) =
+            tokio::join!(select, name.exec_async(&mut naming), process);
         let closed = |e: &RedisError| {
             let reply = error_reply(e).unwrap_or_default();
             connection_failed(e) || CLOSING_REFUSALS.iter().any(|r| reply.starts_with(r))
@@ -444,7 +483,7 @@ impl Connector {
         // A connection works without a name.
         let named = named.or_else(|e| if closed(&e) { Err(e) } else { Ok(()) });
         selected.and(named).map_err(|e| hide_password(redis_error(e), &self.secrets))?;
-        Ok(Driven { conn, driver, named: None })
+        Ok(Driven { conn, driver, process: process_name(info), named: None })
     }
 }
 
@@ -466,7 +505,10 @@ pub async fn resolve_primary(
 pub(super) struct Server {
     connector: Connector,
     shared: Mutex<HashMap<u32, Driven>>,
-    pub(super) primary: Primary,
+    /// The process behind the last shared connection of each database, and how often it was
+    /// another one than before.
+    processes: Mutex<HashMap<u32, (Process, u64)>>,
+    primary: Mutex<Option<InUse>>,
 }
 
 /// Takes a connection out of [`Server::shared`] when dropped while `armed`. Callers that already
@@ -495,31 +537,37 @@ impl Server {
         Self {
             connector,
             shared: Mutex::default(),
-            primary: Primary::default(),
+            processes: Mutex::default(),
+            primary: Mutex::default(),
         }
     }
 
     /// Runs a command that changes nothing. It is sent once more if the connection drops.
     pub async fn read(&self, db: u32, cmd: &Cmd) -> Result<Value> {
+        Ok(self.read_from(db, cmd).await?.0)
+    }
+
+    /// Like [`Self::read`], with the process that gave this reply.
+    pub async fn read_from(&self, db: u32, cmd: &Cmd) -> Result<(Value, Process)> {
         self.read_with(db, |conn| run(conn, cmd)).await
     }
 
     /// Runs a command that may change data. It is never sent twice.
     pub async fn write(&self, db: u32, cmd: &Cmd) -> Result<Value> {
         // A dropped write keeps its connection. On a new one, the next write could overtake it.
-        let reply = self.attempt(db, false, |conn| run(conn, cmd)).await?;
+        let (reply, _) = self.attempt(db, false, |conn| run(conn, cmd)).await?;
         reply.map_err(|e| self.after_demotion(write_error(e)))
     }
 
-    /// Like [`Self::read`], for a pipeline.
-    pub async fn read_pipe(&self, db: u32, pipe: &Pipeline) -> Result<Vec<Value>> {
+    /// Like [`Self::read_from`], for a pipeline.
+    pub async fn read_pipe(&self, db: u32, pipe: &Pipeline) -> Result<(Vec<Value>, Process)> {
         self.read_with(db, |mut conn| async move { pipe.query_async(&mut conn).await }).await
     }
 
     /// Like [`Self::write`], for a pipeline.
     pub async fn write_pipe(&self, db: u32, pipe: &Pipeline) -> Result<Vec<Value>> {
         let send = |mut conn| async move { pipe.query_async(&mut conn).await };
-        let replies: Vec<Value> = self.attempt(db, false, send).await?.map_err(write_error)?;
+        let replies: Vec<Value> = self.attempt(db, false, send).await?.0.map_err(write_error)?;
         let refused = |r: &Value| matches!(r, Value::ServerError(e) if e.code() == "READONLY");
         if self.connector.uses_sentinel() && replies.iter().any(refused) {
             lock(&self.shared).clear();
@@ -585,8 +633,37 @@ impl Server {
     /// after its command.
     async fn open_shared(&self, db: u32) -> Result<Driven> {
         let opened = self.open(db).await?;
-        lock(&self.shared).insert(db, opened.clone());
+        self.share(db, &opened);
         Ok(opened)
+    }
+
+    fn share(&self, db: u32, opened: &Driven) {
+        let mut shared = lock(&self.shared);
+        shared.insert(db, opened.clone());
+        let mut processes = lock(&self.processes);
+        let (process, changes) =
+            processes.entry(db).or_insert_with(|| (opened.process.clone(), 0));
+        if *process != opened.process {
+            *process = opened.process.clone();
+            *changes += 1;
+        }
+    }
+
+    /// Goes up each time that the shared connection of `db` leads to another process than before.
+    pub fn changes(&self, db: u32) -> u64 {
+        lock(&self.processes).get(&db).map_or(0, |(_, changes)| *changes)
+    }
+
+    /// The process that answers for `db` now.
+    pub async fn process(&self, db: u32) -> Result<Process> {
+        Ok(self.connected(db).await?.process)
+    }
+
+    async fn connected(&self, db: u32) -> Result<Driven> {
+        match self.live(db) {
+            Some(live) => Ok(live),
+            None => self.open_shared(db).await,
+        }
     }
 
     /// The connection for a write, and whether it goes to another server than the one before.
@@ -608,7 +685,7 @@ impl Server {
                     // could overtake an earlier one.
                     Some(now) if now.primary == named.primary => now.sentinel.clone(),
                     _ => {
-                        lock(&self.shared).insert(db, opened.clone());
+                        self.share(db, &opened);
                         return Ok((opened, true));
                     }
                 }
@@ -643,24 +720,23 @@ impl Server {
 
     pub fn close(&self) {
         lock(&self.shared).clear();
-        for driver in lock(&self.connector.drivers).drain(..) {
-            driver.abort();
-        }
+        self.connector.close();
     }
 
     async fn read_with<T, F>(
         &self,
         db: u32,
         send: impl Fn(MultiplexedConnection) -> F,
-    ) -> Result<T>
+    ) -> Result<(T, Process)>
     where
         F: Future<Output = RedisResult<T>>,
     {
         let mut result = self.attempt(db, true, &send).await?;
-        if matches!(&result, Err(e) if e.is_io_error() && !e.is_timeout()) {
+        if matches!(&result.0, Err(e) if e.is_io_error() && !e.is_timeout()) {
             result = self.attempt(db, true, &send).await?;
         }
-        result.map_err(redis_error)
+        let (reply, process) = result;
+        Ok((reply.map_err(redis_error)?, process))
     }
 
     /// Reads the replication ID again if it is old. A primary takes a new one when it gets its
@@ -691,15 +767,12 @@ impl Server {
         db: u32,
         is_read: bool,
         send: impl Fn(MultiplexedConnection) -> F,
-    ) -> Result<RedisResult<T>>
+    ) -> Result<(RedisResult<T>, Process)>
     where
         F: Future<Output = RedisResult<T>>,
     {
         let used = if is_read {
-            match self.live(db) {
-                Some(live) => live,
-                None => self.open_shared(db).await?,
-            }
+            self.connected(db).await?
         } else {
             let (used, moved) = self.at_primary(db).await.map_err(|e| self.nothing_written(e))?;
             if moved {
@@ -715,7 +788,7 @@ impl Server {
         };
         let (result, ()) = tokio::join!(send(used.conn.clone()), self.refresh_history(&used));
         forget.armed = result.as_ref().is_err_and(connection_failed);
-        Ok(result)
+        Ok((result, used.process))
     }
 }
 
@@ -755,14 +828,33 @@ async fn history(conn: MultiplexedConnection) -> Result<(bool, History)> {
     let mut info = cmd("INFO");
     let reply = run(conn, info.arg("replication")).await.map_err(redis_error)?;
     let text: String = from_redis_value(reply).map_err(|e| redis_error(e.into()))?;
-    let field = |name: &str| {
-        let value = text.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(':'));
-        value.unwrap_or_default().trim().to_string()
-    };
+    let field = |name: &str| info_field(&text, name).to_string();
     let ids = Ids { own: field("master_replid"), before: field("master_replid2") };
     let known = !ids.own.is_empty();
     let missing = || "INFO replication does not tell it".to_string();
     Ok((field("role") == "master", known.then_some(ids).ok_or_else(missing)))
+}
+
+/// The value of `name` in a reply to `INFO`, or an empty text.
+fn info_field<'a>(info: &'a str, name: &str) -> &'a str {
+    let value = info.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(':'));
+    value.unwrap_or_default().trim()
+}
+
+/// The process that `info`, the reply to `INFO server`, names. If the user may not ask for it, each
+/// connection counts as another process: nothing else tells them apart.
+fn process_name(info: Option<Value>) -> Process {
+    static UNKNOWN: AtomicU64 = AtomicU64::new(0);
+    let info = info.and_then(|info| from_redis_value::<String>(info).ok()).unwrap_or_default();
+    match info_field(&info, "run_id") {
+        // Zeros would hide the ID.
+        id if id.bytes().any(|b| b != b'0') => id.into(),
+        _ => format!("connection {}", UNKNOWN.fetch_add(1, Ordering::Relaxed)).into(),
+    }
+}
+
+fn was_closed() -> MantaError {
+    MantaError::Connection("this connection was closed. Connect again, then try again".into())
 }
 
 /// The user decides about the write again, because the new primary may lack the last changes.
@@ -774,10 +866,11 @@ fn not_primary() -> MantaError {
     )
 }
 
-/// The cursor of a scan means nothing on another server: keys would be left out.
+/// A position means nothing in another process: items would be left out.
 pub(super) fn other_server() -> MantaError {
     MantaError::Connection(
-        "another server has become the primary, so this scan cannot go on. Refresh to start again"
+        "another server may have answered, or the server was restarted, so reading cannot go on. \
+         Refresh to start again"
             .into(),
     )
 }
@@ -1480,14 +1573,14 @@ mod tests {
         name_primary(&sentinel, "127.0.0.1", new_port);
         old.hang_up_instead_of_replying("GET user:1");
         let error = export().await.unwrap_err().to_string();
-        assert!(error.contains("another server has become the primary"), "{error}");
+        assert!(error.contains("another server may have answered"), "{error}");
         assert_eq!(export().await.unwrap(), 1);
 
         // Here the types already come from the other server.
         name_primary(&sentinel, "127.0.0.1", old_port);
         new.hang_up_instead_of_replying("TYPE user:1");
         let error = export().await.unwrap_err().to_string();
-        assert!(error.contains("another server has become the primary"), "{error}");
+        assert!(error.contains("another server may have answered"), "{error}");
     }
 
     /// A port that accepts connections and never answers.
@@ -1580,13 +1673,10 @@ mod tests {
 
         name_primary(&sentinel, "127.0.0.1", new_port);
         assert_eq!(save(&drv).await.unwrap(), KvApplyOutcome::Applied);
-        let errors = [
-            drv.kv_scan("db0", keys(page.next_cursor)).await.unwrap_err(),
-            drv.kv_read("db0", fields(value.next_cursor)).await.unwrap_err(),
-        ];
-        for error in errors {
-            assert!(error.to_string().contains("start again"), "{error}");
-        }
+        let page = drv.kv_scan("db0", keys(page.next_cursor)).await.unwrap();
+        assert!(page.restart && page.next_cursor.is_none());
+        let error = drv.kv_read("db0", fields(value.next_cursor)).await.unwrap_err();
+        assert!(error.to_string().contains("start again"), "{error}");
         drv.kv_scan("db0", keys(None)).await.unwrap();
     }
 

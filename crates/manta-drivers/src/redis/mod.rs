@@ -32,7 +32,6 @@ use manta_core::keyvalue::{
     server_identity,
 };
 use manta_core::{MantaError, Result};
-use tokio::sync::OnceCell;
 use tokio::sync::mpsc::Sender;
 
 use crate::ssh::SshTunnelManager;
@@ -46,9 +45,9 @@ mod reply;
 mod scan;
 
 use cluster::Pool;
-use connect::{Connector, hide_password, redis_error};
+use connect::{Connector, Process, hide_password, redis_error};
 use reply::info_rows;
-use scan::{MAX_RESTARTS, VALUE_BATCH, cluster_changed, parse};
+use scan::{MAX_RESTARTS, VALUE_BATCH, scan_broken, parse};
 
 const SCAN_LIMIT: usize = 2_000;
 /// What `kv_capabilities` asks for. Only KeyDB knows the last one.
@@ -84,7 +83,9 @@ pub struct RedisDriver {
     default_db: u32,
     topology: KvTopology,
     key_separator: String,
-    capabilities: OnceCell<KvCapabilities>,
+    /// With the server process that they belong to: after an upgrade, or at a new primary, another
+    /// one answers.
+    capabilities: tokio::sync::Mutex<Option<(Process, KvCapabilities)>>,
 }
 
 impl RedisDriver {
@@ -100,7 +101,7 @@ impl RedisDriver {
             default_db: default_db_index(cfg),
             topology: cfg.kv_topology(),
             key_separator: cfg.key_separator().into(),
-            capabilities: OnceCell::new(),
+            capabilities: Default::default(),
         };
         let ping = drv.pool.read(drv.default_db, &cmd("PING")).await;
         match ping {
@@ -248,7 +249,7 @@ impl DriverAdapter for RedisDriver {
             }
             restarts += 1;
             if restarts > MAX_RESTARTS {
-                return Err(cluster_changed());
+                return Err(scan_broken());
             }
         };
         keys.truncate(SCHEMA_KEYS);
@@ -422,12 +423,20 @@ impl DriverAdapter for RedisDriver {
     }
 
     async fn kv_capabilities(&self) -> Result<KvCapabilities> {
+        // Held during the probe, so that others wait for its answer.
+        let mut cache = self.capabilities.lock().await;
+        let process = self.pool.process(self.default_db).await?;
+        if let Some((_, known)) = cache.as_ref().filter(|(of, _)| *of == process) {
+            return Ok(known.clone());
+        }
         let probe = async || {
             let mut pipe = ::redis::pipe();
             pipe.cmd("INFO").arg("server");
             pipe.cmd("COMMAND").arg("INFO").arg(&PROBED_COMMANDS);
             pipe.cmd("MEMORY").arg("HELP");
-            let replies = self.pool.read_pipe(self.default_db, pipe.ignore_errors()).await?;
+            let replies = self.pool.read_pipe_from(self.default_db, pipe.ignore_errors()).await?;
+            let (replies, from): (Vec<Reply>, Vec<Process>) = replies.into_iter().unzip();
+            let from = from.into_iter().next().unwrap_or_default();
             // A server may refuse either command for good. Then the version or the features stay
             // unknown. Any other error can pass, so it must not be cached.
             let refused = |e: &ServerError| {
@@ -456,7 +465,7 @@ impl DriverAdapter for RedisDriver {
             let known = |i: usize| {
                 matches!(commands.get(i), Some(Reply::Array(info)) if !info.is_empty())
             };
-            Ok(KvCapabilities {
+            let found = KvCapabilities {
                 topology: self.topology,
                 server_name,
                 server_version,
@@ -471,9 +480,10 @@ impl DriverAdapter for RedisDriver {
                     _ => true,
                 },
                 rewrite_aof: commands.len() != PROBED_COMMANDS.len() || known(6),
-            })
+            };
+            Ok((from, found))
         };
-        self.capabilities.get_or_try_init(probe).await.cloned()
+        Ok(cache.insert(probe().await?).1.clone())
     }
 
     async fn kv_scan(&self, database: &str, req: KvScanRequest) -> Result<KvScanPage> {
@@ -515,6 +525,10 @@ impl DriverAdapter for RedisDriver {
 
     async fn kv_primary(&self, database: &str) -> Result<Option<String>> {
         self.pool.current_primary(self.db_index(database)).await
+    }
+
+    fn kv_server_changes(&self, database: &str) -> u64 {
+        self.pool.changes(self.db_index(database))
     }
 
     async fn kv_names_everywhere(

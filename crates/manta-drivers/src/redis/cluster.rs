@@ -19,10 +19,11 @@ use manta_core::{MantaError, Result};
 use serde::{Deserialize, Serialize};
 
 use super::connect::{
-    Address, Connector, Server, command, error_text, lock, redis_error, server_message, within,
+    Address, Connector, Process, Server, command, error_text, lock, redis_error, server_message,
+    within,
 };
 use super::reply::to_query_result;
-use super::scan::{Cursor, Names, Place, SCAN_COUNT, TIME_BUDGET};
+use super::scan::{Cursor, Names, SCAN_COUNT, TIME_BUDGET, not_a_position};
 
 /// A dialed address that fails is often one that only the network of the nodes knows.
 const UNREACHABLE: &str = "This computer may not reach the addresses that the nodes announce, for \
@@ -560,6 +561,8 @@ pub(super) struct ClusterCursor {
     /// See [`SlotMap::digest`]. Of `node` when the scan began.
     pub slots: u64,
     pub cursor: u64,
+    /// The process of `node` that gave `cursor`, or `None` before its first reply.
+    pub process: Option<String>,
     /// The primaries that come after `node`, with their slots.
     pub remaining: Vec<(String, u64)>,
 }
@@ -570,8 +573,7 @@ impl ClusterCursor {
     }
 
     pub fn decode(s: &str) -> Result<Self> {
-        serde_json::from_str(s)
-            .map_err(|_| MantaError::QueryRejected(format!("'{s}' is not a position to read from")))
+        serde_json::from_str(s).map_err(|_| not_a_position(s))
     }
 }
 
@@ -659,6 +661,7 @@ impl Cluster {
     }
 
     pub fn close(&self) {
+        self.connector.close();
         for (_, server) in lock(&self.nodes).drain() {
             server.close();
         }
@@ -859,7 +862,7 @@ impl Cluster {
             MantaError::Driver(text) => match redirect(text, &node) {
                 Some(Redirect::Moved(to)) => self.new_owner(slot, Some(&node), Some(to)).await?,
                 Some(Redirect::Ask(to)) if !is_write => {
-                    let reply = self.asking(&to, vec![cmd]).await?.pop().unwrap_or(Value::Nil);
+                    let reply = self.asking(&to, vec![cmd]).await?.0.pop().unwrap_or(Value::Nil);
                     return match refusal_text(&reply) {
                         Some(text) => Err(MantaError::Driver(plain(text))),
                         None => Ok(reply),
@@ -873,20 +876,25 @@ impl Cluster {
     }
 
     /// Reads keys that are moving to `node`, which does not own their slot yet.
-    async fn asking(&self, node: &Address, commands: Vec<&Cmd>) -> Result<Vec<Value>> {
+    async fn asking(
+        &self,
+        node: &Address,
+        commands: Vec<&Cmd>,
+    ) -> Result<(Vec<Value>, Process)> {
         let mut pipe = pipe();
         pipe.ignore_errors();
         for command in &commands {
             pipe.cmd("ASKING").add_command(Cmd::clone(command));
         }
-        let replies = self.server(node).read_pipe(0, &pipe).await.map_err(|e| at(node, e))?;
+        let (replies, from) =
+            self.server(node).read_pipe(0, &pipe).await.map_err(|e| at(node, e))?;
         let replies = replies.into_iter().skip(1).step_by(2).zip(commands);
         let answer = |(reply, command)| match goes_on(command) {
             // The position belongs to the node that the key comes from.
             true => refused(&plain("ASK".into())),
             false => reply,
         };
-        Ok(replies.map(answer).collect())
+        Ok((replies.map(answer).collect(), from))
     }
 
     /// Runs a command that changes nothing and that the driver itself makes.
@@ -920,8 +928,13 @@ impl Cluster {
 
     /// Sends each command to the node that serves its key, and returns the replies in the order of
     /// the commands. A command without a key goes with the one before it, or to any node if none
-    /// has a key. The lost reply of one node is the error of its commands only.
-    pub async fn pipeline(&self, pipe: &Pipeline, is_write: bool) -> Result<Vec<Value>> {
+    /// has a key. The lost reply of one node is the error of its commands only. With each reply to a
+    /// read comes the process that gave it.
+    pub async fn pipeline(
+        &self,
+        pipe: &Pipeline,
+        is_write: bool,
+    ) -> Result<Vec<(Value, Process)>> {
         let commands: Vec<&Cmd> = pipe.cmd_iter().collect();
         let mut slots: Vec<Option<u16>> = Vec::new();
         for command in &commands {
@@ -932,9 +945,11 @@ impl Cluster {
             let run = |node: Address| async move {
                 self.server(&node).read_pipe(0, pipe).await.map_err(|e| at(&node, e))
             };
-            return self.first_of(run).await;
+            let (replies, from) = self.first_of(run).await?;
+            return Ok(replies.into_iter().map(|reply| (reply, from.clone())).collect());
         }
         let mut replies = vec![Value::Nil; commands.len()];
+        let mut senders = vec![Process::default(); commands.len()];
         let mut left: Vec<usize> = (0..commands.len()).collect();
         for again in [false, true] {
             let mut groups: BTreeMap<Address, Vec<usize>> = BTreeMap::new();
@@ -967,7 +982,7 @@ impl Cluster {
                     }
                     let server = self.server(&node);
                     let result = match is_write {
-                        true => server.write_pipe(0, &pipe).await,
+                        true => server.write_pipe(0, &pipe).await.map(|r| (r, Process::default())),
                         false => server.read_pipe(0, &pipe).await,
                     };
                     (group, result.map_err(|e| at(&node, e)), node)
@@ -975,7 +990,7 @@ impl Cluster {
             });
             let mut asked: BTreeMap<Address, Vec<usize>> = BTreeMap::new();
             for (group, result, node) in join_all(sent).await {
-                let answers = match result {
+                let (answers, from) = match result {
                     Ok(answers) => answers,
                     Err(e) => {
                         let slot = slots[group[0]].unwrap_or_default();
@@ -1003,6 +1018,7 @@ impl Cluster {
                 let mut follow = None;
                 let mut map_is_read = false;
                 for (i, reply) in group.into_iter().zip(answers) {
+                    senders[i] = from.clone();
                     let text = refusal_text(&reply);
                     if text.is_some() || slot_of_command(commands[i]).is_some() {
                         follow = text.as_deref().and_then(|text| redirect(text, &node));
@@ -1044,15 +1060,16 @@ impl Cluster {
                 }
             }
             for (node, group) in asked {
-                let answers =
+                let (answers, from) =
                     self.asking(&node, group.iter().map(|&i| commands[i]).collect()).await?;
                 for (i, reply) in group.into_iter().zip(answers) {
+                    senders[i] = from.clone();
                     replies[i] = refusal_text(&reply).map_or(reply, |text| refused(&plain(text)));
                 }
             }
             left.sort();
         }
-        Ok(replies)
+        Ok(replies.into_iter().zip(senders).collect())
     }
 
     /// A new connection to the node that serves `key`, for a save.
@@ -1298,7 +1315,7 @@ impl Cluster {
             (id, slots)
         }));
         let (node, slots) = order.remove(0);
-        Ok(ClusterCursor { node, slots, cursor: 0, remaining: order })
+        Ok(ClusterCursor { node, slots, cursor: 0, process: None, remaining: order })
     }
 
     /// One page of a scan of every primary, one after the other.
@@ -1325,10 +1342,12 @@ impl Cluster {
         let done = 'nodes: loop {
             let known = self.map().primaries().into_iter().find(|node| node.id == position.node);
             let Some(Node { address: node, .. }) = known else { return Ok(restart()) };
-            let at_node = position.cursor.to_string();
-            let mut cursor = Cursor::new(Some(&at_node), SCAN_COUNT, Place::Fixed)?;
+            let process = position.process.as_deref().map(Process::from);
+            let mut cursor = Cursor::at(position.cursor, process, SCAN_COUNT);
             loop {
-                let reply = match self.on(&node, &cursor.scan_command(req), false).await {
+                let scan = cursor.scan_command(req);
+                let reply = self.server(&node).read_from(0, &scan).await;
+                let (reply, from) = match reply.map_err(|e| at(&node, e)) {
                     // The caller gets the keys of the other nodes first. The next page tells why
                     // this one does not answer.
                     Err(MantaError::Connection(_)) if !page.keys.is_empty() => break 'nodes false,
@@ -1345,6 +1364,9 @@ impl Cluster {
                     }
                     reply => reply?,
                 };
+                if !cursor.accepts(&from) {
+                    return Ok(restart());
+                }
                 page.examined += cursor.count as u64;
                 let keys: Vec<Vec<u8>> = cursor.scanned(reply, |key| key)?;
                 page.keys.extend(keys.into_iter().map(KvBytes).filter(|k| found.insert(k.clone())));
@@ -1356,6 +1378,7 @@ impl Cluster {
                 }
             }
             position.cursor = cursor.at;
+            position.process = cursor.process.as_deref().map(String::from);
             // Keys may have left this node for one that was scanned before the move began. This
             // node knows of the move before the others do.
             let deadline = tokio::time::Instant::now() + self.connector.limits.total;
@@ -1375,6 +1398,7 @@ impl Cluster {
                     break true;
                 }
                 (position.node, position.slots) = position.remaining.remove(0);
+                position.process = None;
             }
             if page.keys.len() >= req.target || start.elapsed() >= TIME_BUDGET {
                 break false;
@@ -1529,9 +1553,43 @@ impl Pool {
 
     /// Like [`Self::read`], for a pipeline.
     pub async fn read_pipe(&self, db: u32, pipe: &Pipeline) -> Result<Vec<Value>> {
+        let replies = self.read_pipe_from(db, pipe).await?;
+        Ok(replies.into_iter().map(|(reply, _)| reply).collect())
+    }
+
+    /// Like [`Self::read_pipe`], with the process that gave each reply.
+    pub async fn read_pipe_from(&self, db: u32, pipe: &Pipeline) -> Result<Vec<(Value, Process)>> {
         match self {
-            Self::One(server) => server.read_pipe(db, pipe).await,
+            Self::One(server) => {
+                let (replies, from) = server.read_pipe(db, pipe).await?;
+                Ok(replies.into_iter().map(|reply| (reply, from.clone())).collect())
+            }
             Self::Cluster(cluster) => only_db_0(db, cluster)?.pipeline(pipe, false).await,
+        }
+    }
+
+    /// Goes up each time that a server of `db` answered as another process than before, which may
+    /// lack the last writes. A job of several steps compares it.
+    pub fn changes(&self, db: u32) -> u64 {
+        match self {
+            Self::One(server) => server.changes(db),
+            Self::Cluster(cluster) => {
+                lock(&cluster.nodes).values().map(|server| server.changes(db)).sum()
+            }
+        }
+    }
+
+    /// The process that answers for `db` now. In a cluster, that of the node which gets the
+    /// commands without a key.
+    pub async fn process(&self, db: u32) -> Result<Process> {
+        match self {
+            Self::One(server) => server.process(db).await,
+            Self::Cluster(cluster) => {
+                let run = |node| async move {
+                    cluster.server(&node).process(0).await.map_err(|e| at(&node, e))
+                };
+                cluster.first_of(run).await
+            }
         }
     }
 
@@ -1540,7 +1598,10 @@ impl Pool {
     pub async fn write_pipe(&self, db: u32, pipe: &Pipeline) -> Result<Vec<Value>> {
         match self {
             Self::One(server) => server.write_pipe(db, pipe).await,
-            Self::Cluster(cluster) => only_db_0(db, cluster)?.pipeline(pipe, true).await,
+            Self::Cluster(cluster) => {
+                let replies = only_db_0(db, cluster)?.pipeline(pipe, true).await?;
+                Ok(replies.into_iter().map(|(reply, _)| reply).collect())
+            }
         }
     }
 
@@ -1601,15 +1662,6 @@ impl Pool {
         match self {
             Self::One(server) => server.current_primary(db).await,
             Self::Cluster(cluster) => cluster.takeovers().await.map(Some),
-        }
-    }
-
-    /// Who answers for `key`, or for the names of all keys.
-    pub fn place<'a>(&'a self, key: Option<&'a KvBytes>) -> Place<'a> {
-        match (self, key) {
-            (Self::One(server), _) => Place::Primary(&server.primary),
-            (Self::Cluster(cluster), Some(key)) => Place::Owner(cluster, key),
-            (Self::Cluster(_), None) => Place::Fixed,
         }
     }
 
@@ -1827,6 +1879,7 @@ mod tests {
         let cursor = ClusterCursor {
             node: "::1:7000".into(),
             slots: 7,
+            process: Some("run".into()),
             cursor: u64::MAX,
             remaining: vec![("h2:7001".into(), 0), ("h3:7002".into(), u64::MAX)],
         };
@@ -3358,5 +3411,33 @@ mod tests {
         let error = drv.kv_read("db0", read(&key, page.next_cursor)).await.unwrap_err();
         assert!(error.to_string().contains("start again"), "{error}");
         assert!(drv.kv_read("db0", read(&key, None)).await.is_ok());
+    }
+
+    /// A node keeps its ID and its slots when it starts again, but not its order of keys.
+    #[tokio::test]
+    async fn a_scan_starts_again_after_the_restart_of_a_node() {
+        let nodes = Nodes::new(2, 0).await;
+        let drv = nodes.connect().await;
+        let key = key_in(0, 2);
+        nodes.mocks[0].insert(&key, "hash", "a");
+        nodes.mocks[0].script(|c| {
+            ["SCAN", "HSCAN"]
+                .contains(&c[0].as_str())
+                .then(|| (scan_reply(7, &[b"name", b"bob"]), NO_DELAY))
+        });
+        let cursor = drv.kv_scan("db0", all(None, 1)).await.unwrap().next_cursor;
+        let value = drv.kv_read("db0", read(&key, None)).await.unwrap().next_cursor;
+        assert!(cursor.is_some() && value.is_some());
+        nodes.mocks[0].set_process(Some("another"));
+        nodes.mocks[0].hang_up_instead_of_replying("SCAN 7 MATCH * COUNT 500");
+        let page = drv.kv_scan("db0", all(cursor, 1)).await.unwrap();
+        assert!(page.restart && page.next_cursor.is_none());
+        let error = drv.kv_read("db0", read(&key, value)).await.unwrap_err().to_string();
+        assert!(error.contains("Refresh to start again"), "{error}");
+        assert_eq!(drv.kv_server_changes("db0"), 1);
+
+        drv.close().await.unwrap();
+        assert!(drv.execute_write("db0", &format!("SET {key} 1")).await.is_err());
+        assert_eq!(nodes.sent(0, &format!("SET {key} 1")), 0);
     }
 }

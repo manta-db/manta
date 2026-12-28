@@ -654,6 +654,14 @@ pub trait DriverAdapter: Send + Sync {
         Ok(None)
     }
 
+    /// Goes up each time that another server process answers for `database` than before: the server
+    /// was restarted, or its address leads to another one. What is read after that can lack keys
+    /// that were there, so a backup or a delete that saw it go up must look for its keys again.
+    fn kv_server_changes(&self, database: &str) -> u64 {
+        let _ = database;
+        0
+    }
+
     /// The names for a question that every server with keys of `database` must answer, and who
     /// answers each: `name`, or for a cluster one like it for each primary. Fails if a primary
     /// cannot be asked.
