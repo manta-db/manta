@@ -1,6 +1,6 @@
 # Manta changelog
 
-## [Next] - Unreleased
+## [0.3.0] - 2026-12-29
 
 A full workspace for Redis: browse and edit keys of every common type, without overwriting what someone else just changed. And Manta itself now speaks 14 languages.
 
