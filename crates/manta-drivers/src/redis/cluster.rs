@@ -497,6 +497,11 @@ fn may_have_moved(e: &MantaError) -> bool {
     was_not_sent(e) || matches!(e, MantaError::Driver(text) if down(text))
 }
 
+/// The open connection cannot find its cluster any more.
+fn needs_new_connection(e: &MantaError) -> bool {
+    matches!(e, MantaError::Connection(m) if m.contains("onnect again"))
+}
+
 fn nothing_written(e: MantaError) -> MantaError {
     match e {
         MantaError::Connection(m) if !m.contains(MAYBE_SAVED) => {
@@ -760,9 +765,17 @@ impl Cluster {
         let agreement = views.agree();
         self.keep(newest, agreement.is_ok());
         if agreed && let Some((foreign, in_settings)) = views.foreign() {
-            let advice = match in_settings {
-                true => "Check the nodes in the connection settings",
-                false => "It was a node of this one before. Try again",
+            let in_use = self.map();
+            let mut maps = views.answers.iter().map(|view| &view.map).chain([&*in_use]);
+            let still_named =
+                maps.any(|map| map.addresses().iter().any(|node| views.foreign.contains(node)));
+            let advice = match (in_settings, still_named) {
+                (true, _) => "Check the nodes in the connection settings",
+                (false, true) => {
+                    "Nodes of the open cluster still name this address for one of their primaries, \
+                     so a command for every primary cannot run until they know the right one"
+                }
+                (false, false) => "It was a node of this one before. Try again",
             };
             return Err(MantaError::Connection(format!("{foreign}. {advice}")));
         }
@@ -806,6 +819,16 @@ impl Cluster {
         map.owner(slot).cloned().ok_or_else(|| unserved(slot))
     }
 
+    /// The other node that serves `slot` after `node` failed with `error`, which did not run the
+    /// command there. Without one, it is `error`, unless the user has to connect again.
+    async fn instead_of(&self, node: &Address, slot: u16, error: MantaError) -> Result<Address> {
+        match self.new_owner(slot, Some(node), None).await {
+            Ok(next) if next != *node => Ok(next),
+            Err(e) if needs_new_connection(&e) => Err(e),
+            _ => Err(error),
+        }
+    }
+
     async fn owner(&self, slot: u16) -> Result<Address> {
         match self.map().owner(slot) {
             Some(node) => Ok(node.clone()),
@@ -828,10 +851,9 @@ impl Cluster {
         };
         let next = match &error {
             // The node may be gone or cut off, and its replica may have taken over.
-            e if may_have_moved(e) => match self.new_owner(slot, Some(&node), None).await {
-                Ok(next) if next != node => next,
-                _ => return Err(plain_error(error)),
-            },
+            e if may_have_moved(e) => {
+                self.instead_of(&node, slot, error).await.map_err(plain_error)?
+            }
             MantaError::Driver(text) => match redirect(text, &node) {
                 Some(Redirect::Moved(to)) => self.new_owner(slot, Some(&node), Some(to)).await?,
                 Some(Redirect::Ask(to)) if !is_write => {
@@ -956,13 +978,17 @@ impl Cluster {
                     Err(e) => {
                         let slot = slots[group[0]].unwrap_or_default();
                         // The node may be gone, and its replica may have taken over.
-                        if !again
-                            && was_not_sent(&e)
-                            && let Ok(next) = self.new_owner(slot, Some(&node), None).await
-                            && next != node
-                        {
-                            left.extend(group);
-                        } else if !is_write || alone {
+                        let e = match !again && was_not_sent(&e) {
+                            true => match self.instead_of(&node, slot, e).await {
+                                Ok(_) => {
+                                    left.extend(group);
+                                    continue;
+                                }
+                                Err(e) => e,
+                            },
+                            false => e,
+                        };
+                        if !is_write || alone {
                             return Err(if is_write { nothing_written(e) } else { e });
                         } else {
                             let why = refused(&error_text(nothing_written(e)));
@@ -1035,13 +1061,12 @@ impl Cluster {
             Ok(conn) => return Ok(conn),
             Err(e) => at(&node, e),
         };
-        match self.new_owner(slot, Some(&node), None).await {
-            Ok(next) if was_not_sent(&error) && next != node => {
-                let conn = self.server(&next).dedicated(0).await;
-                conn.map_err(|e| nothing_written(at(&next, e)))
-            }
-            _ => Err(nothing_written(error)),
+        if !was_not_sent(&error) {
+            return Err(error);
         }
+        let next = self.instead_of(&node, slot, error).await.map_err(nothing_written)?;
+        let conn = self.server(&next).dedicated(0).await;
+        conn.map_err(|e| nothing_written(at(&next, e)))
     }
 
     /// Whether a save of `key` that ended with `e` can start again, because the key belongs to
@@ -2934,6 +2959,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_lost_cluster_is_named_instead_of_the_lost_node() {
+        let steps = ["SET", "GET", "save", "describe"];
+        for (step, maybe_saved) in steps.map(|s| (s, false)).into_iter().chain([("SET", true)]) {
+            let (ours, other, drv) = with_a_foreign_seed().await;
+            let key = key_in(0, 2);
+            let set = format!("SET {key} 1");
+            stop(&ours, &drv, 1).await;
+            if maybe_saved {
+                drv.execute_read("db0", &format!("GET {key}"), None).await.unwrap();
+                ours.mocks[0].stop();
+                ours.mocks[0].hang_up_instead_of_replying(&set);
+            } else {
+                stop(&ours, &drv, 0).await;
+            }
+            let error = match step {
+                "SET" => drv.execute_write("db0", &set).await.map(drop),
+                "GET" => drv.execute_read("db0", &format!("GET {key}"), None).await.map(drop),
+                "save" => drv.kv_apply("db0", set_string(&key)).await.map(drop),
+                _ => drv.kv_describe("db0", &bytes(&key)).await.map(drop),
+            };
+            let error = error.unwrap_err().to_string();
+            assert_eq!(error.contains(MAYBE_SAVED), maybe_saved, "{step}: {error}");
+            assert_eq!(error.contains("onnect again"), !maybe_saved, "{step}: {error}");
+            let unwritten = matches!(step, "SET" | "save") && !maybe_saved;
+            assert_eq!(error.contains("nothing was written"), unwritten, "{step}: {error}");
+            assert_eq!(used(&other).len(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_address_that_the_cluster_still_tells_is_not_worth_another_try() {
+        let (ours, other) = (Nodes::new(3, 0).await, Nodes::new(2, 0).await);
+        let drv = connect(&ours.ports[..1]).await.unwrap();
+        // The third node is gone, the others do not know it yet, and its address has a new owner.
+        ours.mocks[2].join(ours.ports[2], &other.view);
+        other.change(|nodes| {
+            let slots = std::mem::take(&mut nodes[0].slots);
+            let port = ours.ports[2];
+            nodes.push(MockNode { port, replica_of: None, epoch: 1, slots, moving: vec![] });
+        });
+        ours.mocks[2].begin_ids_with("new");
+        for _ in 0..3 {
+            let error = error_of(&drv, "FLUSHDB").await;
+            let left = format!("127.0.0.1:{} belongs to another", ours.ports[2]);
+            assert!(error.contains("nothing was written") && error.contains(&left), "{error}");
+            assert!(error.contains("still name") && !error.contains("ry again"), "{error}");
+        }
+        assert_eq!(ours.sent(2, "FLUSHDB") + used(&other).len(), 0);
     }
 
     #[test]

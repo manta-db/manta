@@ -192,7 +192,7 @@ impl Connector {
 
     /// Like [`Self::open_primary`], but a server other than the one `in_use` must continue its
     /// data: a Sentinel in the settings can belong to other servers whose primary has the same
-    /// name.
+    /// name. They can also refuse the login.
     async fn open_successor(
         &self,
         db: u32,
@@ -206,7 +206,8 @@ impl Connector {
             let mut unknown = false;
             // The servers that were named, and why each cannot be used.
             let mut unusable: HashMap<Address, String> = HashMap::new();
-            let mut of_others = 0;
+            // Of these, the ones that waiting does not make usable.
+            let mut hopeless = 0;
             for sentinel in self.seeds() {
                 let why = match self.ask(&sentinel, deadline).await {
                     Err(e) => error_text(e),
@@ -225,11 +226,20 @@ impl Connector {
                                         let opened = Driven { named: Some(named), ..opened };
                                         return Ok((primary, opened));
                                     };
-                                    of_others += 1;
+                                    hopeless += 1;
                                     unusable.insert(primary.clone(), why);
                                 }
+                                Err(MantaError::Auth(m)) if in_use.is_some() => {
+                                    hopeless += 1;
+                                    unusable.insert(primary.clone(), m);
+                                }
                                 // The other Sentinels know no other password.
-                                Err(e @ MantaError::Auth(_)) => return Err(e),
+                                Err(MantaError::Auth(m)) => {
+                                    let (host, port) = &primary;
+                                    return Err(MantaError::Auth(format!(
+                                        "{m}. Sentinel named this server: {host}:{port}"
+                                    )));
+                                }
                                 Err(e) => drop(unusable.insert(primary.clone(), error_text(e))),
                             }
                         }
@@ -239,8 +249,8 @@ impl Connector {
                 };
                 failures.push(format!("{}:{}: {why}", sentinel.0, sentinel.1));
             }
-            // Waiting does not change whose data a server has.
-            let useless = unusable.len() == of_others;
+            // Waiting changes neither whose data a server has nor its passwords.
+            let useless = unusable.len() == hopeless;
             if waited || useless || started.elapsed() > self.limits.first_round {
                 let name = self.master_name();
                 let what = match unknown && unusable.is_empty() {
@@ -1619,8 +1629,37 @@ mod tests {
         let secrets = ResolvedSecrets { password: Some("wrong".into()), ..Default::default() };
         let options = Some(sentinel_options(&[second], false));
         let error = connect_with(first, secrets, options).await.err().unwrap();
-        assert!(matches!(&error, MantaError::Auth(m) if m.starts_with("WRONGPASS")), "{error}");
+        let named = format!("127.0.0.1:{server_port}");
+        assert!(
+            matches!(&error, MantaError::Auth(m) if m.starts_with("WRONGPASS") && m.contains(&named)),
+            "{error}"
+        );
         assert_eq!(server.times("AUTH wrong"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_refuses_the_login_does_not_hide_the_next_sentinel() {
+        let (old_port, _old, _) = spawn_mock_redis().await;
+        let (new_port, new, _) = spawn_mock_redis().await;
+        let (other_port, other, _) = spawn_mock_redis().await;
+        always(&other, "AUTH", "-WRONGPASS invalid username-password pair or user is disabled.\r\n");
+        let (first, gone) = sentinel_for(old_port).await;
+        let (second, _) = sentinel_for(other_port).await;
+        let (third, right) = sentinel_for(new_port).await;
+        let secrets = ResolvedSecrets { password: Some("right".into()), ..Default::default() };
+        let options = Some(sentinel_options(&[second, third], false));
+        let drv = connect_with(first, secrets, options).await.unwrap();
+        always(&gone, "SENTINEL", "-ERR broken\r\n");
+        always(&right, "SENTINEL", "-ERR broken\r\n");
+        let error = save(&drv).await.unwrap_err().to_string();
+        for text in ["nothing was written", &format!("127.0.0.1:{other_port}: WRONGPASS")] {
+            assert!(error.contains(text), "{error}");
+        }
+        // Waiting does not change a password.
+        assert_eq!(other.times("AUTH right"), 1);
+        name_primary(&right, "127.0.0.1", new_port);
+        assert_eq!(save(&drv).await.unwrap(), KvApplyOutcome::Applied);
+        assert_eq!((new.value("user:1"), used(&other).len()), ("bob".into(), 2));
     }
 
     #[tokio::test]
