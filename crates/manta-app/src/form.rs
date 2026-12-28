@@ -14,7 +14,7 @@ use manta_core::connection::{
     ResolvedSecrets, SnowflakeAuthMode, Socks5ProxyConfig, SshAuthMethod, SshConfig, SshJumpConfig,
     TlsConfig, TunnelCommandConfig, normalize_group, parse_tags_csv,
 };
-use manta_core::driver::OAuthTokenSet;
+use manta_core::driver::{DataModel, OAuthTokenSet};
 use manta_core::engine_spec::{
     CloudAuthModeSpec, CloudFieldKind, CloudFieldSpec, CloudFormSpec, ConnectionFormKind,
     EngineCategory, EngineOptionsKind, EngineSpec, ExtraFieldSpec,
@@ -822,9 +822,12 @@ impl ConnectionForm {
     /// Switches to `engine`. The port follows it when blank or still the old engine's
     /// default; a port the user typed is kept.
     pub fn switch_engine(&mut self, engine: EngineKind) {
-        let old_default = default_port(self.engine).map(|p| p.to_string());
+        let mut old_defaults: Vec<u16> = default_port(self.engine).into_iter().collect();
+        if self.engine.data_model() == DataModel::KeyValue {
+            old_defaults.push(self.kv_topology().default_port());
+        }
         let current = self.port.trim();
-        if current.is_empty() || Some(current) == old_default.as_deref() {
+        if current.is_empty() || old_defaults.iter().any(|port| current == port.to_string()) {
             self.port = default_port(engine)
                 .map(|p| p.to_string())
                 .unwrap_or_default();
@@ -4207,6 +4210,25 @@ mod tests {
         assert_eq!(switched("standalone", "7000", "sentinel"), "7000");
         assert_eq!(switched("sentinel", "6379", "sentinel"), "6379");
         assert_eq!(switched("standalone", "", "sentinel"), "");
+    }
+
+    #[test]
+    fn another_engine_moves_the_default_port_of_the_old_topology() {
+        let switched = |topology: &str, port: &str, to: EngineKind| {
+            let mut form = redis_form(&[("topology", topology)]);
+            form.port = port.into();
+            form.switch_engine(to);
+            form.port
+        };
+        assert_eq!(switched("sentinel", "26379", EngineKind::Dragonfly), "6379");
+        assert_eq!(switched("sentinel", "26379", EngineKind::Postgres), "5432");
+        assert_eq!(switched("sentinel", "7000", EngineKind::Dragonfly), "7000");
+        // The user typed it.
+        assert_eq!(switched("standalone", "26379", EngineKind::Valkey), "26379");
+        let mut form = ConnectionForm::new(EngineKind::Postgres);
+        form.port = "6379".into();
+        form.switch_engine(EngineKind::MySql);
+        assert_eq!(form.port, "6379");
     }
 
     #[test]
