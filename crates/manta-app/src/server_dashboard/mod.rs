@@ -20,10 +20,12 @@ mod trino;
 pub use dialect::{DashboardDialect, dashboard_dialect};
 
 use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 
 use crate::grid::split_object_ref;
 use manta_core::connection::{AccessMode, EngineKind};
-use manta_core::driver::{QueryResult, Value};
+use manta_core::driver::{DataModel, DriverAdapter, QueryResult, Value};
+use manta_core::MantaError;
 use manta_core::keyvalue::KvCapabilities;
 use manta_drivers::sql_util::{quote_ident, quote_qualified};
 
@@ -91,6 +93,43 @@ impl ServerSession {
             "Not available in a cluster, because an ID means another client on each node. Use \
              redis-cli with the address of the node."
         })
+    }
+}
+
+/// The server that gave a list of sessions. Another server can use the same IDs.
+#[derive(Clone)]
+pub struct SessionSource {
+    /// Each change of the connection's settings leads to another driver.
+    driver: Weak<dyn DriverAdapter>,
+    changes: u64,
+}
+
+impl SessionSource {
+    /// Call it before `driver` reads the list.
+    pub fn new(driver: &Arc<dyn DriverAdapter>, database: &str) -> Self {
+        Self { driver: Arc::downgrade(driver), changes: driver.kv_server_changes(database) }
+    }
+
+    /// Fails if `driver` leads to another server now.
+    pub async fn check(
+        &self,
+        driver: &Arc<dyn DriverAdapter>,
+        database: &str,
+    ) -> manta_core::Result<()> {
+        // A lost connection shows only when it is used, and the next one can lead elsewhere.
+        if driver.engine().data_model() == DataModel::KeyValue {
+            driver.execute_read(database, "PING", None).await?;
+        }
+        let same = Weak::ptr_eq(&self.driver, &Arc::downgrade(driver))
+            && driver.kv_server_changes(database) == self.changes;
+        if same {
+            return Ok(());
+        }
+        Err(MantaError::Connection(
+            "another server answers now, or the server was restarted, so the IDs of this list may \
+             belong to other sessions. Nothing was sent. The list is read again"
+                .into(),
+        ))
     }
 }
 
@@ -1021,6 +1060,25 @@ fn val_text(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_action_goes_only_to_the_driver_that_gave_the_list() {
+        use manta_core::connection::{ConnectionConfig, EnvTag};
+        let open = async || {
+            let mut config = ConnectionConfig::new("c", EngineKind::Sqlite, EnvTag::Local);
+            config.file_path = Some(":memory:".into());
+            let secrets = Default::default();
+            let driver = manta_drivers::sqlite::SqliteDriver::connect(&config, &secrets).await;
+            let driver: Arc<dyn DriverAdapter> = Arc::new(driver.unwrap());
+            driver
+        };
+        let (first, second) = (open().await, open().await);
+        let source = SessionSource::new(&first, "main");
+        source.check(&first, "main").await.unwrap();
+        drop(first);
+        let error = source.check(&second, "main").await.unwrap_err();
+        assert!(error.to_string().contains("Nothing was sent"), "{error}");
+    }
 
     #[test]
     fn a_long_session_list_says_that_it_is_cut() {

@@ -2227,7 +2227,7 @@ impl Shell {
             shell.databases.insert(id.clone(), result.into());
             shell.sync_mcp_dialog_view(cx); // refresh connected dots
             // Also after a failure: the tab then says why it has no keys.
-            shell.keyvalues_reconnected(&id, cx);
+            shell.views_reconnected(&id, cx);
             if let Some(dbs) = ready {
                 shell.load_key_counts(&id, cx);
                 shell.maybe_activate_initial_worktree(&id, &dbs, cx);
@@ -3516,7 +3516,13 @@ impl Shell {
         self.sync_inspector_flags(cx);
     }
 
-    fn keyvalues_reconnected(&self, id: &str, cx: &mut Context<Self>) {
+    /// The views of `id` that load again when its connection has a new driver.
+    fn views_reconnected(&self, id: &str, cx: &mut Context<Self>) {
+        for ((key, _), (view, _)) in &self.server_dashboards {
+            if key.connection_id == id {
+                view.update(cx, |view, cx| view.reconnected(cx));
+            }
+        }
         for ((key, _), (view, _)) in &self.keyvalues {
             if key.connection_id == id {
                 view.update(cx, |view, cx| view.reconnected(cx));
@@ -9132,6 +9138,11 @@ impl Shell {
                 view.update(cx, |view, cx| view.set_connection(new, cx));
             }
         }
+        for ((key, _), (view, _)) in &self.server_dashboards {
+            if key.connection_id == id && change.details {
+                view.update(cx, |view, cx| view.connection_changed(cx));
+            }
+        }
         for agent in self.agents.values_mut() {
             if agent.worktree.connection_id == id {
                 agent.set_connection(new);
@@ -9194,7 +9205,7 @@ impl Shell {
             });
             // A restored tab can be open while its connection's databases were never loaded.
             if new_driver {
-                Self::on_done(cx, job, move |shell, _, cx| shell.keyvalues_reconnected(&id, cx));
+                Self::on_done(cx, job, move |shell, _, cx| shell.views_reconnected(&id, cx));
             }
         }
     }

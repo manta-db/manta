@@ -24,7 +24,8 @@ use manta_app::explorer::{LoadError, Loadable};
 use manta_app::grid::row_is_zebra;
 use manta_app::server_dashboard::{
     DashboardSubTab, GrantAction, GrantScopeKind, MaintenanceOp, MaintenanceScope, OpScopeKind,
-    Privilege, ServerMetrics, ServerRole, ServerSession, SessionAction, available_ops,
+    Privilege, ServerMetrics, ServerRole, ServerSession, SessionAction, SessionSource,
+    available_ops,
     available_privileges, background_reply, build_grant_sql, build_maintenance_sql,
     build_session_action_sql,
     check_grant_access, check_maintenance_access, check_session_action, connected_user_query,
@@ -95,11 +96,14 @@ pub struct ServerDashboardView {
 
     // Sessions & metrics state.
     sessions: Loadable<(Vec<ServerSession>, ServerMetrics)>,
+    /// The server that gave `sessions`.
+    session_source: Option<SessionSource>,
     active_only: bool,
     auto_refresh: bool,
     search_input: Entity<InputState>,
     selected_session: Option<String>,
-    pending_action: Option<(String, SessionAction, String)>,
+    /// With the server that gave the list when the user asked: a newer list can be of another one.
+    pending_action: Option<(String, SessionAction, String, SessionSource)>,
     action_busy: bool,
     action_status: Option<(bool, String)>,
     load_task: Task<()>,
@@ -226,6 +230,7 @@ impl ServerDashboardView {
             } else {
                 Loadable::Ready((Vec::new(), ServerMetrics::default()))
             },
+            session_source: None,
             active_only: false,
             auto_refresh: false,
             search_input,
@@ -281,8 +286,6 @@ impl ServerDashboardView {
         cx: &mut Context<Self>,
     ) {
         self.connection_name = name;
-        // The connection may have another user now. The next load of the users asks again.
-        self.connected_user = None;
         self.access_mode = access_mode;
         if access_mode == AccessMode::ReadOnly {
             self.pending_action = None;
@@ -290,6 +293,42 @@ impl ServerDashboardView {
             self.confirm_grant = false;
         }
         cx.notify();
+    }
+
+    /// The connection leads to another server or user: what the old one told is dropped, and so is
+    /// each confirmation. [`Self::reconnected`] loads again.
+    pub fn connection_changed(&mut self, cx: &mut Context<Self>) {
+        self.load_task = Task::ready(());
+        self.ops_task = Task::ready(());
+        self.tables_task = Task::ready(());
+        self.roles_task = Task::ready(());
+        self.grants_task = Task::ready(());
+        if sessions_query(self.engine).is_some() {
+            self.sessions = Loadable::Loading;
+        }
+        self.session_source = None;
+        self.selected_session = None;
+        self.pending_action = None;
+        self.action_status = None;
+        self.confirm_maintenance = false;
+        self.maint_output = None;
+        self.connected_user = None;
+        self.roles = Loadable::Loading;
+        self.roles_loaded_once = false;
+        self.selected_role = None;
+        self.role_grants = Loadable::Ready(Vec::new());
+        self.confirm_grant = false;
+        self.grant_status = None;
+        cx.emit(ServerDashboardEvent::InspectorChanged);
+        cx.notify();
+    }
+
+    /// The connection has a new driver.
+    pub fn reconnected(&mut self, cx: &mut Context<Self>) {
+        self.refresh_sessions(cx);
+        if self.sub_tab == DashboardSubTab::UsersRoles {
+            self.refresh_roles(cx);
+        }
     }
 
     /// Updates the cached table list used by the Maintenance scope picker.
@@ -561,6 +600,7 @@ impl ServerDashboardView {
         }
         let job = self.runtime.spawn(async move {
             let driver = manager.driver(&conn).await?;
+            let source = SessionSource::new(&driver, &db);
             let sess_res = driver.execute_read(&db, sess_sql, Some(200)).await?;
             let sessions = parse_sessions(engine, &sess_res);
             let primary = match metrics_sql {
@@ -572,7 +612,7 @@ impl ServerDashboardView {
                 None => None,
             };
             let metrics = parse_metrics(engine, &sessions, primary.as_ref(), status.as_ref());
-            Ok::<_, LoadError>((sessions, metrics))
+            Ok::<_, LoadError>(((sessions, metrics), source))
         });
         self.load_task = cx.spawn(async move |this, cx| {
             let result = job
@@ -584,7 +624,12 @@ impl ServerDashboardView {
                     view.auto_refresh = false;
                     view.refresh_timer = Task::ready(());
                 }
-                view.sessions = result.into();
+                let (listed, source) = result.map_or_else(
+                    |error| (Err(error), None),
+                    |(listed, source)| (Ok(listed), Some(source)),
+                );
+                view.sessions = listed.into();
+                view.session_source = source;
                 cx.emit(ServerDashboardEvent::InspectorChanged);
                 cx.notify();
             })
@@ -638,7 +683,10 @@ impl ServerDashboardView {
         let Some(sql) = build_session_action_sql(self.engine, action, id) else {
             return;
         };
-        self.pending_action = Some((id.to_string(), action, sql));
+        let Some(source) = self.session_source.clone() else {
+            return;
+        };
+        self.pending_action = Some((id.to_string(), action, sql, source));
         self.action_status = None;
         cx.notify();
     }
@@ -647,7 +695,7 @@ impl ServerDashboardView {
         if self.action_busy {
             return;
         }
-        let Some((id, action, sql)) = self.pending_action.take() else {
+        let Some((id, action, sql, source)) = self.pending_action.take() else {
             return;
         };
         if let Err(msg) = check_session_action(self.access_mode, false) {
@@ -662,6 +710,7 @@ impl ServerDashboardView {
         let (engine, id_run) = (self.engine, id.clone());
         let job = self.runtime.spawn(async move {
             let driver = manager.driver(&conn).await?;
+            source.check(&driver, &db).await?;
             let reply = driver.execute_write(&db, &sql).await?;
             Ok::<_, LoadError>(session_action_problem(engine, &id_run, &reply))
         });
@@ -681,6 +730,7 @@ impl ServerDashboardView {
                     }
                     Err(e) => {
                         view.action_status = Some((false, e.to_string()));
+                        view.refresh_sessions(cx);
                     }
                 }
                 cx.notify();
@@ -1319,7 +1369,7 @@ impl ServerDashboardView {
 
         let mut root = div().flex().flex_col().flex_1().min_h_0();
 
-        if let Some((id, action, sql)) = &self.pending_action {
+        if let Some((id, action, sql, _)) = &self.pending_action {
             let sql_text = sql.clone();
             let title = format!("{} #{id}?", action.label());
             let confirm_bar = div()
