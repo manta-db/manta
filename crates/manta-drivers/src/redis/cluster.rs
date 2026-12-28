@@ -213,7 +213,23 @@ impl View {
     }
 
     fn knows(&self, map: &SlotMap) -> bool {
-        self.ids().iter().any(|id| map.known.contains(*id))
+        self.known_of(map) > 0
+    }
+
+    /// One node can join another cluster and keep its ID, but not most of them.
+    fn knows_most(&self, map: &SlotMap) -> bool {
+        2 * self.known_of(map) > map.known.len()
+    }
+
+    /// Whether it can tell about the cluster of `map` while other nodes of it are silent. Half of
+    /// them are enough if they still serve slots, because a node loses its slots when it leaves.
+    fn stands_for(&self, map: &SlotMap) -> bool {
+        let serving = self.map.known.intersection(&map.known).count();
+        self.knows_most(map) || 2 * serving >= map.known.len()
+    }
+
+    fn known_of(&self, map: &SlotMap) -> usize {
+        self.ids().iter().filter(|id| map.known.contains(**id)).count()
     }
 }
 
@@ -223,8 +239,10 @@ struct Views {
     answers: Vec<View>,
     failed: Vec<(Address, MantaError)>,
     /// Nodes that belong to another cluster than the one that is open. The settings can name them,
-    /// or they got the address of an old node.
+    /// or they got the address of an old node, or left the cluster.
     foreign: Vec<Address>,
+    /// The nodes of the settings.
+    seeds: Vec<Address>,
 }
 
 impl Views {
@@ -269,18 +287,49 @@ impl Views {
         let login = self.failed.iter().position(|(_, e)| matches!(e, MantaError::Auth(_)));
         match self.answers.first() {
             Some(view) => Ok(view),
-            None if let Some(foreign) = self.foreign.first() => {
+            None if let Some((foreign, in_settings)) = self.foreign() => {
+                let advice = match in_settings {
+                    true => "Check the nodes in the connection settings, then connect again",
+                    false => "Connect again",
+                };
                 let mut why = vec![
-                    of_another_cluster(foreign),
-                    "No node of the cluster that is open answered. Check the nodes in the \
-                     connection settings, then connect again"
-                        .into(),
+                    foreign,
+                    format!("No node of the cluster that is open answered. {advice}"),
                 ];
                 why.extend(self.failed.drain(..).map(|(_, e)| error_text(e)));
                 Err(MantaError::Connection(why.join(". ")))
             }
             None if let Some(i) = login => Err(self.failed.remove(i).1),
             None => Err(no_map(self.failed.drain(..).map(|(_, e)| error_text(e)).collect())),
+        }
+    }
+
+    /// Names a node of another cluster, if there is one, and whether it is one of the settings.
+    fn foreign(&self) -> Option<(String, bool)> {
+        let named = self.foreign.iter().find(|node| self.seeds.contains(node));
+        let node = named.or(self.foreign.first())?;
+        let node = name(node);
+        let what = format!("{node} belongs to another cluster than the one that is open");
+        Some((what, named.is_some()))
+    }
+
+    /// Fails if no answer stands for the cluster of `map` and a primary of it is silent. The
+    /// others may have been set up again, but another cluster that got their addresses, or one of
+    /// these nodes, looks the same.
+    fn same_or_set_up_again(&self, map: &SlotMap) -> Result<()> {
+        if self.answers.iter().any(|view| view.stands_for(map)) {
+            return Ok(());
+        }
+        let primaries = map.addresses();
+        let silent = self.failed.iter().find(|(node, _)| primaries.contains(node));
+        match (self.answers.first(), silent) {
+            (Some(view), Some((silent, _))) => Err(MantaError::Connection(format!(
+                "{} does not know enough of the cluster that is open, and {} does not answer, \
+                 so this may be another cluster. Connect again",
+                name(&view.address),
+                name(silent)
+            ))),
+            _ => Ok(()),
         }
     }
 
@@ -342,10 +391,6 @@ impl Views {
         }
         Ok(())
     }
-}
-
-fn of_another_cluster(node: &Address) -> String {
-    format!("{} belongs to another cluster than the one that is open", name(node))
 }
 
 fn needs_nodes(node: &Address, why: &str) -> MantaError {
@@ -664,16 +709,18 @@ impl Cluster {
     }
 
     /// What the primaries say about the cluster now, and those that they name. The nodes of the
-    /// settings are asked too if no other answers, or for `everyone`. They can belong to another
-    /// cluster, so nothing is asked of the nodes that such a one names.
+    /// settings are asked too if no other stands for the open one, or for `everyone`. They can
+    /// belong to another cluster, so nothing is asked of the nodes that such a one names.
     async fn look(&self, everyone: bool) -> Views {
         let deadline = tokio::time::Instant::now() + self.connector.limits.total;
-        let mut views = Views { answers: Vec::new(), failed: Vec::new(), foreign: Vec::new() };
+        let seeds = self.connector.seeds();
+        let mut views =
+            Views { answers: Vec::new(), failed: Vec::new(), foreign: Vec::new(), seeds };
         let mut asked = HashSet::new();
         let map = self.map();
         let mut next = map.addresses();
         if everyone {
-            next.extend(self.connector.seeds());
+            next.extend(views.seeds.clone());
         }
         loop {
             next.retain(|node| asked.insert(node.clone()));
@@ -692,8 +739,9 @@ impl Cluster {
             }
             let ours = views.answers.iter().filter(|view| view.is_about(&map));
             next = ours.flat_map(|view| view.map.addresses()).collect();
-            if next.is_empty() {
-                next = self.connector.seeds();
+            // The addresses of the primaries can belong to another cluster by now.
+            if !views.answers.iter().any(|view| view.stands_for(&map)) {
+                next.extend(views.seeds.clone());
             }
         }
         views.sort_out(&map);
@@ -703,20 +751,24 @@ impl Cluster {
     /// The views of the nodes, of which the newest is kept. With `agreed`, it fails if a command
     /// for every primary could miss one.
     async fn views(&self, agreed: bool) -> Result<Views> {
+        let known = self.map();
         let mut views = self.look(agreed).await;
-        if agreed && !views.answers.is_empty() && let Some(foreign) = views.foreign.first() {
-            let why = of_another_cluster(foreign);
-            return Err(MantaError::Connection(format!(
-                "{why}. Check the nodes in the connection settings"
-            )));
-        }
-        let epoch = views.newest()?.map.epoch;
+        let newest = views.newest()?.map.clone();
+        views.same_or_set_up_again(&known)?;
         // Without the newer nodes, those that are cut off would seem to be right.
-        let agreed = agreed || epoch < self.map().epoch;
-        if agreed {
-            views.agree()?;
+        let must_agree = agreed || newest.epoch < known.epoch;
+        let agreement = views.agree();
+        self.keep(newest, agreement.is_ok());
+        if agreed && let Some((foreign, in_settings)) = views.foreign() {
+            let advice = match in_settings {
+                true => "Check the nodes in the connection settings",
+                false => "It was a node of this one before. Try again",
+            };
+            return Err(MantaError::Connection(format!("{foreign}. {advice}")));
         }
-        self.keep(views.newest()?.map.clone(), agreed);
+        if must_agree {
+            agreement?;
+        }
         Ok(views)
     }
 
@@ -728,7 +780,7 @@ impl Cluster {
             let view = view_from(&self.connector, &server, &node, deadline).await;
             if let Ok(view) = view
                 && view.map.epoch >= self.map().epoch
-                && view.knows(&self.map())
+                && view.knows_most(&self.map())
             {
                 self.keep(view.map, false);
                 return Ok(self.map());
@@ -2751,6 +2803,139 @@ mod tests {
         assert!(error.contains(&moved) && error.contains("nothing was written"), "{error}");
     }
 
+    /// `CLUSTER RESET SOFT` and `CLUSTER MEET`: `node` of `ours` is now a node of `other`, with the
+    /// same ID, and the rest of `ours` has forgotten it.
+    fn move_node(ours: &Nodes, node: usize, other: &Nodes) {
+        other.change(|nodes| {
+            nodes.iter_mut().for_each(|node| node.epoch += 50);
+            let port = ours.ports[node];
+            let epoch = 60;
+            nodes.push(MockNode { port, replica_of: None, epoch, slots: vec![], moving: vec![] });
+        });
+        ours.change(|nodes| {
+            let slots = nodes.remove(node).slots;
+            nodes[0].slots.extend(slots);
+            nodes[0].epoch = 10;
+        });
+        ours.mocks[node].join(ours.ports[node], &other.view);
+    }
+
+    #[tokio::test]
+    async fn a_node_that_joins_another_cluster_takes_nothing_along() {
+        // Whether the settings name the node that leaves.
+        for (step, named) in [("SET", true), ("scan", true), ("FLUSHDB", true), ("SET", false)] {
+            let (ours, other) = (Nodes::new(3, 0).await, Nodes::new(2, 0).await);
+            let seed = if named { ours.ports[2] } else { ours.ports[0] };
+            let drv = connect(&[seed]).await.unwrap();
+            move_node(&ours, 2, &other);
+            ours.mocks[0].insert(&key_in(0, 3), "string", "1");
+            other.mocks[0].insert("theirs", "string", "1");
+            let set = format!("SET {} 1", key_in(2, 3));
+            let scan = async || {
+                let page = drv.kv_scan("db0", all(None, 100)).await.unwrap();
+                assert!(!found(&page).contains(&"theirs".into()), "{step}: {page:?}");
+            };
+            let steps = if step == "SET" { ["SET", "scan", "FLUSHDB"] } else { [step; 3] };
+            for step in steps {
+                match step {
+                    "SET" => drop(drv.execute_write("db0", &set).await.unwrap()),
+                    "scan" => scan().await,
+                    _ => drop(drv.execute_write("db0", "FLUSHDB").await),
+                }
+                assert_eq!(used(&other), Vec::<Vec<String>>::new(), "{step}");
+            }
+            assert_eq!(ours.sent(0, &set), usize::from(step == "SET"));
+            assert_eq!(ours.sent(2, "FLUSHDB"), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_node_that_has_left_does_not_stand_for_the_silent_ones() {
+        for (primaries, seed_lives) in [(3, false), (3, true), (2, false), (2, true)] {
+            let (ours, other) = (Nodes::new(primaries, 1).await, Nodes::new(2, 0).await);
+            let last = primaries - 1;
+            let seeds = &ours.ports[..primaries + usize::from(seed_lives)];
+            let drv = connect(seeds).await.unwrap();
+            move_node(&ours, last, &other);
+            other.mocks[0].insert("theirs", "string", "1");
+            for i in 0..last {
+                stop(&ours, &drv, i).await;
+            }
+            for command in ["FLUSHDB".into(), format!("SET {} 1", key_in(last, primaries))] {
+                let result = drv.execute_write("db0", &command).await;
+                assert!(result.is_err(), "{command}, {primaries}, {seed_lives}");
+            }
+            let page = drv.kv_scan("db0", all(None, 100)).await;
+            assert!(page.is_err(), "{page:?}");
+            assert_eq!(used(&other), Vec::<Vec<String>>::new());
+        }
+    }
+
+    #[tokio::test]
+    async fn after_a_node_has_left_the_next_try_works() {
+        for named in [false, true] {
+            let (ours, other) = (Nodes::new(3, 0).await, Nodes::new(2, 0).await);
+            let seeds = [ours.ports[0], ours.ports[2]];
+            let drv = connect(&seeds[..1 + usize::from(named)]).await.unwrap();
+            move_node(&ours, 2, &other);
+            for _ in 0..2 {
+                let error = error_of(&drv, "FLUSHDB").await;
+                let left = format!("127.0.0.1:{} belongs to another", ours.ports[2]);
+                assert!(error.contains("nothing was written") && error.contains(&left), "{error}");
+                assert_eq!(error.contains("connection settings"), named, "{error}");
+                if !named {
+                    let flushed = drv.execute_write("db0", "FLUSHDB").await.unwrap();
+                    assert_eq!(rows(&flushed).len(), 2);
+                    break;
+                }
+            }
+            assert_eq!((used(&other).len(), ours.sent(2, "FLUSHDB")), (0, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reused_address_does_not_hide_the_cluster() {
+        for seed_lives in [true, false] {
+            // The third node has taken over all slots. The first two are gone, and the address of
+            // the first belongs to another cluster.
+            let (ours, other) = (Nodes::new(2, 1).await, Nodes::new(2, 0).await);
+            let seeds = if seed_lives { &ours.ports[..] } else { &ours.ports[..2] };
+            let drv = connect(seeds).await.unwrap();
+            stop(&ours, &drv, 1).await;
+            other.change(|nodes| {
+                let port = ours.ports[0];
+                let slots = std::mem::take(&mut nodes[0].slots);
+                nodes.push(MockNode { port, replica_of: None, epoch: 90, slots, moving: vec![] });
+            });
+            ours.change(|nodes| {
+                for node in &mut nodes[..2] {
+                    node.slots.clear();
+                }
+                nodes[2].slots = vec![(0, 16383)];
+                nodes[2].epoch = 9;
+            });
+            ours.mocks[0].join(ours.ports[0], &other.view);
+            for mock in other.mocks.iter().chain([&ours.mocks[0]]) {
+                mock.begin_ids_with("new");
+                mock.insert("theirs", "string", "1");
+            }
+            ours.mocks[2].insert("k", "string", "1");
+            for _ in 0..2 {
+                let flushed = drv.execute_write("db0", "FLUSHDB").await;
+                assert_eq!((used(&other).len(), ours.sent(0, "FLUSHDB")), (0, 0), "{flushed:?}");
+                let page = drv.kv_scan("db0", all(None, 100)).await;
+                match seed_lives {
+                    true => assert_eq!(found(&page.unwrap()), ["k"]),
+                    false => {
+                        let error = page.unwrap_err().to_string();
+                        let silent = ours.ports[1].to_string();
+                        assert!(error.contains(&silent) && error.contains("onnect"), "{error}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_node_that_changed_its_cluster_does_not_take_the_others_along() {
         let node = |port: u16| ("h".to_string(), port);
@@ -2775,7 +2960,8 @@ mod tests {
                 nodes: Ok(Vec::new()),
             };
             let answers = views.into_iter().map(view).collect();
-            let mut views = Views { answers, failed: Vec::new(), foreign: Vec::new() };
+            let (failed, foreign, seeds) = (Vec::new(), Vec::new(), Vec::new());
+            let mut views = Views { answers, failed, foreign, seeds };
             views.sort_out(&map(open));
             let mut found: Vec<u16> = views.answers.iter().map(|view| view.address.1).collect();
             found.sort();
