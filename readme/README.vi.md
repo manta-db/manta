@@ -10,36 +10,41 @@
   <strong>Ứng dụng làm việc với cơ sở dữ liệu chạy native, nơi coding agent làm việc trên dữ liệu của bạn, và mọi lệnh ghi đều chờ bạn duyệt.</strong>
 </p>
 
+<!-- languages:start · scripts/lang-bar.py -->
 <p align="center">
-  <a href="../README.md">English</a> ·
-  <b>Tiếng Việt</b> ·
-  <a href="README.zh-CN.md">简体中文</a> ·
-  <a href="README.zh-TW.md">繁體中文</a> ·
-  <a href="README.ja.md">日本語</a> ·
-  <a href="README.ko.md">한국어</a> ·
-  <a href="README.es.md">Español</a> ·
-  <a href="README.pt-BR.md">Português (Brasil)</a> ·
-  <a href="README.fr.md">Français</a> ·
-  <a href="README.de.md">Deutsch</a> ·
-  <a href="README.ru.md">Русский</a> ·
-  <a href="README.uk.md">Українська</a> ·
-  <a href="README.tr.md">Türkçe</a> ·
-  <a href="README.ar.md">العربية</a>
+  <a href="../README.md"><picture><source media="(prefers-color-scheme: dark)" srcset="../docs/images/readme/lang-en-dark.svg"><img src="../docs/images/readme/lang-en-light.svg" alt="English" height="30"></picture></a>
+  <a href="#manta"><img src="../docs/images/readme/lang-vi-active.svg" alt="Tiếng Việt" height="30"></a>
+  <a href="README.zh-CN.md"><picture><source media="(prefers-color-scheme: dark)" srcset="../docs/images/readme/lang-zh-CN-dark.svg"><img src="../docs/images/readme/lang-zh-CN-light.svg" alt="简体中文" height="30"></picture></a>
+  <a href="README.zh-TW.md"><picture><source media="(prefers-color-scheme: dark)" srcset="../docs/images/readme/lang-zh-TW-dark.svg"><img src="../docs/images/readme/lang-zh-TW-light.svg" alt="繁體中文" height="30"></picture></a>
+  <a href="README.ja.md"><picture><source media="(prefers-color-scheme: dark)" srcset="../docs/images/readme/lang-ja-dark.svg"><img src="../docs/images/readme/lang-ja-light.svg" alt="日本語" height="30"></picture></a>
+  <a href="README.ko.md"><picture><source media="(prefers-color-scheme: dark)" srcset="../docs/images/readme/lang-ko-dark.svg"><img src="../docs/images/readme/lang-ko-light.svg" alt="한국어" height="30"></picture></a>
+  <a href="README.es.md"><picture><source media="(prefers-color-scheme: dark)" srcset="../docs/images/readme/lang-es-dark.svg"><img src="../docs/images/readme/lang-es-light.svg" alt="Español" height="30"></picture></a>
+  <br>
+  <a href="README.pt-BR.md"><picture><source media="(prefers-color-scheme: dark)" srcset="../docs/images/readme/lang-pt-BR-dark.svg"><img src="../docs/images/readme/lang-pt-BR-light.svg" alt="Português (Brasil)" height="30"></picture></a>
+  <a href="README.fr.md"><picture><source media="(prefers-color-scheme: dark)" srcset="../docs/images/readme/lang-fr-dark.svg"><img src="../docs/images/readme/lang-fr-light.svg" alt="Français" height="30"></picture></a>
+  <a href="README.de.md"><picture><source media="(prefers-color-scheme: dark)" srcset="../docs/images/readme/lang-de-dark.svg"><img src="../docs/images/readme/lang-de-light.svg" alt="Deutsch" height="30"></picture></a>
+  <a href="README.ru.md"><picture><source media="(prefers-color-scheme: dark)" srcset="../docs/images/readme/lang-ru-dark.svg"><img src="../docs/images/readme/lang-ru-light.svg" alt="Русский" height="30"></picture></a>
+  <a href="README.uk.md"><picture><source media="(prefers-color-scheme: dark)" srcset="../docs/images/readme/lang-uk-dark.svg"><img src="../docs/images/readme/lang-uk-light.svg" alt="Українська" height="30"></picture></a>
+  <a href="README.tr.md"><picture><source media="(prefers-color-scheme: dark)" srcset="../docs/images/readme/lang-tr-dark.svg"><img src="../docs/images/readme/lang-tr-light.svg" alt="Türkçe" height="30"></picture></a>
+  <a href="README.ar.md"><picture><source media="(prefers-color-scheme: dark)" srcset="../docs/images/readme/lang-ar-dark.svg"><img src="../docs/images/readme/lang-ar-light.svg" alt="العربية" height="30"></picture></a>
+</p>
+<!-- languages:end -->
+
+<p align="center">
+  <a href="https://mantadb.dev"><img src="../docs/images/readme/website.svg" alt="mantadb.dev" height="40"></a>
 </p>
 
 <p align="center">
-  <a href="https://mantadb.dev">trang chủ</a> · <a href="https://youtu.be/Ch4ezbQFWNo">demo</a> · <a href="#features">tính năng</a> · <a href="#install">cài đặt</a> · <a href="#agent-cli--mcp">cli &amp; mcp</a> · <a href="#shortcuts">phím tắt</a> · <a href="#docs">tài liệu</a> · <a href="#build">build</a> · <a href="#license">giấy phép</a>
+  <a href="https://github.com/manta-db/manta/releases"><img src="https://img.shields.io/github/v/release/manta-db/manta?label=release&color=b4532f" alt="Latest release" /></a>
+  <a href="https://github.com/manta-db/manta/releases"><img src="https://img.shields.io/github/downloads/manta-db/manta/total?label=downloads&color=2ea44f" alt="Total downloads" /></a>
+  <a href="https://github.com/manta-db/manta/stargazers"><img src="https://img.shields.io/github/stars/manta-db/manta?color=d4a72c&logo=github" alt="GitHub stars" /></a>
+  <img src="https://img.shields.io/badge/platform-linux%20%7C%20macos%20%7C%20windows-0969da" alt="Platforms: Linux, macOS, Windows" />
+  <a href="../LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-8250df" alt="AGPL-3.0-or-later license" /></a>
+  <a href="https://github.com/manta-db/manta/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/manta-db/manta/ci.yml?branch=main&label=ci" alt="CI status" /></a>
 </p>
 
 <p align="center">
-  <a href="https://mantadb.dev"><img src="https://img.shields.io/badge/web-mantadb.dev-666666?labelColor=333333" alt="mantadb.dev" /></a>
-  <a href="../LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-666666?labelColor=333333" alt="AGPL-3.0-or-later license" /></a>
-  <a href="https://github.com/manta-db/manta/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/manta-db/manta/ci.yml?branch=main&label=ci&labelColor=333333" alt="CI status" /></a>
-  <a href="https://github.com/manta-db/manta/releases"><img src="https://img.shields.io/github/v/release/manta-db/manta?label=release&labelColor=333333&color=666666" alt="Latest release" /></a>
-  <a href="https://github.com/manta-db/manta/releases"><img src="https://img.shields.io/github/downloads/manta-db/manta/total?label=downloads&labelColor=333333&color=666666" alt="Total downloads" /></a>
-  <img src="https://img.shields.io/badge/platform-linux%20%7C%20macos%20%7C%20windows-666666?labelColor=333333" alt="Platforms: Linux, macOS, Windows" />
-  <a href="https://github.com/manta-db/manta/stargazers"><img src="https://img.shields.io/github/stars/manta-db/manta?labelColor=333333&color=666666&logo=github" alt="GitHub stars" /></a>
-  <a href="https://www.youtube.com/@mantadbstudio"><img src="https://img.shields.io/badge/youtube-%40mantadbstudio-666666?labelColor=333333&logo=youtube&logoColor=white" alt="YouTube @mantadbstudio" /></a>
+  <a href="https://youtu.be/Ch4ezbQFWNo">demo</a> · <a href="#features">tính năng</a> · <a href="#install">cài đặt</a> · <a href="#agent-cli--mcp">cli &amp; mcp</a> · <a href="#shortcuts">phím tắt</a> · <a href="#docs">tài liệu</a> · <a href="#build">build</a> · <a href="#license">giấy phép</a>
 </p>
 
 <p align="center">
