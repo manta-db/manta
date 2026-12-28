@@ -1,5 +1,6 @@
 //! The "star us on GitHub" card in the bottom-right corner, where the update card sits.
 
+use manta_app::i18n::tr;
 use gpui_kit::assets::IconName;
 use gpui_kit::*;
 use manta_app::ui::chrome::{CornerExt as _, TypeStyleExt as _, ui_rem};
@@ -26,18 +27,18 @@ pub fn render(card: StarCard, cx: &mut Context<Shell>) -> Option<Stateful<Div>> 
     let (title, body, star_color) = match card {
         StarCard::Hidden => return None,
         StarCard::Ask { gh: true } => (
-            "Enjoying Manta?",
-            "A star on GitHub helps more people find Manta. It takes one click.",
+            tr("Enjoying Manta?"),
+            tr("A star on GitHub helps more people find Manta. It takes one click."),
             p.warning,
         ),
         StarCard::Ask { gh: false } => (
-            "Enjoying Manta?",
-            "A star on GitHub helps more people find Manta.",
+            tr("Enjoying Manta?"),
+            tr("A star on GitHub helps more people find Manta."),
             p.warning,
         ),
         StarCard::Thanks => (
-            "Thanks for the star!",
-            "It means a lot. This card closes by itself.",
+            tr("Thanks for the star!"),
+            tr("It means a lot. This card closes by itself."),
             p.success,
         ),
     };
@@ -56,7 +57,7 @@ pub fn render(card: StarCard, cx: &mut Context<Shell>) -> Option<Stateful<Div>> 
         );
     if ask {
         header = header.child(
-            icon_button("star-card-close", IconName::Close, "Dismiss")
+            icon_button("star-card-close", IconName::Close, tr("Dismiss"))
                 .flex_none()
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.star_card_later(cx))),
         );
@@ -85,24 +86,25 @@ pub fn render(card: StarCard, cx: &mut Context<Shell>) -> Option<Stateful<Div>> 
         .child(div().text_color(rgb(p.muted)).child(body));
     if let StarCard::Ask { gh } = card {
         let label = if gh {
-            "★ Star on GitHub"
+            tr("★ Star on GitHub")
         } else {
-            "★ Star on GitHub ↗"
+            tr("★ Star on GitHub ↗")
         };
         root =
             root.child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(ui_rem(6.))
                     .child(primary_button("star-card-star", label, None).on_click(
                         cx.listener(|this, _: &ClickEvent, _, cx| this.star_card_star(cx)),
                     ))
-                    .child(ghost_button("star-card-later", "Later", None).on_click(
+                    .child(ghost_button("star-card-later", tr("Later"), None).on_click(
                         cx.listener(|this, _: &ClickEvent, _, cx| this.star_card_later(cx)),
                     ))
                     .child(
-                        ghost_button("star-card-never", "Don't ask again", None).on_click(
+                        ghost_button("star-card-never", tr("Don't ask again"), None).on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| this.star_card_never(cx)),
                         ),
                     ),

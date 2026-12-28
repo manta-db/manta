@@ -1,5 +1,7 @@
 //! Pure routing and theme-editor state for Settings (GPUI-free for unit testing).
 
+use crate::i18n::tr;
+use crate::trf;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -52,7 +54,7 @@ pub fn default_agent_options(
 ) -> Vec<DefaultAgentOption> {
     let mut out = vec![DefaultAgentOption {
         id: None,
-        label: "Auto (first installed)".into(),
+        label: tr("Auto (first installed)").into(),
         note: None,
     }];
     for agent in BuiltInAgent::ALL {
@@ -81,9 +83,9 @@ pub fn default_agent_options(
             AgentId::BuiltIn(agent) => {
                 let installed = detected.get(agent).and_then(Option::as_ref).is_some();
                 let note = if !installed {
-                    Some("not found")
+                    Some(tr("not found"))
                 } else {
-                    Some("disabled")
+                    Some(tr("disabled"))
                 };
                 out.push(DefaultAgentOption {
                     id: Some(selected.clone()),
@@ -96,7 +98,7 @@ pub fn default_agent_options(
                     out.push(DefaultAgentOption {
                         id: Some(selected.clone()),
                         label: prof.name.clone(),
-                        note: Some("disabled"),
+                        note: Some(tr("disabled")),
                     });
                 }
             }
@@ -129,15 +131,15 @@ impl SettingsSection {
         Self::Updates,
     ];
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::Appearance => "Appearance",
-            Self::Agents => "Agents",
-            Self::Accounts => "Accounts",
+            Self::Appearance => tr("Appearance"),
+            Self::Agents => tr("Agents"),
+            Self::Accounts => tr("Accounts"),
             Self::Mcp => "MCP",
-            Self::Data => "Data",
-            Self::License => "License",
-            Self::Updates => "Updates",
+            Self::Data => tr("Data"),
+            Self::License => tr("License"),
+            Self::Updates => tr("Updates"),
         }
     }
 }
@@ -440,14 +442,14 @@ pub fn status_text(
     available: Option<&str>,
 ) -> String {
     if disabled {
-        return "Updates are off for this build.".to_string();
+        return tr("Updates are off for this build.").to_string();
     }
     if let Some(e) = error {
         return e.to_string();
     }
     match (last_checked, available) {
-        (Some(t), Some(v)) => format!("Last checked {t} \u{b7} v{v} available"),
-        (Some(t), None) => format!("Last checked {t} \u{b7} up to date"),
+        (Some(t), Some(v)) => trf!("Last checked {time} · v{version} available", time = t, version = v),
+        (Some(t), None) => trf!("Last checked {time} · up to date", time = t),
         (None, _) => String::new(),
     }
 }

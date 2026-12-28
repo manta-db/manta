@@ -1,6 +1,8 @@
 //! Aggregations sub-tab renderer (ordered stage cards, templates, live per-stage preview)
 //! for `DocumentView`.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use std::collections::{HashMap, HashSet};
 
 use gpui_kit::assets::IconName;
@@ -54,7 +56,7 @@ impl AggSubTabState {
                 .placeholder(r#"[ { "$match": { "status": "active" } }, { "$limit": 20 } ]"#)
         });
         let write_confirm_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Type collection name to confirm")
+            InputState::new(window, cx).placeholder(tr("Type collection name to confirm"))
         });
         let write_confirm_sub =
             cx.subscribe(&write_confirm_input, |_, _, event: &InputEvent, cx| {
@@ -102,15 +104,15 @@ pub fn render_agg_tab(
         danger_button(
             "doc-agg-run",
             if state.preview_loading && state.preview_is_full_run {
-                "Running…"
+                tr("Running…")
             } else {
-                "Run Pipeline (Write)"
+                tr("Run Pipeline (Write)")
             },
             Some(IconName::Play),
         )
         .disabled(read_only || !has_stages || state.preview_loading)
         .when(read_only, |b| {
-            b.tooltip("Read-only connection: $out / $merge pipelines cannot execute")
+            b.tooltip(tr("Read-only connection: $out / $merge pipelines cannot execute"))
         })
         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
             this.request_run_full_agg_pipeline(window, cx);
@@ -119,9 +121,9 @@ pub fn render_agg_tab(
         primary_button(
             "doc-agg-run",
             if state.preview_loading && state.preview_is_full_run {
-                "Running…"
+                tr("Running…")
             } else {
-                "Run Pipeline"
+                tr("Run Pipeline")
             },
             Some(IconName::Play),
         )
@@ -149,19 +151,19 @@ pub fn render_agg_tab(
                 .items_center()
                 .gap_1p5()
                 .child(
-                    primary_button("doc-agg-add-stage", "Add Stage", Some(IconName::Plus))
+                    primary_button("doc-agg-add-stage", tr("Add Stage"), Some(IconName::Plus))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.toggle_agg_template_picker(cx);
                         })),
                 )
                 .child(
-                    ghost_button("doc-agg-import", "Import JSON", Some(IconName::FileUp))
+                    ghost_button("doc-agg-import", tr("Import JSON"), Some(IconName::FileUp))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.toggle_agg_import(cx);
                         })),
                 )
                 .child(
-                    ghost_button("doc-agg-export", "Copy JSON", Some(IconName::Copy))
+                    ghost_button("doc-agg-export", tr("Copy JSON"), Some(IconName::Copy))
                         .disabled(!has_stages)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.export_agg_json(cx);
@@ -175,24 +177,24 @@ pub fn render_agg_tab(
                 .gap_1p5()
                 .when(has_write, |d| {
                     d.child(pill(
-                        "Write stage ($out/$merge)",
+                        tr("Write stage ($out/$merge)"),
                         None,
                         p.warning,
                         with_alpha(p.warning, 0.16),
                     ))
                 })
                 .child(
-                    ghost_button("doc-agg-open-query", "Open in Query", Some(IconName::SquareCode))
+                    ghost_button("doc-agg-open-query", tr("Open in Query"), Some(IconName::SquareCode))
                         .disabled(!has_stages)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.open_agg_in_query(cx);
                         })),
                 )
                 .child(
-                    ghost_button("doc-agg-explain", "Explain", Some(IconName::Search))
+                    ghost_button("doc-agg-explain", tr("Explain"), Some(IconName::Search))
                         .disabled(!has_stages || has_write)
                         .when(has_write, |b| {
-                            b.tooltip("Explain is disabled when a write stage ($out/$merge) is enabled")
+                            b.tooltip(tr("Explain is disabled when a write stage ($out/$merge) is enabled"))
                         })
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.explain_agg_pipeline(cx);
@@ -219,7 +221,7 @@ pub fn render_agg_tab(
                     .mr_1()
                     .type_role(TypeRole::Micro)
                     .text_color(rgb(p.muted))
-                    .child("Stage templates:"),
+                    .child(tr("Stage templates:")),
             )
             .children(AGG_STAGE_TEMPLATES.iter().enumerate().map(|(i, (op, _))| {
                 let op_str = *op;
@@ -247,7 +249,7 @@ pub fn render_agg_tab(
                     .type_role(TypeRole::Secondary)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(p.text))
-                    .child("Paste MongoDB Aggregation Pipeline JSON Array"),
+                    .child(tr("Paste MongoDB Aggregation Pipeline JSON Array")),
             )
             .child(
                 div().font_family(mono.clone()).child(
@@ -271,14 +273,14 @@ pub fn render_agg_tab(
                     .justify_end()
                     .gap_1p5()
                     .child(
-                        ghost_button("doc-agg-import-cancel", "Cancel", None).on_click(
+                        ghost_button("doc-agg-import-cancel", tr("Cancel"), None).on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.toggle_agg_import(cx);
                             }),
                         ),
                     )
                     .child(
-                        primary_button("doc-agg-import-apply", "Import Pipeline", None).on_click(
+                        primary_button("doc-agg-import-apply", tr("Import Pipeline"), None).on_click(
                             cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.apply_agg_import(window, cx);
                             }),
@@ -289,7 +291,7 @@ pub fn render_agg_tab(
 
     // Left column: ordered stage cards
     let stages_pane: AnyElement = if !has_stages {
-        empty_state(&p, "Pick a stage template above or import a JSON pipeline to start.")
+        empty_state(&p, tr("Pick a stage template above or import a JSON pipeline to start."))
             .into_any_element()
     } else {
         let total = state.pipeline.stages.len();
@@ -363,7 +365,7 @@ pub fn render_agg_tab(
                                     )
                                     .when(is_write, |d| {
                                         d.child(pill(
-                                            "Writes collection",
+                                            tr("Writes collection"),
                                             None,
                                             p.warning,
                                             with_alpha(p.warning, 0.14),
@@ -378,11 +380,11 @@ pub fn render_agg_tab(
                                     .child(
                                         ghost_button(
                                             ("doc-agg-prev", idx),
-                                            "Preview",
+                                            tr("Preview"),
                                             Some(IconName::Play),
                                         )
                                         .disabled(!stage.enabled || state.preview_loading)
-                                        .tooltip("Preview output up to this stage (capped at 20 docs, skips $out/$merge)")
+                                        .tooltip(tr("Preview output up to this stage (capped at 20 docs, skips $out/$merge)"))
                                         .on_click(cx.listener(
                                             move |this, _: &ClickEvent, _, cx| {
                                                 this.preview_agg_stage(idx, cx);
@@ -393,7 +395,7 @@ pub fn render_agg_tab(
                                         icon_button(
                                             ("doc-agg-up", idx),
                                             IconName::ArrowUp,
-                                            "Move stage up",
+                                            tr("Move stage up"),
                                         )
                                         .size(ButtonSize::IconSm)
                                         .disabled(idx == 0)
@@ -407,7 +409,7 @@ pub fn render_agg_tab(
                                         icon_button(
                                             ("doc-agg-dn", idx),
                                             IconName::ArrowDown,
-                                            "Move stage down",
+                                            tr("Move stage down"),
                                         )
                                         .size(ButtonSize::IconSm)
                                         .disabled(idx + 1 >= total)
@@ -421,7 +423,7 @@ pub fn render_agg_tab(
                                         icon_button(
                                             ("doc-agg-dup", idx),
                                             IconName::Copy,
-                                            "Duplicate stage",
+                                            tr("Duplicate stage"),
                                         )
                                         .size(ButtonSize::IconSm)
                                         .on_click(cx.listener(
@@ -434,7 +436,7 @@ pub fn render_agg_tab(
                                         icon_button(
                                             ("doc-agg-rm", idx),
                                             IconName::Trash,
-                                            "Delete stage",
+                                            tr("Delete stage"),
                                         )
                                         .size(ButtonSize::IconSm)
                                         .on_click(cx.listener(
@@ -460,19 +462,15 @@ pub fn render_agg_tab(
 
     // Right column: per-stage live preview or full pipeline result
     let preview_title = if state.preview_is_full_run {
-        "Pipeline Output".to_string()
+        tr("Pipeline Output").to_string()
     } else if let Some(idx) = state.preview_stage_idx {
-        format!("Stage #{} Preview (limit 20)", idx + 1)
+        trf!("Stage #{number} Preview (limit 20)", number = idx + 1)
     } else {
-        "Stage Preview".to_string()
+        tr("Stage Preview").to_string()
     };
 
     let preview_meta = state.preview_result.as_ref().map(|r| {
-        format!(
-            "{} docs · {} ms",
-            r.rows.len(),
-            r.execution_time_ms
-        )
+        trf!("{count} docs · {duration} ms", count = r.rows.len(), duration = r.execution_time_ms)
     });
 
     let weak_view = cx.entity().downgrade();
@@ -492,7 +490,7 @@ pub fn render_agg_tab(
             )
             .into_any_element()
     } else if state.preview_loading {
-        empty_state(&p, "Running aggregation…").into_any_element()
+        empty_state(&p, tr("Running aggregation…")).into_any_element()
     } else if let Some(res) = &state.preview_result {
         let flat = flatten_document_page(res, 24);
         render_readonly_bson_tree(
@@ -511,7 +509,7 @@ pub fn render_agg_tab(
     } else {
         empty_state(
             &p,
-            "Click Preview on any stage or Run Pipeline to inspect documents.",
+            tr("Click Preview on any stage or Run Pipeline to inspect documents."),
         )
         .into_any_element()
     };
@@ -582,9 +580,7 @@ pub fn render_agg_tab(
                             .type_role(TypeRole::Body)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(p.text))
-                            .child(format!(
-                                "Run write aggregation pipeline ($out / $merge) on \"{object}\"?"
-                            )),
+                            .child(trf!("Run write aggregation pipeline ($out / $merge) on \"{collection}\"?", collection = object)),
                     )
                     .when_some(mql_preview, |d, mql| {
                         d.child(
@@ -609,9 +605,7 @@ pub fn render_agg_tab(
                                 div()
                                     .type_role(TypeRole::Secondary)
                                     .text_color(rgb(p.muted))
-                                    .child(format!(
-                                        "Production database: type \"{object}\" to confirm writing results."
-                                    )),
+                                    .child(trf!("Production database: type \"{collection}\" to confirm writing results.", collection = object)),
                             )
                             .child(
                                 div().font_family(mono.clone()).child(
@@ -627,7 +621,7 @@ pub fn render_agg_tab(
                             .justify_end()
                             .gap_1p5()
                             .child(
-                                ghost_button("doc-agg-write-cancel", "Cancel", None)
+                                ghost_button("doc-agg-write-cancel", tr("Cancel"), None)
                                     .disabled(state.preview_loading)
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.cancel_agg_write_confirm(cx);
@@ -637,9 +631,9 @@ pub fn render_agg_tab(
                                 danger_button(
                                     "doc-agg-write-confirm",
                                     if state.preview_loading {
-                                        "Running…"
+                                        tr("Running…")
                                     } else {
-                                        "Run Write Pipeline"
+                                        tr("Run Write Pipeline")
                                     },
                                     Some(IconName::Play),
                                 )

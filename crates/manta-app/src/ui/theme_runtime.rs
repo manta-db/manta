@@ -2,13 +2,17 @@
 //! and typography scale from `UiPrefs`, custom themes, and optional live preview,
 //! applying them to `gpui-component` and following OS appearance changes.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui_kit::component::highlighter::{HighlightTheme, SyntaxColors, ThemeStyle};
 use gpui_kit::component::{Theme, ThemeColor, ThemeMode};
-use gpui_kit::{App, Global, Hsla, Rgba, SharedString, Window, WindowAppearance, px, rgb};
+use gpui_kit::{App, FontFallbacks, Global, Hsla, Rgba, SharedString, Window, WindowAppearance, px, rgb};
 use manta_terminal::colors::{TERMINAL_DARK, TerminalPalette};
+
+use crate::i18n::Language;
 
 use super::prefs::{PrefsWriter, ThemePref, UiPrefs};
 use super::theme_catalog::{
@@ -335,6 +339,7 @@ pub fn init_theme(
     cx: &mut App,
 ) -> UiPrefs {
     let prefs = prefs_path.as_deref().map(UiPrefs::load).unwrap_or_default();
+    apply_language(prefs.language);
     let themes_dir = prefs_path
         .as_deref()
         .and_then(Path::parent)
@@ -367,6 +372,35 @@ pub fn init_theme(
         })
         .detach();
     prefs
+}
+
+/// Sets the language of Manta's own text and of the texts built into gpui-component.
+fn apply_language(choice: Option<Language>) {
+    crate::i18n::set_language(choice);
+    gpui_kit::component::set_locale(crate::i18n::language().tag());
+}
+
+/// The fonts for characters that Geist lacks, for the current language. Linux only: there the
+/// automatic choice takes a serif font for semibold Chinese, Japanese and Korean text, because
+/// Noto Sans CJK has no semibold weight. Fonts that are not installed are skipped.
+pub fn cjk_font_fallbacks() -> Option<FontFallbacks> {
+    let family = match crate::i18n::language() {
+        _ if ChromeOs::current() != ChromeOs::Linux => return None,
+        Language::ChineseSimplified => "Noto Sans CJK SC",
+        Language::ChineseTraditional => "Noto Sans CJK TC",
+        Language::Japanese => "Noto Sans CJK JP",
+        Language::Korean => "Noto Sans CJK KR",
+        _ => return None,
+    };
+    Some(FontFallbacks::from_fonts(vec![family.into()]))
+}
+
+/// Switches the app language (`None` follows the system), repaints every window and persists
+/// the choice.
+pub fn set_language_pref(choice: Option<Language>, cx: &mut App) {
+    save_ui_prefs(cx, move |prefs| prefs.language = choice);
+    apply_language(choice);
+    cx.refresh_windows();
 }
 
 /// Switches the theme mode (`System` / `Light` / `Dark`), repaints every window and
@@ -462,7 +496,7 @@ pub fn save_custom_theme_and_activate(
     window: &mut Window,
     cx: &mut App,
 ) -> Result<ThemeDefinition, String> {
-    let dir = themes_dir(cx).ok_or_else(|| "Custom themes directory is unavailable".to_string())?;
+    let dir = themes_dir(cx).ok_or_else(|| tr("Custom themes directory is unavailable").to_string())?;
     def.built_in = false;
     let collides_built_in = built_in_themes()
         .iter()
@@ -476,7 +510,7 @@ pub fn save_custom_theme_and_activate(
     }
 
     save_custom_theme(&dir, &def)
-        .map_err(|err| format!("Failed to save theme '{}': {err}", def.name))?;
+        .map_err(|err| trf!("Failed to save theme '{name}': {err}", name = def.name, err = err))?;
 
     adopt_custom_theme(def.clone(), window, cx);
     Ok(def)
@@ -511,11 +545,11 @@ pub fn delete_custom_theme_and_fallback(
         .iter()
         .any(|t| t.id.eq_ignore_ascii_case(id))
     {
-        return Err(format!("Cannot delete built-in theme '{id}'"));
+        return Err(trf!("Cannot delete built-in theme '{id}'", id = id));
     }
-    let dir = themes_dir(cx).ok_or_else(|| "Custom themes directory is unavailable".to_string())?;
+    let dir = themes_dir(cx).ok_or_else(|| tr("Custom themes directory is unavailable").to_string())?;
     delete_custom_theme(&dir, id)
-        .map_err(|err| format!("Failed to delete theme '{id}': {err}"))?;
+        .map_err(|err| trf!("Failed to delete theme '{id}': {err}", id = id, err = err))?;
     forget_custom_theme(id, window, cx);
     Ok(())
 }

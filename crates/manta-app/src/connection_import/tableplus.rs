@@ -1,5 +1,7 @@
 //! TablePlus importer (`Connections.plist` + optional sibling `ConnectionGroups.plist`).
 
+use crate::i18n::tr;
+use crate::trf;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -42,7 +44,7 @@ pub fn default_paths() -> Vec<PathBuf> {
 }
 
 pub fn parse_file(path: &Path) -> Result<ScanReport, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("cannot read file: {e}"))?;
+    let bytes = std::fs::read(path).map_err(|e| trf!("cannot read file: {err}", err = e))?;
     let groups = path
         .parent()
         .map(|dir| dir.join("ConnectionGroups.plist"))
@@ -84,7 +86,7 @@ pub fn parse_bytes(
     let plist = parse_plist(bytes)?;
     let entries = plist
         .as_array()
-        .ok_or_else(|| "TablePlus Connections.plist must contain a top-level array".to_string())?;
+        .ok_or_else(|| tr("TablePlus Connections.plist must contain a top-level array").to_string())?;
 
     let mut report = ScanReport::default();
 
@@ -101,7 +103,7 @@ pub fn parse_bytes(
         let Some(engine) = map_supported_engine(&driver) else {
             report.skipped.push(SkippedEntry {
                 name,
-                reason: format!("Unsupported engine ({})", if driver.is_empty() { "unknown" } else { &driver }),
+                reason: trf!("Unsupported engine ({engine})", engine = if driver.is_empty() { tr("unknown") } else { &driver }),
             });
             continue;
         };
@@ -133,7 +135,7 @@ pub fn parse_bytes(
             if is_sqlite_memory(&raw_path) {
                 report.skipped.push(SkippedEntry {
                     name,
-                    reason: "SQLite connection has no file path".into(),
+                    reason: tr("SQLite connection has no file path").into(),
                 });
                 continue;
             }
@@ -155,7 +157,7 @@ pub fn parse_bytes(
         else {
             report.skipped.push(SkippedEntry {
                 name,
-                reason: "Missing server host (socket-only connections are not supported)".into(),
+                reason: tr("Missing server host (socket-only connections are not supported)").into(),
             });
             continue;
         };

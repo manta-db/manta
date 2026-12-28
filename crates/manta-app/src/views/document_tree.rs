@@ -1,6 +1,8 @@
 //! Interactive BSON Tree cards renderer for `DocumentView` Tree Mode and read-only
 //! Document Tree result rendering for `QueryView`.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use std::collections::HashSet;
 
 use gpui_kit::assets::IconName;
@@ -253,10 +255,10 @@ pub fn render_document_tree_view(
     let mono_px = mono_font_size(cx);
 
     let Some(page) = view.page() else {
-        return empty_state(&p, "No documents loaded").into_any_element();
+        return empty_state(&p, tr("No documents loaded")).into_any_element();
     };
     if page.raw_docs.is_empty() {
-        return empty_state(&p, "Collection has no matching documents").into_any_element();
+        return empty_state(&p, tr("Collection has no matching documents")).into_any_element();
     }
 
     let read_only = view.is_read_only();
@@ -301,7 +303,7 @@ fn render_document_card(
             let (k, text) = format_bson_badge(v);
             format!("_id ({}) {}", k.label(), text)
         })
-        .unwrap_or_else(|| format!("Document #{}", row_idx + 1));
+        .unwrap_or_else(|| trf!("Document #{number}", number = row_idx + 1));
 
     let border_color = if is_deleted {
         p.danger
@@ -368,7 +370,7 @@ fn render_document_card(
                     .bg(with_alpha(p.staged, 0.16))
                     .type_role(TypeRole::Micro)
                     .text_color(rgb(p.staged))
-                    .child("Edited"),
+                    .child(tr("Edited")),
             )
         })
         .when(is_deleted, |d| {
@@ -380,7 +382,7 @@ fn render_document_card(
                     .bg(with_alpha(p.danger, 0.16))
                     .type_role(TypeRole::Micro)
                     .text_color(rgb(p.danger))
-                    .child("Deleted"),
+                    .child(tr("Deleted")),
             )
         })
         .child(
@@ -390,7 +392,7 @@ fn render_document_card(
                 .gap_0p5()
                 .when(!read_only && !is_deleted, |d| {
                     d.child(
-                        icon_button(("doc-tree-add", row_idx), IconName::Plus, "Add field")
+                        icon_button(("doc-tree-add", row_idx), IconName::Plus, tr("Add field"))
                             .size(ButtonSize::IconSm)
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.start_tree_add_field(row_idx, window, cx);
@@ -398,11 +400,11 @@ fn render_document_card(
                     )
                 })
                 .child(
-                    icon_button(("doc-tree-copy", row_idx), IconName::Copy, "Copy JSON")
+                    icon_button(("doc-tree-copy", row_idx), IconName::Copy, tr("Copy JSON"))
                         .size(ButtonSize::IconSm)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy_doc_json.clone()));
-                            this.set_status("Copied document JSON", false, cx);
+                            this.set_status(tr("Copied document JSON"), false, cx);
                         })),
                 )
                 .when(!read_only, |d| {
@@ -410,7 +412,7 @@ fn render_document_card(
                         icon_button(
                             ("doc-tree-dup", row_idx),
                             IconName::Braces,
-                            "Duplicate document…",
+                            tr("Duplicate document…"),
                         )
                         .size(ButtonSize::IconSm)
                         .on_click(cx.listener(
@@ -428,9 +430,9 @@ fn render_document_card(
                                 IconName::Trash
                             },
                             if is_deleted {
-                                "Restore document"
+                                tr("Restore document")
                             } else {
-                                "Mark document for deletion"
+                                tr("Mark document for deletion")
                             },
                         )
                         .size(ButtonSize::IconSm)
@@ -486,7 +488,7 @@ fn render_document_card(
                                 edit_kind.label(),
                                 None,
                             )
-                            .tooltip("Click to cycle BSON type")
+                            .tooltip(tr("Click to cycle BSON type"))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.cycle_tree_edit_kind(cx);
                             })),
@@ -502,7 +504,7 @@ fn render_document_card(
                             icon_button(
                                 ("doc-tree-ok", row_idx * 10_000 + node_idx),
                                 IconName::Check,
-                                "Stage $set edit",
+                                tr("Stage $set edit"),
                             )
                             .size(ButtonSize::IconSm)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -513,7 +515,7 @@ fn render_document_card(
                             icon_button(
                                 ("doc-tree-cancel", row_idx * 10_000 + node_idx),
                                 IconName::X,
-                                "Cancel",
+                                tr("Cancel"),
                             )
                             .size(ButtonSize::IconSm)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -653,7 +655,7 @@ fn render_document_card(
                         icon_button(
                             ("doc-tree-unset", row_idx * 10_000 + node_idx),
                             IconName::X,
-                            "Unset field ($unset)",
+                            tr("Unset field ($unset)"),
                         )
                         .size(ButtonSize::IconSm)
                         .flex_none()
@@ -683,7 +685,7 @@ fn render_document_card(
                     div()
                         .type_role(TypeRole::Micro)
                         .text_color(rgb(p.muted))
-                        .child("Pending $unset:"),
+                        .child(tr("Pending $unset:")),
                 )
                 .children(rp.unsets.iter().map(|field| {
                     div()
@@ -731,7 +733,7 @@ fn render_document_card(
                         )
                         .child(
                             ghost_button(("doc-add-kind", row_idx), add_kind.label(), None)
-                                .tooltip("Click to cycle BSON type")
+                                .tooltip(tr("Click to cycle BSON type"))
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.cycle_tree_add_kind(cx);
                                 })),
@@ -746,14 +748,14 @@ fn render_document_card(
                                 ),
                         )
                         .child(
-                            primary_button(("doc-add-ok", row_idx), "Stage", None).on_click(
+                            primary_button(("doc-add-ok", row_idx), tr("Stage"), None).on_click(
                                 cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.commit_tree_add_field(cx);
                                 }),
                             ),
                         )
                         .child(
-                            ghost_button(("doc-add-cancel", row_idx), "Cancel", None).on_click(
+                            ghost_button(("doc-add-cancel", row_idx), tr("Cancel"), None).on_click(
                                 cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.cancel_tree_add_field(cx);
                                 }),
@@ -791,7 +793,7 @@ pub fn render_readonly_bson_tree(
     mono_px: f32,
 ) -> AnyElement {
     if docs.is_empty() {
-        return empty_state(p, "No documents returned").into_any_element();
+        return empty_state(p, tr("No documents returned")).into_any_element();
     }
 
     div()
@@ -812,7 +814,7 @@ pub fn render_readonly_bson_tree(
                     let (k, text) = format_bson_badge(v);
                     format!("#{} · _id ({}) {}", doc_idx + 1, k.label(), text)
                 })
-                .unwrap_or_else(|| format!("Document #{}", doc_idx + 1));
+                .unwrap_or_else(|| trf!("Document #{number}", number = doc_idx + 1));
 
             div()
                 .corner_md()

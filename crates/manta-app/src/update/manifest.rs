@@ -1,5 +1,7 @@
 //! Ed25519-signed update manifest: verify, then parse.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::collections::BTreeMap;
 
 use ring::{digest, signature};
@@ -55,15 +57,15 @@ pub fn verify(
         key: String,
     }
     let KeyOnly { key } =
-        serde_json::from_slice(manifest_bytes).map_err(|e| format!("bad manifest: {e}"))?;
+        serde_json::from_slice(manifest_bytes).map_err(|e| trf!("bad manifest: {err}", err = e))?;
     let (_, public) = keys
         .iter()
         .find(|(id, _)| *id == key)
-        .ok_or_else(|| "unknown signing key".to_string())?;
+        .ok_or_else(|| tr("unknown signing key").to_string())?;
     signature::UnparsedPublicKey::new(&signature::ED25519, public)
         .verify(manifest_bytes, signature)
-        .map_err(|_| "bad signature".to_string())?;
-    serde_json::from_slice(manifest_bytes).map_err(|e| format!("bad manifest: {e}"))
+        .map_err(|_| tr("bad signature").to_string())?;
+    serde_json::from_slice(manifest_bytes).map_err(|e| trf!("bad manifest: {err}", err = e))
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {

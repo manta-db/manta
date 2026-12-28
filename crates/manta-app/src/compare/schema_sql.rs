@@ -1,5 +1,7 @@
 //! FK-ordered 5-phase dialect DDL compiler for schema synchronization.
 
+use crate::i18n::{mark, tr};
+use crate::trf;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use manta_core::connection::EngineKind;
@@ -17,7 +19,7 @@ use crate::schema_edit::ddl::{build_ddl, build_drop_table_sql};
 use crate::schema_edit::{FkAction, SchemaEditorState, validate};
 
 const NOTE_CROSS_ENGINE: &str =
-    "Cross-engine schema sync is read-only; write migration SQL manually";
+    mark("Cross-engine schema sync is read-only; write migration SQL manually");
 
 /// Compiled multi-statement schema or row sync script ready for preview and execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,7 +63,7 @@ pub(crate) fn cross_engine_readonly_script() -> CompiledSyncScript {
         statements: Vec::new(),
         sql: String::new(),
         wrap_tx: false,
-        note: NOTE_CROSS_ENGINE,
+        note: tr(NOTE_CROSS_ENGINE),
         destructive_count: 0,
         skipped_unsupported: 0,
         validation_issues: Vec::new(),
@@ -228,10 +230,7 @@ pub(crate) fn compile_schema_sync_with(
             src.schema.as_deref(),
         );
         if !deferred_fk_indices.is_empty() && !dialect.schema_capabilities(false).can_alter_foreign_keys {
-            validation_issues.push(format!(
-                "Table \"{}\": cyclic foreign keys between new tables cannot be created (ALTER TABLE ADD FOREIGN KEY is unsupported).",
-                table.table_name
-            ));
+            validation_issues.push(trf!("Table \"{table}\": cyclic foreign keys between new tables cannot be created (ALTER TABLE ADD FOREIGN KEY is unsupported).", table = table.table_name));
         }
         compile_create_table(
             dialect,
@@ -633,16 +632,10 @@ fn validate_cross_table_dependencies(
                 DiffStatus::OnlySource
                     if !ref_table.checked || ref_table.unsupported_reason.is_some() =>
                 {
-                    validation_issues.push(format!(
-                        "Table \"{}\" cannot be created because referenced parent table \"{}\" is not selected.",
-                        table.table_name, ref_table.table_name
-                    ));
+                    validation_issues.push(trf!("Table \"{table}\" cannot be created because referenced parent table \"{other_table}\" is not selected.", table = table.table_name, other_table = ref_table.table_name));
                 }
                 DiffStatus::OnlyTarget if ref_table.checked => {
-                    validation_issues.push(format!(
-                        "Table \"{}\" cannot be created because referenced parent table \"{}\" is marked to be dropped.",
-                        table.table_name, ref_table.table_name
-                    ));
+                    validation_issues.push(trf!("Table \"{table}\" cannot be created because referenced parent table \"{other_table}\" is marked to be dropped.", table = table.table_name, other_table = ref_table.table_name));
                 }
                 _ => {}
             }
@@ -698,10 +691,7 @@ fn validate_cross_table_dependencies(
             if drop_table_keys.contains(&ref_key)
                 && let Some(&dropped_parent) = table_by_key.get(&ref_key)
             {
-                validation_issues.push(format!(
-                    "Table \"{}\" cannot be dropped because table \"{}\" still references it via a foreign key.",
-                    dropped_parent.table_name, other.table_name
-                ));
+                validation_issues.push(trf!("Table \"{table}\" cannot be dropped because table \"{other_table}\" still references it via a foreign key.", table = dropped_parent.table_name, other_table = other.table_name));
             }
         }
     }
@@ -1106,10 +1096,7 @@ fn compile_alter_table(
                 .iter()
                 .any(|c| names_equal(case_sensitive, c, local_col))
             {
-                validation_issues.push(format!(
-                    "{}: Foreign key \"{}\" references unknown or dropped column \"{}\".",
-                    table.table_name, item.name, local_col
-                ));
+                validation_issues.push(trf!("{table}: Foreign key \"{name}\" references unknown or dropped column \"{column}\".", table = table.table_name, name = item.name, column = local_col));
                 fk_valid = false;
             }
         }
@@ -1124,16 +1111,10 @@ fn compile_alter_table(
             if ref_tbl.status == DiffStatus::OnlySource
                 && (!ref_tbl.checked || ref_tbl.unsupported_reason.is_some())
             {
-                validation_issues.push(format!(
-                    "{}: Foreign key \"{}\" references unselected new table \"{}\".",
-                    table.table_name, item.name, ref_tbl.table_name
-                ));
+                validation_issues.push(trf!("{table}: Foreign key \"{name}\" references unselected new table \"{other_table}\".", table = table.table_name, name = item.name, other_table = ref_tbl.table_name));
                 fk_valid = false;
             } else if drop_table_keys.contains(&ref_key) {
-                validation_issues.push(format!(
-                    "{}: Foreign key \"{}\" references table \"{}\" which is marked to be dropped.",
-                    table.table_name, item.name, ref_tbl.table_name
-                ));
+                validation_issues.push(trf!("{table}: Foreign key \"{name}\" references table \"{other_table}\" which is marked to be dropped.", table = table.table_name, name = item.name, other_table = ref_tbl.table_name));
                 fk_valid = false;
             }
         }
@@ -1188,10 +1169,7 @@ fn emit_drop_fk(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        validation_issues.push(format!(
-            "{table_name}: Cannot drop foreign key on ({}) without a constraint name.",
-            fk.columns.join(", ")
-        ));
+        validation_issues.push(trf!("{table}: Cannot drop foreign key on ({columns}) without a constraint name.", table = table_name, columns = fk.columns.join(", ")));
         return;
     };
     let table_sql = table_ident(target_engine, tbl_schema, table_name);
@@ -1214,9 +1192,7 @@ fn emit_add_fk(
     validation_issues: &mut Vec<String>,
 ) {
     if !dialect.schema_capabilities(false).can_alter_foreign_keys {
-        validation_issues.push(format!(
-            "{table_name}: Adding foreign key via ALTER TABLE is not supported on {target_engine:?}."
-        ));
+        validation_issues.push(trf!("{table}: Adding foreign key via ALTER TABLE is not supported on {engine}.", table = table_name, engine = format!("{:?}", target_engine)));
         return;
     }
 
@@ -1336,10 +1312,7 @@ fn topo_sort_drops(
                 .min_by_key(|&i| (in_degree[i], sort_key(i)))
                 .expect("remaining un-emitted nodes exist");
             if !dialect.schema_capabilities(false).can_alter_foreign_keys {
-                validation_issues.push(format!(
-                    "Table \"{}\": cyclic foreign keys between dropped tables cannot be resolved without CASCADE.",
-                    drop_tables[u].table_name
-                ));
+                validation_issues.push(trf!("Table \"{table}\": cyclic foreign keys between dropped tables cannot be resolved without CASCADE.", table = drop_tables[u].table_name));
             } else {
                 for &(c, fk) in &children_of[u] {
                     if !emitted[c] {

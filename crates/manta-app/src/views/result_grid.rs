@@ -6,6 +6,8 @@
 //! - [`ResultGridState`] / [`ResultGridHost`]: shared interactive wide-grid engine reused by both
 //!   [`ResultGrid`] (`Tab` mode) and [`super::query_editor::QueryView`].
 
+use manta_app::i18n::{mark, tr};
+use manta_app::trf;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -495,14 +497,14 @@ pub(crate) fn render_text_mode_switch<V: ResultGridHost>(
         .gap_0p5()
         .children(
             [
-                (ResultTextMode::Grid, "Grid", "Show results as a grid"),
-                (ResultTextMode::Json, "JSON", "Show results as JSON"),
-                (ResultTextMode::Csv, "CSV", "Show results as CSV"),
-                (ResultTextMode::Xml, "XML", "Show results as XML"),
+                (ResultTextMode::Grid, mark("Grid"), tr("Show results as a grid")),
+                (ResultTextMode::Json, "JSON", tr("Show results as JSON")),
+                (ResultTextMode::Csv, "CSV", tr("Show results as CSV")),
+                (ResultTextMode::Xml, "XML", tr("Show results as XML")),
             ]
             .into_iter()
             .map(|(mode, label, tip)| {
-                ghost_button(SharedString::from(format!("{id}-text-mode-{label}")), label, None)
+                ghost_button(SharedString::from(format!("{id}-text-mode-{label}")), tr(label), None)
                     .flex_none()
                     .selected(current == mode)
                     .tooltip(tip)
@@ -534,7 +536,7 @@ pub(crate) fn open_find<V: ResultGridHost>(host: &mut V, window: &mut Window, cx
         return;
     }
     if host.grid_state().find.is_none() {
-        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Find in results…"));
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Find in results…")));
         let subscription = cx.subscribe_in(
             &query,
             window,
@@ -636,8 +638,8 @@ fn render_find_bar<V: ResultGridHost>(host: &V, cx: &mut Context<V>) -> Option<D
     let p = palette(cx);
     let count = match find.matches.len() {
         _ if find.query.read(cx).value().is_empty() => String::new(),
-        0 => "No matches".to_string(),
-        n => format!("{} of {n}", find.current + 1),
+        0 => tr("No matches").to_string(),
+        n => trf!("{current} of {total}", current = find.current + 1, total = n),
     };
     Some(
         div()
@@ -657,19 +659,19 @@ fn render_find_bar<V: ResultGridHost>(host: &V, cx: &mut Context<V>) -> Option<D
             )
             .child(div().min_w(px(64.)).text_color(rgb(p.muted)).child(count))
             .child(
-                icon_button("find-prev", IconName::ArrowUp, "Previous match (Shift+Enter)")
+                icon_button("find-prev", IconName::ArrowUp, tr("Previous match (Shift+Enter)"))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         step_find(this, -1, window, cx)
                     })),
             )
             .child(
-                icon_button("find-next", IconName::ArrowDown, "Next match (Enter)").on_click(
+                icon_button("find-next", IconName::ArrowDown, tr("Next match (Enter)")).on_click(
                     cx.listener(|this, _: &ClickEvent, window, cx| step_find(this, 1, window, cx)),
                 ),
             )
             .child(div().flex_1())
             .child(
-                icon_button("find-close", IconName::Close, "Close (Esc)").on_click(cx.listener(
+                icon_button("find-close", IconName::Close, tr("Close (Esc)")).on_click(cx.listener(
                     |this, _: &ClickEvent, window, cx| close_find(this, window, cx),
                 )),
             ),
@@ -1306,7 +1308,7 @@ pub(crate) fn build_inspector_snapshot<V: ResultGridHost>(host: &V) -> Option<In
         .collect();
     Some(InspectorSnapshot {
         target: InspectorTarget::ReadOnly(row_idx),
-        row_label: format!("Row {}", row_idx + 1),
+        row_label: trf!("Row {n}", n = row_idx + 1),
         active_col,
         engine: host.engine(),
         access: host.access(),
@@ -1314,8 +1316,8 @@ pub(crate) fn build_inspector_snapshot<V: ResultGridHost>(host: &V) -> Option<In
         schema: host.row_schema(result),
         fields,
         locked_key_columns: Vec::new(),
-        edit_blocked: Some("Read-only result"),
-        insert_blocked: Some("Read-only result"),
+        edit_blocked: Some(tr("Read-only result")),
+        insert_blocked: Some(tr("Read-only result")),
         committing: false,
         deleted: false,
         peek_states: HashMap::new(),
@@ -1619,21 +1621,25 @@ pub(crate) fn render_columns_popover_button<V: ResultGridHost>(
     let shown_cols = total_cols.saturating_sub(hidden_cols);
     let cols_customized =
         hidden_cols > 0 || pinned_cols > 0 || !grid.col_prefs.order.is_empty();
-    let cols_label = if hidden_cols > 0 {
-        format!("Columns {shown_cols}/{total_cols}")
+    let cols_tip = if hidden_cols > 0 {
+        trf!(
+            "Columns {shown}/{total}: show, hide, pin, or jump to columns",
+            shown = shown_cols,
+            total = total_cols
+        )
     } else {
-        "Columns".to_string()
+        tr("Columns: show, hide, pin, or jump to columns").to_string()
     };
     let weak = cx.entity().downgrade();
     let cols_btn = icon_button(
         SharedString::from(format!("{id_prefix}-columns-btn")),
         IconName::Columns3,
-        "Columns",
+        tr("Columns"),
     )
     .flex_none()
     .disabled(total_cols == 0)
     .selected(cols_customized)
-    .tooltip(format!("{cols_label}: show, hide, pin, or jump to columns"));
+    .tooltip(cols_tip);
     Popover::new(format!("{id_prefix}-columns-popover"))
         .anchor(Anchor::TopLeft)
         .open(grid.columns_popover_open)
@@ -1692,7 +1698,7 @@ fn build_header_menu<V: ResultGridHost>(
     let w_pin = weak.clone();
     let n_pin = col_name.clone();
     menu = menu.item(
-        MenuItem::new(if is_pinned { "Unpin" } else { "Pin Left" })
+        MenuItem::new(if is_pinned { tr("Unpin") } else { tr("Pin Left") })
             .icon(if is_pinned {
                 IconName::PinOff
             } else {
@@ -1708,7 +1714,7 @@ fn build_header_menu<V: ResultGridHost>(
     let w_hide = weak.clone();
     let n_hide = col_name.clone();
     menu = menu.item(
-        MenuItem::new("Hide Column")
+        MenuItem::new(tr("Hide Column"))
             .disabled(visible_count <= 1)
             .on_click(move |_, _, cx| {
                 w_hide
@@ -1720,7 +1726,7 @@ fn build_header_menu<V: ResultGridHost>(
     let w_reset_w = weak.clone();
     let n_reset_w = col_name.clone();
     menu = menu.item(
-        MenuItem::new("Reset Column Width")
+        MenuItem::new(tr("Reset Column Width"))
             .disabled(!has_custom_width)
             .on_click(move |_, _, cx| {
                 w_reset_w
@@ -1733,7 +1739,7 @@ fn build_header_menu<V: ResultGridHost>(
     let w_copy = weak;
     let n_copy = col_name;
     menu.item(
-        MenuItem::new("Copy Column Name")
+        MenuItem::new(tr("Copy Column Name"))
             .icon(IconName::Copy)
             .on_click(move |_, _, cx| {
                 w_copy
@@ -1763,7 +1769,7 @@ fn build_cell_context_menu<V: ResultGridHost>(
         let w_open = weak.clone();
         menu = menu
             .item(
-                MenuItem::new(format!("Preview {} row", pt.table)).on_click(
+                MenuItem::new(trf!("Preview {table} row", table = pt.table)).on_click(
                     move |_, _, cx| {
                         w_preview
                             .update(cx, |this, cx| {
@@ -1774,7 +1780,7 @@ fn build_cell_context_menu<V: ResultGridHost>(
                 ),
             )
             .item(
-                MenuItem::new(format!("Open {} in new tab", ot.table)).on_click(
+                MenuItem::new(trf!("Open {table} in new tab", table = ot.table)).on_click(
                     move |_, _, cx| {
                         w_open
                             .update(cx, |this, cx| {
@@ -1790,7 +1796,7 @@ fn build_cell_context_menu<V: ResultGridHost>(
     let w_insp = weak.clone();
     menu = menu
         .item(
-            MenuItem::new("Inspect Cell").on_click(move |_, window, cx| {
+            MenuItem::new(tr("Inspect Cell")).on_click(move |_, window, cx| {
                 w_insp
                     .update(cx, |this, cx| open_inspector_cell(this, r, c, window, cx))
                     .ok();
@@ -1812,17 +1818,17 @@ fn build_cell_context_menu<V: ResultGridHost>(
     let range_mode = !view.read(cx).grid_state().selection.is_single_cell()
         && view.read(cx).grid_state().selection.contains(r);
     let copy_rows_label = if range_mode {
-        "Copy selection as".to_string()
+        tr("Copy selection as").to_string()
     } else if target_rows.len() >= 2 {
-        format!("Copy {} rows", target_rows.len())
+        trf!("Copy {n} rows", n = target_rows.len())
     } else {
-        "Copy row".to_string()
+        tr("Copy row").to_string()
     };
 
     let w_cell = weak.clone();
     let w_row = weak.clone();
     let w_col_in = weak;
-    menu.item(MenuItem::new("Copy cell").on_click(move |_, _, cx| {
+    menu.item(MenuItem::new(tr("Copy cell")).on_click(move |_, _, cx| {
         w_cell
             .update(cx, |this, cx| copy_result_cell(this, r, c, cx))
             .ok();
@@ -1854,7 +1860,7 @@ fn build_cell_context_menu<V: ResultGridHost>(
         })
     })
     .item(
-        MenuItem::new("Copy column as IN (…)")
+        MenuItem::new(tr("Copy column as IN (…)"))
             .on_click(move |_, _, cx| {
                 w_col_in
                     .update(cx, |this, cx| copy_result_column_in_list(this, c, cx))
@@ -2013,7 +2019,7 @@ fn render_rows_for_zone<V: ResultGridHost>(
                             &p,
                             cell_id,
                             IconName::Maximize2,
-                            "Inspect cell  Space",
+                            tr("Inspect cell  Space"),
                             is_selected_cell,
                             has_fk,
                         )
@@ -2055,7 +2061,7 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
         return div().into_any_element();
     };
     if result.columns.is_empty() {
-        return empty_state(&p, "No columns").into_any_element();
+        return empty_state(&p, tr("No columns")).into_any_element();
     }
     let m = grid_metrics(cx);
     let grid = host.grid_state();
@@ -2623,7 +2629,7 @@ impl ResultGrid {
     fn render_compact(&self, compact: &CompactGrid, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         if compact.result.columns.is_empty() {
-            return empty_state(&p, "No columns").into_any_element();
+            return empty_state(&p, tr("No columns")).into_any_element();
         }
         let m = grid_metrics(cx);
         let widths = compact.widths_for(m);
@@ -2768,11 +2774,11 @@ impl ResultGrid {
         let weak_copy = cx.entity().downgrade();
         let in_col_inline = in_col.clone();
         let copy_rows_inline = copy_rows.clone();
-        let copy_menu = ghost_button("result-copy-menu", "Copy", Some(IconName::Copy))
+        let copy_menu = ghost_button("result-copy-menu", tr("Copy"), Some(IconName::Copy))
             .dropdown_caret(true)
             .flex_none()
             .disabled(!has_rows)
-            .tooltip("Copy cell or row")
+            .tooltip(tr("Copy cell or row"))
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, window, cx| {
                 build_copy_dropdown(
                     menu,
@@ -2797,13 +2803,13 @@ impl ResultGrid {
         let inspector_open = tab.grid.inspector_open;
         let weak_more = cx.entity().downgrade();
         let copy_rows_more = copy_rows;
-        let more_menu = icon_button("result-more-actions", IconName::Ellipsis, "More actions")
+        let more_menu = icon_button("result-more-actions", IconName::Ellipsis, tr("More actions"))
             .flex_none()
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, window, cx| {
                 if overflow_export {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        MenuItem::new("Export…")
+                        MenuItem::new(tr("Export…"))
                             .icon(IconName::Download)
                             .disabled(!can_export)
                             .on_click(move |_, window, cx| {
@@ -2816,7 +2822,7 @@ impl ResultGrid {
                         let w_sub = weak_more.clone();
                         let col_sub = in_col.clone();
                         let rows_sub = copy_rows_more.clone();
-                        menu = menu.submenu("Copy", window, cx, move |sub, window, cx| {
+                        menu = menu.submenu(tr("Copy"), window, cx, move |sub, window, cx| {
                             build_copy_dropdown(
                                 sub,
                                 &w_sub,
@@ -2831,7 +2837,7 @@ impl ResultGrid {
                         });
                     } else {
                         menu = menu.item(
-                            MenuItem::new("Copy")
+                            MenuItem::new(tr("Copy"))
                                 .icon(IconName::Copy)
                                 .disabled(true),
                         );
@@ -2840,7 +2846,7 @@ impl ResultGrid {
                 if overflow_inspector {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        MenuItem::new("Inspector")
+                        MenuItem::new(tr("Inspector"))
                             .icon(IconName::PanelRight)
                             .checked(inspector_open)
                             .on_click(move |_, window, cx| {
@@ -2851,9 +2857,9 @@ impl ResultGrid {
                 }
                 if overflow_text_mode {
                     let w_sub = weak_more.clone();
-                    menu = menu.submenu("View as", window, cx, move |mut sub, _, _| {
+                    menu = menu.submenu(tr("View as"), window, cx, move |mut sub, _, _| {
                         for (mode, label) in [
-                            (ResultTextMode::Grid, "Grid"),
+                            (ResultTextMode::Grid, tr("Grid")),
                             (ResultTextMode::Json, "JSON"),
                             (ResultTextMode::Csv, "CSV"),
                             (ResultTextMode::Xml, "XML"),
@@ -2878,7 +2884,7 @@ impl ResultGrid {
                 }
                 let w_density = weak_more.clone();
                 menu.item(
-                    MenuItem::new("Compact Rows")
+                    MenuItem::new(tr("Compact Rows"))
                         .checked(density == GridDensity::Compact)
                         .on_click(move |_, _, cx| {
                             w_density
@@ -2891,7 +2897,7 @@ impl ResultGrid {
         let inspector_toggle = icon_button(
             "result-toggle-inspector",
             IconName::PanelRight,
-            "Toggle Inspector (Space)",
+            tr("Toggle Inspector (Space)"),
         )
         .flex_none()
         .selected(tab.grid.inspector_open)
@@ -2913,13 +2919,13 @@ impl ResultGrid {
             .gap_2()
             .when(is_inline(0), |d| {
                 d.child(
-                    ghost_button("result-export", "Export", Some(IconName::Download))
+                    ghost_button("result-export", tr("Export"), Some(IconName::Download))
                         .flex_none()
                         .disabled(!can_export)
                         .tooltip(if can_export {
-                            "Export query results"
+                            tr("Export query results")
                         } else {
-                            "No exportable rows"
+                            tr("No exportable rows")
                         })
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.open_export(window, cx);
@@ -2962,15 +2968,18 @@ impl ResultGrid {
 }
 
 pub(crate) fn format_result_footer_summary(result: &QueryResult, always_show_ms: bool) -> String {
-    let row_word = if result.rows.len() == 1 { "row" } else { "rows" };
-    let col_word = if result.columns.len() == 1 { "col" } else { "cols" };
-    let mut summary = format!(
-        "{} {row_word} · {} {col_word}",
-        result.rows.len(),
-        result.columns.len()
-    );
+    let rows = match result.rows.len() {
+        1 => tr("1 row").to_string(),
+        n => trf!("{n} rows", n = n),
+    };
+    let cols = match result.columns.len() {
+        1 => tr("1 col").to_string(),
+        n => trf!("{n} cols", n = n),
+    };
+    let mut summary = format!("{rows} · {cols}");
     if result.truncated {
-        summary.push_str(" · truncated");
+        summary.push_str(" · ");
+        summary.push_str(tr("truncated"));
     }
     if always_show_ms || result.execution_time_ms > 0 {
         summary.push_str(&format!(" · {} ms", result.execution_time_ms));
@@ -2991,7 +3000,9 @@ pub(crate) fn render_result_status_footer<V: ResultGridHost>(
     let summary = format_result_footer_summary(result, always_show_ms);
     let stats = host.grid_state().selection_stats(result, grid_metrics(cx));
     let weak = cx.entity().downgrade();
-    let status = copied_status.map(str::to_string);
+    // Hosts compare the status with the English text, so it is translated here.
+    let status = copied_status
+        .map(|s| (if s == "Copied" { tr("Copied") } else { s }).to_string());
     pane_footer_frame(&p)
         .overflow_hidden()
         .child(
@@ -3042,18 +3053,20 @@ fn build_copy_dropdown(
 ) -> Menu {
     let w_cell = weak.clone();
     menu = menu
-        .item(MenuItem::new("Copy cell").on_click(move |_, _, cx| {
+        .item(MenuItem::new(tr("Copy cell")).on_click(move |_, _, cx| {
             w_cell
                 .update(cx, |this, cx| copy_result_cell(this, row_idx, col_idx, cx))
                 .ok();
         }))
         .separator();
-    let row_prefix = if range_mode {
-        "Copy selection as".to_string()
-    } else if copy_rows.len() >= 2 {
-        format!("Copy {} rows as", copy_rows.len())
-    } else {
-        "Copy row as".to_string()
+    let row_label = |format: &str| {
+        if range_mode {
+            trf!("Copy selection as {format}", format = format)
+        } else if copy_rows.len() >= 2 {
+            trf!("Copy {n} rows as {format}", n = copy_rows.len(), format = format)
+        } else {
+            trf!("Copy row as {format}", format = format)
+        }
     };
     for (suffix, fmt) in [
         ("TSV", CopyFormat::Tsv),
@@ -3066,7 +3079,7 @@ fn build_copy_dropdown(
     ] {
         let w = weak.clone();
         let rows = copy_rows.to_vec();
-        let label = format!("{row_prefix} {suffix}");
+        let label = row_label(suffix);
         menu = menu.item(MenuItem::new(label).on_click(move |_, _, cx| {
             w.update(cx, |this, cx| {
                 if range_mode {
@@ -3079,8 +3092,8 @@ fn build_copy_dropdown(
         }));
     }
     let in_label = match col_name {
-        Some(name) => format!("Copy {name} as IN (…)"),
-        None => "Copy column as IN (…)".to_string(),
+        Some(name) => trf!("Copy {column} as IN (…)", column = name),
+        None => tr("Copy column as IN (…)").to_string(),
     };
     let w_in = weak.clone();
     menu.separator().item(MenuItem::new(in_label).on_click(move |_, _, cx| {

@@ -3,6 +3,8 @@
 //! dumps (preserving `sqlite_sequence`, generated columns, triggers, views, indexes, BLOBs,
 //! `REAL` NaN/Inf, and NUL-containing strings), and staging-safe restores.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -41,7 +43,7 @@ fn validate_sqlite_target(
     }
     let Some(path) = cfg.file_path.as_ref() else {
         return Err(BackupError::InvalidOptions(
-            "SQLite connection has no database file path".into(),
+            tr("SQLite connection has no database file path").into(),
         ));
     };
     let s = path.to_string_lossy();
@@ -72,16 +74,13 @@ pub fn backup_sqlite(
     let started = Instant::now();
     let db_path = validate_sqlite_target(cfg, secrets)?;
     if !db_path.is_file() {
-        return Err(BackupError::Io(format!(
-            "SQLite database file not found: {}",
-            db_path.display()
-        )));
+        return Err(BackupError::Io(trf!("SQLite database file not found: {path}", path = db_path.display())));
     }
     if let Some(parent) = output_path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)
-            .map_err(|e| BackupError::Io(format!("cannot create output directory: {e}")))?;
+            .map_err(|e| BackupError::Io(trf!("cannot create output directory: {err}", err = e)))?;
     }
 
     match opts.format {
@@ -98,10 +97,7 @@ pub fn backup_sqlite(
         | BackupFormat::DuckDbFile
         | BackupFormat::MongoArchive
         | BackupFormat::MongoArchiveGzip
-        | BackupFormat::KeyValueDump => Err(BackupError::UnsupportedFormat(format!(
-            "{} format is not supported for SQLite",
-            opts.format.label()
-        ))),
+        | BackupFormat::KeyValueDump => Err(BackupError::UnsupportedFormat(trf!("{format} format is not supported for SQLite", format = opts.format.label()))),
     }
 }
 
@@ -112,12 +108,12 @@ fn backup_sqlite_file(
     cancel: &Arc<AtomicBool>,
     started: Instant,
 ) -> Result<BackupSummary, BackupError> {
-    progress.push_log("Opening SQLite database (read-only) for VACUUM INTO…", &[]);
+    progress.push_log(tr("Opening SQLite database (read-only) for VACUUM INTO…"), &[]);
     let conn = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(|e| BackupError::Io(format!("cannot open SQLite database: {e}")))?;
+    .map_err(|e| BackupError::Io(trf!("cannot open SQLite database: {err}", err = e)))?;
     let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
 
     let cancel_flag = cancel.clone();
@@ -127,7 +123,7 @@ fn backup_sqlite_file(
     let tmp = sibling_temp_path(output_path, "backup");
     let tmp_str = tmp
         .to_str()
-        .ok_or_else(|| BackupError::Io("Output path is not valid UTF-8".into()))?;
+        .ok_or_else(|| BackupError::Io(tr("Output path is not valid UTF-8").into()))?;
     let vacuum_res = conn.execute("VACUUM INTO ?1", [tmp_str]);
     conn.progress_handler(0, None::<fn() -> bool>);
 
@@ -136,7 +132,7 @@ fn backup_sqlite_file(
         if cancel.load(Ordering::Relaxed) {
             return Err(BackupError::Cancelled);
         }
-        return Err(BackupError::Io(format!("SQLite VACUUM INTO failed: {err}")));
+        return Err(BackupError::Io(trf!("SQLite VACUUM INTO failed: {err}", err = err)));
     }
 
     if cancel.load(Ordering::Relaxed) {
@@ -150,11 +146,11 @@ fn backup_sqlite_file(
     }
     std::fs::rename(&tmp, output_path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        BackupError::Io(format!("cannot finalize backup file: {e}"))
+        BackupError::Io(trf!("cannot finalize backup file: {err}", err = e))
     })?;
 
     progress.add_bytes(bytes_written);
-    progress.push_log("SQLite file backup completed.", &[]);
+    progress.push_log(tr("SQLite file backup completed."), &[]);
     Ok(BackupSummary {
         output_path: output_path.to_path_buf(),
         bytes_written,
@@ -204,20 +200,20 @@ fn backup_sqlite_sql(
 ) -> Result<BackupSummary, BackupError> {
     if !opts.include_schema && !opts.include_data {
         return Err(BackupError::InvalidOptions(
-            "Select at least one of 'Include schema' or 'Include data'".into(),
+            tr("Select at least one of 'Include schema' or 'Include data'").into(),
         ));
     }
-    progress.push_log("Opening SQLite database (read-only) for SQL dump…", &[]);
+    progress.push_log(tr("Opening SQLite database (read-only) for SQL dump…"), &[]);
     let conn = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(|e| BackupError::Io(format!("cannot open SQLite database: {e}")))?;
+    .map_err(|e| BackupError::Io(trf!("cannot open SQLite database: {err}", err = e)))?;
     let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
 
     let tmp = sibling_temp_path(output_path, "sqldump");
     let file = File::create(&tmp)
-        .map_err(|e| BackupError::Io(format!("cannot create backup file: {e}")))?;
+        .map_err(|e| BackupError::Io(trf!("cannot create backup file: {err}", err = e)))?;
 
     let dump_result = if gzip {
         let enc = GzEncoder::new(BufWriter::new(file), Compression::default());
@@ -233,7 +229,7 @@ fn backup_sqlite_sql(
                     }
                     Ok(())
                 }
-                Err(e) => Err(BackupError::Io(format!("gzip finish failed: {e}"))),
+                Err(e) => Err(BackupError::Io(trf!("gzip finish failed: {err}", err = e))),
             }
         } else {
             res
@@ -263,10 +259,10 @@ fn backup_sqlite_sql(
     let bytes_written = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
     std::fs::rename(&tmp, output_path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        BackupError::Io(format!("cannot finalize backup file: {e}"))
+        BackupError::Io(trf!("cannot finalize backup file: {err}", err = e))
     })?;
 
-    progress.push_log("SQLite SQL dump completed.", &[]);
+    progress.push_log(tr("SQLite SQL dump completed."), &[]);
     Ok(BackupSummary {
         output_path: output_path.to_path_buf(),
         bytes_written,
@@ -283,7 +279,7 @@ fn write_sqlite_sql_dump<W: Write>(
     cancel: &Arc<AtomicBool>,
     out: &mut W,
 ) -> Result<(), BackupError> {
-    let io_err = |e: std::io::Error| BackupError::Io(format!("write backup failed: {e}"));
+    let io_err = |e: std::io::Error| BackupError::Io(trf!("write backup failed: {err}", err = e));
 
     writeln!(out, "PRAGMA foreign_keys=OFF;").map_err(io_err)?;
     writeln!(out, "BEGIN TRANSACTION;").map_err(io_err)?;
@@ -308,15 +304,15 @@ fn write_sqlite_sql_dump<W: Write>(
                  WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL \
                  ORDER BY rowid",
             )
-            .map_err(|e| BackupError::Io(format!("cannot read sqlite_master: {e}")))?;
+            .map_err(|e| BackupError::Io(trf!("cannot read sqlite_master: {err}", err = e)))?;
         let rows = stmt
             .query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
-            .map_err(|e| BackupError::Io(format!("cannot query sqlite_master: {e}")))?;
+            .map_err(|e| BackupError::Io(trf!("cannot query sqlite_master: {err}", err = e)))?;
         for row in rows {
             let (name, sql) =
-                row.map_err(|e| BackupError::Io(format!("cannot read table metadata: {e}")))?;
+                row.map_err(|e| BackupError::Io(trf!("cannot read table metadata: {err}", err = e)))?;
             if let Some(ref filter) = wanted_tables
                 && !filter.contains(&name.to_lowercase())
             {
@@ -326,7 +322,7 @@ fn write_sqlite_sql_dump<W: Write>(
         }
     }
 
-    progress.push_log(&format!("Dumping {} table(s)…", tables.len()), &[]);
+    progress.push_log(&trf!("Dumping {count} table(s)…", count = tables.len()), &[]);
 
     for (table_name, create_sql) in &tables {
         if cancel.load(Ordering::Relaxed) {
@@ -351,10 +347,10 @@ fn write_sqlite_sql_dump<W: Write>(
         let mut seq_rows: Vec<(String, i64)> = Vec::new();
         let mut stmt = conn
             .prepare("SELECT name, seq FROM sqlite_sequence")
-            .map_err(|e| BackupError::Io(format!("cannot read sqlite_sequence: {e}")))?;
+            .map_err(|e| BackupError::Io(trf!("cannot read sqlite_sequence: {err}", err = e)))?;
         let rows = stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-            .map_err(|e| BackupError::Io(format!("cannot query sqlite_sequence: {e}")))?;
+            .map_err(|e| BackupError::Io(trf!("cannot query sqlite_sequence: {err}", err = e)))?;
         for row in rows.flatten() {
             if let Some(ref filter) = wanted_tables
                 && !filter.contains(&row.0.to_lowercase())
@@ -393,7 +389,7 @@ fn write_sqlite_sql_dump<W: Write>(
                  WHERE type IN ('index', 'view', 'trigger') AND sql IS NOT NULL \
                  ORDER BY CASE type WHEN 'index' THEN 1 WHEN 'view' THEN 2 ELSE 3 END, rowid",
             )
-            .map_err(|e| BackupError::Io(format!("cannot read secondary objects: {e}")))?;
+            .map_err(|e| BackupError::Io(trf!("cannot read secondary objects: {err}", err = e)))?;
         let rows = stmt
             .query_map([], |r| {
                 Ok((
@@ -403,13 +399,13 @@ fn write_sqlite_sql_dump<W: Write>(
                     r.get::<_, String>(3)?,
                 ))
             })
-            .map_err(|e| BackupError::Io(format!("cannot query secondary objects: {e}")))?;
+            .map_err(|e| BackupError::Io(trf!("cannot query secondary objects: {err}", err = e)))?;
         for row in rows {
             if cancel.load(Ordering::Relaxed) {
                 return Err(BackupError::Cancelled);
             }
             let (obj_type, obj_name, tbl_name, sql) =
-                row.map_err(|e| BackupError::Io(format!("cannot read object row: {e}")))?;
+                row.map_err(|e| BackupError::Io(trf!("cannot read object row: {err}", err = e)))?;
             if let Some(ref filter) = wanted_tables {
                 // On partial-table dumps, only include indexes/triggers attached to selected tables.
                 if obj_type == "view" || !filter.contains(&tbl_name.to_lowercase()) {
@@ -454,7 +450,7 @@ fn dump_table_rows<W: Write>(
     cancel: &Arc<AtomicBool>,
     out: &mut W,
 ) -> Result<(), BackupError> {
-    let io_err = |e: std::io::Error| BackupError::Io(format!("write backup failed: {e}"));
+    let io_err = |e: std::io::Error| BackupError::Io(trf!("write backup failed: {err}", err = e));
     let qtable = quote_sqlite_ident(table_name);
 
     // Use `PRAGMA table_xinfo` so GENERATED columns (`hidden != 0`) are excluded from INSERTs.
@@ -463,14 +459,14 @@ fn dump_table_rows<W: Write>(
         let pragma = format!("PRAGMA table_xinfo({qtable})");
         let mut stmt = conn
             .prepare(&pragma)
-            .map_err(|e| BackupError::Io(format!("cannot inspect columns of {table_name}: {e}")))?;
+            .map_err(|e| BackupError::Io(trf!("cannot inspect columns of {table_name}: {err}", table_name = table_name, err = e)))?;
         // PRAGMA table_xinfo columns: 0=cid, 1=name, 2=type, 3=notnull, 4=dflt_value, 5=pk, 6=hidden
         let rows = stmt
             .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(6)?)))
-            .map_err(|e| BackupError::Io(format!("cannot read columns of {table_name}: {e}")))?;
+            .map_err(|e| BackupError::Io(trf!("cannot read columns of {table_name}: {err}", table_name = table_name, err = e)))?;
         for row in rows {
             let (col_name, hidden) =
-                row.map_err(|e| BackupError::Io(format!("cannot read column info: {e}")))?;
+                row.map_err(|e| BackupError::Io(trf!("cannot read column info: {err}", err = e)))?;
             if hidden == 0 {
                 cols.push(col_name);
             }
@@ -488,15 +484,15 @@ fn dump_table_rows<W: Write>(
     let select_sql = format!("SELECT {col_list} FROM {qtable}");
     let mut stmt = conn
         .prepare(&select_sql)
-        .map_err(|e| BackupError::Io(format!("cannot select from {table_name}: {e}")))?;
+        .map_err(|e| BackupError::Io(trf!("cannot select from {table_name}: {err}", table_name = table_name, err = e)))?;
     let mut rows = stmt
         .query([])
-        .map_err(|e| BackupError::Io(format!("cannot query {table_name}: {e}")))?;
+        .map_err(|e| BackupError::Io(trf!("cannot query {table_name}: {err}", table_name = table_name, err = e)))?;
 
     let mut row_count: u64 = 0;
     while let Some(row) = rows
         .next()
-        .map_err(|e| BackupError::Io(format!("error reading row from {table_name}: {e}")))?
+        .map_err(|e| BackupError::Io(trf!("error reading row from {table_name}: {err}", table_name = table_name, err = e)))?
     {
         row_count += 1;
         if row_count.is_multiple_of(256) && cancel.load(Ordering::Relaxed) {
@@ -509,7 +505,7 @@ fn dump_table_rows<W: Write>(
             }
             let val = row
                 .get_ref(idx)
-                .map_err(|e| BackupError::Io(format!("cannot read cell value: {e}")))?;
+                .map_err(|e| BackupError::Io(trf!("cannot read cell value: {err}", err = e)))?;
             write_sqlite_literal(val, out).map_err(io_err)?;
         }
         writeln!(out, ");").map_err(io_err)?;
@@ -584,7 +580,7 @@ pub fn restore_sqlite(
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)
-            .map_err(|e| BackupError::Io(format!("cannot create database directory: {e}")))?;
+            .map_err(|e| BackupError::Io(trf!("cannot create database directory: {err}", err = e)))?;
     }
 
     match format {
@@ -601,10 +597,7 @@ pub fn restore_sqlite(
         | RestoreFormat::DuckDbFile
         | RestoreFormat::MongoArchive
         | RestoreFormat::MongoArchiveGzip
-        | RestoreFormat::KeyValueDump => Err(BackupError::UnsupportedFormat(format!(
-            "{} cannot be restored into SQLite",
-            format.label()
-        ))),
+        | RestoreFormat::KeyValueDump => Err(BackupError::UnsupportedFormat(trf!("{format} cannot be restored into SQLite", format = format.label()))),
     }
 }
 
@@ -627,7 +620,7 @@ fn create_pre_restore_snapshot(db_path: &Path, progress: &BackupProgress) -> Opt
 
     if vacuum_ok {
         progress.push_log(
-            &format!("Saved pre-restore snapshot: {}", bak_path.display()),
+            &trf!("Saved pre-restore snapshot: {path}", path = bak_path.display()),
             &[],
         );
         return Some(bak_path);
@@ -637,7 +630,7 @@ fn create_pre_restore_snapshot(db_path: &Path, progress: &BackupProgress) -> Opt
     let _ = std::fs::remove_file(&bak_path);
     if std::fs::copy(db_path, &bak_path).is_ok() {
         progress.push_log(
-            &format!("Saved raw pre-restore copy: {}", bak_path.display()),
+            &trf!("Saved raw pre-restore copy: {path}", path = bak_path.display()),
             &[],
         );
         return Some(bak_path);
@@ -656,13 +649,13 @@ fn restore_sqlite_file(
     let mut header = [0u8; 16];
     {
         let mut f = File::open(input_path)
-            .map_err(|e| BackupError::Io(format!("cannot open backup file: {e}")))?;
+            .map_err(|e| BackupError::Io(trf!("cannot open backup file: {err}", err = e)))?;
         f.read_exact(&mut header)
-            .map_err(|_| BackupError::UnsupportedFormat("File is not a valid SQLite 3 database".into()))?;
+            .map_err(|_| BackupError::UnsupportedFormat(tr("File is not a valid SQLite 3 database").into()))?;
     }
     if &header != SQLITE_MAGIC {
         return Err(BackupError::UnsupportedFormat(
-            "File does not have a valid SQLite 3 database header".into(),
+            tr("File does not have a valid SQLite 3 database header").into(),
         ));
     }
 
@@ -674,10 +667,10 @@ fn restore_sqlite_file(
     remove_wal_sidecars(db_path);
     std::fs::rename(&tmp, db_path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        BackupError::Io(format!("cannot replace SQLite database file: {e}"))
+        BackupError::Io(trf!("cannot replace SQLite database file: {err}", err = e))
     })?;
 
-    progress.push_log("SQLite database file restored.", &[]);
+    progress.push_log(tr("SQLite database file restored."), &[]);
     Ok(RestoreSummary {
         input_path: input_path.to_path_buf(),
         bytes_read: total,
@@ -702,7 +695,7 @@ fn restore_sqlite_sql(
     // Seed the staging DB from the existing DB when `!clean_before_restore` so data-only and
     // partial-table SQL dumps apply cleanly without wiping unrelated tables!
     if db_path.is_file() && !opts.clean_before_restore {
-        progress.push_log("Seeding staging database from existing SQLite file…", &[]);
+        progress.push_log(tr("Seeding staging database from existing SQLite file…"), &[]);
         let seeded = (|| -> Option<()> {
             let src = Connection::open_with_flags(
                 db_path,
@@ -717,7 +710,7 @@ fn restore_sqlite_sql(
         if !seeded {
             let _ = std::fs::remove_file(&staging_path);
             std::fs::copy(db_path, &staging_path).map_err(|e| {
-                BackupError::Io(format!("cannot seed staging SQLite database: {e}"))
+                BackupError::Io(trf!("cannot seed staging SQLite database: {err}", err = e))
             })?;
         }
     }
@@ -732,11 +725,11 @@ fn restore_sqlite_sql(
     };
 
     let stmts = split_sqlite_statements(&sql_text);
-    progress.push_log(&format!("Executing {} SQL statement(s)…", stmts.len()), &[]);
+    progress.push_log(&trf!("Executing {count} SQL statement(s)…", count = stmts.len()), &[]);
 
     let exec_result = (|| -> Result<(), BackupError> {
         let conn = Connection::open(&staging_path)
-            .map_err(|e| BackupError::Io(format!("cannot open staging SQLite database: {e}")))?;
+            .map_err(|e| BackupError::Io(trf!("cannot open staging SQLite database: {err}", err = e)))?;
         let cancel_flag = cancel.clone();
         conn.progress_handler(10_000, Some(move || cancel_flag.load(Ordering::Relaxed)));
 
@@ -748,7 +741,7 @@ fn restore_sqlite_sql(
                 if cancel.load(Ordering::Relaxed) {
                     return Err(BackupError::Cancelled);
                 }
-                let msg = format!("Statement {} failed: {err}", i + 1);
+                let msg = trf!("Statement {number} failed: {err}", number = i + 1, err = err);
                 progress.push_log(&msg, &[]);
                 if opts.stop_on_error {
                     return Err(BackupError::ProcessFailed {
@@ -776,10 +769,10 @@ fn restore_sqlite_sql(
     remove_wal_sidecars(db_path);
     std::fs::rename(&staging_path, db_path).map_err(|e| {
         let _ = std::fs::remove_file(&staging_path);
-        BackupError::Io(format!("cannot finalize restored SQLite database: {e}"))
+        BackupError::Io(trf!("cannot finalize restored SQLite database: {err}", err = e))
     })?;
 
-    progress.push_log("SQLite SQL restore completed.", &[]);
+    progress.push_log(tr("SQLite SQL restore completed."), &[]);
     Ok(RestoreSummary {
         input_path: input_path.to_path_buf(),
         bytes_read,
@@ -796,7 +789,7 @@ fn read_sql_input(
     cancel: &Arc<AtomicBool>,
 ) -> Result<(String, u64), BackupError> {
     let file = File::open(input_path)
-        .map_err(|e| BackupError::Io(format!("cannot open SQL backup file: {e}")))?;
+        .map_err(|e| BackupError::Io(trf!("cannot open SQL backup file: {err}", err = e)))?;
     let mut reader: Box<dyn Read> = if gzip {
         Box::new(GzDecoder::new(BufReader::new(file)))
     } else {
@@ -810,7 +803,7 @@ fn read_sql_input(
         }
         let n = reader
             .read(&mut chunk)
-            .map_err(|e| BackupError::Io(format!("cannot read SQL backup: {e}")))?;
+            .map_err(|e| BackupError::Io(trf!("cannot read SQL backup: {err}", err = e)))?;
         if n == 0 {
             break;
         }
@@ -819,7 +812,7 @@ fn read_sql_input(
     }
     let len = bytes.len() as u64;
     let text = String::from_utf8(bytes)
-        .map_err(|e| BackupError::Io(format!("SQL backup is not valid UTF-8: {e}")))?;
+        .map_err(|e| BackupError::Io(trf!("SQL backup is not valid UTF-8: {err}", err = e)))?;
     Ok((text, len))
 }
 

@@ -1,5 +1,7 @@
 //! DataGrip & JetBrains IDEs importer (`dataSources.xml` and `.idea/dataSources.xml`).
 
+use crate::i18n::tr;
+use crate::trf;
 use std::path::{Path, PathBuf};
 
 use manta_core::connection::{ConnectionConfig, EngineKind, EnvTag, ResolvedSecrets, SshConfig, TlsConfig};
@@ -65,7 +67,7 @@ pub fn default_paths() -> Vec<PathBuf> {
 }
 
 pub fn parse_file(path: &Path) -> Result<ScanReport, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read file: {e}"))?;
+    let text = std::fs::read_to_string(path).map_err(|e| trf!("cannot read file: {err}", err = e))?;
     // If opened from `<project>/.idea/dataSources.xml`, infer `$PROJECT_DIR$`.
     let project_dir = path
         .parent()
@@ -125,10 +127,7 @@ pub fn parse_str(xml: &str, project_dir: Option<&Path>) -> Result<ScanReport, St
         let Some(engine) = engine else {
             report.skipped.push(SkippedEntry {
                 name,
-                reason: format!(
-                    "Unsupported JDBC driver ({})",
-                    if jdbc_driver.is_empty() { "unknown" } else { jdbc_driver }
-                ),
+                reason: trf!("Unsupported JDBC driver ({driver})", driver = if jdbc_driver.is_empty() { tr("unknown") } else { jdbc_driver }),
             });
             continue;
         };
@@ -145,7 +144,7 @@ pub fn parse_str(xml: &str, project_dir: Option<&Path>) -> Result<ScanReport, St
             if is_sqlite_memory(&raw_path) {
                 report.skipped.push(SkippedEntry {
                     name,
-                    reason: "SQLite connection has no file path".into(),
+                    reason: tr("SQLite connection has no file path").into(),
                 });
                 continue;
             }
@@ -163,14 +162,14 @@ pub fn parse_str(xml: &str, project_dir: Option<&Path>) -> Result<ScanReport, St
         let Some(fill) = parsed else {
             report.skipped.push(SkippedEntry {
                 name,
-                reason: "Could not parse JDBC URL".into(),
+                reason: tr("Could not parse JDBC URL").into(),
             });
             continue;
         };
         let Some(host) = fill.host.and_then(|h| non_empty_trimmed(&h)) else {
             report.skipped.push(SkippedEntry {
                 name,
-                reason: "Missing server host in JDBC URL".into(),
+                reason: tr("Missing server host in JDBC URL").into(),
             });
             continue;
         };

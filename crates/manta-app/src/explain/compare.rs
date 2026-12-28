@@ -1,6 +1,8 @@
 //! GPUI-free EXPLAIN plan comparison: baseline history, metric deltas with a 15% noise band,
 //! mode/context mismatch guards, structural tree node diffing, and plain-text copy formatting.
 
+use crate::i18n::tr;
+use crate::trf;
 use chrono::{Local, TimeZone};
 use manta_core::connection::EngineKind;
 
@@ -234,7 +236,7 @@ impl MetricDelta {
                     format!("{pct}%")
                 }
             }
-            (DeltaVerdict::Regressed, None) => "+new".into(),
+            (DeltaVerdict::Regressed, None) => format!("+{}", tr("new")),
             (DeltaVerdict::Improved, None) => "-100%".into(),
         }
     }
@@ -265,9 +267,9 @@ impl CompareWarning {
     pub fn message(&self) -> &'static str {
         match self {
             Self::ModeMismatch { .. } => {
-                "Estimate vs Analyze — execution timings are not directly comparable"
+                tr("Estimate vs Analyze — execution timings are not directly comparable")
             }
-            Self::ContextChanged => "Engine or database changed between baseline and current",
+            Self::ContextChanged => tr("Engine or database changed between baseline and current"),
         }
     }
 }
@@ -416,7 +418,7 @@ pub fn compare_plans(baseline: &PlanSnapshot, current: &PlanSnapshot) -> PlanCom
         )
     {
         metrics.push(MetricDelta::lower_is_better(
-            "Execution",
+            tr("Execution"),
             MetricUnit::Ms,
             b,
             c,
@@ -424,7 +426,7 @@ pub fn compare_plans(baseline: &PlanSnapshot, current: &PlanSnapshot) -> PlanCom
     }
     if let (Some(b), Some(c)) = (baseline.plan.planning_ms, current.plan.planning_ms) {
         metrics.push(MetricDelta::lower_is_better(
-            "Planning",
+            tr("Planning"),
             MetricUnit::Ms,
             b,
             c,
@@ -435,7 +437,7 @@ pub fn compare_plans(baseline: &PlanSnapshot, current: &PlanSnapshot) -> PlanCom
         plan_total_cost(&current.plan),
     ) {
         metrics.push(MetricDelta::lower_is_better(
-            "Cost",
+            tr("Cost"),
             MetricUnit::Cost,
             b,
             c,
@@ -446,7 +448,7 @@ pub fn compare_plans(baseline: &PlanSnapshot, current: &PlanSnapshot) -> PlanCom
         plan_rows_value(&current.plan, both_analyzed),
     ) {
         metrics.push(MetricDelta::lower_is_better(
-            "Rows",
+            tr("Rows"),
             MetricUnit::Rows,
             b,
             c,
@@ -455,7 +457,7 @@ pub fn compare_plans(baseline: &PlanSnapshot, current: &PlanSnapshot) -> PlanCom
 
     let b_flat = baseline.plan.rows();
     let c_flat = current.plan.rows();
-    metrics.push(MetricDelta::count("Nodes", b_flat.len(), c_flat.len()));
+    metrics.push(MetricDelta::count(tr("Nodes"), b_flat.len(), c_flat.len()));
 
     // Two-pass greedy 1-to-1 pairing between baseline and current rows.
     let mut b_pair: Vec<Option<(usize, bool)>> = vec![None; b_flat.len()]; // (cur_idx, exact)
@@ -586,13 +588,16 @@ pub fn format_comparison_text(
     cmp: &PlanComparison,
 ) -> String {
     let mut out = String::new();
-    let tag = if pinned { "Pinned" } else { "Previous" };
-    out.push_str(&format!(
-        "EXPLAIN Compare — Baseline ({tag} · {}) vs Current ({})\n",
-        baseline.captured_label, current.captured_label
-    ));
+    let (before, after) = (&baseline.captured_label, &current.captured_label);
+    out.push_str(&if pinned {
+        trf!("EXPLAIN Compare — Baseline (Pinned · {before}) vs Current ({after})", before = before, after = after)
+    } else {
+        trf!("EXPLAIN Compare — Baseline (Previous · {before}) vs Current ({after})", before = before, after = after)
+    });
+    out.push('\n');
     for w in &cmp.warnings {
-        out.push_str(&format!("Warning: {}\n", w.message()));
+        out.push_str(&trf!("Warning: {message}", message = w.message()));
+        out.push('\n');
     }
     if !cmp.metrics.is_empty() {
         let parts: Vec<String> = cmp
@@ -633,8 +638,8 @@ pub fn format_comparison_text(
             out.push_str(&format!("{marker} {indent}{}{suffix}\n", row.node.title()));
         }
     };
-    write_side(&mut out, "Baseline", &cmp.baseline_rows);
-    write_side(&mut out, "Current", &cmp.current_rows);
+    write_side(&mut out, tr("Baseline"), &cmp.baseline_rows);
+    write_side(&mut out, tr("Current"), &cmp.current_rows);
     out
 }
 

@@ -2,6 +2,8 @@
 //! StarRocks (`SHOW FULL PROCESSLIST`, `KILL QUERY` / `KILL`, `ANALYZE TABLE`,
 //! `information_schema.*_privileges` on Doris, and `sys.grants_to_users` on StarRocks 3.x).
 
+use crate::i18n::tr;
+use crate::trf;
 use manta_core::connection::EngineKind;
 use manta_core::driver::QueryResult;
 use manta_drivers::sql_util::{quote_ident, quote_qualified};
@@ -75,7 +77,7 @@ fn dedup_valid_privileges(privileges: &[Privilege], valid: &[Privilege]) -> Resu
         }
     }
     if chosen.is_empty() {
-        return Err("Select at least one privilege.".into());
+        return Err(tr("Select at least one privilege.").into());
     }
     Ok(chosen)
 }
@@ -97,7 +99,7 @@ fn resolve_table_target(
     let tbl = table
         .map(str::trim)
         .filter(|t| !t.is_empty())
-        .ok_or_else(|| "Select a target table.".to_string())?;
+        .ok_or_else(|| tr("Select a target table.").to_string())?;
     let (schema, name) = split_object_ref(engine, tbl);
     let db = schema.or_else(|| (!database.trim().is_empty()).then_some(database.trim()));
     Ok(quote_qualified(engine, db, name))
@@ -289,10 +291,10 @@ impl DashboardDialect for OlapMySqlDashboard {
                 Some(1)
             };
             if let Some(dbs) = i_dbs.and_then(|i| val_non_empty_str(row, i)) {
-                metrics.extra.push(("Databases".into(), dbs));
+                metrics.extra.push((tr("Databases").into(), dbs));
             }
             if let Some(tables) = i_tables.and_then(|i| val_non_empty_str(row, i)) {
-                metrics.extra.push(("Tables".into(), tables));
+                metrics.extra.push((tr("Tables").into(), tables));
             }
         }
         metrics
@@ -341,7 +343,7 @@ impl DashboardDialect for OlapMySqlDashboard {
         match op {
             MaintenanceOp::Analyze => table_ref
                 .map(|t| format!("ANALYZE TABLE {t};"))
-                .ok_or_else(|| "Select a table to run ANALYZE TABLE.".into()),
+                .ok_or_else(|| tr("Select a table to run ANALYZE TABLE.").into()),
             MaintenanceOp::Vacuum
             | MaintenanceOp::VacuumAnalyze
             | MaintenanceOp::Reindex
@@ -357,7 +359,7 @@ impl DashboardDialect for OlapMySqlDashboard {
             | MaintenanceOp::RedisSlowLogReset
             | MaintenanceOp::RedisBgSave
             | MaintenanceOp::RedisRewriteAof => {
-                Err(format!("{} is not supported on this engine.", op.label()))
+                Err(trf!("{operation} is not supported on this engine.", operation = op.label()))
             }
         }
     }
@@ -478,7 +480,7 @@ impl DashboardDialect for OlapMySqlDashboard {
         privileges: &[Privilege],
     ) -> Result<String, String> {
         if scope == GrantScopeKind::Columns {
-            return Err("Column-level privileges are not supported on this engine.".into());
+            return Err(tr("Column-level privileges are not supported on this engine.").into());
         }
         let valid = self.available_privileges(scope);
         let chosen = dedup_valid_privileges(privileges, valid)?;
@@ -518,13 +520,13 @@ impl DashboardDialect for OlapMySqlDashboard {
                         .join(", ")
                 };
                 if priv_list.is_empty() {
-                    return Err("Select at least one valid Doris privilege.".into());
+                    return Err(tr("Select at least one valid Doris privilege.").into());
                 }
                 let target = match scope {
                     GrantScopeKind::Database => {
                         let db = database.trim();
                         if db.is_empty() {
-                            return Err("No active database selected.".into());
+                            return Err(tr("No active database selected.").into());
                         }
                         format!("{}.*", quote_ident(self.engine, db))
                     }
@@ -566,13 +568,13 @@ impl DashboardDialect for OlapMySqlDashboard {
                     GrantScopeKind::Database => {
                         let db = database.trim();
                         if db.is_empty() {
-                            return Err("No active database selected.".into());
+                            return Err(tr("No active database selected.").into());
                         }
                         let db_q = quote_ident(self.engine, db);
                         if chosen.contains(&Privilege::Create) {
                             if chosen.len() > 1 {
                                 return Err(
-                                    "StarRocks grants CREATE TABLE on DATABASE separately from table privileges on ALL TABLES IN DATABASE. Select either CREATE or table privileges.".into(),
+                                    tr("StarRocks grants CREATE TABLE on DATABASE separately from table privileges on ALL TABLES IN DATABASE. Select either CREATE or table privileges.").into(),
                                 );
                             }
                             return Ok(format!(
@@ -589,7 +591,7 @@ impl DashboardDialect for OlapMySqlDashboard {
                 };
                 let priv_list = starrocks_privs(&chosen);
                 if priv_list.is_empty() {
-                    return Err("Select at least one valid StarRocks privilege.".into());
+                    return Err(tr("Select at least one valid StarRocks privilege.").into());
                 }
                 Ok(format!(
                     "{verb} {priv_list} ON {target} {prep} USER {principal};"

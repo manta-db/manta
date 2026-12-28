@@ -1,6 +1,8 @@
 //! Pure usage snapshot storage and formatting helpers for the bottom usage bar,
 //! floating usage popover, and Full-Page Settings.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::collections::BTreeMap;
 
 use manta_core::agent::BuiltInAgent;
@@ -122,7 +124,7 @@ pub fn format_window_value(window: &UsageWindow, mode: UsageDisplayMode) -> Stri
     if let Some(used) = window.used_percent {
         format!("{}%", displayed_percent(used, mode))
     } else if let Some(tokens) = window.local_tokens {
-        format!("{} tok", format_compact_tokens(tokens))
+        trf!("{count} tok", count = format_compact_tokens(tokens))
     } else {
         "—".to_string()
     }
@@ -133,7 +135,7 @@ pub fn format_snapshot_compact(snap: &AccountUsageSnapshot, mode: UsageDisplayMo
     match &snap.status {
         UsageStatus::Ready | UsageStatus::LocalActivityOnly => {
             if snap.windows.is_empty() {
-                return "No data".to_string();
+                return tr("No data").to_string();
             }
             snap.windows
                 .iter()
@@ -144,7 +146,7 @@ pub fn format_snapshot_compact(snap: &AccountUsageSnapshot, mode: UsageDisplayMo
                 .collect::<Vec<_>>()
                 .join(" · ")
         }
-        UsageStatus::NotSignedIn => "Not signed in".to_string(),
+        UsageStatus::NotSignedIn => tr("Not signed in").to_string(),
         UsageStatus::Unavailable(reason) => reason.clone(),
     }
 }
@@ -181,7 +183,7 @@ pub fn snapshot_reset_caption(snap: &AccountUsageSnapshot) -> Option<String> {
             Some((ts, short))
         })
         .min_by_key(|(ts, _)| *ts)
-        .map(|(_, short)| format!("Resets in {short}"))
+        .map(|(_, short)| trf!("Resets in {duration}", duration = short))
 }
 
 #[cfg(test)]

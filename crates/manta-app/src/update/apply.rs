@@ -1,6 +1,8 @@
 //! Applying a downloaded update for each install kind, and relaunching
 //! once this process has exited.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -172,7 +174,7 @@ fn installer_script(pid: u32, setup: &Path, dir: &Path) -> String {
 pub fn run_installer_after_exit(setup: &Path, dir: &Path, expected: &str) -> Result<(), String> {
     let script = installer_script(std::process::id(), setup, dir);
     spawn_detached(powershell(), ps_args(script), expected)
-        .map_err(|e| format!("cannot start the installer: {e}"))
+        .map_err(|e| trf!("cannot start the installer: {err}", err = e))
 }
 
 /// Whether a file can be created in `dir` (the probe file is removed again).
@@ -227,11 +229,11 @@ pub(crate) fn prepare_with(
     arch: &str,
     version_of: &dyn Fn(&Path) -> Option<String>,
 ) -> Result<Prepared, String> {
-    let key = asset_key(os, arch, kind).ok_or("this install cannot update itself")?;
+    let key = asset_key(os, arch, kind).ok_or(tr("this install cannot update itself"))?;
     let asset = m
         .assets
         .get(key)
-        .ok_or_else(|| format!("the release has no {key} download"))?;
+        .ok_or_else(|| trf!("the release has no {key} download", key = key))?;
     let (root, bundle) = match kind {
         InstallKind::WindowsInstaller { dir } => {
             let setup = updates_dir().join(&asset.name);
@@ -264,7 +266,7 @@ pub(crate) fn prepare_with(
         }
         InstallKind::MacBundle { bundle } => (bundle, true),
         InstallKind::AppImage { file } => (file, false),
-        InstallKind::Source => return Err("this install cannot update itself".into()),
+        InstallKind::Source => return Err(tr("this install cannot update itself").into()),
     };
     if staged_version_with(root, kind, version_of).as_deref() != Some(&m.version) {
         let archive = updates_dir().join(&asset.name);
@@ -301,7 +303,7 @@ pub fn install_now(p: &Prepared, version: &str) -> Result<(), String> {
             Ok(())
         }
         Prepared::Installer { setup, dir } => run_installer_after_exit(setup, dir, version),
-        Prepared::Manual { .. } => Err("this update is installed from a terminal".into()),
+        Prepared::Manual { .. } => Err(tr("this update is installed from a terminal").into()),
     }
 }
 

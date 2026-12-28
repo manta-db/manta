@@ -7,6 +7,8 @@
 //! The card only records the decision through [`ApprovalManager::decide`]; the bridge runs the
 //! approved statement (and re-checks an edited one against the policy).
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Editor, EditorState, Escape, Input, InputState};
 use gpui_kit::component::{Icon, Theme};
@@ -121,7 +123,7 @@ impl ApprovalCard {
             editor
         });
         let note =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Note for the agent (optional)"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("Note for the agent (optional)")));
         let preview = record
             .request
             .preview
@@ -201,7 +203,7 @@ impl ApprovalCard {
     fn run_edited(&mut self, cx: &mut Context<Self>) {
         let statement = self.editor.read(cx).value().trim().to_string();
         if statement.is_empty() {
-            self.message = Some(Message::Error("The statement is empty".into()));
+            self.message = Some(Message::Error(tr("The statement is empty").into()));
             cx.notify();
             return;
         }
@@ -247,7 +249,7 @@ impl ApprovalCard {
                         MantaError::ApprovalNotPending(_) | MantaError::ApprovalNotFound(_),
                     )) => {
                         card.message = Some(Message::Info(
-                            "This approval was already decided or its agent session closed".into(),
+                            tr("This approval was already decided or its agent session closed").into(),
                         ));
                     }
                     Ok(Err(err)) => {
@@ -257,7 +259,7 @@ impl ApprovalCard {
                     Err(err) => {
                         card.busy = false;
                         card.message =
-                            Some(Message::Error(format!("background task failed: {err}")));
+                            Some(Message::Error(trf!("background task failed: {err}", err = err)));
                     }
                 }
                 cx.notify();
@@ -279,7 +281,7 @@ impl ApprovalCard {
         let r = &self.record;
         let accent = if risk.high_risk { p.danger } else { p.accent };
         let right = match &r.state {
-            state if state.is_terminal() => icon_button("dismiss-card", IconName::Close, "Dismiss")
+            state if state.is_terminal() => icon_button("dismiss-card", IconName::Close, tr("Dismiss"))
                 .size(ButtonSize::IconSm)
                 .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(DismissCard)))
                 .into_any_element(),
@@ -385,12 +387,12 @@ impl ApprovalCard {
                     .child(self.record.request.agent_name.clone()),
             )
             .child(words(
-                "wants to run",
+                tr("wants to run"),
                 if risk.high_risk { p.danger } else { p.muted },
             ))
             .child(verb_pill(risk, &p))
             .when(risk.is_prod, |d| d.child(prod_pill(&p)))
-            .child(words("on", p.muted))
+            .child(words(tr("on"), p.muted))
             .child(
                 div()
                     .min_w_0()
@@ -422,7 +424,7 @@ impl ApprovalCard {
                             icon_button(
                                 "sheet-pager-prev",
                                 IconName::ChevronLeft,
-                                "Previous approval",
+                                tr("Previous approval"),
                             )
                             .size(ButtonSize::IconSm)
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
@@ -440,7 +442,7 @@ impl ApprovalCard {
                             icon_button(
                                 "sheet-pager-next",
                                 IconName::ChevronRight,
-                                "Next approval",
+                                tr("Next approval"),
                             )
                             .size(ButtonSize::IconSm)
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
@@ -450,7 +452,7 @@ impl ApprovalCard {
                 )
             })
             .child(
-                icon_button("sheet-collapse", IconName::ChevronDown, "Collapse")
+                icon_button("sheet-collapse", IconName::ChevronDown, tr("Collapse"))
                     .size(ButtonSize::IconSm)
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                         cx.emit(SheetAction::Collapse)
@@ -475,20 +477,20 @@ impl ApprovalCard {
             Mode::View => {
                 let reject_btn = if docked {
                     MantaButton::new("reject")
-                        .label("Reject")
+                        .label(tr("Reject"))
                         .ghost()
                         .outline()
                         .size(size)
                         .text_color(rgb(p.danger))
                 } else {
-                    danger_button("reject", "Reject", None).size(size)
+                    danger_button("reject", tr("Reject"), None).size(size)
                 };
                 let edit_btn = if docked {
-                    ghost_button("edit", "Edit", Some(IconName::FileCode))
+                    ghost_button("edit", tr("Edit"), Some(IconName::FileCode))
                         .outline()
                         .size(size)
                 } else {
-                    ghost_button("edit", "Edit & Run", Some(IconName::FileCode)).size(size)
+                    ghost_button("edit", tr("Edit & Run"), Some(IconName::FileCode)).size(size)
                 };
                 let approve_btn = approve_button("approve", risk.approve_label(), risk.high_risk, size);
                 row.child(reject_btn.disabled(off).on_click(cx.listener(
@@ -502,7 +504,7 @@ impl ApprovalCard {
                 )))
             }
             Mode::Edit => row.child(cancel_button(off, size, cx)).child(
-                approve_button("run-edited", "Run edited statement", risk.high_risk, size)
+                approve_button("run-edited", tr("Run edited statement"), risk.high_risk, size)
                     .disabled(off)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_edited(cx))),
             ),
@@ -516,7 +518,7 @@ impl ApprovalCard {
                 )
                 .child(cancel_button(off, size, cx))
                 .child(
-                    danger_button("confirm-reject", "Reject", None)
+                    danger_button("confirm-reject", tr("Reject"), None)
                         .size(size)
                         .disabled(off)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reject(cx))),
@@ -607,7 +609,7 @@ impl ApprovalCard {
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .truncate()
-                        .child(format!("Preview: {query}")),
+                        .child(trf!("Preview: {query}", query = query)),
                 )
             })
             .when_some(self.preview.clone(), |d, grid| {
@@ -807,7 +809,7 @@ fn prod_pill(p: &Palette) -> Div {
 
 fn foreign_pill(p: &Palette) -> Div {
     let bg = composite(p.warning, 0.16, p.panel);
-    pill("not this tab's database", None, p.warning, rgb(bg)).flex_none()
+    pill(tr("not this tab's database"), None, p.warning, rgb(bg)).flex_none()
 }
 
 fn approve_button(
@@ -828,7 +830,7 @@ fn approve_button(
 }
 
 fn cancel_button(disabled: bool, size: ButtonSize, cx: &mut Context<ApprovalCard>) -> MantaButton {
-    ghost_button("cancel-mode", "Cancel", None)
+    ghost_button("cancel-mode", tr("Cancel"), None)
         .size(size)
         .disabled(disabled)
         .on_click(
@@ -897,7 +899,7 @@ pub fn collapsed_docked_bar(
                 .type_role(TypeRole::Secondary)
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(if risk.high_risk { p.danger } else { p.text }))
-                .child("Approval waiting"),
+                .child(tr("Approval waiting")),
         )
         .child(verb_pill(&risk, &p))
         .when(risk.is_prod, |d| d.child(prod_pill(&p)))
@@ -924,13 +926,13 @@ pub fn collapsed_docked_bar(
                     .flex_none()
                     .type_role(TypeRole::Micro)
                     .text_color(rgb(p.muted))
-                    .child(format!("{total_waiting} waiting")),
+                    .child(trf!("{count} waiting", count = total_waiting)),
             )
         })
         .child(
             ghost_button(
                 format!("expand-sheet-{}", record.request.id),
-                "Expand",
+                tr("Expand"),
                 Some(IconName::ChevronUp),
             )
             .size(ButtonSize::Compact)
@@ -951,14 +953,15 @@ pub fn finished_docked_bar(
             let n = result.rows_affected;
             (
                 p.success,
-                format!(
-                    "✓ Approved & executed · {n} {} affected",
-                    if n == 1 { "row" } else { "rows" }
-                ),
+                if n == 1 {
+                    tr("✓ Approved & executed · 1 row affected").to_string()
+                } else {
+                    trf!("✓ Approved & executed · {count} rows affected", count = n)
+                },
             )
         }
         ApprovalState::Failed { .. } => (p.danger, outcome_text(&record.state)),
-        ApprovalState::Expired => (p.muted, "Approval expired".to_string()),
+        ApprovalState::Expired => (p.muted, tr("Approval expired").to_string()),
         _ => (p.muted, outcome_text(&record.state)),
     };
     let text_color = match &record.state {
@@ -992,7 +995,7 @@ pub fn finished_docked_bar(
                 icon_button(
                     format!("dismiss-finished-{}", record.request.id),
                     IconName::Close,
-                    "Dismiss",
+                    tr("Dismiss"),
                 )
                 .size(ButtonSize::IconSm)
                 .on_click(move |ev, window, cx| dismiss(ev, window, cx)),
@@ -1058,7 +1061,7 @@ pub fn docked_placeholder_row(
                         .flex_none()
                         .type_role(TypeRole::Micro)
                         .text_color(rgb(p.muted))
-                        .child("Shown below agent chat"),
+                        .child(tr("Shown below agent chat")),
                 ),
         )
         .child(
@@ -1093,11 +1096,11 @@ pub fn offscreen_toast(
     };
     let review_btn = if high_risk {
         MantaButton::new("offscreen-toast-review")
-            .label("Review")
+            .label(tr("Review"))
             .danger()
             .size(ButtonSize::Compact)
     } else {
-        primary_button("offscreen-toast-review", "Review", None).size(ButtonSize::Compact)
+        primary_button("offscreen-toast-review", tr("Review"), None).size(ButtonSize::Compact)
     };
     div()
         .id("offscreen-approval-toast")
@@ -1152,7 +1155,7 @@ pub fn offscreen_toast(
         })
         .child(review_btn.on_click(on_review))
         .child(
-            icon_button("offscreen-toast-dismiss", IconName::Close, "Dismiss")
+            icon_button("offscreen-toast-dismiss", IconName::Close, tr("Dismiss"))
                 .size(ButtonSize::IconSm)
                 .on_click(on_dismiss),
         )
@@ -1208,7 +1211,7 @@ pub fn history_list(history: &[&HistoryEntry], cx: &App) -> Div {
         div()
             .flex_1()
             .min_h_0()
-            .child(empty_view(IconName::Bot, "No agent activity yet", cx))
+            .child(empty_view(IconName::Bot, tr("No agent activity yet"), cx))
             .into_any_element()
     } else {
         div()

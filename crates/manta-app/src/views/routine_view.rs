@@ -1,6 +1,8 @@
 //! Routine tabs (`TabKind::Routine`): the read-only DDL of a function, procedure, trigger,
 //! sequence, event or macro, fetched lazily, with its properties and links in a header.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -100,7 +102,7 @@ impl RoutineView {
         self.load = cx.spawn(async move |this, cx| {
             let result = job
                 .await
-                .unwrap_or_else(|e| Err(LoadError::Other(format!("background task failed: {e}"))));
+                .unwrap_or_else(|e| Err(LoadError::Other(trf!("background task failed: {err}", err = e))));
             this.update(cx, |view, cx| {
                 view.state = result.into();
                 cx.notify();
@@ -134,14 +136,14 @@ impl RoutineView {
 
         let (open_ddl, copy_ddl) = (ddl.clone(), ddl.clone());
         let weak = cx.entity().downgrade();
-        let more_menu = icon_button("routine-more-actions", IconName::Ellipsis, "More actions")
+        let more_menu = icon_button("routine-more-actions", IconName::Ellipsis, tr("More actions"))
             .size(ButtonSize::IconSm)
             .flex_none()
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                 if fold_open {
                     let (w, ddl) = (weak.clone(), open_ddl.clone());
                     menu = menu.item(
-                        MenuItem::new("Open in Query")
+                        MenuItem::new(tr("Open in Query"))
                             .disabled(ddl.is_none())
                             .on_click(move |_, _, cx| {
                                 if let Some(ddl) = &ddl {
@@ -156,7 +158,7 @@ impl RoutineView {
                 if fold_copy {
                     let ddl = copy_ddl.clone();
                     menu = menu.item(
-                        MenuItem::new("Copy")
+                        MenuItem::new(tr("Copy"))
                             .icon(IconName::Copy)
                             .disabled(ddl.is_none())
                             .on_click(move |_, _, cx| {
@@ -169,7 +171,7 @@ impl RoutineView {
                 if fold_refresh {
                     let w = weak.clone();
                     menu = menu.item(
-                        MenuItem::new("Refresh")
+                        MenuItem::new(tr("Refresh"))
                             .icon(IconName::RefreshCw)
                             .on_click(move |_, _, cx| {
                                 w.update(cx, |this, cx| this.refresh(cx)).ok();
@@ -189,7 +191,7 @@ impl RoutineView {
             .when(is_inline(RoutineControl::Copy), |d| {
                 let copy = ddl.clone();
                 d.child(
-                    ghost_button("routine-copy", "Copy", Some(IconName::Copy))
+                    ghost_button("routine-copy", tr("Copy"), Some(IconName::Copy))
                         .disabled(copy.is_none())
                         .on_click(move |_, _, cx| {
                             if let Some(ddl) = &copy {
@@ -200,7 +202,7 @@ impl RoutineView {
             })
             .when(is_inline(RoutineControl::OpenInQuery), |d| {
                 d.child(
-                    primary_button("routine-open-query", "Open in Query", None)
+                    primary_button("routine-open-query", tr("Open in Query"), None)
                         .disabled(ddl.is_none())
                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                             if let Some(ddl) = &ddl {
@@ -211,7 +213,7 @@ impl RoutineView {
             })
             .when(is_inline(RoutineControl::Refresh), |d| {
                 d.child(
-                    icon_button("routine-refresh", IconName::RefreshCw, "Refresh")
+                    icon_button("routine-refresh", IconName::RefreshCw, tr("Refresh"))
                         .size(ButtonSize::IconSm)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh(cx))),
                 )
@@ -280,7 +282,7 @@ impl RoutineView {
                             div()
                                 .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
-                                .child("Definition"),
+                                .child(tr("Definition")),
                         )
                     }),
             )
@@ -290,7 +292,7 @@ impl RoutineView {
                         .flex_none()
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
-                        .child("read-only"),
+                        .child(tr("read-only")),
                 )
             })
     }
@@ -323,7 +325,7 @@ impl Render for RoutineView {
         let p = palette(cx);
         let body =
             match &self.state {
-                Loadable::Loading => empty_state(&p, "Loading…").into_any_element(),
+                Loadable::Loading => empty_state(&p, tr("Loading…")).into_any_element(),
                 Loadable::Failed(err) => error_state(
                     err.to_string(),
                     "routine-retry",
@@ -342,14 +344,14 @@ impl Render for RoutineView {
                         div()
                             .type_role(TypeRole::Body)
                             .text_color(rgb(p.muted))
-                            .child("This object no longer exists."),
+                            .child(tr("This object no longer exists.")),
                     )
-                    .child(ghost_button("routine-close", "Close", None).on_click(
+                    .child(ghost_button("routine-close", tr("Close"), None).on_click(
                         cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(RoutineEvent::Close)),
                     ))
                     .into_any_element(),
                 Loadable::Ready(Some(RoutineDefinition { ddl: None, .. })) => {
-                    empty_state(&p, "Definition hidden: needs SHOW_ROUTINE or ownership")
+                    empty_state(&p, tr("Definition hidden: needs SHOW_ROUTINE or ownership"))
                         .into_any_element()
                 }
                 Loadable::Ready(Some(RoutineDefinition { ddl: Some(ddl), .. })) => div()

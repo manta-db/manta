@@ -1,5 +1,6 @@
 //! ClickHouse DDL dialect implementation (`MergeTree` `ORDER BY`, `Nullable(...)`, and column `ALTER`s).
 
+use crate::i18n::{mark, tr};
 use manta_core::connection::EngineKind;
 use manta_core::engine_spec::DdlSyncGroup;
 use manta_drivers::sql_util::quote_ident;
@@ -12,7 +13,7 @@ use crate::schema_edit::{
 };
 
 const NOTE_CLICKHOUSE_DDL: &str =
-    "Combined into one ALTER TABLE statement when possible (ClickHouse DDL commits immediately)";
+    mark("Combined into one ALTER TABLE statement when possible (ClickHouse DDL commits immediately)");
 
 pub struct ClickHouseDdl;
 
@@ -178,7 +179,7 @@ impl DdlDialect for ClickHouseDdl {
     }
 
     fn ddl_note(&self) -> &'static str {
-        NOTE_CLICKHOUSE_DDL
+        tr(NOTE_CLICKHOUSE_DDL)
     }
 
     fn default_pk_type(&self) -> &'static str {
@@ -186,11 +187,11 @@ impl DdlDialect for ClickHouseDdl {
     }
 
     fn alter_fk_locked_reason(&self) -> Option<&'static str> {
-        Some("ClickHouse does not support foreign key constraints")
+        Some(tr("ClickHouse does not support foreign key constraints"))
     }
 
     fn alter_fk_unsupported_reason(&self) -> Option<&'static str> {
-        Some("ClickHouse does not support foreign key constraints")
+        Some(tr("ClickHouse does not support foreign key constraints"))
     }
 
     fn build_create_table(

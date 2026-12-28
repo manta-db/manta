@@ -1,6 +1,8 @@
 //! An embedded AI agent: its terminal, the bridge token it was launched with, and the status
 //! controls (account, environment) shown in its pane header.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use std::path::PathBuf;
 
@@ -105,8 +107,8 @@ impl AgentTab {
     pub fn label(&self, name: &str) -> String {
         match self.exit {
             None => name.to_string(),
-            Some(Some(code)) => format!("{name} — exited (code {code})"),
-            Some(None) => format!("{name} — exited"),
+            Some(Some(code)) => trf!("{name} — exited (code {code})", name = name, code = code),
+            Some(None) => trf!("{name} — exited", name = name),
         }
     }
 
@@ -129,7 +131,7 @@ impl AgentTab {
                     div()
                         .truncate()
                         .text_color(rgb(p.warning))
-                        .child("`manta` CLI not found — build it with `cargo build -p manta-cli`"),
+                        .child(tr("`manta` CLI not found — build it with `cargo build -p manta-cli`")),
                 )
             })
             .when_some(s.account_label.clone(), |d, acct| {
@@ -177,8 +179,8 @@ impl CliTab {
         let name = &self.status.tool_name;
         match self.exit {
             None => name.clone(),
-            Some(Some(code)) => format!("{name} — exited (code {code})"),
-            Some(None) => format!("{name} — exited"),
+            Some(Some(code)) => trf!("{name} — exited (code {code})", name = name, code = code),
+            Some(None) => trf!("{name} — exited", name = name),
         }
     }
 
@@ -214,7 +216,7 @@ impl CliTab {
                         .border_1()
                         .border_color(rgb(p.border))
                         .text_color(rgb(p.accent))
-                        .child("SSH tunnel"),
+                        .child(tr("SSH tunnel")),
                 )
             })
     }

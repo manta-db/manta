@@ -1,6 +1,8 @@
 //! Amazon Redshift Server Dashboard & Maintenance dialect (`STV_RECENTS`, `SVV_TABLE_INFO`,
 //! `PG_USER`, `CANCEL` / `pg_terminate_backend`, `VACUUM`, and `ANALYZE`).
 
+use crate::i18n::tr;
+use crate::trf;
 use manta_core::connection::EngineKind;
 use manta_core::driver::QueryResult;
 use manta_drivers::sql_util::{quote_ident, quote_qualified};
@@ -182,11 +184,11 @@ impl DashboardDialect for RedshiftDashboard {
                 let metric_name = val_str(row, 0);
                 let val_text = val_str(row, 1);
                 match metric_name.as_str() {
-                    "Tables" => metrics.extra.push(("Tables".into(), val_text)),
+                    "Tables" => metrics.extra.push((tr("Tables").into(), val_text)),
                     "Storage MB" => {
                         if let Some(mb) = val_u64(row, 1) {
                             metrics.extra.push((
-                                "Storage".into(),
+                                tr("Storage").into(),
                                 format_bytes(mb.saturating_mul(1024 * 1024)),
                             ));
                         }
@@ -261,7 +263,7 @@ impl DashboardDialect for RedshiftDashboard {
             | MaintenanceOp::RedisSlowLogReset
             | MaintenanceOp::RedisBgSave
             | MaintenanceOp::RedisRewriteAof => {
-                Err(format!("{} is not supported on this engine.", op.label()))
+                Err(trf!("{operation} is not supported on this engine.", operation = op.label()))
             }
         }
     }
@@ -326,7 +328,7 @@ impl DashboardDialect for RedshiftDashboard {
             || match scope {
                 GrantScopeKind::Database => {
                     if database.trim().is_empty() {
-                        return Err("No active database selected.".into());
+                        return Err(tr("No active database selected.").into());
                     }
                     Ok(format!(
                         "DATABASE {}",
@@ -337,7 +339,7 @@ impl DashboardDialect for RedshiftDashboard {
                     let tbl = table
                         .map(str::trim)
                         .filter(|t| !t.is_empty())
-                        .ok_or_else(|| "Select a target table.".to_string())?;
+                        .ok_or_else(|| tr("Select a target table.").to_string())?;
                     let (schema, name) = split_object_ref(EngineKind::Redshift, tbl);
                     Ok(format!(
                         "TABLE {}",

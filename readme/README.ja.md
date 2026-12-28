@@ -103,6 +103,8 @@ Manta は 24 種類のデータベースエンジンに対応したデスクト�
 
 `Pro` と表示された機能には [Manta Pro](https://mantadb.dev/pricing) ライセンスが必要です。対象の機能：Data Rewind, Compare & Sync, Query Insights, Encrypted export, Linked Connection Folders。その他の機能はすべて無料です。
 
+アプリは 14 の言語に対応し、システムの言語で起動します。変更するには **設定 → 外観** を開きます。
+
 ### 対応データベースエンジン
 
 | 種類 | エンジン |

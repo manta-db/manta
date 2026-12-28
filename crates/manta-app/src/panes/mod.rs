@@ -7,6 +7,8 @@ mod flush;
 mod sidebar;
 pub(crate) mod workspace_pane;
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -98,7 +100,7 @@ use manta_app::ui::shortcuts::{
 };
 use manta_app::ui::theme_runtime::{
     ActiveTheme, clear_preview_theme, current_ui_prefs, palette, save_ui_prefs,
-    set_mono_font_size, set_theme_pref, set_theme_selection, set_ui_scale, themes_dir, ui_scale,
+    cjk_font_fallbacks, set_language_pref, set_mono_font_size, set_theme_pref, set_theme_selection, set_ui_scale, themes_dir, ui_scale,
     ui_scale_factor,
 };
 use manta_app::ui::tokens::{
@@ -587,7 +589,7 @@ impl Shell {
         let palette = PaletteState::new(window, cx);
         let conn_filter = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Filter connections, databases, tables…")
+                .placeholder(tr("Filter connections, databases, tables…"))
                 .clean_on_escape()
         });
         let focus = cx.focus_handle();
@@ -689,7 +691,7 @@ impl Shell {
         }
         let workspace_notice = (services.workspace.as_ref().err() == Some(&OpenError::Locked))
             .then(|| {
-                "Another Manta window is open. Tabs in this window won't be restored next time."
+                tr("Another Manta window is open. Tabs in this window won't be restored next time.")
                     .to_string()
             });
         let mut shell = Self {
@@ -1197,7 +1199,7 @@ impl Shell {
         self.services.runtime.spawn_blocking(move || {
             if let Err(err) = notify_rust::Notification::new()
                 .appname("Manta")
-                .summary("Manta: write approval needed")
+                .summary(tr("Manta: write approval needed"))
                 .body(&body)
                 .show()
             {
@@ -2004,7 +2006,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let result = job
                 .await
-                .unwrap_or_else(|e| Err(LoadError::Other(format!("background task failed: {e}"))));
+                .unwrap_or_else(|e| Err(LoadError::Other(trf!("background task failed: {err}", err = e))));
             this.update(cx, |shell, cx| {
                 done(shell, result, cx);
                 cx.notify();
@@ -2515,7 +2517,7 @@ impl Shell {
         self.databases.insert(
             id,
             Loadable::Failed(LoadError::Other(
-                "Not connected: the SSH host key was not trusted.".into(),
+                tr("Not connected: the SSH host key was not trusted.").into(),
             )),
         );
         cx.notify();
@@ -2634,10 +2636,7 @@ impl Shell {
             return;
         };
         let Some(tool_kind) = manta_app::backup::tools::interactive_cli_tool(conn.engine) else {
-            self.agent_error = Some(format!(
-                "Interactive CLI terminal is not supported for {:?}",
-                conn.engine
-            ));
+            self.agent_error = Some(trf!("Interactive CLI terminal is not supported for {engine}", engine = format!("{:?}", conn.engine)));
             if let Some(tab) = into {
                 self.end_wake(&key, tab);
             }
@@ -2660,13 +2659,13 @@ impl Shell {
         let conn_for_job = conn.clone();
         let database = key.database.clone();
         // Where the CLI starts: the primary that Sentinel names, or a cluster node that answers.
-        let node = match conn.kv_topology() {
+        let not_found = match conn.kv_topology() {
             KvTopology::Standalone => None,
-            KvTopology::Cluster => Some("a node of the cluster"),
-            KvTopology::Sentinel => Some("the primary"),
+            KvTopology::Cluster => Some(tr("Could not find a node of the cluster")),
+            KvTopology::Sentinel => Some(tr("Could not find the primary")),
         };
         // The pane of an asleep tab already says that it starts.
-        let shows_wait = node.is_some() && into.is_none();
+        let shows_wait = not_found.is_some() && into.is_none();
         let (asks, asked) = tokio::sync::oneshot::channel();
 
         let job = self.services.runtime.spawn(async move {
@@ -2675,8 +2674,8 @@ impl Shell {
                 manta_app::backup::tools::detect_interactive_cli(&conn_for_cli, tool_kind)
             })
             .await
-            .map_err(|e| format!("CLI detection task failed: {e}"))?
-            .ok_or_else(|| format!("`{tool_display}` not found on PATH. {install_hint}"))?;
+            .map_err(|e| trf!("CLI detection task failed: {err}", err = e))?
+            .ok_or_else(|| trf!("`{tool}` not found on PATH. {install_hint}", tool = tool_display, install_hint = install_hint))?;
 
             let (mut conn_for_job, secrets) = tokio::task::spawn_blocking(move || {
                 let secrets = store.resolve_secrets(&conn_for_job.id)?;
@@ -2688,14 +2687,14 @@ impl Shell {
                 )
             })
             .await
-            .map_err(|e| format!("Secret load task failed: {e}"))?
-            .map_err(|e| format!("Could not prepare the connection: {e}"))?;
+            .map_err(|e| trf!("Secret load task failed: {err}", err = e))?
+            .map_err(|e| trf!("Could not prepare the connection: {err}", err = e))?;
 
-            if let Some(node) = node {
+            if let Some(not_found) = not_found {
                 let _ = asks.send(());
                 let (host, port) = manta_drivers::redis::resolve_primary(&conn_for_job, &secrets)
                     .await
-                    .map_err(|e| format!("Could not find {node}: {e}"))?;
+                    .map_err(|e| format!("{not_found}: {e}"))?;
                 (conn_for_job.host, conn_for_job.port) = (Some(host), Some(port));
             }
 
@@ -2708,7 +2707,7 @@ impl Shell {
                     .unwrap_or(5432);
                 ssh.open_for_connection(&conn_for_job, &secrets, remote_host, remote_port)
                     .await
-                    .map_err(|e| format!("Could not open tunnel: {e}"))?
+                    .map_err(|e| trf!("Could not open tunnel: {err}", err = e))?
             } else {
                 None
             };
@@ -2744,7 +2743,7 @@ impl Shell {
             }
             let prepared = match job.await {
                 Ok(res) => res,
-                Err(e) => Err(format!("CLI launch task failed: {e}")),
+                Err(e) => Err(trf!("CLI launch task failed: {err}", err = e)),
             };
             let _ = handle.update(cx, |_, window, cx| {
                 this.update(cx, |shell, cx| {
@@ -2783,7 +2782,7 @@ impl Shell {
                 manta_app::backup::tools::interactive_cli_launch_refusal(&conn, now.as_ref())
                     .map(String::from)
             }
-            Err(e) => Some(format!("Could not read the connection: {e}")),
+            Err(e) => Some(trf!("Could not read the connection: {err}", err = e)),
         };
         if let Some(reason) = refusal {
             self.launch_failed(&key, into, reason.clone(), reason, cx);
@@ -2809,7 +2808,7 @@ impl Shell {
         ) {
             Ok(session) => session,
             Err(err) => {
-                let banner = format!("Could not start `{label}`: {err}");
+                let banner = trf!("Could not start `{label}`: {err}", label = label, err = err);
                 self.launch_failed(&key, into, banner, err.to_string(), cx);
                 return;
             }
@@ -2894,7 +2893,7 @@ impl Shell {
         let bridge = match &self.services.bridge {
             Ok(bridge) => bridge.handle.clone(),
             Err(err) => {
-                let cause = format!("Agent bridge unavailable: {err}");
+                let cause = trf!("Agent bridge unavailable: {err}", err = err);
                 self.launch_failed(&key, into, cause.clone(), cause, cx);
                 return;
             }
@@ -2942,7 +2941,7 @@ impl Shell {
                 match parse_command_line(&text) {
                     Ok(argv) => request.custom_command = Some(argv),
                     Err(err) => {
-                        self.agent_error = Some(format!("Invalid custom command: {err}"));
+                        self.agent_error = Some(trf!("Invalid custom command: {err}", err = err));
                         cx.notify();
                         return;
                     }
@@ -2971,8 +2970,8 @@ impl Shell {
                     shell.open_agent_tab(key, request, launched, placement, window, cx);
                 }
                 Err(_) => {
-                    let cause = "launch task failed".to_string();
-                    let banner = format!("Could not launch {name}: {cause}");
+                    let cause = tr("launch task failed").to_string();
+                    let banner = trf!("Could not launch {name}: {cause}", name = name, cause = cause);
                     shell.launch_failed(&key, into, banner, cause, cx);
                 }
             })
@@ -2999,7 +2998,7 @@ impl Shell {
         let launched = match launched {
             Ok(launched) => launched,
             Err(err) => {
-                let banner = format!("Could not launch {fallback_name}: {err}");
+                let banner = trf!("Could not launch {name}: {err}", name = fallback_name, err = err);
                 self.launch_failed(&key, request.into, banner, err.to_string(), cx);
                 return;
             }
@@ -3021,7 +3020,7 @@ impl Shell {
             Err(err) => {
                 self.revoke(launched.token);
                 SessionBundle::cleanup_dir(&launched.session_dir);
-                let banner = format!("Could not start {}: {err}", launched.display_name);
+                let banner = trf!("Could not start {name}: {err}", name = launched.display_name, err = err);
                 self.launch_failed(&key, request.into, banner, err.to_string(), cx);
                 return;
             }
@@ -5680,7 +5679,7 @@ impl Shell {
         let active_location = active.as_ref().map(|key| self.location(key));
         if active.is_some() {
             items.push(action(
-                "New Query",
+                tr("New Query"),
                 active_location.clone(),
                 AppAction::NewQuery,
             ));
@@ -5688,14 +5687,14 @@ impl Shell {
                 && active_features.is_none_or(|f| f.supports_ddl_editor)
             {
                 items.push(action(
-                    "New Table",
+                    tr("New Table"),
                     active_location.clone(),
                     AppAction::NewTable,
                 ));
             }
             if active_spec.is_none_or(|s| s.data_model == DataModel::Tabular) {
                 items.push(action(
-                    "View ER Diagram",
+                    tr("View ER Diagram"),
                     active_location.clone(),
                     AppAction::OpenErDiagram,
                 ));
@@ -5703,9 +5702,9 @@ impl Shell {
             if active_features.is_none_or(|f| f.supports_schema_sync || f.supports_row_sync) {
                 items.push(action(
                     if manta_app::license::is_pro(cx) {
-                        "Compare & Sync Databases…"
+                        tr("Compare & Sync Databases…")
                     } else {
-                        "Compare & Sync Databases… · Pro"
+                        tr("Compare & Sync Databases… · Pro")
                     },
                     active_location.clone(),
                     AppAction::OpenCompareSync,
@@ -5713,7 +5712,7 @@ impl Shell {
             }
             if active_features.is_none_or(|f| f.supports_sessions || f.supports_maintenance) {
                 items.push(action(
-                    "Server Dashboard & Maintenance",
+                    tr("Server Dashboard & Maintenance"),
                     active_location.clone(),
                     AppAction::OpenServerDashboard,
                 ));
@@ -5725,45 +5724,45 @@ impl Shell {
                         .is_some_and(manta_app::backup::tools::interactive_cli_refuses_read_only))
             {
                 items.push(action(
-                    "Open DB CLI Terminal",
+                    tr("Open DB CLI Terminal"),
                     active_location.clone(),
                     AppAction::OpenDbCli,
                 ));
             }
             items.push(action(
-                "Link SQL Folder…",
+                tr("Link SQL Folder…"),
                 active_location.clone(),
                 AppAction::LinkSqlFolder,
             ));
         }
-        items.push(action("New Connection…", None, AppAction::NewConnection));
+        items.push(action(tr("New Connection…"), None, AppAction::NewConnection));
         items.push(action(
-            "Open Data File (CSV / JSON / XLSX)…",
+            tr("Open Data File (CSV / JSON / XLSX)…"),
             None,
             AppAction::OpenDataFile,
         ));
         items.push(action(
-            "Team Sync & .manta Bundles…",
+            tr("Team Sync & .manta Bundles…"),
             None,
             AppAction::OpenMantaBundle,
         ));
         items.push(action(
-            "Credential & SSH Tunnel Profiles…",
+            tr("Credential & SSH Tunnel Profiles…"),
             None,
             AppAction::OpenProfiles,
         ));
         items.push(action(
-            "Cloud Auth & AWS RDS Discovery…",
+            tr("Cloud Auth & AWS RDS Discovery…"),
             None,
             AppAction::OpenCloudDiscovery,
         ));
         items.push(action(
-            "Import Connections from Client…",
+            tr("Import Connections from Client…"),
             None,
             AppAction::ImportConnections,
         ));
         items.push(action(
-            "Detect Connections from Project Folder…",
+            tr("Detect Connections from Project Folder…"),
             None,
             AppAction::DetectProjectConnections,
         ));
@@ -5776,18 +5775,18 @@ impl Shell {
                 .filter(|item| item.installed)
             {
                 items.push(action(
-                    &format!("Launch {}", item.label),
+                    &trf!("Launch {agent}", agent = item.label),
                     active_location.clone(),
                     AppAction::LaunchAgent(item.id),
                 ));
             }
         }
         items.push(action(
-            "Configure AI Agents…",
+            tr("Configure AI Agents…"),
             None,
             AppAction::OpenAiAgentSettings,
         ));
-        items.push(action("Open Approvals", None, AppAction::OpenApprovals));
+        items.push(action(tr("Open Approvals"), None, AppAction::OpenApprovals));
         if let Some(n) = active
             .as_ref()
             .and_then(|k| self.state.worktree(k))
@@ -5795,15 +5794,15 @@ impl Shell {
             .filter(|n| *n > 0)
         {
             items.push(action(
-                "Show Settled Tabs",
-                Some(format!("{n} settled")),
+                tr("Show Settled Tabs"),
+                Some(trf!("{n} settled", n = n)),
                 AppAction::ShowSettledTabs,
             ));
         }
-        items.push(action("MCP Server…", None, AppAction::OpenMcpServer));
+        items.push(action(tr("MCP Server…"), None, AppAction::OpenMcpServer));
         if self.active_export_slot(cx).is_some() {
             items.push(action(
-                "Export…",
+                tr("Export…"),
                 active_location.clone(),
                 AppAction::Export,
             ));
@@ -5811,13 +5810,13 @@ impl Shell {
         if let Some(wk) = active.as_ref() {
             if active_features.is_none_or(|f| f.supports_backup_restore) {
                 items.push(action(
-                    "Backup Database…",
+                    tr("Backup Database…"),
                     active_location.clone(),
                     AppAction::BackupDatabase,
                 ));
                 if !self.active_read_only() {
                     items.push(action(
-                        "Restore Database…",
+                        tr("Restore Database…"),
                         active_location.clone(),
                         AppAction::RestoreDatabase,
                     ));
@@ -5828,7 +5827,7 @@ impl Shell {
                 && active_features.is_none_or(|f| f.supports_sql_import)
             {
                 items.push(action(
-                    "Import file…",
+                    tr("Import file…"),
                     active_location.clone(),
                     AppAction::Import,
                 ));
@@ -5840,74 +5839,74 @@ impl Shell {
             .and_then(|id| self.connection(id))
         {
             items.push(action(
-                "Reconnect",
+                tr("Reconnect"),
                 Some(conn.name.clone()),
                 AppAction::Reconnect,
             ));
         }
         if active.is_some() {
             items.push(action(
-                "Refresh Tables and Views",
+                tr("Refresh Tables and Views"),
                 active_location.clone(),
                 AppAction::Refresh,
             ));
         }
         let theme = cx.try_global::<ActiveTheme>().map(|t| t.pref);
         for (title, pref, act) in [
-            ("Theme: Light", ThemePref::Light, AppAction::ThemeLight),
-            ("Theme: Dark", ThemePref::Dark, AppAction::ThemeDark),
-            ("Theme: System", ThemePref::System, AppAction::ThemeSystem),
+            (tr("Theme: Light"), ThemePref::Light, AppAction::ThemeLight),
+            (tr("Theme: Dark"), ThemePref::Dark, AppAction::ThemeDark),
+            (tr("Theme: System"), ThemePref::System, AppAction::ThemeSystem),
         ] {
-            let current = (theme == Some(pref)).then(|| "current".to_string());
+            let current = (theme == Some(pref)).then(|| tr("current").to_string());
             items.push(action(title, current, act));
         }
         let active_theme_name = cx.try_global::<ActiveTheme>().map(|t| t.def.name.clone());
         items.push(action(
-            "Appearance: Switch Theme…",
+            tr("Appearance: Switch Theme…"),
             active_theme_name,
             AppAction::SwitchTheme,
         ));
         items.push(action(
-            "Appearance: Import Theme…",
+            tr("Appearance: Import Theme…"),
             None,
             AppAction::ImportTheme,
         ));
         let scale = ui_scale(cx);
         let scale_label = Some(scale.label().to_string());
         items.push(action(
-            "Zoom In (UI Scale)",
+            tr("Zoom In (UI Scale)"),
             scale_label.clone(),
             AppAction::ZoomIn,
         ));
         items.push(action(
-            "Zoom Out (UI Scale)",
+            tr("Zoom Out (UI Scale)"),
             scale_label,
             AppAction::ZoomOut,
         ));
         items.push(action(
-            "Reset UI Scale (100%)",
+            tr("Reset UI Scale (100%)"),
             (scale != UiScale::S100).then(|| scale.label().to_string()),
             AppAction::ZoomReset,
         ));
-        items.push(action("Toggle Explorer", None, AppAction::ToggleExplorer));
+        items.push(action(tr("Toggle Explorer"), None, AppAction::ToggleExplorer));
         items.push(action(
-            "Toggle Right Dock",
+            tr("Toggle Right Dock"),
             None,
             AppAction::ToggleRightDock,
         ));
         items.push(action(
-            "Open Connection Hub",
+            tr("Open Connection Hub"),
             None,
             AppAction::OpenConnectionHub,
         ));
         items.push(action(
-            "Toggle Compact Grid Density",
+            tr("Toggle Compact Grid Density"),
             None,
             AppAction::ToggleCompactDensity,
         ));
-        items.push(action("Settings…", None, AppAction::OpenSettings));
+        items.push(action(tr("Settings…"), None, AppAction::OpenSettings));
         items.push(action(
-            "Keyboard Shortcuts",
+            tr("Keyboard Shortcuts"),
             None,
             AppAction::OpenShortcuts,
         ));
@@ -5933,15 +5932,15 @@ impl Shell {
                         PaletteItem {
                             title: self
                                 .agent_name(agent_session_id)
-                                .unwrap_or_else(|| tab.title.clone()),
+                                .unwrap_or_else(|| tab.shown_title()),
                             subtitle: Some(format!(
                                 "{location} · {}",
                                 if running {
-                                    "running"
+                                    tr("running")
                                 } else if self.asleep.contains_key(&(key.clone(), tab.id)) {
-                                    "asleep"
+                                    tr("asleep")
                                 } else {
-                                    "exited"
+                                    tr("exited")
                                 }
                             )),
                             kind: PaletteKind::Agent,
@@ -5954,7 +5953,7 @@ impl Shell {
                         }
                     }
                     _ => PaletteItem {
-                        title: tab.title.clone(),
+                        title: tab.shown_title(),
                         subtitle: Some(location.clone()),
                         kind: PaletteKind::Tab,
                         target: PaletteTarget::ActivateTab(key.clone(), tab.id),
@@ -6060,7 +6059,7 @@ impl Shell {
             for saved in self.library.read(cx).data().saved(wk) {
                 items.push(PaletteItem {
                     title: saved.name.clone(),
-                    subtitle: Some(format!("{location} · Saved query")),
+                    subtitle: Some(trf!("{location} · Saved query", location = location)),
                     kind: PaletteKind::Tab,
                     target: PaletteTarget::OpenSavedQuery(wk.clone(), saved.id.clone()),
                 });
@@ -6071,7 +6070,7 @@ impl Shell {
                 for file in files {
                     items.push(PaletteItem {
                         title: file.rel_path.clone(),
-                        subtitle: Some(format!("{location} · Linked SQL")),
+                        subtitle: Some(trf!("{location} · Linked SQL", location = location)),
                         kind: PaletteKind::Tab,
                         target: PaletteTarget::OpenLinkedSql(wk.clone(), file.abs_path.clone()),
                     });
@@ -6422,7 +6421,7 @@ impl Shell {
                     let mut form = ConnectionFormView::edit(services, cfg, flags, window, cx);
                     if stored.is_err() {
                         // The error text is not shown: it could quote a stored value.
-                        form.set_status("Could not read the stored secrets.".into(), cx);
+                        form.set_status(tr("Could not read the stored secrets.").into(), cx);
                     }
                     form
                 });
@@ -6550,8 +6549,8 @@ impl Shell {
                 // one is done, both files are re-read.
                 match outcome {
                     Ok(Ok(_)) => {}
-                    Ok(Err(err)) => shell.delete_error = Some(format!("Couldn't save: {err}")),
-                    Err(err) => shell.delete_error = Some(format!("Couldn't save: {err}")),
+                    Ok(Err(err)) => shell.delete_error = Some(trf!("Couldn't save: {err}", err = err)),
+                    Err(err) => shell.delete_error = Some(trf!("Couldn't save: {err}", err = err)),
                 }
                 shell.org_edits_in_flight -= 1;
                 if shell.org_edits_in_flight == 0 {
@@ -6784,7 +6783,7 @@ impl Shell {
         let initial = target.clone().unwrap_or_default();
         let input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Group name")
+                .placeholder(tr("Group name"))
                 .default_value(initial)
         });
         let _sub = cx.subscribe_in(
@@ -6841,9 +6840,9 @@ impl Shell {
                 if let Some(edit) = self.group_edit.as_mut() {
                     edit.error = Some(
                         match err {
-                            GroupError::Empty => "Name can't be empty",
-                            GroupError::Duplicate => "A group with that name exists",
-                            GroupError::NotFound => "That group no longer exists",
+                            GroupError::Empty => tr("Name can't be empty"),
+                            GroupError::Duplicate => tr("A group with that name exists"),
+                            GroupError::NotFound => tr("That group no longer exists"),
                         }
                         .into(),
                     );
@@ -6879,7 +6878,7 @@ impl Shell {
             .unwrap_or_default();
         let input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Tab name")
+                .placeholder(tr("Tab name"))
                 .default_value(name)
         });
         let sub = cx.subscribe_in(
@@ -7280,11 +7279,11 @@ impl Shell {
                     shell.open_edit_form(new_id, window, cx);
                 }
                 Ok(Err(err)) => {
-                    shell.delete_error = Some(format!("Couldn't duplicate: {err}"));
+                    shell.delete_error = Some(trf!("Couldn't duplicate: {err}", err = err));
                     cx.notify();
                 }
                 Err(err) => {
-                    shell.delete_error = Some(format!("Couldn't duplicate: {err}"));
+                    shell.delete_error = Some(trf!("Couldn't duplicate: {err}", err = err));
                     cx.notify();
                 }
             })
@@ -7608,7 +7607,7 @@ impl Shell {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Open Data File (CSV, TSV, JSON, JSONL, XLSX)".into()),
+            prompt: Some(tr("Open Data File (CSV, TSV, JSON, JSONL, XLSX)").into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else {
@@ -7628,7 +7627,7 @@ impl Shell {
                     cx.notify();
                 }
                 Err(err) => {
-                    shell.agent_error = Some(format!("Could not open data file: {err}"));
+                    shell.agent_error = Some(trf!("Could not open data file: {err}", err = err));
                     cx.notify();
                 }
             });
@@ -7649,7 +7648,7 @@ impl Shell {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Link local SQL folder".into()),
+            prompt: Some(tr("Link local SQL folder").into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else {
@@ -7733,7 +7732,7 @@ impl Shell {
                     shell.open_query_with(&key, sql, None, Some(path), cx);
                 }
                 Err(err) => {
-                    shell.agent_error = Some(format!("Could not read SQL file: {err}"));
+                    shell.agent_error = Some(trf!("Could not read SQL file: {err}", err = err));
                     cx.notify();
                 }
             });
@@ -7794,7 +7793,7 @@ impl Shell {
                 }
             }
             Err(err) => {
-                self.agent_error = Some(format!("Could not create SQL file: {err}"));
+                self.agent_error = Some(trf!("Could not create SQL file: {err}", err = err));
                 cx.notify();
             }
         }
@@ -7808,7 +7807,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Folder name…"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Folder name…")));
         input.focus_handle(cx).focus(window, cx);
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
@@ -8111,7 +8110,7 @@ impl Shell {
 
         cx.write_to_clipboard(ClipboardItem::new_string(prompt.to_string()));
         self.agent_error = Some(
-            "No running AI agent terminal — copied AI SQL prompt to clipboard. Launch Claude Code / Codex from `+` and paste."
+            tr("No running AI agent terminal — copied AI SQL prompt to clipboard. Launch Claude Code / Codex from `+` and paste.")
                 .into(),
         );
         cx.notify();
@@ -8179,7 +8178,7 @@ impl Shell {
                     cx.notify();
                 }
                 Err(err) => {
-                    shell.agent_error = Some(format!("Could not open data file: {err}"));
+                    shell.agent_error = Some(trf!("Could not open data file: {err}", err = err));
                     cx.notify();
                 }
             });
@@ -8219,7 +8218,7 @@ impl Shell {
                     .find(|c| c.id == connection || c.name.eq_ignore_ascii_case(&connection))
                     .cloned()
                 else {
-                    self.agent_error = Some(format!("Deep link connection '{connection}' not found"));
+                    self.agent_error = Some(trf!("Deep link connection '{connection}' not found", connection = connection));
                     return;
                 };
                 let db = database
@@ -8429,7 +8428,7 @@ impl Shell {
             TableOpKind::Rename => {
                 let input = cx.new(|cx| {
                     InputState::new(window, cx)
-                        .placeholder("New table name")
+                        .placeholder(tr("New table name"))
                         .default_value(bare_name)
                 });
                 input.update(cx, |input, cx| {
@@ -8442,7 +8441,7 @@ impl Shell {
                 let input = if state.requires_name_confirm() {
                     cx.new(|cx| {
                         InputState::new(window, cx)
-                            .placeholder(format!("Type {bare_name} to confirm"))
+                            .placeholder(trf!("Type {table} to confirm", table = bare_name))
                     })
                 } else {
                     cx.new(|cx| InputState::new(window, cx))
@@ -8525,7 +8524,7 @@ impl Shell {
         let state = confirm.state.clone();
         if self.is_read_only(&state.key) {
             if let Some(confirm) = self.table_confirm.as_mut() {
-                confirm.error = Some("Connection is read-only.".into());
+                confirm.error = Some(tr("Connection is read-only.").into());
             }
             cx.notify();
             return;
@@ -8562,7 +8561,7 @@ impl Shell {
             let result = match job.await {
                 Ok(r) => r,
                 Err(e) if e.is_cancelled() => return,
-                Err(e) => Err(format!("Background task failed: {e}")),
+                Err(e) => Err(trf!("Background task failed: {err}", err = e)),
             };
             this.update_in(cx, |shell, window, cx| {
                 if shell.table_op_generation != generation {
@@ -8684,14 +8683,14 @@ impl Shell {
         };
         let existing_names = self.available_tables(&key);
         let restore_focus = window.focused(cx);
-        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. orders"));
+        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("e.g. orders")));
         name_input.update(cx, |s, cx| s.focus(window, cx));
         let size_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("5242880")
                 .default_value("5242880")
         });
-        let max_docs_input = cx.new(|cx| InputState::new(window, cx).placeholder("Optional"));
+        let max_docs_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Optional")));
 
         let mut input_subs = Vec::new();
         for inp in [&name_input, &size_input, &max_docs_input] {
@@ -8775,7 +8774,7 @@ impl Shell {
         let coll_name = dialog.name_input.read(cx).value().trim().to_string();
         if self.is_read_only(&key) {
             if let Some(d) = self.new_collection_dialog.as_mut() {
-                d.error = Some("Connection is read-only.".into());
+                d.error = Some(tr("Connection is read-only.").into());
             }
             cx.notify();
             return;
@@ -8810,7 +8809,7 @@ impl Shell {
             let result = match job.await {
                 Ok(r) => r,
                 Err(e) if e.is_cancelled() => return,
-                Err(e) => Err(format!("Create collection failed: {e}")),
+                Err(e) => Err(trf!("Create collection failed: {err}", err = e)),
             };
             this.update_in(cx, |shell, window, cx| {
                 shell.new_collection_abort = None;
@@ -8927,7 +8926,7 @@ impl Shell {
                         store.delete(&id).map_err(|e| e.to_string())
                     })
                     .await
-                    .unwrap_or_else(|e| Err(format!("background task failed: {e}")));
+                    .unwrap_or_else(|e| Err(trf!("background task failed: {err}", err = e)));
                     if result.is_ok() {
                         // Again: a driver cached from the still-listed config in between
                         // would stay open.
@@ -8940,7 +8939,7 @@ impl Shell {
             };
             let result = job
                 .await
-                .unwrap_or_else(|e| Err(format!("background task failed: {e}")));
+                .unwrap_or_else(|e| Err(trf!("background task failed: {err}", err = e)));
             this.update(cx, |shell, cx| {
                 shell.finish_delete(id, delete_outcome(result), cx)
             })
@@ -9255,8 +9254,8 @@ impl Shell {
                 key,
                 ImportFailure {
                     cancelled: false,
-                    at_label: "Import blocked".into(),
-                    reason: "Connection is read-only".into(),
+                    at_label: tr("Import blocked").into(),
+                    reason: tr("Connection is read-only").into(),
                     rolled_back: false,
                 },
                 None,
@@ -9269,9 +9268,9 @@ impl Shell {
         }
 
         let prompt = if allow_sql {
-            "Select CSV, TSV, JSON, JSONL, XLSX, or SQL file to import"
+            tr("Select CSV, TSV, JSON, JSONL, XLSX, or SQL file to import")
         } else {
-            "Select CSV, TSV, JSON, JSONL, or XLSX file to import"
+            tr("Select CSV, TSV, JSON, JSONL, or XLSX file to import")
         };
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -9381,8 +9380,8 @@ impl Shell {
                 key,
                 ImportFailure {
                     cancelled: false,
-                    at_label: "Import blocked".into(),
-                    reason: "Connection is read-only".into(),
+                    at_label: tr("Import blocked").into(),
+                    reason: tr("Connection is read-only").into(),
                     rolled_back: false,
                 },
                 None,
@@ -9401,7 +9400,7 @@ impl Shell {
             let probe_res = runtime
                 .spawn_blocking(move || probe_file(&path, allow_sql))
                 .await
-                .unwrap_or_else(|e| Err(format!("File inspection failed: {e}")));
+                .unwrap_or_else(|e| Err(trf!("File inspection failed: {err}", err = e)));
             let probe = match probe_res {
                 Ok(p) => p,
                 Err(reason) => {
@@ -9410,7 +9409,7 @@ impl Shell {
                             key.clone(),
                             ImportFailure {
                                 cancelled: false,
-                                at_label: "Unsupported file".into(),
+                                at_label: tr("Unsupported file").into(),
                                 reason,
                                 rolled_back: false,
                             },
@@ -9437,7 +9436,7 @@ impl Shell {
 
                     let sample = match sample_fut
                         .await
-                        .unwrap_or_else(|e| Err(format!("Sampling failed: {e}")))
+                        .unwrap_or_else(|e| Err(trf!("Sampling failed: {err}", err = e)))
                     {
                         Ok(s) => s,
                         Err(reason) => {
@@ -9446,7 +9445,7 @@ impl Shell {
                                     key.clone(),
                                     ImportFailure {
                                         cancelled: false,
-                                        at_label: "Could not read file".into(),
+                                        at_label: tr("Could not read file").into(),
                                         reason,
                                         rolled_back: false,
                                     },
@@ -9465,7 +9464,7 @@ impl Shell {
                                     key.clone(),
                                     ImportFailure {
                                         cancelled: false,
-                                        at_label: "Could not read database schema".into(),
+                                        at_label: tr("Could not read database schema").into(),
                                         reason: e.to_string(),
                                         rolled_back: false,
                                     },
@@ -9481,7 +9480,7 @@ impl Shell {
                                     key.clone(),
                                     ImportFailure {
                                         cancelled: false,
-                                        at_label: "Could not read database schema".into(),
+                                        at_label: tr("Could not read database schema").into(),
                                         reason: e.to_string(),
                                         rolled_back: false,
                                     },
@@ -9511,7 +9510,7 @@ impl Shell {
                     let preview = match runtime
                         .spawn_blocking(move || read_sql_preview(&sql_path, gzip, 30))
                         .await
-                        .unwrap_or_else(|e| Err(format!("Preview failed: {e}")))
+                        .unwrap_or_else(|e| Err(trf!("Preview failed: {err}", err = e)))
                     {
                         Ok(text) => text,
                         Err(reason) => {
@@ -9520,7 +9519,7 @@ impl Shell {
                                     key.clone(),
                                     ImportFailure {
                                         cancelled: false,
-                                        at_label: "Could not read SQL file".into(),
+                                        at_label: tr("Could not read SQL file").into(),
                                         reason,
                                         rolled_back: false,
                                     },
@@ -9661,7 +9660,7 @@ impl Shell {
         let join = self.services.runtime.spawn(async move {
             let drv = manager.driver(&conn_id).await.map_err(|e| ImportFailure {
                 cancelled: false,
-                at_label: "Could not connect".into(),
+                at_label: tr("Could not connect").into(),
                 reason: e.to_string(),
                 rolled_back: false,
             })?;
@@ -9691,13 +9690,13 @@ impl Shell {
                 Ok(res) => res,
                 Err(e) if e.is_cancelled() => Err(ImportFailure {
                     cancelled: true,
-                    at_label: "Import cancelled".into(),
-                    reason: "Cancelled".into(),
+                    at_label: tr("Import cancelled").into(),
+                    reason: tr("Cancelled").into(),
                     rolled_back: true,
                 }),
                 Err(e) => Err(ImportFailure {
                     cancelled: false,
-                    at_label: "Import failed".into(),
+                    at_label: tr("Import failed").into(),
                     reason: e.to_string(),
                     rolled_back: false,
                 }),
@@ -9735,7 +9734,7 @@ impl Shell {
         let join = self.services.runtime.spawn(async move {
             let drv = manager.driver(&conn_id).await.map_err(|e| ImportFailure {
                 cancelled: false,
-                at_label: "Could not connect".into(),
+                at_label: tr("Could not connect").into(),
                 reason: e.to_string(),
                 rolled_back: false,
             })?;
@@ -9765,13 +9764,13 @@ impl Shell {
                 Ok(res) => res,
                 Err(e) if e.is_cancelled() => Err(ImportFailure {
                     cancelled: true,
-                    at_label: "SQL import cancelled".into(),
-                    reason: "Cancelled".into(),
+                    at_label: tr("SQL import cancelled").into(),
+                    reason: tr("Cancelled").into(),
                     rolled_back: false,
                 }),
                 Err(e) => Err(ImportFailure {
                     cancelled: false,
-                    at_label: "SQL import failed".into(),
+                    at_label: tr("SQL import failed").into(),
                     reason: e.to_string(),
                     rolled_back: false,
                 }),
@@ -10360,7 +10359,7 @@ impl Shell {
             disabled: u.disabled,
             checking: u.phase == Phase::Checking || self.update_detecting,
             text: if self.update_detecting {
-                "Checking\u{2026}".to_string()
+                tr("Checking…").to_string()
             } else {
                 status_text(u.disabled, u.last_error.as_deref(), last.as_deref(), available)
             },
@@ -10648,13 +10647,6 @@ impl Shell {
 
     /// What a restart would stop, as count phrases (`"2 agents are working"`).
     fn busy_reasons(&self, cx: &App) -> Vec<String> {
-        fn count(n: usize, one: &str, many: &str) -> Option<String> {
-            match n {
-                0 => None,
-                1 => Some(format!("1 {one}")),
-                n => Some(format!("{n} {many}")),
-            }
-        }
         let working = self
             .agents
             .values()
@@ -10681,11 +10673,19 @@ impl Shell {
             .queries
             .values()
             .any(|(q, _)| q.read(cx).is_running())
-            .then(|| "a query is running".to_string());
+            .then(|| tr("a query is running").to_string());
         [
-            count(working, "agent is working", "agents are working"),
+            match working {
+                0 => None,
+                1 => Some(tr("1 agent is working").to_string()),
+                n => Some(trf!("{n} agents are working", n = n)),
+            },
             query,
-            count(waiting, "approval is waiting", "approvals are waiting"),
+            match waiting {
+                0 => None,
+                1 => Some(tr("1 approval is waiting").to_string()),
+                n => Some(trf!("{n} approvals are waiting", n = n)),
+            },
         ]
         .into_iter()
         .flatten()
@@ -10926,7 +10926,7 @@ impl Shell {
             id = format!("{id}-{}", &uuid::Uuid::new_v4().simple().to_string()[..4]);
         }
         if let Err(err) = create_managed_account_dir(&self.services.data_dir, provider, &id) {
-            self.agent_error = Some(format!("Could not create account directory: {err}"));
+            self.agent_error = Some(trf!("Could not create account directory: {err}", err = err));
             cx.notify();
             return;
         }
@@ -10990,7 +10990,7 @@ impl Shell {
                 if is_new {
                     let _ = remove_managed_account_dir(&data_dir, provider, &account_id);
                 }
-                self.sync_login_to_settings(Some((provider, format!("Could not start sign-in: {err}"))), cx);
+                self.sync_login_to_settings(Some((provider, trf!("Could not start sign-in: {err}", err = err))), cx);
                 return true;
             }
         };
@@ -11051,7 +11051,7 @@ impl Shell {
             let dir = managed_account_dir(&data_dir, provider, &id).map_err(|e| e.to_string())?;
             let email = read_local_account_metadata(provider, Some(&dir), false, None)
                 .email
-                .ok_or("Signed in, but Manta could not read the account's email.")?;
+                .ok_or(tr("Signed in, but Manta could not read the account's email."))?;
             let user_home = current_user_home();
             let taken = resolve_provider_accounts(
                 provider,
@@ -11063,9 +11063,9 @@ impl Shell {
             .any(|a| a.id != id && a.email.as_deref() == Some(email.as_str()));
             if taken {
                 return Err(if view.is_new {
-                    "This account is already added.".to_string()
+                    tr("This account is already added.").to_string()
                 } else {
-                    format!("You signed in as {email}, which another account already uses.")
+                    trf!("You signed in as {email}, which another account already uses.", email = email)
                 });
             }
             Ok(email)
@@ -11097,7 +11097,7 @@ impl Shell {
                 if view.is_new {
                     let _ = remove_managed_account_dir(&data_dir, provider, &id);
                 }
-                (err != LOGIN_CANCELLED).then_some((provider, err))
+                (err != tr(LOGIN_CANCELLED)).then_some((provider, err))
             }
         };
         self.sync_login_to_settings(error, cx);
@@ -11120,7 +11120,7 @@ impl Shell {
     ) {
         if let Err(err) = remove_managed_account_dir(&self.services.data_dir, provider, &account_id)
         {
-            self.agent_error = Some(format!("Could not remove account directory: {err}"));
+            self.agent_error = Some(trf!("Could not remove account directory: {err}", err = err));
             cx.notify();
             return;
         }
@@ -11153,10 +11153,7 @@ impl Shell {
         if self.state.active_worktree_key().is_some() {
             self.launch_agent(AgentId::BuiltIn(provider), None, window, cx);
         } else {
-            self.agent_error = Some(format!(
-                "Open a connection first to launch {} and complete sign-in.",
-                provider.display_name()
-            ));
+            self.agent_error = Some(trf!("Open a connection first to launch {agent} and complete sign-in.", agent = provider.display_name()));
             cx.notify();
         }
     }
@@ -11168,6 +11165,10 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         match ev {
+            SettingsEvent::SetLanguage(choice) => {
+                set_language_pref(*choice, cx);
+                self.ui_prefs.language = *choice;
+            }
             SettingsEvent::SetTheme(pref) => {
                 self.ui_prefs.theme = *pref;
                 set_theme_pref(*pref, window, cx);
@@ -11689,6 +11690,10 @@ impl Render for Shell {
         let center = workspace_pane::render(self, cx);
         let first_tab_joins = workspace_pane::first_tab_joins_surface(self);
         div()
+            .when_some(cjk_font_fallbacks(), |mut d, fonts| {
+                d.text_style().font_fallbacks = Some(fonts);
+                d
+            })
             .id("shell")
             .key_context(shortcuts::WORKSPACE)
             .track_focus(&self.focus)
@@ -11879,7 +11884,7 @@ impl Render for Shell {
                                         .py_1()
                                         .type_role(TypeRole::Secondary)
                                         .text_color(rgb(p.danger))
-                                        .child(format!("Agent bridge unavailable: {err}")),
+                                        .child(trf!("Agent bridge unavailable: {err}", err = err)),
                                 )
                             })
                             .child(div().flex_1().min_h_0().child(

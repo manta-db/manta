@@ -10,6 +10,8 @@
 //! 5. Sticky Footer Bar (36px), in-tab Confirmation Overlay (with DB name input for `EnvTag::Prod`),
 //!    and bottom-left tab-local Toast.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{
     InputSize, MantaInputExt as _, checkbox_sized, popover_frame, tooltip_sized,
@@ -199,12 +201,12 @@ impl CompareSyncView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter objects…"));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Filter objects…")));
         let preset_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Preset name (e.g. Staging → Prod)"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("Preset name (e.g. Staging → Prod)")));
         let where_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Optional filter (e.g. id > 0)"));
-        let prod_confirm_input = cx.new(|cx| InputState::new(window, cx).placeholder("database"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("Optional filter (e.g. id > 0)")));
+        let prod_confirm_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("database")));
 
         let subscriptions = vec![
             cx.subscribe(&search_input, |this: &mut Self, _, ev: &InputEvent, cx| {
@@ -497,8 +499,8 @@ impl CompareSyncView {
         self.session.compare_error = None;
         self.set_confirm_open(false, cx);
         let placeholder = match mode {
-            CompareMode::Schema => "Filter tables…",
-            CompareMode::Rows => "Filter keys/values…",
+            CompareMode::Schema => tr("Filter tables…"),
+            CompareMode::Rows => tr("Filter keys/values…"),
         };
         self.search_input
             .update(cx, |inp, cx| inp.set_placeholder(placeholder, window, cx));
@@ -569,7 +571,7 @@ impl CompareSyncView {
             let res = match job.await {
                 Ok(r) => r.map_err(|e| e.to_string()),
                 Err(e) if e.is_cancelled() => return,
-                Err(e) => Err(format!("Metadata load failed: {e}")),
+                Err(e) => Err(trf!("Metadata load failed: {err}", err = e)),
             };
             this.update(cx, |this, cx| {
                 let in_rows_mode = this.session.mode == CompareMode::Rows;
@@ -637,13 +639,13 @@ impl CompareSyncView {
         self.where_error = None;
         if self.session.mode == CompareMode::Rows {
             let Some(table_info) = self.session.selected_common_table().cloned() else {
-                self.session.compare_error = Some("Select a common table to compare rows.".into());
+                self.session.compare_error = Some(tr("Select a common table to compare rows.").into());
                 cx.notify();
                 return;
             };
             if self.session.selected_key_columns.is_empty() {
                 self.session.compare_error =
-                    Some("Select at least one key column to compare rows.".into());
+                    Some(tr("Select at least one key column to compare rows.").into());
                 cx.notify();
                 return;
             }
@@ -665,7 +667,7 @@ impl CompareSyncView {
                 Ok(f) => f,
                 Err(err) => {
                     self.where_error = Some(err.clone());
-                    self.session.compare_error = Some(format!("Invalid WHERE filter: {err}"));
+                    self.session.compare_error = Some(trf!("Invalid WHERE filter: {err}", err = err));
                     cx.notify();
                     return;
                 }
@@ -724,7 +726,7 @@ impl CompareSyncView {
             let res = match job.await {
                 Ok(r) => r.map_err(|e| e.to_string()),
                 Err(e) if e.is_cancelled() => return,
-                Err(e) => Err(format!("Schema compare failed: {e}")),
+                Err(e) => Err(trf!("Schema compare failed: {err}", err = e)),
             };
             this.update(cx, |this, cx| {
                 if this.session.compare_gen != generation {
@@ -825,7 +827,7 @@ impl CompareSyncView {
             let res = match job.await {
                 Ok(r) => r.map_err(|e| e.to_string()),
                 Err(e) if e.is_cancelled() => return,
-                Err(e) => Err(format!("Row compare failed: {e}")),
+                Err(e) => Err(trf!("Row compare failed: {err}", err = e)),
             };
             this.update(cx, |this, cx| {
                 if this.session.compare_gen != generation {
@@ -981,7 +983,7 @@ impl CompareSyncView {
             self.session.target.spec.as_ref(),
         ) else {
             self.session.compare_error =
-                Some("Select both Source and Target connections before saving a preset.".into());
+                Some(tr("Select both Source and Target connections before saving a preset.").into());
             self.saving_preset = false;
             cx.notify();
             return;
@@ -1220,7 +1222,7 @@ impl CompareSyncView {
             let res: std::result::Result<ScriptRunResult, String> = match job.await {
                 Ok(r) => r.map_err(|e| e.to_string()),
                 Err(e) if e.is_cancelled() => return,
-                Err(e) => Err(format!("Apply task failed: {e}")),
+                Err(e) => Err(trf!("Apply task failed: {err}", err = e)),
             };
             this.update(cx, |this, cx| {
                 this.apply_job = None;
@@ -1362,8 +1364,8 @@ impl CompareSyncView {
             segmented_switch(
                 p,
                 [
-                    seg("compare-mode-schema", "Schema", CompareMode::Schema),
-                    seg("compare-mode-rows", "Rows", CompareMode::Rows),
+                    seg("compare-mode-schema", tr("Schema"), CompareMode::Schema),
+                    seg("compare-mode-rows", tr("Rows"), CompareMode::Rows),
                 ],
             )
         };
@@ -1377,15 +1379,15 @@ impl CompareSyncView {
         let compare_disabled = self.session.applying || !self.can_run_compare(cx);
         let compare_tip = self.compare_button_tooltip(cx);
         let action_btn: AnyElement = if self.session.comparing {
-            danger_button("compare-cancel-btn", "Cancel", Some(IconName::Square))
+            danger_button("compare-cancel-btn", tr("Cancel"), Some(IconName::Square))
                 .flex_none()
-                .tooltip("Cancel active comparison")
+                .tooltip(tr("Cancel active comparison"))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.cancel_compare(cx);
                 }))
                 .into_any_element()
         } else {
-            primary_button("compare-run-btn", "Compare", Some(IconName::Play))
+            primary_button("compare-run-btn", tr("Compare"), Some(IconName::Play))
                 .flex_none()
                 .disabled(compare_disabled)
                 .when_some(compare_tip, |b, tip| b.tooltip(tip))
@@ -1400,23 +1402,23 @@ impl CompareSyncView {
             .as_deref()
             .and_then(|id| self.presets.iter().find(|pr| pr.id == id))
             .map(|pr| pr.name.clone());
-        let preset_label = format!(
-            "Presets: {}",
-            active_preset_name.unwrap_or_else(|| "none".to_string())
-        );
+        let preset_label = match active_preset_name {
+            Some(name) => trf!("Presets: {name}", name = name),
+            None => tr("Presets: none").to_string(),
+        };
         let presets_list = self.presets.clone();
         let active_preset_id = self.active_preset_id.clone();
         let can_save_preset =
             self.session.source.spec.is_some() && self.session.target.spec.is_some();
         let weak_more = cx.entity().downgrade();
-        let more_menu = icon_button("compare-more-actions", IconName::Ellipsis, "More actions")
+        let more_menu = icon_button("compare-more-actions", IconName::Ellipsis, tr("More actions"))
             .size(ButtonSize::IconSm)
             .flex_none()
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, window, cx| {
                 if fold_compare {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        MenuItem::new(if comparing { "Cancel" } else { "Compare" })
+                        MenuItem::new(if comparing { tr("Cancel") } else { tr("Compare") })
                             .icon(if comparing { IconName::Square } else { IconName::Play })
                             .disabled(!comparing && compare_disabled)
                             .on_click(move |_, _, cx| {
@@ -1432,7 +1434,7 @@ impl CompareSyncView {
                     );
                 }
                 if fold_mode {
-                    for (label, m) in [("Schema", CompareMode::Schema), ("Rows", CompareMode::Rows)] {
+                    for (label, m) in [(tr("Schema"), CompareMode::Schema), (tr("Rows"), CompareMode::Rows)] {
                         let w = weak_more.clone();
                         menu = menu.item(
                             MenuItem::new(label)
@@ -1448,7 +1450,7 @@ impl CompareSyncView {
                 }
                 let w_swap = weak_more.clone();
                 menu = menu.item(
-                    MenuItem::new("Swap Source and Target")
+                    MenuItem::new(tr("Swap Source and Target"))
                         .icon(IconName::ArrowLeftRight)
                         .disabled(swap_disabled)
                         .on_click(move |_, _, cx| {
@@ -1461,17 +1463,17 @@ impl CompareSyncView {
                 menu.submenu(preset_label.clone(), window, cx, move |mut menu, _, _| {
                     menu = menu.scrollable(true).max_h(px(280.)).min_w(px(210.));
                     if applying {
-                        return menu.label("Unavailable while applying");
+                        return menu.label(tr("Unavailable while applying"));
                     }
                     if presets_list.is_empty() {
-                        menu = menu.label("No saved presets");
+                        menu = menu.label(tr("No saved presets"));
                     } else {
                         for preset in &presets_list {
                             let pid = preset.id.clone();
                             let checked = active_preset_id.as_deref() == Some(pid.as_str());
                             let mode_tag = match preset.mode {
-                                CompareMode::Schema => "Schema",
-                                CompareMode::Rows => "Rows",
+                                CompareMode::Schema => tr("Schema"),
+                                CompareMode::Rows => tr("Rows"),
                             };
                             let w = weak_preset.clone();
                             menu = menu.item(
@@ -1486,7 +1488,7 @@ impl CompareSyncView {
                     }
                     let w_save = weak_preset.clone();
                     menu = menu.item(
-                        MenuItem::new("Save current as preset…")
+                        MenuItem::new(tr("Save current as preset…"))
                             .icon(IconName::Save)
                             .disabled(!can_save_preset)
                             .on_click(move |_, window, cx| {
@@ -1498,7 +1500,7 @@ impl CompareSyncView {
                     if let Some(del_id) = active_preset_id.clone() {
                         let w_del = weak_preset.clone();
                         menu = menu.item(
-                            MenuItem::new("Delete active preset")
+                            MenuItem::new(tr("Delete active preset"))
                                 .icon(IconName::Trash)
                                 .on_click(move |_, _, cx| {
                                     w_del
@@ -1538,7 +1540,7 @@ impl CompareSyncView {
                 icon_button(
                     "compare-swap-btn",
                     IconName::ArrowLeftRight,
-                    "Swap Source and Target endpoints",
+                    tr("Swap Source and Target endpoints"),
                 )
                 .size(ButtonSize::IconSm)
                 .flex_none()
@@ -1559,17 +1561,20 @@ impl CompareSyncView {
         let slot = self.slot(side);
         let spec = slot.spec.as_ref();
         let (prefix_id, role_label) = match side {
-            EndpointSide::Source => ("compare-src", "Src"),
-            EndpointSide::Target => ("compare-tgt", "Tgt"),
+            EndpointSide::Source => ("compare-src", tr("Src")),
+            EndpointSide::Target => ("compare-tgt", tr("Tgt")),
         };
         let disabled = self.session.applying;
 
         let conn_label = spec.map_or_else(
-            || "Select connection".to_string(),
+            || tr("Select connection").to_string(),
             |s| s.connection_name.clone(),
         );
         let conn_tip = spec.map_or_else(
-            || format!("Choose {role_label} connection"),
+            || match side {
+                EndpointSide::Source => tr("Choose Src connection").to_string(),
+                EndpointSide::Target => tr("Choose Tgt connection").to_string(),
+            },
             endpoint_tooltip,
         );
         let current_conn_id = spec.map(|s| s.connection_id.clone());
@@ -1605,9 +1610,9 @@ impl CompareSyncView {
             });
 
         let db_label = match spec {
-            None => "Database".to_string(),
-            Some(_) if slot.meta_loading && slot.databases.is_empty() => "Loading…".to_string(),
-            Some(s) if s.database.is_empty() => "Database".to_string(),
+            None => tr("Database").to_string(),
+            Some(_) if slot.meta_loading && slot.databases.is_empty() => tr("Loading…").to_string(),
+            Some(s) if s.database.is_empty() => tr("Database").to_string(),
             Some(s) => s.database.clone(),
         };
         let current_db = spec.map(|s| s.database.clone()).unwrap_or_default();
@@ -1616,7 +1621,10 @@ impl CompareSyncView {
         let weak_db = cx.entity().downgrade();
         let db_tip = meta_err
             .clone()
-            .unwrap_or_else(|| format!("{role_label} database: {db_label}"));
+            .unwrap_or_else(|| match side {
+                EndpointSide::Source => trf!("Src database: {database}", database = db_label),
+                EndpointSide::Target => trf!("Tgt database: {database}", database = db_label),
+            });
         let db_btn = ghost_button(format!("{prefix_id}-db"), db_label, Some(IconName::ChevronDown))
             .max_w_full()
             .flex_shrink(1.)
@@ -1626,13 +1634,13 @@ impl CompareSyncView {
                 menu = menu.scrollable(true).max_h(px(280.)).min_w(px(160.));
                 if dbs.is_empty() {
                     if let Some(err) = &meta_err {
-                        menu = menu.label(format!("Error: {err}"));
+                        menu = menu.label(trf!("Error: {err}", err = err));
                     } else {
-                        menu = menu.label("No databases loaded");
+                        menu = menu.label(tr("No databases loaded"));
                     }
                     let w = weak_db.clone();
                     menu = menu.item(
-                        MenuItem::new("Retry")
+                        MenuItem::new(tr("Retry"))
                             .icon(IconName::RefreshCw)
                             .on_click(move |_, _, cx| {
                                 w.update(cx, |this, cx| {
@@ -1684,7 +1692,7 @@ impl CompareSyncView {
             )
             .max_w_full()
             .flex_shrink(1.)
-            .tooltip(format!("Schema: {current_schema}"))
+            .tooltip(trf!("Schema: {schema}", schema = current_schema))
             .disabled(disabled)
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
                 menu = menu.scrollable(true).max_h(px(280.)).min_w(px(150.));
@@ -1776,7 +1784,7 @@ impl CompareSyncView {
             )
             .when(show_ro_badge, |d| {
                 let (fg, bg) = readonly_badge_colors(p);
-                d.child(compact_pill("READ-ONLY", fg, bg))
+                d.child(compact_pill(tr("READ-ONLY"), fg, bg))
             })
             .when(show_prod_badge, |d| {
                 let (fg, bg) = env_badge_colors(EnvTag::Prod, p);
@@ -1807,20 +1815,20 @@ impl CompareSyncView {
 
     fn compare_button_tooltip(&self, _cx: &App) -> Option<&'static str> {
         if self.session.source.spec.is_none() || self.session.target.spec.is_none() {
-            return Some("Select Source and Target connections");
+            return Some(tr("Select Source and Target connections"));
         }
         if !endpoints_have_databases(
             self.session.source.spec.as_ref(),
             self.session.target.spec.as_ref(),
         ) {
-            return Some("Select Source and Target databases");
+            return Some(tr("Select Source and Target databases"));
         }
         if self.session.mode == CompareMode::Rows {
             if self.session.selected_common_table().is_none() {
-                return Some("Select a common table to compare rows");
+                return Some(tr("Select a common table to compare rows"));
             }
             if self.session.selected_key_columns.is_empty() {
-                return Some("Select at least one key column");
+                return Some(tr("Select at least one key column"));
             }
         }
         None
@@ -1893,28 +1901,28 @@ impl CompareSyncView {
                     .child(chip(
                         "cmp-filter-only-src",
                         DiffStatus::OnlySource,
-                        "Only Source",
+                        tr("Only Source"),
                         c_src,
                         self.filters.only_source,
                     ))
                     .child(chip(
                         "cmp-filter-diff",
                         DiffStatus::Different,
-                        "Different",
+                        tr("Different"),
                         c_diff,
                         self.filters.different,
                     ))
                     .child(chip(
                         "cmp-filter-only-tgt",
                         DiffStatus::OnlyTarget,
-                        "Only Target",
+                        tr("Only Target"),
                         c_tgt,
                         self.filters.only_target,
                     ))
                     .child(chip(
                         "cmp-filter-identical",
                         DiffStatus::Identical,
-                        "Identical",
+                        tr("Identical"),
                         c_eq,
                         self.filters.identical,
                     )),
@@ -1956,25 +1964,25 @@ impl CompareSyncView {
                     .items_center()
                     .gap_1()
                     .child(
-                        ghost_button("compare-bulk-safe", "Safe", None)
+                        ghost_button("compare-bulk-safe", tr("Safe"), None)
                             .disabled(bulk_disabled)
-                            .tooltip("Select all non-destructive supported changes")
+                            .tooltip(tr("Select all non-destructive supported changes"))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.apply_bulk_selection(BulkSelectionKind::Safe, cx);
                             })),
                     )
                     .child(
-                        ghost_button("compare-bulk-all", "All", None)
+                        ghost_button("compare-bulk-all", tr("All"), None)
                             .disabled(bulk_disabled)
-                            .tooltip("Select all supported changes (includes drops/deletes)")
+                            .tooltip(tr("Select all supported changes (includes drops/deletes)"))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.apply_bulk_selection(BulkSelectionKind::All, cx);
                             })),
                     )
                     .child(
-                        ghost_button("compare-bulk-none", "None", None)
+                        ghost_button("compare-bulk-none", tr("None"), None)
                             .disabled(bulk_disabled)
-                            .tooltip("Clear all selections")
+                            .tooltip(tr("Clear all selections"))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.apply_bulk_selection(BulkSelectionKind::None, cx);
                             })),
@@ -2018,7 +2026,7 @@ impl CompareSyncView {
                         ),
                 )
                 .child(
-                    icon_button("compare-err-dismiss", IconName::Close, "Dismiss error")
+                    icon_button("compare-err-dismiss", IconName::Close, tr("Dismiss error"))
                         .size(ButtonSize::IconSm)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.session.compare_error = None;
@@ -2046,7 +2054,7 @@ impl CompareSyncView {
     fn render_schema_diff_pane(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         if self.session.comparing {
             return self.render_loading_diff(
-                "Comparing table schemas on Source and Target…",
+                tr("Comparing table schemas on Source and Target…"),
                 p,
                 cx,
             );
@@ -2065,14 +2073,14 @@ impl CompareSyncView {
                 .child(
                     empty_view(
                         IconName::GitCompare,
-                        "Select Source and Target endpoints and click Compare to diff schemas",
+                        tr("Select Source and Target endpoints and click Compare to diff schemas"),
                         cx,
                     )
                     .h_auto(),
                 )
                 .when(can_compare && !self.session.applying, |d| {
                     d.child(
-                        primary_button("compare-empty-run", "Compare Schemas", Some(IconName::Play))
+                        primary_button("compare-empty-run", tr("Compare Schemas"), Some(IconName::Play))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.start_compare(cx);
                             })),
@@ -2135,11 +2143,7 @@ impl CompareSyncView {
                     div()
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.text))
-                        .child(format!(
-                            "Cross-engine schema comparison ({} → {}) is read-only — automated DDL generation and Apply Sync are disabled.",
-                            engine_label(diff.source_engine),
-                            engine_label(diff.target_engine),
-                        )),
+                        .child(trf!("Cross-engine schema comparison ({source} → {target}) is read-only — automated DDL generation and Apply Sync are disabled.", source = engine_label(diff.source_engine), target = engine_label(diff.target_engine))),
                 )
         });
 
@@ -2152,7 +2156,7 @@ impl CompareSyncView {
                 .p_4()
                 .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
-                .child("No objects match active filters")
+                .child(tr("No objects match active filters"))
                 .into_any_element()
         } else {
             let rows_clone = master_rows.clone();
@@ -2243,10 +2247,7 @@ impl CompareSyncView {
                                                             .checked(checked)
                                                             .indeterminate(indeterminate)
                                                             .disabled(disabled)
-                                                            .accessibility_label(format!(
-                                                                "Select table {}",
-                                                                table.table_name
-                                                            ))
+                                                            .accessibility_label(trf!("Select table {table}", table = table.table_name))
                                                             .on_change(cx.listener(
                                                                 move |this, _: &bool, _, cx| {
                                                                     this.toggle_schema_table(
@@ -2370,11 +2371,20 @@ impl CompareSyncView {
                                                         ))
                                                             .checked(obj.checked)
                                                             .disabled(disabled)
-                                                            .accessibility_label(format!(
-                                                                "Select {} {}",
-                                                                obj.kind.label(),
-                                                                obj.name
-                                                            ))
+                                                            .accessibility_label(match obj.kind {
+                                                                DdlObjectKind::View => {
+                                                                    trf!("Select View {name}", name = obj.name)
+                                                                }
+                                                                DdlObjectKind::Function => {
+                                                                    trf!("Select Function {name}", name = obj.name)
+                                                                }
+                                                                DdlObjectKind::Procedure => {
+                                                                    trf!("Select Procedure {name}", name = obj.name)
+                                                                }
+                                                                DdlObjectKind::Trigger => {
+                                                                    trf!("Select Trigger {name}", name = obj.name)
+                                                                }
+                                                            })
                                                             .on_change(cx.listener(
                                                                 move |this, _: &bool, _, cx| {
                                                                     this.toggle_schema_object(
@@ -2480,20 +2490,20 @@ impl CompareSyncView {
                     .gap_1()
                     .border_b_1()
                     .border_color(rgb(p.border))
-                    .child(kind_chip("cmp-kind-all", "All", SchemaObjectFilter::All))
+                    .child(kind_chip("cmp-kind-all", tr("All"), SchemaObjectFilter::All))
                     .child(kind_chip(
                         "cmp-kind-tables",
-                        "Tables",
+                        tr("Tables"),
                         SchemaObjectFilter::Tables,
                     ))
                     .child(kind_chip(
                         "cmp-kind-views",
-                        "Views",
+                        tr("Views"),
                         SchemaObjectFilter::Views,
                     ))
                     .child(kind_chip(
                         "cmp-kind-routines",
-                        "Routines",
+                        tr("Routines"),
                         SchemaObjectFilter::Routines,
                     )),
             )
@@ -2517,7 +2527,7 @@ impl CompareSyncView {
                 .justify_center()
                 .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
-                .child("Select an object to inspect schema differences")
+                .child(tr("Select an object to inspect schema differences"))
                 .into_any_element()
         };
 
@@ -2554,13 +2564,13 @@ impl CompareSyncView {
         let mono_px = mono_font_size(cx);
         let (badge_fg, badge_bg) = diff_status_badge_colors(obj.status, p);
         let status_text = match obj.status {
-            DiffStatus::OnlySource => "Only Source",
-            DiffStatus::Different => "Different",
-            DiffStatus::OnlyTarget => "Only Target",
-            DiffStatus::Identical => "Identical",
+            DiffStatus::OnlySource => tr("Only Source"),
+            DiffStatus::Different => tr("Different"),
+            DiffStatus::OnlyTarget => tr("Only Target"),
+            DiffStatus::Identical => tr("Identical"),
         };
         let sync_action = match obj.status {
-            DiffStatus::Identical => "No changes",
+            DiffStatus::Identical => tr("No changes"),
             DiffStatus::OnlySource => "CREATE",
             DiffStatus::OnlyTarget => "DROP IF EXISTS",
             DiffStatus::Different => {
@@ -2694,13 +2704,13 @@ impl CompareSyncView {
             .source
             .spec
             .as_ref()
-            .map_or_else(|| "Source".into(), |s| format!("Source ({})", s.connection_name));
+            .map_or_else(|| tr("Source").into(), |s| trf!("Source ({connection})", connection = s.connection_name));
         let tgt_label = self
             .session
             .target
             .spec
             .as_ref()
-            .map_or_else(|| "Target".into(), |s| format!("Target ({})", s.connection_name));
+            .map_or_else(|| tr("Target").into(), |s| trf!("Target ({connection})", connection = s.connection_name));
 
         let unsupported_banner = obj.unsupported_reason.as_ref().map(|reason| {
             let (fg, border, bg) = warning_banner_colors(p);
@@ -2765,7 +2775,7 @@ impl CompareSyncView {
                             .flex_none()
                             .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
-                            .child(format!("Sync: {sync_action}")),
+                            .child(trf!("Sync: {action}", action = sync_action)),
                     ),
             )
             .children(unsupported_banner)
@@ -2819,10 +2829,7 @@ impl CompareSyncView {
                                 .checked(checked)
                                 .indeterminate(indeterminate)
                                 .disabled(cb_disabled)
-                                .accessibility_label(format!(
-                                    "Select table {}",
-                                    table.table_name
-                                ))
+                                .accessibility_label(trf!("Select table {table}", table = table.table_name))
                                 .on_change(cx.listener(move |this, _: &bool, _, cx| {
                                     this.toggle_schema_table(table_idx, cx);
                                 })),
@@ -2866,9 +2873,9 @@ impl CompareSyncView {
 
         let body: AnyElement = if table.status == DiffStatus::Different {
             let sections = [
-                ("Columns", SchemaItemKind::Column),
-                ("Indexes", SchemaItemKind::Index),
-                ("Foreign Keys", SchemaItemKind::ForeignKey),
+                (tr("Columns"), SchemaItemKind::Column),
+                (tr("Indexes"), SchemaItemKind::Index),
+                (tr("Foreign Keys"), SchemaItemKind::ForeignKey),
             ];
             let mut section_els = Vec::new();
             for (title, kind) in sections {
@@ -2958,7 +2965,7 @@ impl CompareSyncView {
                         checkbox_sized(Checkbox::new(("cmp-item-cb", table_idx * 4096 + item_idx)))
                             .checked(item.checked)
                             .disabled(item_disabled)
-                            .accessibility_label(format!("Select {}", item.name))
+                            .accessibility_label(trf!("Select {name}", name = item.name))
                             .on_change(cx.listener(move |this, _: &bool, _, cx| {
                                 this.toggle_schema_item(table_idx, item_idx, cx);
                             })),
@@ -3035,7 +3042,7 @@ impl CompareSyncView {
                                 tooltip_sized(Tooltip::new(reason.clone())).build(window, cx)
                             })
                             .child(Icon::new(IconName::Lock).size(px(10.)))
-                            .child("Locked")
+                            .child(tr("Locked"))
                             .into_any_element()
                     } else if item.destructive {
                         let (dfg, dbg) = destructive_chip_colors(p);
@@ -3079,10 +3086,10 @@ impl CompareSyncView {
                             .text_color(rgb(p.text))
                             .child(div().w(px(22.)).flex_none())
                             .child(div().w(px(28.)).flex_none().child("St"))
-                            .child(div().w(px(150.)).flex_none().child("Name"))
-                            .child(div().flex_1().min_w_0().child("Source"))
-                            .child(div().flex_1().min_w_0().child("Target"))
-                            .child(div().w(px(96.)).flex_none().text_right().child("Notes")),
+                            .child(div().w(px(150.)).flex_none().child(tr("Name")))
+                            .child(div().flex_1().min_w_0().child(tr("Source")))
+                            .child(div().flex_1().min_w_0().child(tr("Target")))
+                            .child(div().w(px(96.)).flex_none().text_right().child(tr("Notes"))),
                     )
                     .children(rows),
             )
@@ -3097,9 +3104,9 @@ impl CompareSyncView {
         cx: &App,
     ) -> AnyElement {
         let note = match status {
-            DiffStatus::OnlySource => "Table exists only on Source. When checked, Sync generates CREATE TABLE (with indexes and foreign keys).",
-            DiffStatus::OnlyTarget => "Table exists only on Target. Unchecked by default — checking it generates DROP TABLE.",
-            DiffStatus::Identical => "Table columns, indexes, and foreign keys match between Source and Target.",
+            DiffStatus::OnlySource => tr("Table exists only on Source. When checked, Sync generates CREATE TABLE (with indexes and foreign keys)."),
+            DiffStatus::OnlyTarget => tr("Table exists only on Target. Unchecked by default — checking it generates DROP TABLE."),
+            DiffStatus::Identical => tr("Table columns, indexes, and foreign keys match between Source and Target."),
             DiffStatus::Different => "",
         };
         let Some(obj) = obj else {
@@ -3126,7 +3133,7 @@ impl CompareSyncView {
                     .text_color(rgb(p.muted))
                     .child(note),
             )
-            .child(section_label("Columns", Some(obj.columns.len()), cx))
+            .child(section_label(tr("Columns"), Some(obj.columns.len()), cx))
             .child(
                 div()
                     .corner_md()
@@ -3179,7 +3186,7 @@ impl CompareSyncView {
                     })),
             )
             .when(!obj.indexes.is_empty(), |d| {
-                d.child(section_label("Indexes", Some(obj.indexes.len()), cx))
+                d.child(section_label(tr("Indexes"), Some(obj.indexes.len()), cx))
                     .child(
                         div()
                             .corner_md()
@@ -3224,7 +3231,7 @@ impl CompareSyncView {
             })
             .when(!obj.foreign_keys.is_empty(), |d| {
                 d.child(section_label(
-                    "Foreign Keys",
+                    tr("Foreign Keys"),
                     Some(obj.foreign_keys.len()),
                     cx,
                 ))
@@ -3256,7 +3263,7 @@ impl CompareSyncView {
                                         .child(
                                             fk.name
                                                 .clone()
-                                                .unwrap_or_else(|| "(unnamed)".to_string()),
+                                                .unwrap_or_else(|| tr("(unnamed)").to_string()),
                                         ),
                                 )
                                 .child(
@@ -3290,7 +3297,7 @@ impl CompareSyncView {
                 .overflow_hidden()
                 .child(sub_bar)
                 .child(self.render_loading_diff(
-                    "Streaming up to 50,000 rows per side in key order…",
+                    tr("Streaming up to 50,000 rows per side in key order…"),
                     p,
                     cx,
                 ))
@@ -3306,18 +3313,18 @@ impl CompareSyncView {
                 fg,
                 border,
                 bg,
-                "Table has no primary key — select key column(s) above to compare rows.",
+                tr("Table has no primary key — select key column(s) above to compare rows."),
                 p,
             )
         });
 
         let Some(diff) = &self.session.row_diff else {
             let msg = if self.session.source.meta_loading || self.session.target.meta_loading {
-                "Loading common tables…"
+                tr("Loading common tables…")
             } else if self.session.common_tables.is_empty() {
-                "No common tables found between Source and Target"
+                tr("No common tables found between Source and Target")
             } else {
-                "Pick a table, key column(s), and optional WHERE filter, then click Compare"
+                tr("Pick a table, key column(s), and optional WHERE filter, then click Compare")
             };
             return div()
                 .flex_1()
@@ -3341,7 +3348,7 @@ impl CompareSyncView {
                             d.child(
                                 primary_button(
                                     "compare-rows-empty-run",
-                                    "Compare Rows",
+                                    tr("Compare Rows"),
                                     Some(IconName::Play),
                                 )
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -3360,7 +3367,7 @@ impl CompareSyncView {
                 fg,
                 border,
                 bg,
-                "Capped at 50,000 rows per side — Apply Sync is disabled. Add a WHERE filter for complete results.",
+                tr("Capped at 50,000 rows per side — Apply Sync is disabled. Add a WHERE filter for complete results."),
                 p,
             )
         });
@@ -3372,10 +3379,7 @@ impl CompareSyncView {
                 fg,
                 border,
                 bg,
-                format!(
-                    "Excluded {} source and {} target duplicate key(s) from diff & sync.",
-                    diff.duplicate_source_keys, diff.duplicate_target_keys
-                ),
+                trf!("Excluded {source} source and {target} target duplicate key(s) from diff & sync.", source = diff.duplicate_source_keys, target = diff.duplicate_target_keys),
                 p,
             )
         });
@@ -3385,10 +3389,10 @@ impl CompareSyncView {
         .then(|| {
             let mut parts = Vec::new();
             if !diff.source_only_columns.is_empty() {
-                parts.push(format!("Source only: {}", diff.source_only_columns.join(", ")));
+                parts.push(trf!("Source only: {columns}", columns = diff.source_only_columns.join(", ")));
             }
             if !diff.target_only_columns.is_empty() {
-                parts.push(format!("Target only: {}", diff.target_only_columns.join(", ")));
+                parts.push(trf!("Target only: {columns}", columns = diff.target_only_columns.join(", ")));
             }
             let (fg, border, bg) = warning_banner_colors(p);
             render_banner(
@@ -3396,7 +3400,7 @@ impl CompareSyncView {
                 fg,
                 border,
                 bg,
-                format!("Excluded non-common columns — {}", parts.join(" · ")),
+                trf!("Excluded non-common columns — {columns}", columns = parts.join(" · ")),
                 p,
             )
         });
@@ -3404,11 +3408,11 @@ impl CompareSyncView {
         let filtered_len = self.row_filter_cache.indices().len();
         let grid_el = if filtered_len == 0 {
             let empty_msg = if diff.entries.is_empty() {
-                "Both tables have 0 rows in scope"
+                tr("Both tables have 0 rows in scope")
             } else if diff.counts().identical == diff.entries.len() && !self.filters.identical {
-                "All compared rows are identical — toggle '= Identical' above to inspect them"
+                tr("All compared rows are identical — toggle '= Identical' above to inspect them")
             } else {
-                "No rows match active filters"
+                tr("No rows match active filters")
             };
             div()
                 .flex_1()
@@ -3447,16 +3451,16 @@ impl CompareSyncView {
 
         let table_label = match (&selected_table, loading_tables) {
             (Some(t), _) => t.clone(),
-            (None, true) => "Loading tables…".to_string(),
-            (None, false) if common_tables.is_empty() => "No common tables".to_string(),
-            (None, false) => "Select table…".to_string(),
+            (None, true) => tr("Loading tables…").to_string(),
+            (None, false) if common_tables.is_empty() => tr("No common tables").to_string(),
+            (None, false) => tr("Select table…").to_string(),
         };
         let weak_tbl = cx.entity().downgrade();
         let table_dropdown = ghost_button("compare-rows-table", table_label, Some(IconName::ChevronDown))
             .max_w_full()
             .flex_shrink(1.)
             .disabled(disabled || common_tables.is_empty())
-            .tooltip("Common tables present in both Source and Target")
+            .tooltip(tr("Common tables present in both Source and Target"))
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
                 menu = menu.scrollable(true).max_h(px(280.)).min_w(px(200.));
                 for tbl in &common_tables {
@@ -3482,9 +3486,9 @@ impl CompareSyncView {
 
         let key_cols = &self.session.selected_key_columns;
         let keys_label = if key_cols.is_empty() {
-            "Keys: none (pick)".to_string()
+            tr("Keys: none (pick)").to_string()
         } else {
-            format!("Keys: {}", key_cols.join(", "))
+            trf!("Keys: {columns}", columns = key_cols.join(", "))
         };
         let common_cols: Vec<CommonColumnInfo> = self
             .session
@@ -3495,7 +3499,7 @@ impl CompareSyncView {
             .max_w_full()
             .flex_shrink(1.)
             .disabled(disabled || common_cols.is_empty())
-            .tooltip("Key columns used to match and order rows");
+            .tooltip(tr("Key columns used to match and order rows"));
 
         let weak_keys = cx.entity().downgrade();
         let keys_popover: AnyElement = if disabled || common_cols.is_empty() {
@@ -3563,10 +3567,7 @@ impl CompareSyncView {
                                                 .child(
                                                     checkbox_sized(Checkbox::new(("cmp-key-cb", i)))
                                                         .checked(is_checked)
-                                                        .accessibility_label(format!(
-                                                            "Use key column {}",
-                                                            col.name
-                                                        ))
+                                                        .accessibility_label(trf!("Use key column {column}", column = col.name))
                                                         .on_change(cx.listener(
                                                             move |this, _: &bool, _, cx| {
                                                                 this.session
@@ -3615,10 +3616,7 @@ impl CompareSyncView {
         let where_invalid = where_err.is_some();
         let mono = mono_font(cx);
         let row_stats = self.session.row_diff.as_ref().map(|d| {
-            format!(
-                "{} src · {} tgt",
-                d.source_rows_read, d.target_rows_read
-            )
+            trf!("{source} src · {target} tgt", source = d.source_rows_read, target = d.target_rows_read)
         });
 
         div()
@@ -3751,7 +3749,7 @@ impl CompareSyncView {
                     .border_color(rgb(p.grid_line))
                     .type_role(TypeRole::ColHeader)
                     .text_color(rgb(p.text))
-                    .child("Sync"),
+                    .child(tr("Sync")),
             )
             .child(
                 div()
@@ -3858,9 +3856,7 @@ impl CompareSyncView {
                                     if is_changed {
                                         let tgt_s = cell_preview(tgt_val);
                                         let src_s = cell_preview(src_val);
-                                        let full_tip = format!(
-                                            "Target (current): {tgt_val}\nSource (incoming): {src_val}"
-                                        );
+                                        let full_tip = trf!("Target (current): {target}\nSource (incoming): {source}", target = tgt_val, source = src_val);
                                         (format!("{tgt_s} → {src_s}"), Some(full_tip))
                                     } else {
                                         (cell_preview(src_val), None)
@@ -3920,10 +3916,7 @@ impl CompareSyncView {
                                             checkbox_sized(Checkbox::new(("cmp-row-cb", orig_idx)))
                                                 .checked(entry.checked)
                                                 .disabled(cb_disabled)
-                                                .accessibility_label(format!(
-                                                    "Select row {}",
-                                                    entry.key_display
-                                                ))
+                                                .accessibility_label(trf!("Select row {key}", key = entry.key_display))
                                                 .on_change(cx.listener(
                                                     move |this, _: &bool, _, cx| {
                                                         this.toggle_row_entry(orig_idx, cx);
@@ -4045,7 +4038,7 @@ impl CompareSyncView {
                     .child(message),
             )
             .child(
-                danger_button("compare-loading-cancel", "Cancel", Some(IconName::Square))
+                danger_button("compare-loading-cancel", tr("Cancel"), Some(IconName::Square))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.cancel_compare(cx);
                     })),
@@ -4116,9 +4109,9 @@ impl CompareSyncView {
                                 IconName::ChevronDown
                             },
                             if self.sql_pane_collapsed {
-                                "Expand Live SQL pane"
+                                tr("Expand Live SQL pane")
                             } else {
-                                "Collapse Live SQL pane"
+                                tr("Collapse Live SQL pane")
                             },
                         )
                         .size(ButtonSize::IconSm)
@@ -4133,12 +4126,12 @@ impl CompareSyncView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(p.text))
                             .whitespace_nowrap()
-                            .child(format!("Sync Script ({stmt_count} statements)")),
+                            .child(trf!("Sync Script ({statements} statements)", statements = stmt_count)),
                     )
                     .when(destructive_count > 0, |d| {
                         let (dfg, dbg) = destructive_chip_colors(p);
                         d.child(compact_pill(
-                            format!("{destructive_count} destructive"),
+                            trf!("{n} destructive", n = destructive_count),
                             dfg,
                             dbg,
                         ))
@@ -4146,7 +4139,7 @@ impl CompareSyncView {
                     .when(!validation_issues.is_empty(), |d| {
                         let (wfg, wbg) = warning_chip_colors(p);
                         d.child(compact_pill(
-                            format!("{} conflict(s)", validation_issues.len()),
+                            trf!("{n} conflict(s)", n = validation_issues.len()),
                             wfg,
                             wbg,
                         ))
@@ -4165,7 +4158,7 @@ impl CompareSyncView {
             .child(
                 ghost_button(
                     "compare-copy-sql",
-                    if self.copied_sql { "Copied" } else { "Copy SQL" },
+                    if self.copied_sql { tr("Copied") } else { tr("Copy SQL") },
                     Some(if self.copied_sql {
                         IconName::Check
                     } else {
@@ -4226,9 +4219,7 @@ impl CompareSyncView {
                                 div()
                                     .type_role(TypeRole::Secondary)
                                     .text_color(rgb(p.muted))
-                                    .child(format!(
-                                        "… {remaining} more statement(s) omitted from preview (Copy SQL, Open in Query, and Apply Sync use the full script)."
-                                    )),
+                                    .child(trf!("… {n} more statement(s) omitted from preview (Copy SQL, Open in Query, and Apply Sync use the full script).", n = remaining)),
                             )
                         })
                         .into_any_element()
@@ -4241,7 +4232,7 @@ impl CompareSyncView {
                 _ => div()
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
-                    .child("No statements selected — compare endpoints or adjust checkboxes above.")
+                    .child(tr("No statements selected — compare endpoints or adjust checkboxes above."))
                     .into_any_element(),
             };
 
@@ -4294,9 +4285,9 @@ impl CompareSyncView {
         let skipped = script.map_or(0, |s| s.skipped_unsupported);
 
         let summary = if skipped > 0 {
-            format!("{selected_count} selected · {stmt_count} statements · {skipped} unsupported")
+            trf!("{selected} selected · {statements} statements · {skipped} unsupported", selected = selected_count, statements = stmt_count, skipped = skipped)
         } else {
-            format!("{selected_count} selected · {stmt_count} statements")
+            trf!("{selected} selected · {statements} statements", selected = selected_count, statements = stmt_count)
         };
 
         let block_reason = self.apply_block();
@@ -4307,9 +4298,9 @@ impl CompareSyncView {
             script,
         );
         let apply_label = if self.session.applying {
-            "Applying…"
+            tr("Applying…")
         } else {
-            "Apply Sync…"
+            tr("Apply Sync…")
         };
         let measured = f32::from(self.toolbar_width.get());
         let (open_in_menu, apply_in_menu) =
@@ -4317,7 +4308,7 @@ impl CompareSyncView {
         let apply_label_menu = apply_label;
         let apply_blocked = block_reason.is_some();
         let weak_more = cx.entity().downgrade();
-        let more_menu = icon_button("compare-footer-more", IconName::Ellipsis, "More actions")
+        let more_menu = icon_button("compare-footer-more", IconName::Ellipsis, tr("More actions"))
             .size(ButtonSize::IconSm)
             .flex_none()
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
@@ -4334,7 +4325,7 @@ impl CompareSyncView {
                 }
                 let w = weak_more.clone();
                 menu.item(
-                    MenuItem::new("Open in Query")
+                    MenuItem::new(tr("Open in Query"))
                         .icon(IconName::Code)
                         .disabled(!open_enabled)
                         .on_click(move |_, _, cx| {
@@ -4398,10 +4389,10 @@ impl CompareSyncView {
                     .gap_2()
                     .when(!open_in_menu, |d| {
                         d.child(
-                            ghost_button("compare-open-query", "Open in Query", Some(IconName::Code))
+                            ghost_button("compare-open-query", tr("Open in Query"), Some(IconName::Code))
                                 .size(ButtonSize::Compact)
                                 .disabled(!open_enabled)
-                                .tooltip("Open generated SQL in a Query tab on Target")
+                                .tooltip(tr("Open generated SQL in a Query tab on Target"))
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.open_in_query(cx);
                                 })),
@@ -4464,9 +4455,9 @@ impl CompareSyncView {
         let weak_apply = entity.downgrade();
 
         let confirm_btn = if is_prod || script.destructive_count > 0 {
-            danger_button("compare-confirm-apply", "Apply Sync", Some(IconName::Play)).size(ButtonSize::Dialog)
+            danger_button("compare-confirm-apply", tr("Apply Sync"), Some(IconName::Play)).size(ButtonSize::Dialog)
         } else {
-            primary_button("compare-confirm-apply", "Apply Sync", Some(IconName::Play)).size(ButtonSize::Dialog)
+            primary_button("compare-confirm-apply", tr("Apply Sync"), Some(IconName::Play)).size(ButtonSize::Dialog)
         }
         .disabled(!can_confirm)
         .on_click(move |_, window, cx| {
@@ -4532,7 +4523,7 @@ impl CompareSyncView {
                     .child(
                         div()
                             .text_color(rgb(p.text))
-                            .child(format!("Statements to execute: {}", script.statements.len())),
+                            .child(trf!("Statements to execute: {n}", n = script.statements.len())),
                     )
                     .child(
                         div()
@@ -4580,10 +4571,7 @@ impl CompareSyncView {
                             div()
                                 .type_role(TypeRole::Body)
                                 .text_color(rgb(p.text))
-                                .child(format!(
-                                    "Includes {} destructive DROP/DELETE statement(s). Verify before applying.",
-                                    script.destructive_count
-                                )),
+                                .child(trf!("Includes {n} destructive DROP/DELETE statement(s). Verify before applying.", n = script.destructive_count)),
                         ),
                 )
             })
@@ -4608,15 +4596,13 @@ impl CompareSyncView {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(fg))
                                 .child(Icon::new(IconName::TriangleAlert).size(px(13.)))
-                                .child("Production target confirmation"),
+                                .child(tr("Production target confirmation")),
                         )
                         .child(
                             div()
                                 .type_role(TypeRole::Body)
                                 .text_color(rgb(p.text))
-                                .child(format!(
-                                    "Type \"{expected_db}\" to enable Apply Sync:"
-                                )),
+                                .child(trf!("Type \"{database}\" to enable Apply Sync:", database = expected_db)),
                         )
                         .child(
                             div()
@@ -4634,7 +4620,7 @@ impl CompareSyncView {
             .items_center()
             .gap_2()
             .child(
-                ghost_button("compare-confirm-cancel", "Cancel", None)
+                ghost_button("compare-confirm-cancel", tr("Cancel"), None)
                     .size(ButtonSize::Dialog)
                     .disabled(self.session.applying)
                     .track_focus(&self.confirm_cancel_focus)
@@ -4660,7 +4646,7 @@ impl CompareSyncView {
                             .ok();
                     }
                 },
-                "Apply Sync to Target?",
+                tr("Apply Sync to Target?"),
                 None,
                 body,
                 None,
@@ -4680,18 +4666,29 @@ impl CompareSyncView {
                 rows_affected,
                 elapsed_ms,
             } => {
-                let stmt_word = if *statements_executed == 1 {
-                    "statement"
-                } else {
-                    "statements"
+                let title = match (*statements_executed, *rows_affected) {
+                    (1, 1) => trf!("Applied 1 statement (1 row) in {ms} ms", ms = elapsed_ms),
+                    (1, rows) => trf!(
+                        "Applied 1 statement ({rows} rows) in {ms} ms",
+                        rows = rows,
+                        ms = elapsed_ms
+                    ),
+                    (statements, 1) => trf!(
+                        "Applied {statements} statements (1 row) in {ms} ms",
+                        statements = statements,
+                        ms = elapsed_ms
+                    ),
+                    (statements, rows) => trf!(
+                        "Applied {statements} statements ({rows} rows) in {ms} ms",
+                        statements = statements,
+                        rows = rows,
+                        ms = elapsed_ms
+                    ),
                 };
-                let row_word = if *rows_affected == 1 { "row" } else { "rows" };
                 (
                     IconName::CircleCheck,
                     p.success,
-                    format!(
-                        "Applied {statements_executed} {stmt_word} ({rows_affected} {row_word}) in {elapsed_ms} ms"
-                    ),
+                    title,
                     None,
                     true,
                 )
@@ -4702,16 +4699,16 @@ impl CompareSyncView {
                 wrap_tx,
             } => {
                 let rollback_note = if *rolled_back {
-                    "Rolled back — no changes committed."
+                    tr("Rolled back — no changes committed.")
                 } else if !*wrap_tx {
-                    "MySQL/MariaDB DDL commits implicitly per statement — earlier statements may have committed."
+                    tr("MySQL/MariaDB DDL commits implicitly per statement — earlier statements may have committed.")
                 } else {
-                    "Changes were not committed."
+                    tr("Changes were not committed.")
                 };
                 (
                     IconName::CircleAlert,
                     p.danger,
-                    "Sync failed".to_string(),
+                    tr("Sync failed").to_string(),
                     Some(format!("{message}\n{rollback_note}")),
                     false,
                 )
@@ -4765,7 +4762,7 @@ impl CompareSyncView {
                 )
                 .when(show_recompare, |d| {
                     d.child(
-                        ghost_button("compare-toast-recompare", "Re-compare", Some(IconName::RefreshCw))
+                        ghost_button("compare-toast-recompare", tr("Re-compare"), Some(IconName::RefreshCw))
                             .flex_none()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.dismiss_toast(cx);
@@ -4774,7 +4771,7 @@ impl CompareSyncView {
                     )
                 })
                 .child(
-                    icon_button("compare-toast-close", IconName::Close, "Dismiss")
+                    icon_button("compare-toast-close", IconName::Close, tr("Dismiss"))
                         .size(ButtonSize::IconSm)
                         .flex_none()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -4855,20 +4852,20 @@ impl Render for CompareSyncView {
                                 .type_role(TypeRole::Secondary)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(p.muted))
-                                .child("Save preset:"),
+                                .child(tr("Save preset:")),
                         )
                         .child(div().w(px(260.)).child(
                             Input::new(&self.preset_name_input).manta_input(InputSize::Regular),
                         ))
                         .child(
-                            primary_button("cmp-preset-save-ok", "Save", Some(IconName::Check))
+                            primary_button("cmp-preset-save-ok", tr("Save"), Some(IconName::Check))
                                 .disabled(name_empty)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.commit_save_preset(cx);
                                 })),
                         )
                         .child(
-                            ghost_button("cmp-preset-save-cancel", "Cancel", None)
+                            ghost_button("cmp-preset-save-cancel", tr("Cancel"), None)
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.saving_preset = false;
                                     this.focus.focus(window, cx);
@@ -5458,10 +5455,10 @@ mod helpers {
 
     pub(super) fn status_label(status: DiffStatus) -> &'static str {
         match status {
-            DiffStatus::OnlySource => "Only in Source",
-            DiffStatus::Different => "Different",
-            DiffStatus::OnlyTarget => "Only in Target",
-            DiffStatus::Identical => "Identical",
+            DiffStatus::OnlySource => tr("Only in Source"),
+            DiffStatus::Different => tr("Different"),
+            DiffStatus::OnlyTarget => tr("Only in Target"),
+            DiffStatus::Identical => tr("Identical"),
         }
     }
 
@@ -5595,19 +5592,19 @@ mod helpers {
 
     pub(super) fn apply_block_message(reason: ApplyBlockReason) -> &'static str {
         match reason {
-            ApplyBlockReason::CompareRunning => "Comparison in progress…",
-            ApplyBlockReason::ApplyRunning => "Applying sync…",
-            ApplyBlockReason::NoTarget => "Select a Target connection",
-            ApplyBlockReason::NoTargetDatabase => "Select a Target database",
-            ApplyBlockReason::TargetReadOnly => "Target is Read-Only",
-            ApplyBlockReason::CrossEngineSchemaReadOnly => "Cross-engine schema sync disabled",
+            ApplyBlockReason::CompareRunning => tr("Comparison in progress…"),
+            ApplyBlockReason::ApplyRunning => tr("Applying sync…"),
+            ApplyBlockReason::NoTarget => tr("Select a Target connection"),
+            ApplyBlockReason::NoTargetDatabase => tr("Select a Target database"),
+            ApplyBlockReason::TargetReadOnly => tr("Target is Read-Only"),
+            ApplyBlockReason::CrossEngineSchemaReadOnly => tr("Cross-engine schema sync disabled"),
             ApplyBlockReason::RowsTruncated => {
-                "Truncated at 50,000 rows — add a WHERE filter to apply sync"
+                tr("Truncated at 50,000 rows — add a WHERE filter to apply sync")
             }
             ApplyBlockReason::ValidationIssues => {
-                "Resolve validation conflicts before applying sync"
+                tr("Resolve validation conflicts before applying sync")
             }
-            ApplyBlockReason::NoStatements => "No executable statements selected",
+            ApplyBlockReason::NoStatements => tr("No executable statements selected"),
         }
     }
 
@@ -5867,7 +5864,7 @@ mod helpers {
             let tbl_indices = filtered_schema_table_indices(diff, filters, query);
             if !tbl_indices.is_empty() {
                 rows.push(MasterRow::GroupHeader {
-                    label: "Tables",
+                    label: tr("Tables"),
                     count: tbl_indices.len(),
                 });
                 rows.extend(tbl_indices.into_iter().map(MasterRow::Table));
@@ -5888,7 +5885,7 @@ mod helpers {
                 .collect();
             if !view_indices.is_empty() {
                 rows.push(MasterRow::GroupHeader {
-                    label: "Views",
+                    label: tr("Views"),
                     count: view_indices.len(),
                 });
                 rows.extend(view_indices.into_iter().map(MasterRow::Object));
@@ -5909,7 +5906,7 @@ mod helpers {
                 .collect();
             if !routine_indices.is_empty() {
                 rows.push(MasterRow::GroupHeader {
-                    label: "Routines & Triggers",
+                    label: tr("Routines & Triggers"),
                     count: routine_indices.len(),
                 });
                 rows.extend(routine_indices.into_iter().map(MasterRow::Object));
@@ -5928,10 +5925,7 @@ mod helpers {
             .iter()
             .find(|c| c.id == preset.source.connection_id)
         else {
-            let msg = format!(
-                "Preset \"{}\": Source connection no longer exists.",
-                preset.name
-            );
+            let msg = trf!("Preset \"{preset}\": Source connection no longer exists.", preset = preset.name);
             session.compare_error = Some(msg.clone());
             return Err(msg);
         };
@@ -5939,10 +5933,7 @@ mod helpers {
             .iter()
             .find(|c| c.id == preset.target.connection_id)
         else {
-            let msg = format!(
-                "Preset \"{}\": Target connection no longer exists.",
-                preset.name
-            );
+            let msg = trf!("Preset \"{preset}\": Target connection no longer exists.", preset = preset.name);
             session.compare_error = Some(msg.clone());
             return Err(msg);
         };

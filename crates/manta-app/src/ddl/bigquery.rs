@@ -1,6 +1,7 @@
 //! Google BigQuery DDL dialect (backtick-quoted identifiers, Standard SQL types, honest
 //! `SchemaCapabilities`: no enforced PKs, auto-increment, indexes, or foreign keys).
 
+use crate::i18n::{mark, tr};
 use manta_core::engine_spec::DdlSyncGroup;
 use manta_drivers::sql_util::quote_ident;
 
@@ -12,7 +13,7 @@ use crate::compare::schema_diff::SchemaDiff;
 use crate::compare::schema_sql::{CompiledSyncScript, cross_engine_readonly_script};
 use crate::schema_edit::{ColumnDraft, SchemaCapabilities, SchemaEditorState};
 
-const NOTE_BIGQUERY_DDL: &str = "BigQuery DDL runs immediately (no transactional DDL)";
+const NOTE_BIGQUERY_DDL: &str = mark("BigQuery DDL runs immediately (no transactional DDL)");
 
 pub struct BigQueryDdl;
 
@@ -62,7 +63,7 @@ impl DdlDialect for BigQueryDdl {
     }
 
     fn ddl_note(&self) -> &'static str {
-        NOTE_BIGQUERY_DDL
+        tr(NOTE_BIGQUERY_DDL)
     }
 
     fn default_pk_type(&self) -> &'static str {
@@ -90,11 +91,11 @@ impl DdlDialect for BigQueryDdl {
     }
 
     fn alter_fk_locked_reason(&self) -> Option<&'static str> {
-        Some("BigQuery does not enforce foreign key constraints")
+        Some(tr("BigQuery does not enforce foreign key constraints"))
     }
 
     fn alter_fk_unsupported_reason(&self) -> Option<&'static str> {
-        Some("BigQuery does not enforce foreign key constraints")
+        Some(tr("BigQuery does not enforce foreign key constraints"))
     }
 
     fn build_create_table(

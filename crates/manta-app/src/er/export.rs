@@ -1,6 +1,7 @@
 //! GPUI-free ER Diagram export pipeline: standalone SVG, 2x PNG (`resvg` + embedded fonts),
 //! and Mermaid `erDiagram`.
 
+use crate::trf;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -496,7 +497,7 @@ pub fn render_png(svg: &str) -> Result<Vec<u8>, String> {
         ..Default::default()
     };
 
-    let tree = usvg::Tree::from_str(svg, &opt).map_err(|e| format!("SVG parse failed: {e}"))?;
+    let tree = usvg::Tree::from_str(svg, &opt).map_err(|e| trf!("SVG parse failed: {err}", err = e))?;
     let size = tree.size();
     let tree_w = size.width().max(1.0);
     let tree_h = size.height().max(1.0);
@@ -506,13 +507,13 @@ pub fn render_png(svg: &str) -> Result<Vec<u8>, String> {
     let px_h = ((tree_h * scale).ceil() as u32).clamp(1, MAX_PNG_DIM);
 
     let mut pixmap = tiny_skia::Pixmap::new(px_w, px_h)
-        .ok_or_else(|| format!("failed to allocate PNG pixmap ({px_w}x{px_h})"))?;
+        .ok_or_else(|| trf!("failed to allocate PNG pixmap ({width}x{height})", width = px_w, height = px_h))?;
     let transform = tiny_skia::Transform::from_scale(scale, scale);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
 
     pixmap
         .encode_png()
-        .map_err(|e| format!("PNG encode failed: {e}"))
+        .map_err(|e| trf!("PNG encode failed: {err}", err = e))
 }
 
 fn sanitize_mermaid_ident(raw: &str) -> String {

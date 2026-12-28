@@ -4,6 +4,8 @@
 //! then a [`Footer`]. The values are what the server's own `DUMP` gives, so only a server that
 //! knows their format can read them.
 
+use crate::i18n::{mark, tr};
+use crate::trf;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::File;
@@ -25,7 +27,7 @@ use manta_core::keyvalue::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{Restarts, check_primary, key_count};
+use super::{Restarts, check_primary};
 use crate::backup::{BackupError, BackupProgress, RestoreOptions, sibling_temp_path};
 use crate::grid::thousands;
 
@@ -53,7 +55,7 @@ const MODULE_VALUE: u8 = 7;
 
 pub(crate) const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 pub(crate) const NOT_A_BACKUP: &str =
-    "This is not a key-value backup made by Manta (.mkv.gz). It cannot be restored here.";
+    mark("This is not a key-value backup made by Manta (.mkv.gz). It cannot be restored here.");
 
 /// The first line of the file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -107,11 +109,11 @@ fn count(progress: &BackupProgress, entries: &[KvDumpEntry]) {
 
 /// `'a', 'b', 'c' and 2 more.` for `total` keys, of which `named` has the first ones.
 fn key_list(named: &[String], total: u64) -> String {
-    let more = match total - named.len() as u64 {
-        0 => ".".into(),
-        more => format!(" and {} more.", thousands(more)),
-    };
-    named.join(", ") + &more
+    let names = named.join(", ");
+    match total - named.len() as u64 {
+        0 => format!("{names}."),
+        more => trf!("{names} and {count} more.", names = names, count = thousands(more)),
+    }
 }
 
 /// The keys whose values a server with default settings does not accept in a restore.
@@ -136,14 +138,19 @@ impl TooLarge {
 
     /// What the user should know about these keys, if there are any.
     pub fn notice(&self) -> Option<String> {
-        (self.keys > 0).then(|| {
-            format!(
-                "{} with a value of more than 512 MiB: {} To restore them, the server needs a \
-                 higher proto-max-bulk-len.",
-                key_count(self.keys, false),
-                key_list(&self.named, self.keys)
-            )
-        })
+        let names = key_list(&self.named, self.keys);
+        match self.keys {
+            0 => None,
+            1 => Some(trf!(
+                "1 key with a value of more than 512 MiB: {names} To restore them, the server needs a higher proto-max-bulk-len.",
+                names = names,
+            )),
+            keys => Some(trf!(
+                "{count} keys with a value of more than 512 MiB: {names} To restore them, the server needs a higher proto-max-bulk-len.",
+                count = thousands(keys),
+                names = names,
+            )),
+        }
     }
 }
 
@@ -152,7 +159,7 @@ async fn blocking<T: Send + 'static>(
     job: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, BackupError> {
     let done = tokio::task::spawn_blocking(job).await;
-    done.unwrap_or_else(|e| Err(format!("Background task failed: {e}")))
+    done.unwrap_or_else(|e| Err(trf!("Background task failed: {err}", err = e)))
         .map_err(BackupError::Io)
 }
 
@@ -175,13 +182,13 @@ impl Drop for NewFile {
 }
 
 fn write_failed(e: impl std::fmt::Display) -> String {
-    format!("Cannot write the backup file: {e}")
+    trf!("Cannot write the backup file: {err}", err = e)
 }
 
 impl NewFile {
     fn create(target: PathBuf, header: &BackupHeader) -> Result<Self, String> {
         if target.is_dir() {
-            return Err(write_failed("the output file is a folder"));
+            return Err(write_failed(tr("the output file is a folder")));
         }
         let temp = sibling_temp_path(&target, "backup");
         let file = File::create_new(&temp).map_err(write_failed)?;
@@ -270,7 +277,7 @@ pub(crate) async fn back_up(
     let before = primary().await;
     let target = out.to_path_buf();
     let mut file = blocking(move || NewFile::create(target, &header)).await?;
-    progress.push_log("Reading keys…", &[]);
+    progress.push_log(tr("Reading keys…"), &[]);
 
     // shortcut: every key name stays in memory, because a scan can repeat a key. Use a file on disk
     // when the names of one database do not fit.
@@ -332,8 +339,8 @@ pub(crate) async fn back_up(
     // The later scans fail at a new primary, but not the values after the last scan.
     if before.is_some() && primary().await.is_some_and(|now| Some(now) != before) {
         return Err(BackupError::Io(
-            "another server has become the primary during the backup, so keys may be missing. \
-             Start the backup again"
+            tr("another server has become the primary during the backup, so keys may be missing. \
+             Start the backup again")
                 .into(),
         ));
     }
@@ -353,11 +360,11 @@ struct OpenFile {
 
 fn read_failed(e: io::Error) -> String {
     match e.kind() {
-        ErrorKind::UnexpectedEof => "The backup file is cut off.".into(),
+        ErrorKind::UnexpectedEof => tr("The backup file is cut off.").into(),
         ErrorKind::InvalidInput | ErrorKind::InvalidData => {
-            format!("The backup file is damaged: {e}.")
+            trf!("The backup file is damaged: {err}.", err = e)
         }
-        _ => format!("Cannot read the backup file: {e}"),
+        _ => trf!("Cannot read the backup file: {err}", err = e),
     }
 }
 
@@ -377,24 +384,21 @@ impl OpenFile {
             .map_err(read_failed)?
             .starts_with(&GZIP_MAGIC)
         {
-            return Err(NOT_A_BACKUP.into());
+            return Err(tr(NOT_A_BACKUP).into());
         }
         let mut lines = BufReader::new(GzDecoder::new(file));
         let mut line = Vec::new();
         let read = lines.by_ref().take(MAX_HEADER).read_until(b'\n', &mut line);
         read.map_err(|e| match e.kind() {
-            ErrorKind::InvalidInput | ErrorKind::InvalidData => NOT_A_BACKUP.into(),
+            ErrorKind::InvalidInput | ErrorKind::InvalidData => tr(NOT_A_BACKUP).into(),
             _ => read_failed(e),
         })?;
-        let format: Format = serde_json::from_slice(&line).map_err(|_| NOT_A_BACKUP)?;
+        let format: Format = serde_json::from_slice(&line).map_err(|_| tr(NOT_A_BACKUP))?;
         if format.manta_kv != FORMAT {
-            return Err(format!(
-                "The backup file has format {}. This version of Manta reads only format {FORMAT}.",
-                format.manta_kv
-            ));
+            return Err(trf!("The backup file has format {format}. This version of Manta reads only format {supported}.", format = format.manta_kv, supported = FORMAT));
         }
         let header = serde_json::from_slice(&line)
-            .map_err(|_| "The backup file is damaged: its first line cannot be read.")?;
+            .map_err(|_| tr("The backup file is damaged: its first line cannot be read."))?;
         Ok(Self {
             header,
             lines,
@@ -413,23 +417,28 @@ impl OpenFile {
             .read_until(b'\n', &mut line)
             .map_err(read_failed)?;
         if line.is_empty() {
-            return Err("The backup file is not complete: its last line is missing.".into());
+            return Err(tr("The backup file is not complete: its last line is missing.").into());
         }
         // Without the error of the parser, which can repeat a part of the line.
-        let damaged = || {
-            format!(
-                "The backup file is damaged after {}.",
-                key_count(self.keys, false)
-            )
+        let damaged = || match self.keys {
+            1 => tr("The backup file is damaged after 1 key.").to_string(),
+            keys => trf!("The backup file is damaged after {count} keys.", count = thousands(keys)),
         };
         if line.starts_with(br#"{"keys":"#) {
             let footer: Footer = serde_json::from_slice(&line).map_err(|_| damaged())?;
             if footer.keys != self.keys {
-                return Err(format!(
-                    "The backup file is damaged: it has {}, but should have {}.",
-                    key_count(self.keys, false),
-                    thousands(footer.keys)
-                ));
+                let expected = thousands(footer.keys);
+                return Err(match self.keys {
+                    1 => trf!(
+                        "The backup file is damaged: it has 1 key, but should have {expected}.",
+                        expected = expected,
+                    ),
+                    keys => trf!(
+                        "The backup file is damaged: it has {count} keys, but should have {expected}.",
+                        count = thousands(keys),
+                        expected = expected,
+                    ),
+                });
             }
             // Reading to the end of the gzip stream also checks its checksum.
             let text = self.lines.fill_buf().map_err(read_failed)?;
@@ -442,7 +451,7 @@ impl OpenFile {
                     .map_err(read_failed)?
                     .is_empty();
             if !ends {
-                return Err("The backup file is damaged: something follows its last line.".into());
+                return Err(tr("The backup file is damaged: something follows its last line.").into());
             }
             self.ended = true;
             return Ok(None);
@@ -526,7 +535,7 @@ pub async fn server_time(driver: &dyn DriverAdapter, database: &str) -> Result<u
     };
     let time = part(0).zip(part(1));
     time.map(|(secs, micros)| secs * 1000 + micros / 1000)
-        .ok_or_else(|| "the answer to TIME is not a time".into())
+        .ok_or_else(|| tr("the answer to TIME is not a time").into())
 }
 
 /// [`verify_file`] in the background. It ends when `cancel` is set or the future is dropped.
@@ -594,10 +603,10 @@ fn add_sample(samples: &mut Vec<KvDumpEntry>, entry: KvDumpEntry) {
 /// What the user should know before a restore of a file with `header` into a server of `engine`.
 pub fn file_notice(header: &BackupHeader, engine: &str, server_version: &str) -> Option<String> {
     let from = format!("{} {}", header.engine, header.server_version);
-    let refusal = "The server may refuse it.";
     if header.engine != engine {
-        return Some(format!(
-            "The file comes from another engine: {from}. {refusal}"
+        return Some(trf!(
+            "The file comes from another engine: {source}. The server may refuse it.",
+            source = from,
         ));
     }
     let release = |version: &str| {
@@ -605,8 +614,10 @@ pub fn file_notice(header: &BackupHeader, engine: &str, server_version: &str) ->
         Some((parts.next()??, parts.next()??))
     };
     (release(&header.server_version)? > release(server_version)?).then(|| {
-        format!(
-            "The file comes from a newer server: {from}. This one is {server_version}. {refusal}"
+        trf!(
+            "The file comes from a newer server: {source}. This one is {version}. The server may refuse it.",
+            source = from,
+            version = server_version,
         )
     })
 }
@@ -644,13 +655,17 @@ impl Restore {
         let mut lines = vec![why.into(), restore_text(&self.outcome, self.total)];
         let (unknown, sent) = self.unknown;
         if unknown > 0 {
-            // One node of a cluster may be silent while the others answer.
-            let of = match unknown < sent {
-                true => format!("{} of ", thousands(unknown as u64)),
-                false => String::new(),
-            };
-            let last = key_count(sent as u64, false);
-            lines.push(format!("The result of {of}the last {last} is unknown."));
+            let count = thousands(sent as u64);
+            lines.push(match sent {
+                // One node of a cluster may be silent while the others answer.
+                _ if unknown < sent => trf!(
+                    "The result of {unknown} of the last {count} keys is unknown.",
+                    unknown = thousands(unknown as u64),
+                    count = count,
+                ),
+                1 => tr("The result of the last 1 key is unknown.").into(),
+                _ => trf!("The result of the last {count} keys is unknown.", count = count),
+            });
         }
         lines.extend(self.cleared.map(String::from));
         BackupError::Incomplete {
@@ -660,34 +675,42 @@ impl Restore {
     }
 
     /// Like [`Self::stop`], when another server may have become the primary since the first change.
-    fn stop_at_new_primary(mut self, why: &MantaError) -> BackupError {
+    /// `told`: `why` is of [`check_primary`], so it says that changes may be lost.
+    fn stop_at_new_primary(mut self, why: &MantaError, told: bool) -> BackupError {
         self.cleared = self.cleared.map(|_| {
-            "The keys that the database had before were deleted, but the new primary may not know \
-             that: they may still be there."
+            tr("The keys that the database had before were deleted, but the new primary may not know \
+             that: they may still be there.")
         });
         let why = why.to_string();
         let mut text = format!("{}.", why.trim_end_matches('.'));
-        if !text.contains("may be lost") {
-            text += " Changes from the seconds before may be lost.";
+        // An error of the driver can say it too, always in English.
+        if !told && !text.contains("may be lost") {
+            text.push(' ');
+            text += tr("Changes from the seconds before may be lost.");
         }
         self.stop(false, text)
     }
 }
 
 fn restore_text(outcome: &KvRestoreOutcome, total: Option<u64>) -> String {
-    let mut text = match total {
-        Some(total) => {
-            format!(
-                "Restored {} of {}.",
-                thousands(outcome.restored),
-                key_count(total, false)
-            )
+    let count = thousands(outcome.restored);
+    let mut text = match (total, outcome.restored) {
+        (Some(1), _) => trf!("Restored {count} of 1 key.", count = count),
+        (Some(total), _) => {
+            trf!("Restored {count} of {total} keys.", count = count, total = thousands(total))
         }
-        None => format!("Restored {}.", key_count(outcome.restored, false)),
+        (None, 1) => tr("Restored 1 key.").into(),
+        (None, _) => trf!("Restored {count} keys.", count = count),
     };
     if outcome.skipped > 0 {
-        let skipped = key_count(outcome.skipped, false);
-        text += &format!(" Skipped {skipped}: they exist already or have expired.");
+        text.push(' ');
+        text += &match outcome.skipped {
+            1 => tr("Skipped 1 key: they exist already or have expired.").to_string(),
+            skipped => trf!(
+                "Skipped {count} keys: they exist already or have expired.",
+                count = thousands(skipped),
+            ),
+        };
     }
     if !outcome.failed.is_empty() {
         let named: Vec<String> = outcome
@@ -697,11 +720,12 @@ fn restore_text(outcome: &KvRestoreOutcome, total: Option<u64>) -> String {
             .map(|(key, why)| format!("'{}' ({})", key.display(), why.trim_end_matches('.')))
             .collect();
         let failed = outcome.failed.len() as u64;
-        text += &format!(
-            "\n{} failed: {}",
-            key_count(failed, false),
-            key_list(&named, failed)
-        );
+        let names = key_list(&named, failed);
+        text.push('\n');
+        text += &match failed {
+            1 => trf!("1 key failed: {names}", names = names),
+            _ => trf!("{count} keys failed: {names}", count = thousands(failed), names = names),
+        };
     }
     text
 }
@@ -753,26 +777,26 @@ async fn explain(driver: &dyn DriverAdapter, header: &BackupHeader, why: &str) -
         return format!("{why}.");
     }
     if !wrong_version(why) {
-        return format!("The server refused the data: {why}.");
+        return trf!("The server refused the data: {why}.", why = why);
     }
     let capabilities = driver.kv_capabilities().await;
-    let from = format!(
-        "The server cannot read the data of this file: {why}. The file comes from {} {}",
-        header.engine, header.server_version,
-    );
+    let from = format!("{} {}", header.engine, header.server_version);
     match capabilities {
         // The version is that of any node.
-        Ok(c) if c.topology == KvTopology::Cluster => format!(
-            "{from}. Every node of the cluster must be of the same engine with the same or a newer \
-             version."
+        Ok(c) if c.topology == KvTopology::Cluster => trf!(
+            "The server cannot read the data of this file: {why}. The file comes from {source}. Every node of the cluster must be of the same engine with the same or a newer version.",
+            why = why,
+            source = from,
         ),
         capabilities => {
             let engine = || (driver.engine().spec().label.into(), String::new());
             let (name, version) =
                 capabilities.map_or_else(|_| engine(), |c| (c.server_name, c.server_version));
-            format!(
-                "{from}, and this server is {name} {version}. Use a server of the same engine with \
-                 the same or a newer version."
+            trf!(
+                "The server cannot read the data of this file: {why}. The file comes from {source}, and this server is {server}. Use a server of the same engine with the same or a newer version.",
+                why = why,
+                source = from,
+                server = format!("{name} {version}"),
             )
         }
     }
@@ -798,7 +822,7 @@ async fn try_sample(
     let payload = KvBytes(sample.payload).to_token();
     let unanswered = |why: &str| {
         let why = why.trim_end_matches('.');
-        format!("The server could not be asked whether it can read the file: {why}.")
+        trf!("The server could not be asked whether it can read the file: {why}.", why = why)
     };
     let names = driver.kv_names_everywhere(database, name).await;
     for (name, node) in names.map_err(|e| unanswered(&e.to_string()))? {
@@ -810,7 +834,7 @@ async fn try_sample(
         let refused = matches!(e, MantaError::Driver(_)) || why.contains("NOPERM");
         // The driver says that the change may have been saved, but there is none.
         if !refused && why.contains(MAYBE_SAVED) {
-            why = "the connection was lost before it answered".into();
+            why = tr("the connection was lost before it answered").into();
         }
         if let Some(node) = node.filter(|node| !why.contains(node)) {
             why = format!("{} ({node})", why.trim_end_matches('.'));
@@ -846,8 +870,8 @@ pub(crate) async fn restore_while(
     cancel: &AtomicBool,
     check: impl Fn() -> Result<(), String>,
 ) -> Result<KvRestoreOutcome, BackupError> {
-    const CANCELLED: &str = "The restore was cancelled.";
-    progress.push_log("Checking the file…", &[]);
+    const CANCELLED: &str = mark("The restore was cancelled.");
+    progress.push_log(tr("Checking the file…"), &[]);
     // The number of expired keys is only for the dialog.
     let checked = check_file(input, 0, progress, cancel).await;
     let CheckedFile {
@@ -856,7 +880,7 @@ pub(crate) async fn restore_while(
         samples,
         last_expiry,
     } = checked.map_err(|e| match e {
-        BackupError::Cancelled => Restore::new(None).stop(true, CANCELLED),
+        BackupError::Cancelled => Restore::new(None).stop(true, tr(CANCELLED)),
         e => Restore::new(None).stop(false, e.to_string()),
     })?;
     let mut run = Restore::new(Some(keys));
@@ -875,53 +899,51 @@ pub(crate) async fn restore_while(
     restart(&progress.keys_total, keys);
 
     if opts.clean_before_restore {
-        progress.push_log("Asking the server whether it can read the file…", &[]);
+        progress.push_log(tr("Asking the server whether it can read the file…"), &[]);
         // `kv_restore` needs the time too, so a user who may not read it must keep their keys.
         let why = match server_time(driver, database).await {
             Ok(now) if keys == 0 || last_expiry > now => None,
             Ok(_) => {
-                Some("All keys of the file have expired, so there is nothing to restore.".into())
+                Some(tr("All keys of the file have expired, so there is nothing to restore.").into())
             }
             Err(why) => {
                 let why = why.trim_end_matches('.');
-                Some(format!(
-                    "The server could not be asked for its time: {why}."
-                ))
+                Some(trf!("The server could not be asked for its time: {why}.", why = why))
             }
         };
         if let Some(why) = why {
-            return Err(run.stop(false, format!("{why} No key was deleted.")));
+            return Err(run.stop(false, trf!("{why} No key was deleted.", why = why)));
         }
         for sample in samples {
             if let Err(why) = check() {
                 return Err(run.stop(false, why));
             }
             if let Err(why) = try_sample(driver, database, &header, sample).await {
-                return Err(run.stop(false, format!("{why} No key was deleted.")));
+                return Err(run.stop(false, trf!("{why} No key was deleted.", why = why)));
             }
         }
         if cancel.load(Ordering::Relaxed) {
-            return Err(run.stop(true, CANCELLED));
+            return Err(run.stop(true, tr(CANCELLED)));
         }
         if let Err(why) = check() {
             return Err(run.stop(false, why));
         }
         primary = match ask_primary().await {
             Ok(primary) => primary,
-            Err(why) => return Err(run.stop(false, format!("{why} No key was deleted."))),
+            Err(why) => return Err(run.stop(false, trf!("{why} No key was deleted.", why = why))),
         };
-        progress.push_log("Deleting all keys…", &[]);
+        progress.push_log(tr("Deleting all keys…"), &[]);
         if let Err(e) = driver.execute_write(database, "FLUSHDB ASYNC").await {
             let why = e.to_string();
             run.cleared = why
                 .contains(MAYBE_SAVED)
-                .then_some("All keys that the database had may have been deleted.");
+                .then_some(tr("All keys that the database had may have been deleted."));
             let why = why.trim_end_matches('.');
-            return Err(run.stop(false, format!("The keys could not be deleted: {why}.")));
+            return Err(run.stop(false, trf!("The keys could not be deleted: {why}.", why = why)));
         }
-        run.cleared = Some("The keys that the database had before were deleted.");
+        run.cleared = Some(tr("The keys that the database had before were deleted."));
         if let Err(e) = check_primary(driver, database, &primary).await {
-            return Err(run.stop_at_new_primary(&e));
+            return Err(run.stop_at_new_primary(&e, true));
         }
     } else {
         // They can be large, and nothing asks about them.
@@ -932,10 +954,10 @@ pub(crate) async fn restore_while(
         };
     }
 
-    progress.push_log("Restoring keys…", &[]);
+    progress.push_log(tr("Restoring keys…"), &[]);
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return Err(run.stop(true, CANCELLED));
+            return Err(run.stop(true, tr(CANCELLED)));
         }
         let entries;
         (file, entries) = match file.read_batch().await {
@@ -959,7 +981,7 @@ pub(crate) async fn restore_while(
                     run.unknown = (entries.len(), entries.len());
                 }
                 if check_primary(driver, database, &primary).await.is_err() {
-                    return Err(run.stop_at_new_primary(&e));
+                    return Err(run.stop_at_new_primary(&e, false));
                 }
                 return Err(run.stop(false, format!("{}.", why.trim_end_matches('.'))));
             }
@@ -977,7 +999,7 @@ pub(crate) async fn restore_while(
             .cloned();
         run.outcome.failed.extend(failed);
         if let Err(e) = check_primary(driver, database, &primary).await {
-            return Err(run.stop_at_new_primary(&e));
+            return Err(run.stop_at_new_primary(&e, true));
         }
         if let Some((_, why)) = lost.into_iter().next() {
             return Err(run.stop(false, format!("{}.", why.trim_end_matches('.'))));

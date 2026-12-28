@@ -1,5 +1,7 @@
 //! Sequel Ace (and legacy Sequel Pro) importer (`Favorites.plist`).
 
+use crate::i18n::tr;
+use crate::trf;
 use std::path::{Path, PathBuf};
 
 use manta_core::connection::{ConnectionConfig, EngineKind, EnvTag, ResolvedSecrets, SshConfig, TlsConfig};
@@ -25,7 +27,7 @@ pub fn default_paths() -> Vec<PathBuf> {
 }
 
 pub fn parse_file(path: &Path) -> Result<ScanReport, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("cannot read file: {e}"))?;
+    let bytes = std::fs::read(path).map_err(|e| trf!("cannot read file: {err}", err = e))?;
     parse_bytes(&bytes)
 }
 
@@ -39,7 +41,7 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<ScanReport, String> {
         .and_then(PlistValue::as_array)
         .or_else(|| plist.get("Children").and_then(PlistValue::as_array))
         .or_else(|| plist.as_array())
-        .ok_or_else(|| "Sequel Ace Favorites.plist missing 'Favorites Root' / 'Children'".to_string())?;
+        .ok_or_else(|| tr("Sequel Ace Favorites.plist missing 'Favorites Root' / 'Children'").to_string())?;
 
     let mut folder_stack: Vec<String> = Vec::new();
     walk_nodes(children, &mut folder_stack, &mut report);
@@ -83,7 +85,7 @@ fn walk_nodes(nodes: &[PlistValue], folders: &mut Vec<String>, report: &mut Scan
         if conn_type == 1 {
             report.skipped.push(SkippedEntry {
                 name,
-                reason: "Unix socket connections are not supported".into(),
+                reason: tr("Unix socket connections are not supported").into(),
             });
             continue;
         }
@@ -95,7 +97,7 @@ fn walk_nodes(nodes: &[PlistValue], folders: &mut Vec<String>, report: &mut Scan
         else {
             report.skipped.push(SkippedEntry {
                 name,
-                reason: "Missing server host".into(),
+                reason: tr("Missing server host").into(),
             });
             continue;
         };

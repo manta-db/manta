@@ -1,5 +1,7 @@
 //! GPUI-free classification of what an edit changed, so the shell knows what to refresh.
 
+use crate::i18n::tr;
+use crate::trf;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineOptions};
 
 /// What differs between the saved config and the edited one.
@@ -144,14 +146,24 @@ pub struct DeleteImpact {
 
 /// The confirm dialog's message for `impact`.
 pub fn delete_message(impact: DeleteImpact) -> String {
-    let count =
-        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-    format!(
-        "This closes {}, stops {} and rejects {}. The saved credentials are removed from the \
-         keyring.",
-        count(impact.tabs, "tab", "tabs"),
-        count(impact.agents, "agent", "agents"),
-        count(impact.pending, "pending approval", "pending approvals"),
+    let tabs = match impact.tabs {
+        1 => tr("1 tab").to_string(),
+        n => trf!("{n} tabs", n = n),
+    };
+    let agents = match impact.agents {
+        1 => tr("1 agent").to_string(),
+        n => trf!("{n} agents", n = n),
+    };
+    let approvals = match impact.pending {
+        1 => tr("1 pending approval").to_string(),
+        n => trf!("{n} pending approvals", n = n),
+    };
+    trf!(
+        "This closes {tabs}, stops {agents} and rejects {approvals}. The saved credentials are \
+         removed from the keyring.",
+        tabs = tabs,
+        agents = agents,
+        approvals = approvals
     )
 }
 
@@ -168,7 +180,7 @@ pub enum DeleteOutcome {
 pub fn delete_outcome(store_result: Result<(), String>) -> DeleteOutcome {
     match store_result {
         Ok(()) => DeleteOutcome::Removed,
-        Err(err) => DeleteOutcome::Failed(format!("Could not delete the connection: {err}")),
+        Err(err) => DeleteOutcome::Failed(trf!("Could not delete the connection: {err}", err = err)),
     }
 }
 

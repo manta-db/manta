@@ -1,6 +1,7 @@
 //! Domain dialect traits and exhaustive 3-state registration for database Backup/Restore and
 //! interactive external CLI terminals.
 
+use crate::i18n::tr;
 use std::path::Path;
 
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, ResolvedSecrets};
@@ -338,7 +339,7 @@ impl InteractiveCliDialect for SqliteCli {
     fn build_cli_command(&self, ctx: &mut CliCommandContext<'_>) -> Result<CommandSpec, String> {
         if ctx.secrets.sqlcipher_key.is_some() {
             return Err(
-                "Encrypted SQLCipher databases cannot be opened directly in standard `sqlite3`"
+                tr("Encrypted SQLCipher databases cannot be opened directly in standard `sqlite3`")
                     .into(),
             );
         }
@@ -346,7 +347,7 @@ impl InteractiveCliDialect for SqliteCli {
             .cfg
             .file_path
             .as_ref()
-            .ok_or_else(|| "SQLite connection has no database file path".to_string())?;
+            .ok_or_else(|| tr("SQLite connection has no database file path").to_string())?;
         let mut args = Vec::new();
         if ctx.cfg.access_mode == AccessMode::ReadOnly {
             args.push("-readonly".to_string());
@@ -589,7 +590,7 @@ impl InteractiveCliDialect for RedisCli {
     }
 
     fn read_only_refusal(&self) -> Option<&'static str> {
-        Some("This CLI has no read-only mode, so it is not available on a Read-Only connection.")
+        Some(tr("This CLI has no read-only mode, so it is not available on a Read-Only connection."))
     }
 
     fn build_cli_command(&self, ctx: &mut CliCommandContext<'_>) -> Result<CommandSpec, String> {
@@ -713,7 +714,7 @@ fn probe_restore_header(
         .unwrap_or_default();
     if lower_name.ends_with(".tar.gz") || lower_name.ends_with(".tgz") {
         return Err(
-            "Gzipped tarballs (.tar.gz / .tgz) are not supported; extract first or use .sql.gz / .dump"
+            tr("Gzipped tarballs (.tar.gz / .tgz) are not supported; extract first or use .sql.gz / .dump")
                 .into(),
         );
     }
@@ -723,7 +724,7 @@ fn probe_restore_header(
     let is_tar = header.len() >= 262 && &header[257..262] == b"ustar";
     if is_pgdmp || is_tar {
         if !accepts.pg_archive {
-            return Err("PostgreSQL archive files can only be restored into PostgreSQL".into());
+            return Err(tr("PostgreSQL archive files can only be restored into PostgreSQL").into());
         }
         return Ok(RestoreFormat::PgArchive);
     }
@@ -731,7 +732,7 @@ fn probe_restore_header(
     // 2. SQLite binary database file (`SQLite format 3\0`).
     if header.len() >= 16 && &header[..16] == SQLITE_MAGIC {
         if !accepts.sqlite_file {
-            return Err("SQLite database files can only be restored into SQLite".into());
+            return Err(tr("SQLite database files can only be restored into SQLite").into());
         }
         return Ok(RestoreFormat::SqliteFile);
     }
@@ -745,18 +746,18 @@ fn probe_restore_header(
             return Ok(RestoreFormat::DuckDbFile);
         }
         if header.contains(&0) || is_duck_ext {
-            return Err("DuckDB database files can only be restored into DuckDB".into());
+            return Err(tr("DuckDB database files can only be restored into DuckDB").into());
         }
     }
 
     // 3b. MongoDB archive magic header.
     if is_mongo_archive_magic(header) {
-        return Err("MongoDB archive files can only be restored into MongoDB".into());
+        return Err(tr("MongoDB archive files can only be restored into MongoDB").into());
     }
 
     if !accepts.sql_scripts {
         return Err(
-            "File does not have a valid DuckDB database header (expected DUCK magic at bytes 8..12)"
+            tr("File does not have a valid DuckDB database header (expected DUCK magic at bytes 8..12)")
                 .into(),
         );
     }
@@ -768,16 +769,16 @@ fn probe_restore_header(
 
     // 5. Guard against incompatible extensions or binary files being treated as plain SQL.
     if lower_name.ends_with(".dump") || lower_name.ends_with(".backup") || lower_name.ends_with(".tar") {
-        return Err("File does not have a valid PostgreSQL archive header".into());
+        return Err(tr("File does not have a valid PostgreSQL archive header").into());
     }
     if lower_name.ends_with(".db") || lower_name.ends_with(".sqlite") || lower_name.ends_with(".sqlite3") {
-        return Err("File does not have a valid SQLite 3 database header".into());
+        return Err(tr("File does not have a valid SQLite 3 database header").into());
     }
     if is_duck_ext {
-        return Err("File does not have a valid DuckDB database header".into());
+        return Err(tr("File does not have a valid DuckDB database header").into());
     }
     if header.contains(&0) {
-        return Err("File appears to be binary and is not a recognized backup archive".into());
+        return Err(tr("File appears to be binary and is not a recognized backup archive").into());
     }
 
     Ok(RestoreFormat::SqlPlain)
@@ -843,7 +844,7 @@ impl BackupDialect for PostgresBackup {
 
     fn restore_clean_label(&self, format: RestoreFormat) -> Option<&'static str> {
         (format == RestoreFormat::PgArchive)
-            .then_some("Clean existing objects before restore (--clean --if-exists)")
+            .then_some(tr("Clean existing objects before restore (--clean --if-exists)"))
     }
 
     fn supports_restore_single_transaction(&self, format: RestoreFormat) -> bool {
@@ -956,12 +957,12 @@ impl BackupDialect for SqliteBackup {
     }
 
     fn built_in_engine_label(&self) -> Option<&'static str> {
-        Some("SQLite native engine (built-in — no external CLI required)")
+        Some(tr("SQLite native engine (built-in — no external CLI required)"))
     }
 
     fn restore_clean_label(&self, format: RestoreFormat) -> Option<&'static str> {
         matches!(format, RestoreFormat::SqlPlain | RestoreFormat::SqlGzip)
-            .then_some("Start from a clean empty database (replaces all tables)")
+            .then_some(tr("Start from a clean empty database (replaces all tables)"))
     }
 }
 
@@ -1002,7 +1003,7 @@ impl BackupDialect for DuckDbBackup {
     }
 
     fn built_in_engine_label(&self) -> Option<&'static str> {
-        Some("DuckDB native engine (built-in — no external CLI required)")
+        Some(tr("DuckDB native engine (built-in — no external CLI required)"))
     }
 
     fn supports_restore_stop_on_error(&self, _format: RestoreFormat) -> bool {
@@ -1038,20 +1039,20 @@ impl BackupDialect for MongoBackup {
             .unwrap_or_default();
         if lower_name.ends_with(".tar.gz") || lower_name.ends_with(".tgz") {
             return Err(
-                "Gzipped tarballs (.tar.gz / .tgz) are not supported; use a mongodump .archive or .archive.gz file"
+                tr("Gzipped tarballs (.tar.gz / .tgz) are not supported; use a mongodump .archive or .archive.gz file")
                     .into(),
             );
         }
         if (header.len() >= 5 && &header[..5] == b"PGDMP")
             || (header.len() >= 262 && &header[257..262] == b"ustar")
         {
-            return Err("PostgreSQL archive files cannot be restored into MongoDB".into());
+            return Err(tr("PostgreSQL archive files cannot be restored into MongoDB").into());
         }
         if header.len() >= 16 && &header[..16] == SQLITE_MAGIC {
-            return Err("SQLite database files cannot be restored into MongoDB".into());
+            return Err(tr("SQLite database files cannot be restored into MongoDB").into());
         }
         if is_duckdb_magic(header) {
-            return Err("DuckDB database files cannot be restored into MongoDB".into());
+            return Err(tr("DuckDB database files cannot be restored into MongoDB").into());
         }
         if header.len() >= 2 && header[0] == 0x1f && header[1] == 0x8b {
             return Ok(RestoreFormat::MongoArchiveGzip);
@@ -1060,7 +1061,7 @@ impl BackupDialect for MongoBackup {
             return Ok(RestoreFormat::MongoArchive);
         }
         Err(
-            "File does not have a valid MongoDB archive header (expected .archive or .archive.gz)"
+            tr("File does not have a valid MongoDB archive header (expected .archive or .archive.gz)")
                 .into(),
         )
     }
@@ -1099,7 +1100,7 @@ impl BackupDialect for MongoBackup {
     }
 
     fn restore_clean_label(&self, _format: RestoreFormat) -> Option<&'static str> {
-        Some("Drop existing collections before restore (--drop)")
+        Some(tr("Drop existing collections before restore (--drop)"))
     }
 }
 
@@ -1130,7 +1131,7 @@ impl BackupDialect for KeyValueBackup {
         }
         // Names the engine that a binary file belongs to.
         probe_restore_header(header, path, ProbeAccepts::SQL)?;
-        Err(NOT_A_BACKUP.into())
+        Err(tr(NOT_A_BACKUP).into())
     }
 
     fn build_backup_command(&self, _ctx: &mut BackupCommandContext<'_>) -> Result<CommandSpec, String> {
@@ -1145,21 +1146,21 @@ impl BackupDialect for KeyValueBackup {
     }
 
     fn built_in_engine_label(&self) -> Option<&'static str> {
-        Some("Built-in backup of all keys (no external CLI required)")
+        Some(tr("Built-in backup of all keys (no external CLI required)"))
     }
 
     fn backup_note(&self) -> Option<&'static str> {
-        Some("Keys that change during the backup may be saved at different moments.")
+        Some(tr("Keys that change during the backup may be saved at different moments."))
     }
 
     fn restore_clean_label(&self, _format: RestoreFormat) -> Option<&'static str> {
-        Some("Delete all keys of this database before the restore")
+        Some(tr("Delete all keys of this database before the restore"))
     }
 
     fn restore_clean_note(&self) -> Option<&'static str> {
         Some(
-            "Manta first asks the server whether it can read the file. After that, all keys are \
-             deleted. They are gone even if the restore fails later.",
+            tr("Manta first asks the server whether it can read the file. After that, all keys are \
+             deleted. They are gone even if the restore fails later."),
         )
     }
 

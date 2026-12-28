@@ -1,5 +1,6 @@
 //! Format-dispatching writer and the sample preview.
 
+use crate::i18n::tr;
 use std::io::{self, Write};
 
 use manta_core::driver::{ColumnInfo, Value};
@@ -70,7 +71,7 @@ pub const PREVIEW_LINE_CHARS: usize = 300;
 pub fn preview(mut writer: RowWriter, columns: &[ColumnInfo], rows: &[Vec<Value>]) -> String {
     if matches!(writer, RowWriter::Xlsx(_)) {
         let body = preview(RowWriter::Markdown(MarkdownWriter), columns, rows);
-        return format!("Excel workbook (.xlsx) · sheet \"Data\"\n{body}");
+        return format!("{}\n{body}", tr("Excel workbook (.xlsx) · sheet \"Data\""));
     }
     if matches!(writer, RowWriter::Parquet(_)) {
         let body = preview(RowWriter::Markdown(MarkdownWriter), columns, rows);

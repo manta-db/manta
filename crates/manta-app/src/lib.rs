@@ -28,6 +28,7 @@ pub mod grid_copy;
 pub mod grid_filter;
 pub mod grid_scroll;
 pub mod history;
+pub mod i18n;
 pub mod import;
 pub mod keyvalue;
 pub mod layout;

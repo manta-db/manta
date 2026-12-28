@@ -4,6 +4,7 @@
 //! resize edges come from gpui-component's `window_border`, which its `Root` draws around the
 //! window.
 
+use manta_app::i18n::tr;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::tooltip::Tooltip;
@@ -142,9 +143,9 @@ pub fn window_controls(chrome: ChromeLayout, window: &Window, cx: &App) -> Div {
             .child(Icon::new(icon).size(px(14.)))
     };
     let (max_icon, max_tip) = if maximized {
-        (IconName::WindowRestore, "Restore")
+        (IconName::WindowRestore, tr("Restore"))
     } else {
-        (IconName::WindowMaximize, "Maximize")
+        (IconName::WindowMaximize, tr("Maximize"))
     };
     div()
         .flex()
@@ -154,7 +155,7 @@ pub fn window_controls(chrome: ChromeLayout, window: &Window, cx: &App) -> Div {
             d.child(control(
                 "window-minimize",
                 IconName::WindowMinimize,
-                "Minimize",
+                tr("Minimize"),
                 WindowControlArea::Min,
                 false,
                 |w| w.minimize_window(),
@@ -173,7 +174,7 @@ pub fn window_controls(chrome: ChromeLayout, window: &Window, cx: &App) -> Div {
         .child(control(
             "window-close",
             IconName::WindowClose,
-            "Close",
+            tr("Close"),
             WindowControlArea::Close,
             true,
             |w| w.remove_window(),

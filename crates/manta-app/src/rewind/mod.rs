@@ -4,6 +4,8 @@
 pub mod crypto;
 pub mod store;
 
+use crate::i18n::tr;
+use crate::trf;
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Local, TimeZone};
@@ -43,28 +45,25 @@ impl RewindSnapshotMeta {
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
         if self.update_count > 0 {
-            parts.push(format!(
-                "{} {}",
-                self.update_count,
-                if self.update_count == 1 { "update" } else { "updates" }
-            ));
+            parts.push(match self.update_count {
+                1 => tr("1 update").to_string(),
+                count => trf!("{count} updates", count = count),
+            });
         }
         if self.delete_count > 0 {
-            parts.push(format!(
-                "{} {}",
-                self.delete_count,
-                if self.delete_count == 1 { "delete" } else { "deletes" }
-            ));
+            parts.push(match self.delete_count {
+                1 => tr("1 delete").to_string(),
+                count => trf!("{count} deletes", count = count),
+            });
         }
         if self.insert_count > 0 {
-            parts.push(format!(
-                "{} {}*",
-                self.insert_count,
-                if self.insert_count == 1 { "insert" } else { "inserts" }
-            ));
+            parts.push(match self.insert_count {
+                1 => format!("{}*", tr("1 insert")),
+                count => format!("{}*", trf!("{count} inserts", count = count)),
+            });
         }
         if parts.is_empty() {
-            "No rewindable changes".into()
+            tr("No rewindable changes").into()
         } else {
             parts.join(" · ")
         }
@@ -131,11 +130,11 @@ impl DriftState {
 
     pub fn badge(&self) -> &'static str {
         match self {
-            Self::Clean => "Clean",
-            Self::Drifted { .. } => "Drifted",
-            Self::AlreadyRestored => "Restored",
-            Self::RowMissing => "Missing",
-            Self::PkConflict => "PK exists",
+            Self::Clean => tr("Clean"),
+            Self::Drifted { .. } => tr("Drifted"),
+            Self::AlreadyRestored => tr("Restored"),
+            Self::RowMissing => tr("Missing"),
+            Self::PkConflict => tr("PK exists"),
         }
     }
 }
@@ -668,7 +667,7 @@ pub fn format_value_short(v: &Value, max_chars: usize) -> String {
         Value::Bool(b) => return b.to_string(),
         Value::Int(i) => return i.to_string(),
         Value::Float(f) => return f.to_string(),
-        Value::Bytes(b) => return format!("<{} bytes>", b.len()),
+        Value::Bytes(b) => return format!("<{}>", trf!("{count} bytes", count = b.len())),
         Value::Text(s) => s.replace('\n', " "),
         Value::Json(j) => j.to_string(),
     };
@@ -682,7 +681,7 @@ pub fn format_value_short(v: &Value, max_chars: usize) -> String {
 /// Formats a snapshot timestamp (`created_at_ms`) relative to `now_ms`.
 pub fn format_snapshot_time(created_at_ms: u64, now_ms: u64) -> String {
     let Some(dt) = Local.timestamp_millis_opt(created_at_ms as i64).single() else {
-        return "Unknown time".into();
+        return tr("Unknown time").into();
     };
     let Some(now_dt): Option<DateTime<Local>> = Local.timestamp_millis_opt(now_ms as i64).single()
     else {
@@ -691,9 +690,9 @@ pub fn format_snapshot_time(created_at_ms: u64, now_ms: u64) -> String {
     let today = now_dt.date_naive();
     let d = dt.date_naive();
     if d == today {
-        format!("Today, {}", dt.format("%H:%M:%S"))
+        trf!("Today, {time}", time = dt.format("%H:%M:%S"))
     } else if today.signed_duration_since(d).num_days() == 1 {
-        format!("Yesterday, {}", dt.format("%H:%M"))
+        trf!("Yesterday, {time}", time = dt.format("%H:%M"))
     } else {
         dt.format("%b %d, %H:%M").to_string()
     }

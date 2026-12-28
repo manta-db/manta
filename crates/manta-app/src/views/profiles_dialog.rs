@@ -1,6 +1,8 @@
 //! Modal dialog for reusable Credential Profiles (Env, File, Command, 1Password CLI `op`,
 //! HashiCorp Vault) and reusable SSH Tunnel Profiles, plus `$ENV_VAR` reference.
 
+use manta_app::i18n::{mark, tr};
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _, checkbox_sized};
 use std::collections::HashMap;
@@ -51,21 +53,21 @@ impl CredKind {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Env => "Env Var",
-            Self::File => "File",
-            Self::Command => "Command",
+            Self::Env => mark("Env Var"),
+            Self::File => mark("File"),
+            Self::Command => mark("Command"),
             Self::OnePassword => "1Password",
-            Self::Vault => "Vault",
+            Self::Vault => mark("Vault"),
         }
     }
 
     fn arg_label(self) -> &'static str {
         match self {
-            Self::Env => "Environment variable name",
-            Self::File => "Secret file path",
-            Self::Command => "Shell command",
-            Self::OnePassword => "1Password secret reference",
-            Self::Vault => "Vault secret path",
+            Self::Env => tr("Environment variable name"),
+            Self::File => tr("Secret file path"),
+            Self::Command => tr("Shell command"),
+            Self::OnePassword => tr("1Password secret reference"),
+            Self::Vault => tr("Vault secret path"),
         }
     }
 
@@ -122,27 +124,27 @@ impl ProfilesDialog {
         let path = default_profiles_path();
         let data = path.as_deref().map(ProfilesData::load).unwrap_or_default();
         let cred_name = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Profile name (e.g. Prod Vault)")
+            InputState::new(window, cx).placeholder(tr("Profile name (e.g. Prod Vault)"))
         });
         let cred_arg =
             cx.new(|cx| InputState::new(window, cx).placeholder(CredKind::Env.arg_placeholder()));
         let cred_vault_field = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Vault field (default: password)")
+            InputState::new(window, cx).placeholder(tr("Vault field (default: password)"))
         });
         let ssh_name = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Profile name (e.g. Prod Bastion)")
+            InputState::new(window, cx).placeholder(tr("Profile name (e.g. Prod Bastion)"))
         });
         let ssh_host = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("bastion.example.com or $SSH_HOST")
+            InputState::new(window, cx).placeholder(tr("bastion.example.com or $SSH_HOST"))
         });
         let ssh_port = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("22");
             s.set_value("22", window, cx);
             s
         });
-        let ssh_user = cx.new(|cx| InputState::new(window, cx).placeholder("ubuntu or $USER"));
+        let ssh_user = cx.new(|cx| InputState::new(window, cx).placeholder(tr("ubuntu or $USER")));
         let ssh_key_path =
-            cx.new(|cx| InputState::new(window, cx).placeholder("~/.ssh/id_ed25519 (optional)"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("~/.ssh/id_ed25519 (optional)")));
 
         Self {
             tab: ProfilesTab::Credentials,
@@ -187,11 +189,11 @@ impl ProfilesDialog {
 
     fn persist(&mut self) -> bool {
         let Some(ref p) = self.path else {
-            self.status = Some((true, "Unable to determine profiles storage path".into()));
+            self.status = Some((true, tr("Unable to determine profiles storage path").into()));
             return false;
         };
         if let Err(e) = self.data.save(p) {
-            self.status = Some((true, format!("Failed to save profiles: {e}")));
+            self.status = Some((true, trf!("Failed to save profiles: {err}", err = e)));
             return false;
         }
         true
@@ -251,7 +253,7 @@ impl ProfilesDialog {
         let name = self.cred_name.read(cx).value().trim().to_string();
         let arg = self.cred_arg.read(cx).value().trim().to_string();
         if name.is_empty() || arg.is_empty() {
-            self.status = Some((true, "Enter both a profile name and secret source".into()));
+            self.status = Some((true, tr("Enter both a profile name and secret source").into()));
             cx.notify();
             return;
         }
@@ -303,13 +305,13 @@ impl ProfilesDialog {
         };
 
         if self.persist() {
-            let verb = if updated_id.is_some() {
-                "Updated"
+            let status = if updated_id.is_some() {
+                trf!("Updated credential profile '{name}'", name = name)
             } else {
-                "Saved"
+                trf!("Saved credential profile '{name}'", name = name)
             };
             self.clear_cred_form(window, cx);
-            self.status = Some((false, format!("{verb} credential profile '{name}'")));
+            self.status = Some((false, status));
             if let Some(id) = updated_id {
                 cx.emit(ProfilesDialogEvent::ProfileUpdated(id));
             }
@@ -326,7 +328,7 @@ impl ProfilesDialog {
         };
         let prof_id = prof.id.clone();
         self.testing_id = Some(prof_id.clone());
-        self.status = Some((false, format!("Testing '{}'…", prof.name)));
+        self.status = Some((false, trf!("Testing '{name}'…", name = prof.name)));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -340,9 +342,9 @@ impl ProfilesDialog {
                 d.status = match res {
                     Ok(val) => Some((
                         false,
-                        format!("'{}' resolved ({} chars)", prof.name, val.len()),
+                        trf!("'{name}' resolved ({count} chars)", name = prof.name, count = val.len()),
                     )),
-                    Err(err) => Some((true, format!("'{}' failed: {err}", prof.name))),
+                    Err(err) => Some((true, trf!("'{name}' failed: {err}", name = prof.name, err = err))),
                 };
                 cx.notify();
             });
@@ -366,7 +368,7 @@ impl ProfilesDialog {
         }
         self.confirm_delete_cred = None;
         if self.persist() {
-            self.status = Some((false, "Deleted credential profile".into()));
+            self.status = Some((false, tr("Deleted credential profile").into()));
             cx.emit(ProfilesDialogEvent::ProfileUpdated(id.to_string()));
         }
         cx.notify();
@@ -415,7 +417,7 @@ impl ProfilesDialog {
             .unwrap_or(22);
         let key_raw = self.ssh_key_path.read(cx).value().trim().to_string();
         if name.is_empty() || host.is_empty() || user.is_empty() {
-            self.status = Some((true, "Enter SSH profile name, host, and username".into()));
+            self.status = Some((true, tr("Enter SSH profile name, host, and username").into()));
             cx.notify();
             return;
         }
@@ -452,13 +454,13 @@ impl ProfilesDialog {
         };
 
         if self.persist() {
-            let verb = if updated_id.is_some() {
-                "Updated"
+            let status = if updated_id.is_some() {
+                trf!("Updated SSH profile '{name}'", name = name)
             } else {
-                "Saved"
+                trf!("Saved SSH profile '{name}'", name = name)
             };
             self.clear_ssh_form(window, cx);
-            self.status = Some((false, format!("{verb} SSH profile '{name}'")));
+            self.status = Some((false, status));
             if let Some(id) = updated_id {
                 cx.emit(ProfilesDialogEvent::ProfileUpdated(id));
             }
@@ -482,7 +484,7 @@ impl ProfilesDialog {
         }
         self.confirm_delete_ssh = None;
         if self.persist() {
-            self.status = Some((false, "Deleted SSH profile".into()));
+            self.status = Some((false, tr("Deleted SSH profile").into()));
             cx.emit(ProfilesDialogEvent::ProfileUpdated(id.to_string()));
         }
         cx.notify();
@@ -571,8 +573,8 @@ impl Render for ProfilesDialog {
                         }
                         cx.notify();
                     }))
-                    .child(Tab::new().label("Credential Profiles"))
-                    .child(Tab::new().label("SSH Tunnel Profiles")),
+                    .child(Tab::new().label(tr("Credential Profiles")))
+                    .child(Tab::new().label(tr("SSH Tunnel Profiles"))),
             );
 
         let content = match self.tab {
@@ -588,7 +590,7 @@ impl Render for ProfilesDialog {
                         div()
                             .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
-                            .child("Tip: Connection host, username, database, and SSH fields also expand $ENV_VAR and ${ENV_VAR:-fallback} automatically at connect time."),
+                            .child(tr("Tip: Connection host, username, database, and SSH fields also expand $ENV_VAR and ${ENV_VAR:-fallback} automatically at connect time.")),
                     )
                     .child(
                         div().flex().flex_wrap().gap_1p5().children(
@@ -596,7 +598,7 @@ impl Render for ProfilesDialog {
                                 let active = self.cred_kind == kind;
                                 ghost_button(
                                     SharedString::from(format!("cred-kind-{}", kind.label())),
-                                    kind.label(),
+                                    tr(kind.label()),
                                     None,
                                 )
                                 .selected(active)
@@ -615,7 +617,7 @@ impl Render for ProfilesDialog {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(field_label("Profile name", p.text))
+                            .child(field_label(tr("Profile name"), p.text))
                             .child(Input::new(&self.cred_name).manta_input(InputSize::Regular)),
                     )
                     .child(
@@ -638,13 +640,13 @@ impl Render for ProfilesDialog {
                                         d.child(
                                             ghost_button(
                                                 "cred-file-browse",
-                                                "Browse…",
+                                                tr("Browse…"),
                                                 Some(IconName::FolderOpen),
                                             )
                                             .on_click(cx.listener(
                                                 move |this, _: &ClickEvent, window, cx| {
                                                     this.browse_path(
-                                                        "Select secret file",
+                                                        tr("Select secret file"),
                                                         cred_arg_entity.clone(),
                                                         window,
                                                         cx,
@@ -661,7 +663,7 @@ impl Render for ProfilesDialog {
                                 .flex()
                                 .flex_col()
                                 .gap_1()
-                                .child(field_label("Vault field", p.text))
+                                .child(field_label(tr("Vault field"), p.text))
                                 .child(
                                     Input::new(&self.cred_vault_field)
                                         .manta_input(InputSize::Regular),
@@ -676,9 +678,9 @@ impl Render for ProfilesDialog {
                                 primary_button(
                                     "add-cred-profile",
                                     if editing {
-                                        "Update Credential Profile"
+                                        tr("Update Credential Profile")
                                     } else {
-                                        "Add Credential Profile"
+                                        tr("Add Credential Profile")
                                     },
                                     Some(if editing { IconName::Check } else { IconName::Plus }),
                                 )
@@ -688,7 +690,7 @@ impl Render for ProfilesDialog {
                             )
                             .when(editing, |d| {
                                 d.child(
-                                    ghost_button("cancel-edit-cred", "Cancel Edit", None)
+                                    ghost_button("cancel-edit-cred", tr("Cancel Edit"), None)
                                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                             this.clear_cred_form(window, cx);
                                             cx.notify();
@@ -697,7 +699,7 @@ impl Render for ProfilesDialog {
                             }),
                     )
                     .child(section_label(
-                        "Saved credential profiles",
+                        tr("Saved credential profiles"),
                         Some(self.data.credential_profiles.len()),
                         cx,
                     ))
@@ -707,7 +709,7 @@ impl Render for ProfilesDialog {
                                 .py_3()
                                 .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
-                                .child("No saved credential profiles yet. Add one above to reuse across connections."),
+                                .child(tr("No saved credential profiles yet. Add one above to reuse across connections.")),
                         )
                     })
                     .children(self.data.credential_profiles.iter().enumerate().map(|(i, prof)| {
@@ -755,7 +757,7 @@ impl Render for ProfilesDialog {
                                                     )
                                                     .when(ref_count > 0, |d| {
                                                         d.child(pill(
-                                                            format!("{ref_count} conn"),
+                                                            trf!("{count} conn", count = ref_count),
                                                             None,
                                                             p.muted,
                                                             with_alpha(p.muted, 0.14),
@@ -773,7 +775,7 @@ impl Render for ProfilesDialog {
                                     .child(
                                         ghost_button(
                                             SharedString::from(format!("test-cred-{i}")),
-                                            "Test",
+                                            tr("Test"),
                                             None,
                                         )
                                         .loading(is_testing)
@@ -785,7 +787,7 @@ impl Render for ProfilesDialog {
                                     .child(
                                         ghost_button(
                                             SharedString::from(format!("edit-cred-{i}")),
-                                            "Edit",
+                                            tr("Edit"),
                                             None,
                                         )
                                         .on_click(cx.listener(
@@ -798,7 +800,7 @@ impl Render for ProfilesDialog {
                                         icon_button(
                                             SharedString::from(format!("del-cred-{i}")),
                                             IconName::Trash,
-                                            "Delete profile",
+                                            tr("Delete profile"),
                                         )
                                         .size(ButtonSize::IconSm)
                                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -820,14 +822,12 @@ impl Render for ProfilesDialog {
                                                 .flex_1()
                                                 .type_role(TypeRole::Secondary)
                                                 .text_color(rgb(p.warning))
-                                                .child(format!(
-                                                    "Used by {ref_count} connection(s). Delete anyway?"
-                                                )),
+                                                .child(trf!("Used by {count} connection(s). Delete anyway?", count = ref_count)),
                                         )
                                         .child(
                                             ghost_button(
                                                 SharedString::from(format!("cancel-del-cred-{i}")),
-                                                "Cancel",
+                                                tr("Cancel"),
                                                 None,
                                             )
                                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -838,7 +838,7 @@ impl Render for ProfilesDialog {
                                         .child(
                                             danger_button(
                                                 SharedString::from(format!("confirm-del-cred-{i}")),
-                                                "Delete",
+                                                tr("Delete"),
                                                 None,
                                             )
                                             .on_click(cx.listener(
@@ -865,7 +865,7 @@ impl Render for ProfilesDialog {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(field_label("Profile name", p.text))
+                            .child(field_label(tr("Profile name"), p.text))
                             .child(Input::new(&self.ssh_name).manta_input(InputSize::Regular)),
                     )
                     .child(
@@ -878,7 +878,7 @@ impl Render for ProfilesDialog {
                                     .flex()
                                     .flex_col()
                                     .gap_1()
-                                    .child(field_label("SSH host", p.text))
+                                    .child(field_label(tr("SSH host"), p.text))
                                     .child(
                                         Input::new(&self.ssh_host).manta_input(InputSize::Regular),
                                     ),
@@ -889,7 +889,7 @@ impl Render for ProfilesDialog {
                                     .flex()
                                     .flex_col()
                                     .gap_1()
-                                    .child(field_label("Port", p.text))
+                                    .child(field_label(tr("Port"), p.text))
                                     .child(
                                         Input::new(&self.ssh_port).manta_input(InputSize::Regular),
                                     ),
@@ -900,7 +900,7 @@ impl Render for ProfilesDialog {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(field_label("SSH username", p.text))
+                            .child(field_label(tr("SSH username"), p.text))
                             .child(Input::new(&self.ssh_user).manta_input(InputSize::Regular)),
                     )
                     .child(
@@ -908,7 +908,7 @@ impl Render for ProfilesDialog {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(field_label("Private key path (optional)", p.text))
+                            .child(field_label(tr("Private key path (optional)"), p.text))
                             .child(
                                 div()
                                     .flex()
@@ -922,13 +922,13 @@ impl Render for ProfilesDialog {
                                     .child(
                                         ghost_button(
                                             "ssh-key-browse",
-                                            "Browse…",
+                                            tr("Browse…"),
                                             Some(IconName::FolderOpen),
                                         )
                                         .on_click(cx.listener(
                                             move |this, _: &ClickEvent, window, cx| {
                                                 this.browse_path(
-                                                    "Select SSH private key",
+                                                    tr("Select SSH private key"),
                                                     ssh_key_entity.clone(),
                                                     window,
                                                     cx,
@@ -940,7 +940,7 @@ impl Render for ProfilesDialog {
                     )
                     .child(
                         checkbox_sized(Checkbox::new("ssh-prof-agent"))
-                            .label("Authenticate with SSH Agent")
+                            .label(tr("Authenticate with SSH Agent"))
                             .checked(self.ssh_use_agent)
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 this.ssh_use_agent = *checked;
@@ -955,9 +955,9 @@ impl Render for ProfilesDialog {
                                 primary_button(
                                     "add-ssh-profile",
                                     if editing {
-                                        "Update SSH Profile"
+                                        tr("Update SSH Profile")
                                     } else {
-                                        "Add SSH Profile"
+                                        tr("Add SSH Profile")
                                     },
                                     Some(if editing { IconName::Check } else { IconName::Plus }),
                                 )
@@ -967,7 +967,7 @@ impl Render for ProfilesDialog {
                             )
                             .when(editing, |d| {
                                 d.child(
-                                    ghost_button("cancel-edit-ssh", "Cancel Edit", None)
+                                    ghost_button("cancel-edit-ssh", tr("Cancel Edit"), None)
                                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                             this.clear_ssh_form(window, cx);
                                             cx.notify();
@@ -976,7 +976,7 @@ impl Render for ProfilesDialog {
                             }),
                     )
                     .child(section_label(
-                        "Saved SSH tunnel profiles",
+                        tr("Saved SSH tunnel profiles"),
                         Some(self.data.ssh_profiles.len()),
                         cx,
                     ))
@@ -986,7 +986,7 @@ impl Render for ProfilesDialog {
                                 .py_3()
                                 .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
-                                .child("No saved SSH tunnel profiles yet. Add a bastion above to share across connections."),
+                                .child(tr("No saved SSH tunnel profiles yet. Add a bastion above to share across connections.")),
                         )
                     })
                     .children(self.data.ssh_profiles.iter().enumerate().map(|(i, prof)| {
@@ -1038,7 +1038,7 @@ impl Render for ProfilesDialog {
                                                     )
                                                     .when(ref_count > 0, |d| {
                                                         d.child(pill(
-                                                            format!("{ref_count} conn"),
+                                                            trf!("{count} conn", count = ref_count),
                                                             None,
                                                             p.muted,
                                                             with_alpha(p.muted, 0.14),
@@ -1069,7 +1069,7 @@ impl Render for ProfilesDialog {
                                     .child(
                                         ghost_button(
                                             SharedString::from(format!("edit-ssh-{i}")),
-                                            "Edit",
+                                            tr("Edit"),
                                             None,
                                         )
                                         .on_click(cx.listener(
@@ -1082,7 +1082,7 @@ impl Render for ProfilesDialog {
                                         icon_button(
                                             SharedString::from(format!("del-ssh-{i}")),
                                             IconName::Trash,
-                                            "Delete SSH profile",
+                                            tr("Delete SSH profile"),
                                         )
                                         .size(ButtonSize::IconSm)
                                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1104,14 +1104,12 @@ impl Render for ProfilesDialog {
                                                 .flex_1()
                                                 .type_role(TypeRole::Secondary)
                                                 .text_color(rgb(p.warning))
-                                                .child(format!(
-                                                    "Used by {ref_count} connection(s). Delete anyway?"
-                                                )),
+                                                .child(trf!("Used by {count} connection(s). Delete anyway?", count = ref_count)),
                                         )
                                         .child(
                                             ghost_button(
                                                 SharedString::from(format!("cancel-del-ssh-{i}")),
-                                                "Cancel",
+                                                tr("Cancel"),
                                                 None,
                                             )
                                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1122,7 +1120,7 @@ impl Render for ProfilesDialog {
                                         .child(
                                             danger_button(
                                                 SharedString::from(format!("confirm-del-ssh-{i}")),
-                                                "Delete",
+                                                tr("Delete"),
                                                 None,
                                             )
                                             .on_click(cx.listener(
@@ -1163,7 +1161,7 @@ impl Render for ProfilesDialog {
                 )
             });
 
-        let footer_right = ghost_button("profiles-close", "Close", None)
+        let footer_right = ghost_button("profiles-close", tr("Close"), None)
             .size(ButtonSize::Dialog)
             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ProfilesDialogEvent::Closed)));
 
@@ -1177,7 +1175,7 @@ impl Render for ProfilesDialog {
             move |_, cx| {
                 let _ = weak.update(cx, |_, cx| cx.emit(ProfilesDialogEvent::Closed));
             },
-            "Credential & SSH Tunnel Profiles",
+            tr("Credential & SSH Tunnel Profiles"),
             None,
             body,
             None,

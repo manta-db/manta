@@ -2,6 +2,8 @@
 //! with 36px toolbar, live card dragging & persisted layout, Crow's Foot curves, inline search,
 //! pinned Focus mode, 260px collapsible Right Inspector, and atomic SVG/PNG/Mermaid export.
 
+use manta_app::i18n::{mark, tr};
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _, tooltip_sized};
 use std::cell::Cell;
@@ -70,9 +72,9 @@ const TOAST_AUTO_DISMISS: Duration = Duration::from_secs(5);
 const SMALL_SCHEMA_ISOLATED_THRESHOLD: usize = 40;
 
 const REFRESH_TOOLTIP: &str = if cfg!(target_os = "macos") {
-    "Refresh schema (Cmd+R)"
+    mark("Refresh schema (Cmd+R)")
 } else {
-    "Refresh schema (Ctrl+R)"
+    mark("Refresh schema (Ctrl+R)")
 };
 
 /// Events emitted by [`ErDiagramView`] to its host pane (`Shell`).
@@ -134,8 +136,8 @@ impl ExportFormatKind {
 
     fn done_label(self) -> &'static str {
         match self {
-            Self::Png => "Exported PNG (2x)",
-            Self::Svg => "Exported SVG",
+            Self::Png => tr("Exported PNG (2x)"),
+            Self::Svg => tr("Exported SVG"),
         }
     }
 }
@@ -229,7 +231,7 @@ impl ErDiagramView {
         let key = er_layout_key(&connection_id, &database, schema_filter.as_deref());
         let (prefs, persisted_show_isolated) = load_initial_prefs(&layouts, &key, &graph);
 
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find table…"));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Find table…")));
         let subscriptions = vec![cx.subscribe_in(
             &search_input,
             window,
@@ -970,7 +972,7 @@ impl ErDiagramView {
                     Ok(Ok(Some(path))) => this.run_export_to_path(format, path, cx),
                     Ok(Err(err)) => {
                         this.show_toast(
-                            ErToast::Error(format!("Could not open save dialog: {err}")),
+                            ErToast::Error(trf!("Could not open save dialog: {err}", err = err)),
                             cx,
                         );
                     }
@@ -1005,7 +1007,7 @@ impl ErDiagramView {
                 ExportFormatKind::Png => render_png(&svg)?,
             };
             atomic_write_bytes(&out_path, &bytes)
-                .map_err(|e| format!("Failed to write {}: {e}", out_path.display()))
+                .map_err(|e| trf!("Failed to write {path}: {err}", path = out_path.display(), err = e))
         });
         let job_id = job.id();
         self.export_job = Some(job.abort_handle());
@@ -1014,7 +1016,7 @@ impl ErDiagramView {
             let result = match job.await {
                 Ok(r) => r,
                 Err(e) if e.is_cancelled() => return,
-                Err(e) => Err(format!("Export task failed: {e}")),
+                Err(e) => Err(trf!("Export task failed: {err}", err = e)),
             };
             this.update(cx, |this, cx| {
                 if this.export_job.as_ref().map(AbortHandle::id) == Some(job_id) {
@@ -1043,7 +1045,7 @@ impl ErDiagramView {
         let visible: HashSet<String> = self.layout.cards.keys().cloned().collect();
         let mermaid = render_mermaid(&self.graph, Some(&visible), self.detail_level);
         cx.write_to_clipboard(ClipboardItem::new_string(mermaid));
-        self.show_toast(ErToast::Copied("Copied Mermaid diagram".into()), cx);
+        self.show_toast(ErToast::Copied(tr("Copied Mermaid diagram").into()), cx);
     }
 
     fn show_toast(&mut self, toast: ErToast, cx: &mut Context<Self>) {
@@ -1130,8 +1132,8 @@ impl ErDiagramView {
             segmented_switch(
                 &p,
                 [
-                    seg("er-detail-all", "All cols", DetailLevel::AllColumns),
-                    seg("er-detail-keys", "Keys", DetailLevel::KeysOnly),
+                    seg("er-detail-all", tr("All cols"), DetailLevel::AllColumns),
+                    seg("er-detail-keys", tr("Keys"), DetailLevel::KeysOnly),
                 ],
             )
         };
@@ -1142,7 +1144,7 @@ impl ErDiagramView {
         let cluster_colors = self.cluster_colors;
 
         let weak_export = cx.entity().downgrade();
-        let export_menu = ghost_button("er-export-menu", "Export ▾", Some(IconName::Download))
+        let export_menu = ghost_button("er-export-menu", tr("Export ▾"), Some(IconName::Download))
             .flex_none()
             .disabled(cards_empty)
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
@@ -1150,13 +1152,13 @@ impl ErDiagramView {
             });
 
         let weak_more = cx.entity().downgrade();
-        let more_menu = icon_button("er-more-actions", IconName::Ellipsis, "More actions")
+        let more_menu = icon_button("er-more-actions", IconName::Ellipsis, tr("More actions"))
             .size(ButtonSize::IconSm)
             .flex_none()
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, window, cx| {
                 let w_find = weak_more.clone();
                 menu = menu.item(
-                    MenuItem::new("Find Table…")
+                    MenuItem::new(tr("Find Table…"))
                         .icon(IconName::Search)
                         .on_click(move |_, window, cx| {
                             w_find
@@ -1174,7 +1176,7 @@ impl ErDiagramView {
                     let w_schema = weak_more.clone();
                     let choices = schema_choices.clone();
                     let current = schema_current.clone();
-                    menu = menu.submenu(format!("Schema: {current}"), window, cx, move |mut sub, _, _| {
+                    menu = menu.submenu(trf!("Schema: {schema}", schema = current), window, cx, move |mut sub, _, _| {
                         for schema in &choices {
                             let s = schema.clone();
                             let w = w_schema.clone();
@@ -1197,7 +1199,7 @@ impl ErDiagramView {
                     );
                 }
                 if has_no_fks {
-                    menu = menu.item(MenuItem::new("No foreign keys defined").disabled(true));
+                    menu = menu.item(MenuItem::new(tr("No foreign keys defined")).disabled(true));
                 }
                 menu = menu.separator();
                 let mut added_group = false;
@@ -1206,7 +1208,7 @@ impl ErDiagramView {
                     let w_keys = weak_more.clone();
                     menu = menu
                         .item(
-                            MenuItem::new("Detail: All columns")
+                            MenuItem::new(tr("Detail: All columns"))
                                 .checked(detail_level == DetailLevel::AllColumns)
                                 .on_click(move |_, _, cx| {
                                     w_all
@@ -1217,7 +1219,7 @@ impl ErDiagramView {
                                 }),
                         )
                         .item(
-                            MenuItem::new("Detail: Keys only")
+                            MenuItem::new(tr("Detail: Keys only"))
                                 .checked(detail_level == DetailLevel::KeysOnly)
                                 .on_click(move |_, _, cx| {
                                     w_keys
@@ -1236,9 +1238,9 @@ impl ErDiagramView {
                 if overflow_focus {
                     let w_focus = weak_more.clone();
                     let focus_label = if focus_active {
-                        "Exit Focus Mode"
+                        tr("Exit Focus Mode")
                     } else {
-                        "Focus Neighborhood"
+                        tr("Focus Neighborhood")
                     };
                     menu = menu.item(
                         MenuItem::new(focus_label)
@@ -1256,7 +1258,7 @@ impl ErDiagramView {
                 if overflow_isolated {
                     let w_iso = weak_more.clone();
                     menu = menu.item(
-                        MenuItem::new(format!("Show Isolated ({isolated_count})"))
+                        MenuItem::new(trf!("Show Isolated ({count})", count = isolated_count))
                             .checked(show_isolated)
                             .on_click(move |_, _, cx| {
                                 w_iso.update(cx, |this, cx| this.toggle_isolated(cx)).ok();
@@ -1267,7 +1269,7 @@ impl ErDiagramView {
                 if overflow_cluster {
                     let w_cluster = weak_more.clone();
                     menu = menu.item(
-                        MenuItem::new("Cluster Tinting")
+                        MenuItem::new(tr("Cluster Tinting"))
                             .icon(IconName::Palette)
                             .checked(cluster_colors)
                             .on_click(move |_, _, cx| {
@@ -1285,7 +1287,7 @@ impl ErDiagramView {
                     if overflow_refresh {
                         let w = weak_more.clone();
                         menu = menu.item(
-                            MenuItem::new("Refresh")
+                            MenuItem::new(tr("Refresh"))
                                 .icon(IconName::RefreshCw)
                                 .on_click(move |_, _, cx| {
                                     w.update(cx, |_, cx| {
@@ -1298,7 +1300,7 @@ impl ErDiagramView {
                     if overflow_inspector {
                         let w = weak_more.clone();
                         menu = menu.item(
-                            MenuItem::new("Inspector")
+                            MenuItem::new(tr("Inspector"))
                                 .icon(IconName::PanelRight)
                                 .checked(inspector_open)
                                 .on_click(move |_, _, cx| {
@@ -1331,13 +1333,13 @@ impl ErDiagramView {
                 if overflow_export {
                     if cards_empty {
                         menu = menu.item(
-                            MenuItem::new("Export")
+                            MenuItem::new(tr("Export"))
                                 .icon(IconName::Download)
                                 .disabled(true),
                         );
                     } else {
                         let w_exp = weak_more.clone();
-                        menu = menu.submenu("Export", window, cx, move |sub, _, _| {
+                        menu = menu.submenu(tr("Export"), window, cx, move |sub, _, _| {
                             build_er_export_menu(sub, &w_exp)
                         });
                     }
@@ -1382,7 +1384,7 @@ impl ErDiagramView {
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.toggle_isolated(cx);
                         }))
-                        .child(format!("Isolated ({isolated_count})")),
+                        .child(trf!("Isolated ({count})", count = isolated_count)),
                 )
             })
             .when(is_inline(ErHeaderControl::Focus), |d| {
@@ -1424,16 +1426,16 @@ impl ErDiagramView {
                         })
                         .tooltip(move |window, cx| {
                             let msg = if focus_active {
-                                "Exit Focus mode"
+                                tr("Exit Focus mode")
                             } else if can_focus {
-                                "Pin view to selected table + 1-hop neighbors"
+                                tr("Pin view to selected table + 1-hop neighbors")
                             } else {
-                                "Select a table to focus its 1-hop neighborhood"
+                                tr("Select a table to focus its 1-hop neighborhood")
                             };
                             tooltip_sized(Tooltip::new(msg)).build(window, cx)
                         })
                         .child(Icon::new(IconName::Focus).size(px(12.)))
-                        .child("Focus"),
+                        .child(tr("Focus")),
                 )
             })
             .when(is_inline(ErHeaderControl::ClusterColors), |d| {
@@ -1442,9 +1444,9 @@ impl ErDiagramView {
                         "er-cluster-colors",
                         IconName::Palette,
                         if self.cluster_colors {
-                            "Cluster tinting: On"
+                            tr("Cluster tinting: On")
                         } else {
-                            "Cluster tinting: Off"
+                            tr("Cluster tinting: Off")
                         },
                     )
                     .size(ButtonSize::IconSm)
@@ -1457,10 +1459,10 @@ impl ErDiagramView {
             })
             .when(is_inline(ErHeaderControl::AutoLayout), |d| {
                 d.child(
-                    ghost_button("er-auto-layout", "Auto-layout", Some(IconName::LayoutGrid))
+                    ghost_button("er-auto-layout", tr("Auto-layout"), Some(IconName::LayoutGrid))
                         .flex_none()
                         .disabled(cards_empty)
-                        .tooltip("Reset custom positions and recompute layout")
+                        .tooltip(tr("Reset custom positions and recompute layout"))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.reset_auto_layout(cx);
                         })),
@@ -1468,7 +1470,7 @@ impl ErDiagramView {
             })
             .when(is_inline(ErHeaderControl::Refresh), |d| {
                 d.child(
-                    icon_button("er-refresh", IconName::RefreshCw, REFRESH_TOOLTIP)
+                    icon_button("er-refresh", IconName::RefreshCw, tr(REFRESH_TOOLTIP))
                         .size(ButtonSize::IconSm)
                         .flex_none()
                         .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
@@ -1478,7 +1480,7 @@ impl ErDiagramView {
             })
             .when(is_inline(ErHeaderControl::Inspector), |d| {
                 d.child(
-                    icon_button("er-toggle-inspector", IconName::PanelRight, "Toggle Inspector")
+                    icon_button("er-toggle-inspector", IconName::PanelRight, tr("Toggle Inspector"))
                         .size(ButtonSize::IconSm)
                         .flex_none()
                         .selected(self.inspector_open)
@@ -1779,19 +1781,19 @@ impl ErDiagramView {
         let p = palette(cx);
 
         if self.graph.tables.is_empty() {
-            let btn = ghost_button("er-empty-refresh", "Refresh", Some(IconName::RefreshCw))
+            let btn = ghost_button("er-empty-refresh", tr("Refresh"), Some(IconName::RefreshCw))
                 .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                     cx.emit(ErDiagramEvent::RefreshRequested);
                 }));
-            return self.render_empty_canvas(&p, "No tables in this schema", btn, cx);
+            return self.render_empty_canvas(&p, tr("No tables in this schema"), btn, cx);
         }
 
         if self.layout.cards.is_empty() {
-            let btn = ghost_button("er-show-isolated", "Show Isolated Tables", None)
+            let btn = ghost_button("er-show-isolated", tr("Show Isolated Tables"), None)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_isolated(cx)));
             return self.render_empty_canvas(
                 &p,
-                "All tables in this schema are isolated (no foreign keys)",
+                tr("All tables in this schema are isolated (no foreign keys)"),
                 btn,
                 cx,
             );
@@ -2111,9 +2113,9 @@ impl ErDiagramView {
             let col_count = table.columns.len();
             let fk_count = table.columns.iter().filter(|c| c.is_fk).count();
             let summary = if fk_count > 0 {
-                format!("{col_count} cols · {fk_count} FK")
+                trf!("{columns} cols · {foreign_keys} FK", columns = col_count, foreign_keys = fk_count)
             } else {
-                format!("{col_count} cols")
+                trf!("{count} cols", count = col_count)
             };
             return base_card
                 .child(
@@ -2215,7 +2217,7 @@ impl ErDiagramView {
                             .border_color(rgb(p.border))
                             .text_size(px(10.0 * z))
                             .text_color(rgb(p.muted))
-                            .child(format!("+{hidden_count} more columns")),
+                            .child(trf!("+{count} more columns", count = hidden_count)),
                     )
                 },
             )
@@ -2242,7 +2244,7 @@ impl ErDiagramView {
             .shadow_md()
             .type_role(TypeRole::Secondary)
             .child(
-                icon_button("er-zoom-out", IconName::ZoomOut, "Zoom out")
+                icon_button("er-zoom-out", IconName::ZoomOut, tr("Zoom out"))
                     .size(ButtonSize::IconSm)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.zoom_by(-ZOOM_STEP, None, cx);
@@ -2253,13 +2255,13 @@ impl ErDiagramView {
                     .label(format!("{:.0}%", self.zoom * 100.0))
                     .ghost()
                     .size(ButtonSize::Compact)
-                    .tooltip("Reset to 100%")
+                    .tooltip(tr("Reset to 100%"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.zoom_by(0.0, None, cx);
                     })),
             )
             .child(
-                icon_button("er-zoom-in", IconName::ZoomIn, "Zoom in")
+                icon_button("er-zoom-in", IconName::ZoomIn, tr("Zoom in"))
                     .size(ButtonSize::IconSm)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.zoom_by(ZOOM_STEP, None, cx);
@@ -2269,10 +2271,10 @@ impl ErDiagramView {
             .child(
                 MantaButton::new("er-zoom-fit")
                     .icon(Icon::new(IconName::Maximize2))
-                    .label("Fit")
+                    .label(tr("Fit"))
                     .ghost()
                     .size(ButtonSize::Compact)
-                    .tooltip("Fit diagram to view")
+                    .tooltip(tr("Fit diagram to view"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.fit(cx))),
             )
     }
@@ -2319,7 +2321,7 @@ impl ErDiagramView {
             ErToast::Error(err) => (
                 IconName::CircleAlert,
                 p.danger,
-                "Export failed".to_string(),
+                tr("Export failed").to_string(),
                 Some(
                     div()
                         .type_role(TypeRole::Secondary)
@@ -2372,14 +2374,14 @@ impl ErDiagramView {
                 )
                 .when_some(reveal_path, |d, path| {
                     d.child(
-                        ghost_button("er-toast-reveal", "Show in folder", None)
+                        ghost_button("er-toast-reveal", tr("Show in folder"), None)
                             .flex_none()
                             .on_click(move |_, _, cx| cx.reveal_path(&path)),
                     )
                 })
                 .when(sticky, |d| {
                     d.child(
-                        icon_button("er-toast-close", IconName::Close, "Dismiss")
+                        icon_button("er-toast-close", IconName::Close, tr("Dismiss"))
                             .size(ButtonSize::IconSm)
                             .flex_none()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -2448,7 +2450,7 @@ impl ErDiagramView {
                     .children(subtitle),
             )
             .child(
-                icon_button("er-inspector-close", IconName::Close, "Clear selection (Esc)")
+                icon_button("er-inspector-close", IconName::Close, tr("Clear selection (Esc)"))
                     .size(ButtonSize::IconSm)
                     .flex_none()
                     .on_click(move |_, window, cx| {
@@ -2563,7 +2565,7 @@ impl ErDiagramView {
                     div()
                         .type_role(TypeRole::Micro)
                         .text_color(rgb(p.muted))
-                        .child("outside focus"),
+                        .child(tr("outside focus")),
                 )
             })
     }
@@ -2617,7 +2619,7 @@ impl ErDiagramView {
                         .child(schema),
                 )
             })
-            .child(format!("{} cols", table.columns.len()));
+            .child(trf!("{count} cols", count = table.columns.len()));
 
         let outgoing_cards: Vec<_> = outgoing
             .iter()
@@ -2717,7 +2719,7 @@ impl ErDiagramView {
                         .flex()
                         .flex_col()
                         .gap_1p5()
-                        .child(inspector_heading("OUTGOING FKS", Some(outgoing.len()), &p))
+                        .child(inspector_heading(tr("OUTGOING FKS"), Some(outgoing.len()), &p))
                         .children(outgoing_cards),
                 )
             })
@@ -2728,7 +2730,7 @@ impl ErDiagramView {
                         .flex_col()
                         .gap_1p5()
                         .child(inspector_heading(
-                            "EXTERNAL FKS",
+                            tr("EXTERNAL FKS"),
                             Some(table.external_fks.len()),
                             &p,
                         ))
@@ -2741,7 +2743,7 @@ impl ErDiagramView {
                         .flex()
                         .flex_col()
                         .gap_1p5()
-                        .child(inspector_heading("REFERENCED BY", Some(incoming.len()), &p))
+                        .child(inspector_heading(tr("REFERENCED BY"), Some(incoming.len()), &p))
                         .children(incoming_cards),
                 )
             })
@@ -2751,7 +2753,7 @@ impl ErDiagramView {
                         .flex()
                         .flex_col()
                         .gap_1p5()
-                        .child(inspector_heading("INDEXES", Some(indexes.len()), &p))
+                        .child(inspector_heading(tr("INDEXES"), Some(indexes.len()), &p))
                         .children(index_rows),
                 )
             })
@@ -2765,7 +2767,7 @@ impl ErDiagramView {
                         div()
                             .py_3()
                             .text_color(rgb(p.muted))
-                            .child("No foreign keys or indexes declared."),
+                            .child(tr("No foreign keys or indexes declared.")),
                     )
                 },
             );
@@ -2788,7 +2790,7 @@ impl ErDiagramView {
                     .items_center()
                     .gap_1p5()
                     .child(
-                        primary_button("er-ins-open-data", "Open Data", Some(IconName::Table))
+                        primary_button("er-ins-open-data", tr("Open Data"), Some(IconName::Table))
                             .flex_1()
                             .on_click(move |_, _, cx| {
                                 let id = table_id_data.clone();
@@ -2802,7 +2804,7 @@ impl ErDiagramView {
                     .child(
                         ghost_button(
                             "er-ins-open-struct",
-                            "Open Structure",
+                            tr("Open Structure"),
                             Some(IconName::TableProperties),
                         )
                         .outline()
@@ -2821,9 +2823,9 @@ impl ErDiagramView {
                 ghost_button(
                     "er-ins-focus-table",
                     if is_focus_anchor {
-                        "Exit Focus"
+                        tr("Exit Focus")
                     } else {
-                        "Focus this table"
+                        tr("Focus this table")
                     },
                     Some(IconName::Focus),
                 )
@@ -2869,7 +2871,7 @@ impl ErDiagramView {
         let title = rel
             .name
             .clone()
-            .unwrap_or_else(|| "Foreign Key".to_string());
+            .unwrap_or_else(|| tr("Foreign Key").to_string());
         let summary_expr = format!(
             "{child_name}({}) → {parent_name}({})",
             rel.child_columns.join(", "),
@@ -2909,7 +2911,7 @@ impl ErDiagramView {
                     .flex()
                     .flex_col()
                     .gap_1p5()
-                    .child(inspector_heading("RELATIONSHIP", None, &p))
+                    .child(inspector_heading(tr("RELATIONSHIP"), None, &p))
                     .child(
                         div()
                             .p_2()
@@ -2938,7 +2940,7 @@ impl ErDiagramView {
                                     })
                                     .when(rel.is_self_ref, |d| {
                                         let (fg, bg) = fk_badge_colors(&p);
-                                        d.child(inspector_chip("self-ref", fg, bg))
+                                        d.child(inspector_chip(tr("self-ref"), fg, bg))
                                     }),
                             )
                             .child(
@@ -2954,7 +2956,7 @@ impl ErDiagramView {
                     .flex()
                     .flex_col()
                     .gap_1p5()
-                    .child(inspector_heading("REFERENTIAL ACTIONS", None, &p))
+                    .child(inspector_heading(tr("REFERENTIAL ACTIONS"), None, &p))
                     .child(
                         match render_fk_rule_badges(
                             rel.on_delete.as_deref(),
@@ -2962,7 +2964,7 @@ impl ErDiagramView {
                             &p,
                         ) {
                             Some(badges) => badges,
-                            None => div().text_color(rgb(p.muted)).child("Default (NO ACTION)"),
+                            None => div().text_color(rgb(p.muted)).child(tr("Default (NO ACTION)")),
                         },
                     ),
             )
@@ -2971,11 +2973,11 @@ impl ErDiagramView {
                     .flex()
                     .flex_col()
                     .gap_1p5()
-                    .child(inspector_heading("JUMP TO TABLE", None, &p))
+                    .child(inspector_heading(tr("JUMP TO TABLE"), None, &p))
                     .child(
                         ghost_button(
                             "er-rel-jump-child",
-                            format!("Child: {child_name}"),
+                            trf!("Child: {table}", table = child_name),
                             Some(IconName::ArrowRight),
                         )
                         .outline()
@@ -2993,7 +2995,7 @@ impl ErDiagramView {
                     .child(
                         ghost_button(
                             "er-rel-jump-parent",
-                            format!("Parent: {parent_name}"),
+                            trf!("Parent: {table}", table = parent_name),
                             Some(IconName::ArrowRight),
                         )
                         .outline()
@@ -3124,7 +3126,7 @@ fn build_er_export_menu(menu: Menu, weak: &WeakEntity<ErDiagramView>) -> Menu {
     let w_svg = weak.clone();
     let w_mmd = weak.clone();
     menu.item(
-        MenuItem::new("Export PNG (2×)…").on_click(move |_, window, cx| {
+        MenuItem::new(tr("Export PNG (2×)…")).on_click(move |_, window, cx| {
             w_png
                 .update(cx, |this, cx| {
                     this.start_export(ExportFormatKind::Png, window, cx)
@@ -3133,7 +3135,7 @@ fn build_er_export_menu(menu: Menu, weak: &WeakEntity<ErDiagramView>) -> Menu {
         }),
     )
     .item(
-        MenuItem::new("Export SVG…").on_click(move |_, window, cx| {
+        MenuItem::new(tr("Export SVG…")).on_click(move |_, window, cx| {
             w_svg
                 .update(cx, |this, cx| {
                     this.start_export(ExportFormatKind::Svg, window, cx)
@@ -3142,7 +3144,7 @@ fn build_er_export_menu(menu: Menu, weak: &WeakEntity<ErDiagramView>) -> Menu {
         }),
     )
     .separator()
-    .item(MenuItem::new("Copy Mermaid").on_click(move |_, _, cx| {
+    .item(MenuItem::new(tr("Copy Mermaid")).on_click(move |_, _, cx| {
         w_mmd.update(cx, |this, cx| this.copy_mermaid(cx)).ok();
     }))
 }
@@ -3306,7 +3308,7 @@ fn render_external_fk_card(
                         .text_color(rgb(p.text))
                         .child(expr),
                 )
-                .child(inspector_chip("external", ext_fg, ext_bg)),
+                .child(inspector_chip(tr("external"), ext_fg, ext_bg)),
         )
 }
 
@@ -3412,26 +3414,25 @@ pub(crate) mod helpers {
         }
     }
 
-    pub(super) fn cardinality_phrase(c: Cardinality) -> &'static str {
-        match c {
-            Cardinality::One => "Exactly one",
-            Cardinality::ZeroOrOne => "Zero or one",
-            Cardinality::OneOrMany => "One or many",
-            Cardinality::ZeroOrMany => "Zero or many",
-        }
-    }
-
     pub(super) fn relation_summary_phrase(
         child_name: &str,
         child_card: Cardinality,
         parent_name: &str,
         parent_card: Cardinality,
     ) -> String {
-        format!(
-            "{} {child_name} → {} {parent_name}",
-            cardinality_phrase(child_card),
-            cardinality_phrase(parent_card).to_ascii_lowercase()
-        )
+        let child = match child_card {
+            Cardinality::One => trf!("Exactly one {table}", table = child_name),
+            Cardinality::ZeroOrOne => trf!("Zero or one {table}", table = child_name),
+            Cardinality::OneOrMany => trf!("One or many {table}", table = child_name),
+            Cardinality::ZeroOrMany => trf!("Zero or many {table}", table = child_name),
+        };
+        let parent = match parent_card {
+            Cardinality::One => trf!("exactly one {table}", table = parent_name),
+            Cardinality::ZeroOrOne => trf!("zero or one {table}", table = parent_name),
+            Cardinality::OneOrMany => trf!("one or many {table}", table = parent_name),
+            Cardinality::ZeroOrMany => trf!("zero or many {table}", table = parent_name),
+        };
+        format!("{child} → {parent}")
     }
 
     pub(super) fn pk_badge_colors(p: &Palette) -> (u32, u32) {

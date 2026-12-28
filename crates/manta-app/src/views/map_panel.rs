@@ -1,6 +1,8 @@
 //! Spatial Map View panel for QueryView (renders WKT/EWKT, GeoJSON, and Lat/Lng results
 //! using Mercator projection on a GPUI canvas, with GeoJSON export).
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
@@ -107,9 +109,9 @@ impl MapPanel {
                             .file_name()
                             .and_then(|s| s.to_str())
                             .unwrap_or("query_map.geojson");
-                        (false, format!("Exported {name}"))
+                        (false, trf!("Exported {file}", file = name))
                     }
-                    Err(e) => (true, format!("GeoJSON export failed: {e}")),
+                    Err(e) => (true, trf!("GeoJSON export failed: {err}", err = e)),
                 });
                 cx.notify();
             });
@@ -131,26 +133,29 @@ impl Render for MapPanel {
                 .justify_center()
                 .child(empty_state(
                     &p,
-                    "No spatial columns detected — select WKT/EWKT (POINT, LINESTRING, POLYGON), GeoJSON, or lat/lng columns.",
+                    tr("No spatial columns detected — select WKT/EWKT (POINT, LINESTRING, POLYGON), GeoJSON, or lat/lng columns."),
                 ))
                 .into_any_element();
         };
 
         let source_desc = match &ds.source {
-            SpatialSource::GeometryColumn(col) => format!("Geometry: {col}"),
+            SpatialSource::GeometryColumn(col) => trf!("Geometry: {column}", column = col),
             SpatialSource::LatLngColumns { lat_col, lon_col } => {
-                format!("Coordinates: {lat_col}, {lon_col}")
+                trf!("Coordinates: {lat_col}, {lon_col}", lat_col = lat_col, lon_col = lon_col)
             }
         };
-        let bounds_desc = format!(
-            "Lat {:.3}..{:.3} · Lon {:.3}..{:.3}",
-            ds.min_lat, ds.max_lat, ds.min_lon, ds.max_lon
+        let bounds_desc = trf!(
+            "Lat {min_lat}..{max_lat} · Lon {min_lon}..{max_lon}",
+            min_lat = format!("{:.3}", ds.min_lat),
+            max_lat = format!("{:.3}", ds.max_lat),
+            min_lon = format!("{:.3}", ds.min_lon),
+            max_lon = format!("{:.3}", ds.max_lon),
         );
-        let count_desc = format!(
-            "{} feature(s){}",
-            ds.features.len(),
-            if ds.truncated { " (capped)" } else { "" }
-        );
+        let count_desc = if ds.truncated {
+            trf!("{count} feature(s) (capped)", count = ds.features.len())
+        } else {
+            trf!("{count} feature(s)", count = ds.features.len())
+        };
 
         let spatial_cols = self.spatial_cols.clone();
         let has_multi_cols = spatial_cols.len() > 1;
@@ -225,7 +230,7 @@ impl Render for MapPanel {
                                 .child(msg),
                         )
                         .child(
-                            icon_button("map-dismiss-status", IconName::Close, "Dismiss")
+                            icon_button("map-dismiss-status", IconName::Close, tr("Dismiss"))
                                 .size(ButtonSize::IconSm)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.status = None;
@@ -235,7 +240,7 @@ impl Render for MapPanel {
                 )
             })
             .child(
-                ghost_button("map-export-geojson", "Export GeoJSON…", Some(IconName::Download))
+                ghost_button("map-export-geojson", tr("Export GeoJSON…"), Some(IconName::Download))
                     .flex_none()
                     .loading(self.exporting)
                     .disabled(self.exporting)

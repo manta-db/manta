@@ -1,5 +1,6 @@
 //! Snowflake DDL dialect (double-quoted identifiers, `AUTOINCREMENT`, `ALTER COLUMN ... SET DATA TYPE`).
 
+use crate::i18n::{mark, tr};
 use manta_core::connection::EngineKind;
 use manta_core::engine_spec::DdlSyncGroup;
 use manta_drivers::sql_util::quote_ident;
@@ -13,7 +14,7 @@ use crate::compare::schema_diff::SchemaDiff;
 use crate::compare::schema_sql::{CompiledSyncScript, cross_engine_readonly_script};
 use crate::schema_edit::{ColumnDraft, SchemaCapabilities, SchemaEditorState};
 
-const NOTE_SNOWFLAKE_DDL: &str = "Snowflake DDL commits automatically (non-transactional)";
+const NOTE_SNOWFLAKE_DDL: &str = mark("Snowflake DDL commits automatically (non-transactional)");
 
 pub struct SnowflakeDdl;
 
@@ -89,7 +90,7 @@ impl DdlDialect for SnowflakeDdl {
     }
 
     fn ddl_note(&self) -> &'static str {
-        NOTE_SNOWFLAKE_DDL
+        tr(NOTE_SNOWFLAKE_DDL)
     }
 
     fn default_pk_type(&self) -> &'static str {

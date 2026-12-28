@@ -1,6 +1,7 @@
 //! Shared view components. Colours come from the active palette; buttons are
 //! [`MantaButton`]s at herdr's sizes.
 
+use crate::i18n::tr;
 use crate::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::checkbox::Checkbox;
@@ -341,7 +342,7 @@ pub fn error_state(
                 .text_color(rgb(p.danger))
                 .child(text.into()),
         )
-        .child(ghost_button(retry_id, "Retry", Some(IconName::RefreshCw)).on_click(on_retry))
+        .child(ghost_button(retry_id, tr("Retry"), Some(IconName::RefreshCw)).on_click(on_retry))
 }
 
 /// Alpha of the count chip's `muted` tint over its surface.

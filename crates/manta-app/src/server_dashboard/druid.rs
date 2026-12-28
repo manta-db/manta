@@ -1,6 +1,8 @@
 //! Apache Druid Server Dashboard dialect (`sys.tasks` for ingestion/MSQ tasks,
 //! `sys.servers` and `sys.segments` for cluster metrics).
 
+use crate::i18n::tr;
+use crate::trf;
 use manta_core::driver::QueryResult;
 
 use super::dialect::{DashboardDialect, base_metrics};
@@ -188,13 +190,13 @@ impl DashboardDialect for DruidDashboard {
             };
 
             if let Some(n) = i_servers.and_then(|i| val_u64(row, i)) {
-                metrics.extra.push(("Servers".into(), n.to_string()));
+                metrics.extra.push((tr("Servers").into(), n.to_string()));
             }
             if let Some(h) = i_hist.and_then(|i| val_u64(row, i)) {
-                metrics.extra.push(("Historicals".into(), h.to_string()));
+                metrics.extra.push((tr("Historicals").into(), h.to_string()));
             }
             if let Some(b) = i_brokers.and_then(|i| val_u64(row, i)) {
-                metrics.extra.push(("Brokers".into(), b.to_string()));
+                metrics.extra.push((tr("Brokers").into(), b.to_string()));
             }
             match (
                 i_used.and_then(|i| val_u64(row, i)),
@@ -202,12 +204,12 @@ impl DashboardDialect for DruidDashboard {
             ) {
                 (Some(used), Some(max)) if max > 0 => {
                     metrics.extra.push((
-                        "Storage".into(),
+                        tr("Storage").into(),
                         format!("{} / {}", format_bytes(used), format_bytes(max)),
                     ));
                 }
                 (Some(used), _) => {
-                    metrics.extra.push(("Storage".into(), format_bytes(used)));
+                    metrics.extra.push((tr("Storage").into(), format_bytes(used)));
                 }
                 _ => {}
             }
@@ -242,17 +244,17 @@ impl DashboardDialect for DruidDashboard {
                 i_avail.and_then(|i| val_u64(row, i)),
                 i_total.and_then(|i| val_u64(row, i)),
             ) {
-                (Some(a), Some(t)) => metrics.extra.push(("Segments".into(), format!("{a}/{t}"))),
-                (None, Some(t)) => metrics.extra.push(("Segments".into(), t.to_string())),
+                (Some(a), Some(t)) => metrics.extra.push((tr("Segments").into(), format!("{a}/{t}"))),
+                (None, Some(t)) => metrics.extra.push((tr("Segments").into(), t.to_string())),
                 _ => {}
             }
             if let Some(bytes) = i_bytes.and_then(|i| val_u64(row, i)) {
                 metrics
                     .extra
-                    .push(("Segment size".into(), format_bytes(bytes)));
+                    .push((tr("Segment size").into(), format_bytes(bytes)));
             }
             if let Some(rows) = i_rows.and_then(|i| val_u64(row, i)) {
-                metrics.extra.push(("Total rows".into(), rows.to_string()));
+                metrics.extra.push((tr("Total rows").into(), rows.to_string()));
             }
         }
 
@@ -273,7 +275,7 @@ impl DashboardDialect for DruidDashboard {
         _scope: &MaintenanceScope,
         _database: &str,
     ) -> Result<String, String> {
-        Err(format!("{} is not supported on this engine.", op.label()))
+        Err(trf!("{operation} is not supported on this engine.", operation = op.label()))
     }
 }
 

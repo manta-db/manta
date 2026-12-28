@@ -103,6 +103,8 @@ Manta 是支援 24 種資料庫引擎的桌面用戶端，以 Rust 和 GPUI 打�
 
 標有 `Pro` 的功能需要 [Manta Pro](https://mantadb.dev/pricing) 授權。完整清單：Data Rewind, Compare & Sync, Query Insights, Encrypted export, Linked Connection Folders。其他功能皆免費。
 
+應用程式支援 14 種語言，預設使用系統語言。如需變更，請開啟 **設定 → 外觀**。
+
 ### 支援的資料庫引擎
 
 | 類別 | 引擎 |

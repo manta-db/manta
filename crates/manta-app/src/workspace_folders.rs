@@ -1,6 +1,8 @@
 //! Linked local SQL folders (2-way `.sql` files with Git status) and virtual sidebar
 //! table folders persisted in `UiPrefs`.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -46,7 +48,7 @@ pub fn worktree_folder_key(connection_id: &str, database: &str) -> String {
 /// annotates each file with its Git status when `root` is inside a Git working tree.
 pub fn scan_linked_sql_folder(root: &Path) -> Result<Vec<LinkedSqlFile>, String> {
     if !root.is_dir() {
-        return Err(format!("Folder does not exist: {}", root.display()));
+        return Err(trf!("Folder does not exist: {path}", path = root.display()));
     }
     let git_map = git_status_map(root);
     let mut files = Vec::new();
@@ -174,7 +176,7 @@ fn git_status_map(root: &Path) -> HashMap<String, GitFileStatus> {
 pub fn create_linked_sql_file(root: &Path, raw_name: &str) -> Result<PathBuf, String> {
     let trimmed = raw_name.trim();
     if trimmed.is_empty() {
-        return Err("Enter a file name".into());
+        return Err(tr("Enter a file name").into());
     }
     let rel = if trimmed.to_ascii_lowercase().ends_with(".sql") {
         PathBuf::from(trimmed)
@@ -186,16 +188,16 @@ pub fn create_linked_sql_file(root: &Path, raw_name: &str) -> Result<PathBuf, St
             .components()
             .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
     {
-        return Err("File name must stay inside the linked folder".into());
+        return Err(tr("File name must stay inside the linked folder").into());
     }
     let full = root.join(&rel);
     if full.exists() {
-        return Err(format!("File already exists: {}", rel.display()));
+        return Err(trf!("File already exists: {path}", path = rel.display()));
     }
     if let Some(parent) = full.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("Could not create folder: {e}"))?;
+        std::fs::create_dir_all(parent).map_err(|e| trf!("Could not create folder: {err}", err = e))?;
     }
-    std::fs::write(&full, "-- New query\n").map_err(|e| format!("Could not write file: {e}"))?;
+    std::fs::write(&full, "-- New query\n").map_err(|e| trf!("Could not write file: {err}", err = e))?;
     Ok(full)
 }
 

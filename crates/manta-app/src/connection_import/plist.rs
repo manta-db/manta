@@ -1,6 +1,8 @@
 //! Pure-Rust parser for Apple Property Lists: supports both XML plists and binary plists
 //! (`bplist00`) with cycle detection, depth limits, and node-budget guards.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::collections::HashSet;
 
 use super::xml::{XmlNode, parse_xml};
@@ -77,13 +79,13 @@ impl PlistValue {
 /// Parses either a binary (`bplist00`) or UTF-8 XML property list.
 pub fn parse_plist(bytes: &[u8]) -> Result<PlistValue, String> {
     if bytes.len() > MAX_PLIST_BYTES {
-        return Err("plist exceeds maximum size (16 MiB)".into());
+        return Err(tr("plist exceeds maximum size (16 MiB)").into());
     }
     if bytes.starts_with(b"bplist00") {
         parse_binary_plist(bytes)
     } else {
         let text = std::str::from_utf8(bytes)
-            .map_err(|_| "plist is neither bplist00 nor valid UTF-8 XML".to_string())?;
+            .map_err(|_| tr("plist is neither bplist00 nor valid UTF-8 XML").to_string())?;
         parse_xml_plist(text)
     }
 }
@@ -93,7 +95,7 @@ pub fn parse_plist(bytes: &[u8]) -> Result<PlistValue, String> {
 fn parse_xml_plist(text: &str) -> Result<PlistValue, String> {
     let root = parse_xml(text)?;
     if root.tag != "plist" {
-        return Err(format!("expected <plist> root element, found <{}>", root.tag));
+        return Err(trf!("expected <plist> root element, found <{tag}>", tag = root.tag));
     }
     let Some(first) = root.children.first() else {
         return Ok(PlistValue::Null);
@@ -103,7 +105,7 @@ fn parse_xml_plist(text: &str) -> Result<PlistValue, String> {
 
 fn xml_node_to_plist(node: &XmlNode, depth: usize) -> Result<PlistValue, String> {
     if depth >= MAX_PLIST_DEPTH {
-        return Err("XML plist exceeds maximum depth".into());
+        return Err(tr("XML plist exceeds maximum depth").into());
     }
     match node.tag.as_str() {
         "dict" => {
@@ -112,12 +114,12 @@ fn xml_node_to_plist(node: &XmlNode, depth: usize) -> Result<PlistValue, String>
             while idx < node.children.len() {
                 let key_node = &node.children[idx];
                 if key_node.tag != "key" {
-                    return Err(format!("expected <key> in <dict>, found <{}>", key_node.tag));
+                    return Err(trf!("expected <key> in <dict>, found <{tag}>", tag = key_node.tag));
                 }
                 let val_node = node
                     .children
                     .get(idx + 1)
-                    .ok_or_else(|| format!("missing value for plist key '{}'", key_node.text))?;
+                    .ok_or_else(|| trf!("missing value for plist key '{key}'", key = key_node.text))?;
                 let val = xml_node_to_plist(val_node, depth + 1)?;
                 entries.push((key_node.text.clone(), val));
                 idx += 2;
@@ -137,17 +139,17 @@ fn xml_node_to_plist(node: &XmlNode, depth: usize) -> Result<PlistValue, String>
             .trim()
             .parse::<i64>()
             .map(PlistValue::Integer)
-            .map_err(|_| format!("invalid plist integer '{}'", node.text.trim())),
+            .map_err(|_| trf!("invalid plist integer '{value}'", value = node.text.trim())),
         "real" => node
             .text
             .trim()
             .parse::<f64>()
             .map(PlistValue::Real)
-            .map_err(|_| format!("invalid plist real '{}'", node.text.trim())),
+            .map_err(|_| trf!("invalid plist real '{value}'", value = node.text.trim())),
         "true" => Ok(PlistValue::Bool(true)),
         "false" => Ok(PlistValue::Bool(false)),
         "data" => decode_base64(&node.text).map(PlistValue::Data),
-        other => Err(format!("unsupported plist element <{other}>")),
+        other => Err(trf!("unsupported plist element <{tag}>", tag = other)),
     }
 }
 
@@ -163,7 +165,7 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
             continue;
         }
         if padding > 0 {
-            return Err("invalid base64 padding in <data>".into());
+            return Err(tr("invalid base64 padding in <data>").into());
         }
         let v = match b {
             b'A'..=b'Z' => b - b'A',
@@ -171,7 +173,7 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
             b'0'..=b'9' => b - b'0' + 52,
             b'+' => 62,
             b'/' => 63,
-            _ => return Err("invalid base64 character in <data>".into()),
+            _ => return Err(tr("invalid base64 character in <data>").into()),
         };
         vals.push(v);
     }
@@ -180,7 +182,7 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     while i < vals.len() {
         let rem = vals.len() - i;
         if rem == 1 {
-            return Err("truncated base64 in <data>".into());
+            return Err(tr("truncated base64 in <data>").into());
         }
         let a = vals[i];
         let b = vals[i + 1];
@@ -202,37 +204,37 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
 
 fn parse_binary_plist(bytes: &[u8]) -> Result<PlistValue, String> {
     if bytes.len() < 40 {
-        return Err("binary plist too short".into());
+        return Err(tr("binary plist too short").into());
     }
     let trailer = &bytes[bytes.len() - 32..];
     let offset_int_size = trailer[6] as usize;
     let object_ref_size = trailer[7] as usize;
     if !matches!(offset_int_size, 1 | 2 | 4 | 8) || !matches!(object_ref_size, 1 | 2 | 4 | 8) {
-        return Err("invalid binary plist trailer integer sizes".into());
+        return Err(tr("invalid binary plist trailer integer sizes").into());
     }
     let num_objects = u64::from_be_bytes(trailer[8..16].try_into().unwrap());
     let top_object = u64::from_be_bytes(trailer[16..24].try_into().unwrap());
     let offset_table_offset = u64::from_be_bytes(trailer[24..32].try_into().unwrap());
 
     let num_objects_usize =
-        usize::try_from(num_objects).map_err(|_| "binary plist object count overflow")?;
+        usize::try_from(num_objects).map_err(|_| tr("binary plist object count overflow"))?;
     if num_objects_usize == 0 || num_objects_usize > MAX_PLIST_NODES {
-        return Err("binary plist object count out of bounds".into());
+        return Err(tr("binary plist object count out of bounds").into());
     }
-    let top_usize = usize::try_from(top_object).map_err(|_| "binary plist top object overflow")?;
+    let top_usize = usize::try_from(top_object).map_err(|_| tr("binary plist top object overflow"))?;
     if top_usize >= num_objects_usize {
-        return Err("binary plist top object index out of range".into());
+        return Err(tr("binary plist top object index out of range").into());
     }
     let table_off =
-        usize::try_from(offset_table_offset).map_err(|_| "binary plist offset table overflow")?;
+        usize::try_from(offset_table_offset).map_err(|_| tr("binary plist offset table overflow"))?;
     let table_len = num_objects_usize
         .checked_mul(offset_int_size)
-        .ok_or("binary plist offset table size overflow")?;
+        .ok_or(tr("binary plist offset table size overflow"))?;
     let table_end = table_off
         .checked_add(table_len)
-        .ok_or("binary plist offset table end overflow")?;
+        .ok_or(tr("binary plist offset table end overflow"))?;
     if table_off < 8 || table_end > bytes.len() - 32 {
-        return Err("binary plist offset table out of bounds".into());
+        return Err(tr("binary plist offset table out of bounds").into());
     }
 
     let mut offsets = Vec::with_capacity(num_objects_usize);
@@ -240,7 +242,7 @@ fn parse_binary_plist(bytes: &[u8]) -> Result<PlistValue, String> {
         let start = table_off + i * offset_int_size;
         let off = read_be_usize(&bytes[start..start + offset_int_size])?;
         if off < 8 || off >= table_off {
-            return Err("binary plist object offset out of bounds".into());
+            return Err(tr("binary plist object offset out of bounds").into());
         }
         offsets.push(off);
     }
@@ -269,9 +271,9 @@ impl<'a> BplistCtx<'a> {
     fn slice(&self, start: usize, len: usize) -> Result<&'a [u8], String> {
         let end = start
             .checked_add(len)
-            .ok_or("binary plist slice overflow")?;
+            .ok_or(tr("binary plist slice overflow"))?;
         if end > self.table_off {
-            return Err("binary plist object extends past offset table".into());
+            return Err(tr("binary plist object extends past offset table").into());
         }
         Ok(&self.bytes[start..end])
     }
@@ -282,11 +284,11 @@ impl<'a> BplistCtx<'a> {
         }
         let marker = *self.slice(pos, 1)? .first().unwrap();
         if (marker & 0xF0) != 0x10 {
-            return Err("expected integer object for extended binary plist length".into());
+            return Err(tr("expected integer object for extended binary plist length").into());
         }
         let exp = (marker & 0x0F) as u32;
         if exp > 3 {
-            return Err("binary plist extended length integer too large".into());
+            return Err(tr("binary plist extended length integer too large").into());
         }
         let byte_len = 1usize << exp;
         let int_bytes = self.slice(pos + 1, byte_len)?;
@@ -296,14 +298,14 @@ impl<'a> BplistCtx<'a> {
 
     fn decode_object(&mut self, index: usize, depth: usize) -> Result<PlistValue, String> {
         if depth >= MAX_PLIST_DEPTH {
-            return Err("binary plist exceeds maximum depth".into());
+            return Err(tr("binary plist exceeds maximum depth").into());
         }
         self.decoded_nodes += 1;
         if self.decoded_nodes > MAX_PLIST_NODES {
-            return Err("binary plist exceeds maximum decoded node budget".into());
+            return Err(tr("binary plist exceeds maximum decoded node budget").into());
         }
         if !self.visiting.insert(index) {
-            return Err("cycle detected in binary plist".into());
+            return Err(tr("cycle detected in binary plist").into());
         }
         let res = self.decode_object_inner(index, depth);
         self.visiting.remove(&index);
@@ -314,7 +316,7 @@ impl<'a> BplistCtx<'a> {
         let pos = *self
             .offsets
             .get(index)
-            .ok_or("binary plist object ref out of range")?;
+            .ok_or(tr("binary plist object ref out of range"))?;
         let marker = self.slice(pos, 1)?[0];
         let kind = marker & 0xF0;
         let info = marker & 0x0F;
@@ -325,12 +327,12 @@ impl<'a> BplistCtx<'a> {
                 0x00 | 0x0F => Ok(PlistValue::Null),
                 0x08 => Ok(PlistValue::Bool(false)),
                 0x09 => Ok(PlistValue::Bool(true)),
-                _ => Err(format!("unsupported binary plist singleton 0x{marker:02x}")),
+                _ => Err(trf!("unsupported binary plist singleton 0x{marker}", marker = format!("{:02x}", marker))),
             },
             0x10 => {
                 let exp = info as u32;
                 if exp > 4 {
-                    return Err("binary plist integer size out of range".into());
+                    return Err(tr("binary plist integer size out of range").into());
                 }
                 let byte_len = 1usize << exp;
                 let data = self.slice(body, byte_len)?;
@@ -347,14 +349,14 @@ impl<'a> BplistCtx<'a> {
             0x20 => {
                 let exp = info as u32;
                 if exp > 3 {
-                    return Err("binary plist real size out of range".into());
+                    return Err(tr("binary plist real size out of range").into());
                 }
                 let byte_len = 1usize << exp;
                 let data = self.slice(body, byte_len)?;
                 let val = match byte_len {
                     4 => f32::from_be_bytes(data.try_into().unwrap()) as f64,
                     8 => f64::from_be_bytes(data.try_into().unwrap()),
-                    _ => return Err("unsupported binary plist real width".into()),
+                    _ => return Err(tr("unsupported binary plist real width").into()),
                 };
                 Ok(PlistValue::Real(val))
             }
@@ -380,7 +382,7 @@ impl<'a> BplistCtx<'a> {
                 let (code_units, start) = self.read_count(body, info)?;
                 let byte_len = code_units
                     .checked_mul(2)
-                    .ok_or("binary plist UTF-16BE byte length overflow")?;
+                    .ok_or(tr("binary plist UTF-16BE byte length overflow"))?;
                 let data = self.slice(start, byte_len)?;
                 let units: Vec<u16> = data
                     .as_chunks::<2>()
@@ -393,7 +395,7 @@ impl<'a> BplistCtx<'a> {
             0x80 => {
                 let byte_len = (info as usize) + 1;
                 if byte_len > 8 {
-                    return Err("binary plist UID width out of range".into());
+                    return Err(tr("binary plist UID width out of range").into());
                 }
                 let data = self.slice(body, byte_len)?;
                 let uid = read_be_usize(data)? as i64;
@@ -403,7 +405,7 @@ impl<'a> BplistCtx<'a> {
                 let (count, start) = self.read_count(body, info)?;
                 let total_bytes = count
                     .checked_mul(self.object_ref_size)
-                    .ok_or("binary plist array ref length overflow")?;
+                    .ok_or(tr("binary plist array ref length overflow"))?;
                 let refs = self.slice(start, total_bytes)?;
                 let mut items = Vec::with_capacity(count.min(1024));
                 for i in 0..count {
@@ -418,10 +420,10 @@ impl<'a> BplistCtx<'a> {
                 let (count, start) = self.read_count(body, info)?;
                 let key_bytes = count
                     .checked_mul(self.object_ref_size)
-                    .ok_or("binary plist dict ref length overflow")?;
+                    .ok_or(tr("binary plist dict ref length overflow"))?;
                 let total_bytes = key_bytes
                     .checked_mul(2)
-                    .ok_or("binary plist dict total length overflow")?;
+                    .ok_or(tr("binary plist dict total length overflow"))?;
                 let refs = self.slice(start, total_bytes)?;
                 let mut entries = Vec::with_capacity(count.min(1024));
                 for i in 0..count {
@@ -434,13 +436,13 @@ impl<'a> BplistCtx<'a> {
                     let key_val = self.decode_object(key_ref, depth + 1)?;
                     let key = key_val
                         .as_str_lossy()
-                        .ok_or("binary plist dict key is not a string")?;
+                        .ok_or(tr("binary plist dict key is not a string"))?;
                     let val = self.decode_object(val_ref, depth + 1)?;
                     entries.push((key, val));
                 }
                 Ok(PlistValue::Dict(entries))
             }
-            _ => Err(format!("unsupported binary plist marker 0x{marker:02x}")),
+            _ => Err(trf!("unsupported binary plist marker 0x{marker}", marker = format!("{:02x}", marker))),
         }
     }
 }
@@ -450,7 +452,7 @@ fn read_be_usize(bytes: &[u8]) -> Result<usize, String> {
     for &b in bytes {
         acc = (acc << 8) | (b as u64);
     }
-    usize::try_from(acc).map_err(|_| "binary plist integer overflow".to_string())
+    usize::try_from(acc).map_err(|_| tr("binary plist integer overflow").to_string())
 }
 
 #[cfg(test)]

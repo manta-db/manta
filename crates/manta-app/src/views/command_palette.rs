@@ -4,6 +4,7 @@
 //! a click outside closes. Items and ranking come from [`manta_app::ui::palette_search`]; the
 //! shell gathers the items when the palette opens.
 
+use manta_app::i18n::tr;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::tokens::LIST_ROW_HEIGHT;
 use manta_app::ui::components::{InputSize, MantaInputExt as _};
@@ -52,7 +53,7 @@ impl PaletteState {
         Self {
             open: false,
             search: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("Search tables, queries, agents, actions…")
+                InputState::new(window, cx).placeholder(tr("Search tables, queries, agents, actions…"))
             }),
             filter: None,
             items: Vec::new(),
@@ -87,14 +88,14 @@ impl PaletteState {
 
 fn kind_heading(kind: PaletteKind) -> &'static str {
     match kind {
-        PaletteKind::Connection => "Connections",
-        PaletteKind::Database => "Databases",
-        PaletteKind::Table => "Tables",
-        PaletteKind::View => "Views",
-        PaletteKind::Routine => "Routines",
-        PaletteKind::Tab => "Tabs",
-        PaletteKind::Agent => "Agents",
-        PaletteKind::Action => "Actions",
+        PaletteKind::Connection => tr("Connections"),
+        PaletteKind::Database => tr("Databases"),
+        PaletteKind::Table => tr("Tables"),
+        PaletteKind::View => tr("Views"),
+        PaletteKind::Routine => tr("Routines"),
+        PaletteKind::Tab => tr("Tabs"),
+        PaletteKind::Agent => tr("Agents"),
+        PaletteKind::Action => tr("Actions"),
     }
 }
 
@@ -194,7 +195,7 @@ pub fn render(state: &PaletteState, cx: &mut Context<Shell>) -> Stateful<Div> {
                 .py_3()
                 .type_role(TypeRole::Body)
                 .text_color(rgb(p.muted))
-                .child("No matches")
+                .child(tr("No matches"))
                 .into_any_element(),
         );
     }
@@ -255,7 +256,7 @@ pub fn render(state: &PaletteState, cx: &mut Context<Shell>) -> Stateful<Div> {
                             .bg(rgb(p.selected))
                             .type_role(TypeRole::Micro)
                             .child(Icon::new(IconName::Table).size_3())
-                            .child("Tables"),
+                            .child(tr("Tables")),
                     )
                 }),
         )
@@ -280,9 +281,9 @@ pub fn render(state: &PaletteState, cx: &mut Context<Shell>) -> Stateful<Div> {
                 .border_color(rgb(p.border))
                 .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
-                .child(hint("↑↓", "move", cx))
-                .child(hint("Enter", "open", cx))
-                .child(hint("Esc", "close", cx)),
+                .child(hint("↑↓", tr("move"), cx))
+                .child(hint("Enter", tr("open"), cx))
+                .child(hint("Esc", tr("close"), cx)),
         );
 
     div()

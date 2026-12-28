@@ -1,5 +1,7 @@
 //! Databricks SQL Server Dashboard dialect (`system.query.history` and current catalog/version).
 
+use crate::i18n::tr;
+use crate::trf;
 use manta_core::driver::QueryResult;
 
 use super::dialect::{DashboardDialect, base_metrics};
@@ -155,7 +157,7 @@ impl DashboardDialect for DatabricksDashboard {
             };
             metrics.server_version = i_ver.and_then(|i| val_non_empty_str(row, i));
             if let Some(cat) = i_cat.and_then(|i| val_non_empty_str(row, i)) {
-                metrics.extra.push(("Catalog".into(), cat));
+                metrics.extra.push((tr("Catalog").into(), cat));
             }
         }
         metrics
@@ -175,7 +177,7 @@ impl DashboardDialect for DatabricksDashboard {
         _scope: &MaintenanceScope,
         _database: &str,
     ) -> Result<String, String> {
-        Err(format!("{} is not supported on Databricks.", op.label()))
+        Err(trf!("{operation} is not supported on Databricks.", operation = op.label()))
     }
 }
 

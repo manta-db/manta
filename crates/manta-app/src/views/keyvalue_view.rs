@@ -2,6 +2,8 @@
 //! tab: a search over the key names, the loaded keys (`keyvalue_list`) and the value of the
 //! selected key (`keyvalue_editor`).
 
+use manta_app::i18n::{mark, tr};
+use manta_app::trf;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -142,7 +144,7 @@ impl KeyValueView {
     ) -> Self {
         let search = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Type text or a pattern, e.g. user:*")
+                .placeholder(tr("Type text or a pattern, e.g. user:*"))
                 .default_value(search_text(&pattern))
         });
         let search_events = cx.subscribe(&search, |this, _, event: &InputEvent, cx| match event {
@@ -360,7 +362,7 @@ impl KeyValueView {
         self.scan_task = Some(cx.spawn(async move |this, cx| {
             let page = match job.await {
                 Ok(page) => page.map_err(|e| e.to_string()),
-                Err(e) => Err(format!("Background scan failed: {e}")),
+                Err(e) => Err(trf!("Background scan failed: {err}", err = e)),
             };
             this.update(cx, |this, cx| this.finish_page(ticket, page, cx))
                 .ok();
@@ -618,8 +620,8 @@ impl KeyValueView {
         let p = palette(cx);
         let editor = self.editor.read(cx);
         let changes = match editor.edit_count() {
-            1 => "1 change".into(),
-            count => format!("{count} changes"),
+            1 => tr("1 change not saved.").to_string(),
+            count => trf!("{count} changes not saved.", count = count),
         };
         // Nobody saves what is deleted next.
         let deletes = self.dialogs.waiting().is_some_and(Leave::deletes);
@@ -646,7 +648,7 @@ impl KeyValueView {
             .child(
                 div()
                     .text_color(rgb(p.muted))
-                    .child(format!("{changes} not saved.")),
+                    .child(changes),
             )
             .children(block.map(|block| div().text_color(rgb(p.warning)).child(block.message())));
         let buttons = div()
@@ -654,18 +656,18 @@ impl KeyValueView {
             .items_center()
             .gap_2()
             .child(
-                ghost_button("kv-leave-stay", "Stay", None)
+                ghost_button("kv-leave-stay", tr("Stay"), None)
                     .size(ButtonSize::Dialog)
                     .on_click(answer(None)),
             )
             .child(
-                danger_button("kv-leave-discard", "Discard", None)
+                danger_button("kv-leave-discard", tr("Discard"), None)
                     .size(ButtonSize::Dialog)
                     .on_click(answer(Some(false))),
             )
             .when(!deletes, |d| {
                 d.child(
-                    primary_button("kv-leave-save", "Save", None)
+                    primary_button("kv-leave-save", tr("Save"), None)
                         .size(ButtonSize::Dialog)
                         .disabled(block.is_some())
                         .on_click(answer(Some(true))),
@@ -686,8 +688,8 @@ impl KeyValueView {
                         .ok();
                 },
                 match deletes {
-                    true => "Discard changes to this key?",
-                    false => "Save changes to this key?",
+                    true => tr("Discard changes to this key?"),
+                    false => tr("Save changes to this key?"),
                 },
                 None,
                 body,
@@ -736,11 +738,11 @@ impl KeyValueView {
     fn render_toolbar(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let scanning = self.scan.running();
         let filter = self.scan.type_filter.clone();
-        let filter_label = self.type_filter_label().unwrap_or("All types");
+        let filter_label = self.type_filter_label().unwrap_or(tr("All types"));
         let (view, has_json) = (cx.entity().downgrade(), self.has_json);
         let type_menu = outline_button("kv-type", filter_label, None)
             .dropdown_caret(true)
-            .accessibility_label(format!("Key type: {filter_label}"))
+            .accessibility_label(trf!("Key type: {type_name}", type_name = filter_label))
             .dropdown_menu(move |menu, _, _| {
                 let item = |label: &'static str, kv_type: Option<KvType>| {
                     let view = view.clone();
@@ -752,42 +754,42 @@ impl KeyValueView {
                         })
                 };
                 type_filters(has_json).fold(
-                    menu.item(item("All types", None)),
+                    menu.item(item(tr("All types"), None)),
                     |menu, (label, kv_type)| menu.item(item(label, Some(kv_type))),
                 )
             });
         // One button with two states: it keeps its place, width and focus.
         let scan = MantaButton::new("kv-scan").w(ui_rem(78.));
         let scan = if scanning {
-            scan.label("Stop").icon(IconName::Square).outline()
+            scan.label(tr("Stop")).icon(IconName::Square).outline()
         } else {
-            scan.label("Scan").icon(IconName::Play).primary()
+            scan.label(tr("Scan")).icon(IconName::Play).primary()
         };
         let block = self.action_block(None, cx);
-        let new_key = outline_button("kv-new-key", "Key", Some(IconName::Plus))
-            .accessibility_label("New key")
-            .tooltip(block.unwrap_or("New key"))
+        let new_key = outline_button("kv-new-key", tr("Key"), Some(IconName::Plus))
+            .accessibility_label(tr("New key"))
+            .tooltip(block.unwrap_or(tr("New key")))
             .disabled(block.is_some())
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.start_action(KeyAction::New, None, window, cx);
             }));
-        let export = icon_button("kv-export", IconName::Download, "Export…")
+        let export = icon_button("kv-export", IconName::Download, tr("Export…"))
             .size(ButtonSize::IconSm)
             .disabled(!self.can_export())
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.request_export(None, window, cx);
             }));
         let block = self.delete_block(&self.current_pattern(cx), cx);
-        let delete = icon_button("kv-delete-all", IconName::Trash, "Delete matching keys…")
+        let delete = icon_button("kv-delete-all", IconName::Trash, tr("Delete matching keys…"))
             .size(ButtonSize::IconSm)
-            .tooltip(block.unwrap_or("Delete matching keys…"))
+            .tooltip(block.unwrap_or(tr("Delete matching keys…")))
             .disabled(block.is_some())
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.start_delete_matching(this.current_pattern(cx), window, cx);
             }));
-        let modes = [(true, "Tree"), (false, "List")].map(|(tree, label)| {
+        let modes = [(true, mark("Tree")), (false, mark("List"))].map(|(tree, label)| {
             MantaButton::new(label)
-                .label(label)
+                .label(tr(label))
                 .ghost()
                 .selected(self.tree == tree)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -819,7 +821,7 @@ impl KeyValueView {
             .child(type_menu)
             .child(scan.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.press_scan(cx))))
             .child(
-                icon_button("kv-refresh", IconName::RefreshCw, "Refresh")
+                icon_button("kv-refresh", IconName::RefreshCw, tr("Refresh"))
                     .size(ButtonSize::IconSm)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start_scan(cx))),
             )

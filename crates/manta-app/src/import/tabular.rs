@@ -1,5 +1,7 @@
 //! Streaming CSV/TSV, JSON array, and JSONL readers plus 200-row sampling.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
@@ -143,7 +145,7 @@ fn sample_delimited(
     csv_opts: CsvImportOptions,
     max_rows: usize,
 ) -> Result<SampledData, String> {
-    let f = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
+    let f = File::open(path).map_err(|e| trf!("Cannot open file: {err}", err = e))?;
     let reader = CountingBomReader::new(f, Arc::new(AtomicU64::new(0)));
     let mut rdr = csv::ReaderBuilder::new()
         .delimiter(csv_opts.delimiter.byte())
@@ -159,11 +161,11 @@ fn sample_delimited(
 
     if csv_opts.has_header {
         let Some(first) = records.next() else {
-            return Err("CSV file is empty".into());
+            return Err(tr("CSV file is empty").into());
         };
-        let rec = first.map_err(|e| format!("Failed to read header row: {e}"))?;
+        let rec = first.map_err(|e| trf!("Failed to read header row: {err}", err = e))?;
         if rec.is_empty() {
-            return Err("CSV header row is empty".into());
+            return Err(tr("CSV header row is empty").into());
         }
         columns = rec
             .iter()
@@ -198,12 +200,7 @@ fn sample_delimited(
                 if rec.len() != columns.len() {
                     malformed.push((
                         row_num,
-                        format!(
-                            "Row {} has {} fields, expected {}",
-                            row_num,
-                            rec.len(),
-                            columns.len()
-                        ),
+                        trf!("Row {row} has {count} fields, expected {expected}", row = row_num, count = rec.len(), expected = columns.len()),
                     ));
                     continue;
                 }
@@ -224,7 +221,7 @@ fn sample_delimited(
     }
 
     if columns.is_empty() {
-        return Err("File contains no columns".into());
+        return Err(tr("File contains no columns").into());
     }
     Ok(SampledData {
         columns,
@@ -234,7 +231,7 @@ fn sample_delimited(
 }
 
 fn sample_json_array(path: &Path, max_rows: usize) -> Result<SampledData, String> {
-    let f = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
+    let f = File::open(path).map_err(|e| trf!("Cannot open file: {err}", err = e))?;
     let mut stream = JsonArrayObjectIter::new(BufReader::new(CountingBomReader::new(
         f,
         Arc::new(AtomicU64::new(0)),
@@ -243,7 +240,7 @@ fn sample_json_array(path: &Path, max_rows: usize) -> Result<SampledData, String
 }
 
 fn sample_jsonl(path: &Path, max_rows: usize) -> Result<SampledData, String> {
-    let f = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
+    let f = File::open(path).map_err(|e| trf!("Cannot open file: {err}", err = e))?;
     let mut stream = JsonLinesObjectIter::new(BufReader::new(CountingBomReader::new(
         f,
         Arc::new(AtomicU64::new(0)),
@@ -273,7 +270,7 @@ fn collect_json_sample(
         }
     }
     if columns.is_empty() {
-        return Err("No JSON object rows found in file".into());
+        return Err(tr("No JSON object rows found in file").into());
     }
     let rows = raw_objects
         .iter()
@@ -302,10 +299,10 @@ struct JsonArrayObjectIter<R: BufRead> {
 
 impl<R: BufRead> JsonArrayObjectIter<R> {
     fn new(mut reader: R) -> Result<Self, String> {
-        skip_ws(&mut reader).map_err(|e| format!("Failed reading JSON: {e}"))?;
-        let first = peek_byte(&mut reader).map_err(|e| format!("Failed reading JSON: {e}"))?;
+        skip_ws(&mut reader).map_err(|e| trf!("Failed reading JSON: {err}", err = e))?;
+        let first = peek_byte(&mut reader).map_err(|e| trf!("Failed reading JSON: {err}", err = e))?;
         if first != Some(b'[') {
-            return Err("Expected JSON array starting with '['".into());
+            return Err(tr("Expected JSON array starting with '['").into());
         }
         consume_byte(&mut reader);
         Ok(Self {
@@ -371,12 +368,12 @@ impl<R: BufRead> Iterator for JsonArrayObjectIter<R> {
                 Ok(_) => Some(Err(RowParseError {
                     row_number: row_num,
                     raw_fields: vec![raw_text],
-                    error: format!("Row {row_num} is not a JSON object"),
+                    error: trf!("Row {row} is not a JSON object", row = row_num),
                 })),
                 Err(e) => Some(Err(RowParseError {
                     row_number: row_num,
                     raw_fields: vec![raw_text],
-                    error: format!("Row {row_num}: invalid JSON: {e}"),
+                    error: trf!("Row {row}: invalid JSON: {err}", row = row_num, err = e),
                 })),
             },
             Err(e) => {
@@ -384,7 +381,7 @@ impl<R: BufRead> Iterator for JsonArrayObjectIter<R> {
                 Some(Err(RowParseError {
                     row_number: row_num,
                     raw_fields: Vec::new(),
-                    error: format!("Row {row_num}: {e}"),
+                    error: trf!("Row {row}: {err}", row = row_num, err = e),
                 }))
             }
         }
@@ -428,14 +425,14 @@ impl<R: BufRead> Iterator for JsonLinesObjectIter<R> {
                             return Some(Err(RowParseError {
                                 row_number: row_num,
                                 raw_fields: vec![trimmed.to_string()],
-                                error: format!("Row {row_num} is not a JSON object"),
+                                error: trf!("Row {row} is not a JSON object", row = row_num),
                             }));
                         }
                         Err(e) => {
                             return Some(Err(RowParseError {
                                 row_number: row_num,
                                 raw_fields: vec![trimmed.to_string()],
-                                error: format!("Row {row_num}: invalid JSON: {e}"),
+                                error: trf!("Row {row}: invalid JSON: {err}", row = row_num, err = e),
                             }));
                         }
                     }
@@ -557,7 +554,7 @@ fn read_one_json_value<R: BufRead>(r: &mut R) -> io::Result<String> {
     if out.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
-            "unexpected EOF while reading JSON element",
+            tr("unexpected EOF while reading JSON element"),
         ));
     }
     String::from_utf8(out).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
@@ -607,7 +604,7 @@ impl TabularStream {
         if format == DataFormat::Xlsx {
             let sheet = super::xlsx::read_first_sheet(path)?;
             if sheet.columns != expected_columns {
-                return Err("The sheet's columns changed since it was previewed".into());
+                return Err(tr("The sheet's columns changed since it was previewed").into());
             }
             let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
             bytes_read.fetch_add(size, Ordering::Relaxed);
@@ -617,7 +614,7 @@ impl TabularStream {
                 },
             });
         }
-        let f = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
+        let f = File::open(path).map_err(|e| trf!("Cannot open file: {err}", err = e))?;
         let counting = CountingBomReader::new(f, bytes_read);
         let inner = match format {
             DataFormat::Csv | DataFormat::Tsv => {
@@ -658,7 +655,7 @@ impl TabularStream {
         format: DataFormat,
         bytes_read: Arc<AtomicU64>,
     ) -> Result<Self, String> {
-        let f = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
+        let f = File::open(path).map_err(|e| trf!("Cannot open file: {err}", err = e))?;
         let counting = CountingBomReader::new(f, bytes_read);
         let inner = match format {
             DataFormat::JsonArray => StreamKind::RawJsonArray {
@@ -668,10 +665,7 @@ impl TabularStream {
                 iter: JsonLinesObjectIter::new(BufReader::new(counting)),
             },
             _ => {
-                return Err(format!(
-                    "Raw document stream requires JSON or JSONL, got {}",
-                    format.label()
-                ));
+                return Err(trf!("Raw document stream requires JSON or JSONL, got {format}", format = format.label()));
             }
         };
         Ok(Self { inner })
@@ -734,7 +728,7 @@ impl Iterator for TabularStream {
                     Err(e) => Some(Err(RowParseError {
                         row_number: rn,
                         raw_fields: Vec::new(),
-                        error: format!("Row {rn}: {e}"),
+                        error: trf!("Row {row}: {err}", row = rn, err = e),
                     })),
                     Ok(rec) => {
                         let raw_fields: Vec<String> = rec.iter().map(str::to_string).collect();
@@ -742,12 +736,7 @@ impl Iterator for TabularStream {
                             return Some(Err(RowParseError {
                                 row_number: rn,
                                 raw_fields,
-                                error: format!(
-                                    "Row {} has {} fields, expected {}",
-                                    rn,
-                                    rec.len(),
-                                    *expected_len
-                                ),
+                                error: trf!("Row {row} has {count} fields, expected {expected}", row = rn, count = rec.len(), expected = *expected_len),
                             }));
                         }
                         let cells = raw_fields

@@ -103,6 +103,8 @@ Manta는 데이터베이스 엔진 24종을 지원하는 데스크톱 클라이�
 
 `Pro` 표시가 있는 기능은 [Manta Pro](https://mantadb.dev/pricing) 라이선스가 필요합니다. 전체 목록: Data Rewind, Compare & Sync, Query Insights, Encrypted export, Linked Connection Folders. 나머지 기능은 모두 무료입니다.
 
+앱은 14개 언어를 지원하며 시스템 언어로 시작합니다. 바꾸려면 **설정 → 모양**에서 설정하세요.
+
 ### 지원하는 데이터베이스 엔진
 
 | 분류 | 엔진 |

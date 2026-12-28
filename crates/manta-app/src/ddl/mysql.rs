@@ -1,5 +1,6 @@
 //! MySQL and MariaDB shared DDL dialect implementation.
 
+use crate::i18n::{mark, tr};
 use manta_core::connection::EngineKind;
 use manta_core::engine_spec::DdlSyncGroup;
 use manta_drivers::sql_util::quote_ident;
@@ -16,8 +17,8 @@ use crate::schema_edit::{
 };
 
 const NOTE_MYSQL_EDIT: &str =
-    "Combined into one ALTER TABLE statement (MySQL DDL commits implicitly)";
-const NOTE_MYSQL_SYNC: &str = "MySQL/MariaDB DDL commits implicitly per statement";
+    mark("Combined into one ALTER TABLE statement (MySQL DDL commits implicitly)");
+const NOTE_MYSQL_SYNC: &str = mark("MySQL/MariaDB DDL commits implicitly per statement");
 
 pub struct MySqlDdl;
 
@@ -125,11 +126,11 @@ impl DdlDialect for MySqlDdl {
     }
 
     fn ddl_note(&self) -> &'static str {
-        NOTE_MYSQL_EDIT
+        tr(NOTE_MYSQL_EDIT)
     }
 
     fn sync_note(&self) -> &'static str {
-        NOTE_MYSQL_SYNC
+        tr(NOTE_MYSQL_SYNC)
     }
 
     fn normalize_type(&self, raw: &str) -> String {

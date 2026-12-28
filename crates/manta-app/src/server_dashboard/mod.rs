@@ -17,6 +17,8 @@ mod snowflake;
 mod sqlite;
 mod trino;
 
+use crate::i18n::tr;
+use crate::trf;
 pub use dialect::{DashboardDialect, dashboard_dialect};
 
 use std::collections::HashMap;
@@ -82,7 +84,7 @@ impl ServerSession {
     /// The ID, which is unique with the node.
     pub fn key(&self) -> String {
         match &self.node {
-            Some(node) => format!("{} on {node}", self.id),
+            Some(node) => trf!("{id} on {node}", id = self.id, node = node),
             None => self.id.clone(),
         }
     }
@@ -90,8 +92,8 @@ impl ServerSession {
     /// Why no action can be taken against this session, whatever the access mode.
     pub fn action_refusal(&self) -> Option<&'static str> {
         self.node.as_ref().map(|_| {
-            "Not available in a cluster, because an ID means another client on each node. Use \
-             redis-cli with the address of the node."
+            tr("Not available in a cluster, because an ID means another client on each node. Use \
+             redis-cli with the address of the node.")
         })
     }
 }
@@ -126,8 +128,8 @@ impl SessionSource {
             return Ok(());
         }
         Err(MantaError::Connection(
-            "another server answers now, or the server was restarted, so the IDs of this list may \
-             belong to other sessions. Nothing was sent. The list is read again"
+            tr("another server answers now, or the server was restarted, so the IDs of this list may \
+             belong to other sessions. Nothing was sent. The list is read again")
                 .into(),
         ))
     }
@@ -157,15 +159,15 @@ pub enum SessionAction {
 impl SessionAction {
     pub fn label(self) -> &'static str {
         match self {
-            Self::CancelQuery => "Cancel query",
-            Self::TerminateSession => "Terminate session",
+            Self::CancelQuery => tr("Cancel query"),
+            Self::TerminateSession => tr("Terminate session"),
         }
     }
 
     pub fn verb(self) -> &'static str {
         match self {
-            Self::CancelQuery => "Cancel",
-            Self::TerminateSession => "Terminate",
+            Self::CancelQuery => tr("Cancel"),
+            Self::TerminateSession => tr("Terminate"),
         }
     }
 }
@@ -198,10 +200,10 @@ pub fn session_action_problem(
 /// Checks whether a session action may run given the connection's `AccessMode` and `is_self`.
 pub fn check_session_action(access: AccessMode, is_self: bool) -> Result<(), &'static str> {
     if access == AccessMode::ReadOnly {
-        return Err("Connection is read-only; cancelling or terminating sessions is disabled.");
+        return Err(tr("Connection is read-only; cancelling or terminating sessions is disabled."));
     }
     if is_self {
-        return Err("Cannot cancel or terminate Manta's own inspection session.");
+        return Err(tr("Cannot cancel or terminate Manta's own inspection session."));
     }
     Ok(())
 }
@@ -333,10 +335,8 @@ pub const MAX_LISTED_SESSIONS: usize = 200;
 /// Says that the table shows only the first of `matching` sessions.
 pub fn sessions_note(matching: usize) -> Option<String> {
     (matching > MAX_LISTED_SESSIONS).then(|| {
-        format!(
-            "The first {MAX_LISTED_SESSIONS} of {matching} sessions are listed. Use Find Sessions \
-             in the menu to narrow the list."
-        )
+        trf!("The first {shown} of {matching} sessions are listed. Use Find Sessions \
+             in the menu to narrow the list.", shown = MAX_LISTED_SESSIONS, matching = matching)
     })
 }
 
@@ -356,11 +356,8 @@ pub fn cut_sessions(sessions: &mut Vec<&ServerSession>) -> Option<String> {
         *count += 1;
         *count <= share
     });
-    Some(format!(
-        "{} of {matching} sessions are listed, up to {share} of each node. Use Find Sessions in \
-         the menu to narrow the list.",
-        sessions.len()
-    ))
+    Some(trf!("{count} of {matching} sessions are listed, up to {share} of each node. Use Find Sessions in \
+         the menu to narrow the list.", count = sessions.len(), matching = matching, share = share))
 }
 
 // ---------------------------------------------------------------- maintenance
@@ -403,44 +400,44 @@ impl MaintenanceOp {
             Self::Reindex => "REINDEX",
             Self::OptimizeTable => "OPTIMIZE TABLE",
             Self::CheckTable => "CHECK TABLE",
-            Self::IntegrityCheck => "Integrity check",
+            Self::IntegrityCheck => tr("Integrity check"),
             Self::Checkpoint => "CHECKPOINT",
-            Self::MongoValidate => "Validate Collection",
-            Self::MongoCollStats => "Collection Stats",
-            Self::MongoCompact => "Compact Collection",
-            Self::RedisSlowLog => "Slow log",
-            Self::RedisMemoryDoctor => "Memory doctor",
-            Self::RedisSlowLogReset => "Reset slow log",
-            Self::RedisBgSave => "Save to disk",
-            Self::RedisRewriteAof => "Rewrite AOF",
+            Self::MongoValidate => tr("Validate Collection"),
+            Self::MongoCollStats => tr("Collection Stats"),
+            Self::MongoCompact => tr("Compact Collection"),
+            Self::RedisSlowLog => tr("Slow log"),
+            Self::RedisMemoryDoctor => tr("Memory doctor"),
+            Self::RedisSlowLogReset => tr("Reset slow log"),
+            Self::RedisBgSave => tr("Save to disk"),
+            Self::RedisRewriteAof => tr("Rewrite AOF"),
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::Vacuum => "Reclaim dead tuple space without blocking normal reads/writes.",
-            Self::VacuumAnalyze => "Reclaim dead space and refresh planner statistics in one pass.",
-            Self::Analyze => "Collect fresh statistics so the query planner picks better plans.",
-            Self::Reindex => "Rebuild indexes to remove bloat or recover corrupted index pages.",
-            Self::OptimizeTable => "Reorganize table storage and reclaim unused space.",
-            Self::CheckTable => "Verify table and index integrity for errors.",
-            Self::IntegrityCheck => "Run read-only PRAGMA integrity_check over the SQLite file.",
-            Self::Checkpoint => "Flush the DuckDB write-ahead log into the database file.",
+            Self::Vacuum => tr("Reclaim dead tuple space without blocking normal reads/writes."),
+            Self::VacuumAnalyze => tr("Reclaim dead space and refresh planner statistics in one pass."),
+            Self::Analyze => tr("Collect fresh statistics so the query planner picks better plans."),
+            Self::Reindex => tr("Rebuild indexes to remove bloat or recover corrupted index pages."),
+            Self::OptimizeTable => tr("Reorganize table storage and reclaim unused space."),
+            Self::CheckTable => tr("Verify table and index integrity for errors."),
+            Self::IntegrityCheck => tr("Run read-only PRAGMA integrity_check over the SQLite file."),
+            Self::Checkpoint => tr("Flush the DuckDB write-ahead log into the database file."),
             Self::MongoValidate => {
-                "Verify collection data and index structure without modifying documents."
+                tr("Verify collection data and index structure without modifying documents.")
             }
             Self::MongoCollStats => {
-                "Inspect collection storage size, document count, and index sizes."
+                tr("Inspect collection storage size, document count, and index sizes.")
             }
             Self::MongoCompact => {
-                "Rewrite and defragment collection data and indexes to reclaim disk space."
+                tr("Rewrite and defragment collection data and indexes to reclaim disk space.")
             }
-            Self::RedisSlowLog => "Show the 100 newest commands that took too long to run.",
-            Self::RedisMemoryDoctor => "Ask the server to look for problems with its memory use.",
-            Self::RedisSlowLogReset => "Delete every entry of the slow log.",
-            Self::RedisBgSave => "Start to write all databases to the RDB file in the background.",
+            Self::RedisSlowLog => tr("Show the 100 newest commands that took too long to run."),
+            Self::RedisMemoryDoctor => tr("Ask the server to look for problems with its memory use."),
+            Self::RedisSlowLogReset => tr("Delete every entry of the slow log."),
+            Self::RedisBgSave => tr("Start to write all databases to the RDB file in the background."),
             Self::RedisRewriteAof => {
-                "Start to rewrite the append-only file in the background to make it smaller."
+                tr("Start to rewrite the append-only file in the background to make it smaller.")
             }
         }
     }
@@ -516,10 +513,10 @@ pub fn build_maintenance_sql(
     database: &str,
 ) -> Result<String, String> {
     let Some(dialect) = dashboard_dialect(engine).as_supported() else {
-        return Err(format!("{} is not supported on this engine.", op.label()));
+        return Err(trf!("{operation} is not supported on this engine.", operation = op.label()));
     };
     if !dialect.available_ops().contains(&op) {
-        return Err(format!("{} is not supported on this engine.", op.label()));
+        return Err(trf!("{operation} is not supported on this engine.", operation = op.label()));
     }
     dialect.build_maintenance_sql(op, scope, database)
 }
@@ -540,14 +537,14 @@ pub fn format_maintenance_output(
 pub fn background_reply(lines: Vec<String>) -> (String, Vec<String>) {
     match lines.len() {
         0 | 1 => (lines.concat(), Vec::new()),
-        nodes => (format!("{nodes} nodes answered"), lines),
+        nodes => (trf!("{nodes} nodes answered", nodes = nodes), lines),
     }
 }
 
 /// Checks whether a maintenance operation is permitted under `access`.
 pub fn check_maintenance_access(access: AccessMode, op: MaintenanceOp) -> Result<(), &'static str> {
     if access == AccessMode::ReadOnly && !op.is_read_only() {
-        return Err("Connection is read-only; mutating maintenance operations are disabled.");
+        return Err(tr("Connection is read-only; mutating maintenance operations are disabled."));
     }
     Ok(())
 }
@@ -793,9 +790,9 @@ impl GrantScopeKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Database => "Database",
-            Self::Table => "Table",
-            Self::Columns => "Columns",
+            Self::Database => tr("Database"),
+            Self::Table => tr("Table"),
+            Self::Columns => tr("Columns"),
         }
     }
 }
@@ -900,7 +897,7 @@ pub fn prune_privileges_for_scope(
 /// Checks whether GRANT/REVOKE execution is allowed for `access`.
 pub fn check_grant_access(access: AccessMode) -> Result<(), &'static str> {
     if access == AccessMode::ReadOnly {
-        return Err("Connection is read-only; modifying user privileges is disabled.");
+        return Err(tr("Connection is read-only; modifying user privileges is disabled."));
     }
     Ok(())
 }
@@ -931,12 +928,9 @@ pub fn missing_role_text(engine: EngineKind, name: &str, result: &QueryResult) -
         .as_supported()
         .map_or_else(Vec::new, |d| d.role_missing_on(result));
     match nodes.is_empty() {
-        true => format!("{name} no longer exists. Nothing was changed."),
-        false => format!(
-            "{name} does not exist on {}, and the change would create it there. Nothing was \
-             changed.",
-            nodes.join(", ")
-        ),
+        true => trf!("{name} no longer exists. Nothing was changed.", name = name),
+        false => trf!("{name} does not exist on {nodes}, and the change would create it there. Nothing was \
+             changed.", name = name, nodes = nodes.join(", ")),
     }
 }
 
@@ -977,7 +971,7 @@ pub(super) fn build_grant_sql_with(
         .filter(|p| valid.contains(p))
         .collect();
     if chosen.is_empty() {
-        return Err("Select at least one privilege.".into());
+        return Err(tr("Select at least one privilege.").into());
     }
 
     let priv_list = if chosen.contains(&Privilege::All) && scope != GrantScopeKind::Columns {
@@ -990,7 +984,7 @@ pub(super) fn build_grant_sql_with(
             .map(|c| quote_ident(engine, c))
             .collect();
         if cols.is_empty() {
-            return Err("Enter one or more comma-separated column names.".into());
+            return Err(tr("Enter one or more comma-separated column names.").into());
         }
         let cols_joined = cols.join(", ");
         chosen
@@ -1029,10 +1023,10 @@ pub fn build_grant_sql(
     privileges: &[Privilege],
 ) -> Result<String, String> {
     let Some(dialect) = dashboard_dialect(engine).as_supported() else {
-        return Err(format!("Users & Roles is not supported for {engine:?}."));
+        return Err(trf!("Users & Roles is not supported for {engine}.", engine = format!("{:?}", engine)));
     };
     if !dialect.supports_users_roles() {
-        return Err(format!("Users & Roles is not supported for {engine:?}."));
+        return Err(trf!("Users & Roles is not supported for {engine}.", engine = format!("{:?}", engine)));
     }
     dialect.build_grant_sql(
         action,

@@ -15,6 +15,8 @@ pub mod snowflake;
 pub mod sqlite;
 pub mod trino;
 
+use crate::i18n::{mark, tr};
+use crate::trf;
 use manta_core::connection::EngineKind;
 use manta_core::engine_spec::{DdlSyncGroup, DialectSupport};
 use manta_drivers::sql_util::{quote_ident, quote_qualified};
@@ -29,7 +31,7 @@ use crate::schema_edit::{
     names_equal, trimmed_non_empty,
 };
 
-pub(crate) const NOTE_TRANSACTIONAL: &str = "Runs atomically in one transaction";
+pub(crate) const NOTE_TRANSACTIONAL: &str = mark("Runs atomically in one transaction");
 
 /// Engine-specific SQL DDL syntax, schema-editing capabilities, type normalization, and
 /// schema synchronization rules.
@@ -100,11 +102,11 @@ pub trait DdlDialect: Send + Sync {
         data_type: &str,
     ) -> Option<&'static str> {
         if !self.schema_capabilities(true).can_edit_auto {
-            Some("Auto-increment is not supported for this engine")
+            Some(tr("Auto-increment is not supported for this engine"))
         } else if self.is_integer_type(data_type) {
             None
         } else {
-            Some("Auto-increment requires an integer column type")
+            Some(tr("Auto-increment requires an integer column type"))
         }
     }
 
@@ -191,9 +193,7 @@ pub trait DdlDialect: Send + Sync {
         table_name: &str,
         fk_name: &str,
     ) -> Result<String, String> {
-        Err(format!(
-            "{table_name}: Dropping foreign key \"{fk_name}\" is not supported on this engine."
-        ))
+        Err(trf!("{table}: Dropping foreign key \"{name}\" is not supported on this engine.", table = table_name, name = fk_name))
     }
 
     /// Builds an `ALTER TABLE ... ADD ...;` statement for a foreign key constraint.
@@ -206,9 +206,7 @@ pub trait DdlDialect: Send + Sync {
         if self.schema_capabilities(false).can_alter_foreign_keys {
             Ok(format!("ALTER TABLE {table_sql} ADD {clause};"))
         } else {
-            Err(format!(
-                "{table_name}: Adding foreign key via ALTER TABLE is not supported on this engine."
-            ))
+            Err(trf!("{table}: Adding foreign key via ALTER TABLE is not supported on this engine.", table = table_name))
         }
     }
 }

@@ -5466,6 +5466,7 @@ dependencies = [
  "rust-sugiyama",
  "serde",
  "serde_json",
+ "sys-locale",
  "tempfile",
  "tiny-skia",
  "tokio",

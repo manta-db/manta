@@ -2,6 +2,8 @@
 //! then a toast in the tab body's bottom-right corner (Done and Cancelled hide themselves
 //! after 6 s, Failed stays until dismissed or retried).
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::tooltip_sized;
 use std::path::Path;
@@ -106,7 +108,7 @@ pub fn render_strip(
                     .gap_1()
                     .text_color(rgb(p.text))
                     .child(Icon::new(IconName::Download).size_3p5())
-                    .child(div().flex_none().child("Exporting"))
+                    .child(div().flex_none().child(tr("Exporting")))
                     .child(
                         // A long name keeps its start and extension; hover shows it whole.
                         div()
@@ -142,7 +144,7 @@ pub fn render_strip(
             )
             .child(div().flex_1())
             .child(
-                ghost_button("export-cancel", "Cancel", None)
+                ghost_button("export-cancel", tr("Cancel"), None)
                     .flex_none()
                     .on_click(on_cancel),
             ),
@@ -167,7 +169,7 @@ pub fn render_toast(state: &ExportState, actions: ToastActions, cx: &App) -> Opt
         ExportState::Done(summary) => (
             IconName::CircleCheck,
             p.success,
-            format!("Exported {}", rows_word(summary.rows)),
+            trf!("Exported {rows}", rows = rows_word(summary.rows)),
             // The path has a line of its own: a long one keeps its end (the file name), and
             // hover shows it whole.
             Some({
@@ -207,7 +209,7 @@ pub fn render_toast(state: &ExportState, actions: ToastActions, cx: &App) -> Opt
         ExportState::Cancelled => (
             IconName::CircleAlert,
             p.muted,
-            "Export cancelled".to_string(),
+            tr("Export cancelled").to_string(),
             None,
         ),
     };
@@ -215,14 +217,14 @@ pub fn render_toast(state: &ExportState, actions: ToastActions, cx: &App) -> Opt
         ExportState::Done(summary) => {
             let path = summary.path.clone();
             Some(
-                ghost_button("export-show-in-folder", "Show in folder", None)
+                ghost_button("export-show-in-folder", tr("Show in folder"), None)
                     .flex_none()
                     .on_click(move |_, _, cx| cx.reveal_path(&path))
                     .into_any_element(),
             )
         }
         ExportState::Failed { .. } => Some(
-            ghost_button("export-retry", "Retry", Some(IconName::RefreshCw))
+            ghost_button("export-retry", tr("Retry"), Some(IconName::RefreshCw))
                 .flex_none()
                 .on_click(actions.on_retry)
                 .into_any_element(),
@@ -272,7 +274,7 @@ pub fn render_toast(state: &ExportState, actions: ToastActions, cx: &App) -> Opt
             .children(button)
             .when(failed, |d| {
                 d.child(
-                    icon_button("export-toast-close", IconName::Close, "Dismiss")
+                    icon_button("export-toast-close", IconName::Close, tr("Dismiss"))
                         .flex_none()
                         .on_click(actions.on_dismiss),
                 )

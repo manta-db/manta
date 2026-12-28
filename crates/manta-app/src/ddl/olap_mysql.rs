@@ -1,6 +1,7 @@
 //! Shared MySQL-wire OLAP DDL dialect for Apache Doris and StarRocks (`UNIQUE KEY`,
 //! `DISTRIBUTED BY HASH(...) BUCKETS AUTO`, `ADD`/`MODIFY`/`DROP`/`RENAME COLUMN`).
 
+use crate::i18n::{mark, tr};
 use manta_core::engine_spec::DdlSyncGroup;
 use manta_drivers::sql_util::quote_ident;
 
@@ -15,7 +16,7 @@ use crate::schema_edit::{
 };
 
 const NOTE_OLAP_MYSQL_DDL: &str =
-    "Doris/StarRocks DDL commits immediately; schema changes run asynchronously";
+    mark("Doris/StarRocks DDL commits immediately; schema changes run asynchronously");
 
 pub struct OlapMySqlDdl;
 
@@ -117,7 +118,7 @@ impl DdlDialect for OlapMySqlDdl {
     }
 
     fn ddl_note(&self) -> &'static str {
-        NOTE_OLAP_MYSQL_DDL
+        tr(NOTE_OLAP_MYSQL_DDL)
     }
 
     fn default_pk_type(&self) -> &'static str {
@@ -158,11 +159,11 @@ impl DdlDialect for OlapMySqlDdl {
     }
 
     fn alter_fk_locked_reason(&self) -> Option<&'static str> {
-        Some("Doris and StarRocks do not support foreign key constraints")
+        Some(tr("Doris and StarRocks do not support foreign key constraints"))
     }
 
     fn alter_fk_unsupported_reason(&self) -> Option<&'static str> {
-        Some("Doris and StarRocks do not support foreign key constraints")
+        Some(tr("Doris and StarRocks do not support foreign key constraints"))
     }
 
     fn build_create_table(

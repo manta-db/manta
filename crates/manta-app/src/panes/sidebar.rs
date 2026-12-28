@@ -4,6 +4,8 @@
 //! with Settings, Help, the MCP button and `+ New Connection`. Connect progress, host-key prompts
 //! and errors render in the center or under the connection's tree row.
 
+use manta_app::i18n::{mark, tr};
+use manta_app::trf;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Escape, Input};
 use manta_app::ui::menu::{DropdownMenuExt as _, MenuItem};
@@ -52,9 +54,9 @@ const HELP_MENU_WIDTH: f32 = 234.;
 const DISPLAY_POPOVER_WIDTH: f32 = 260.;
 
 const SETTINGS_TOOLTIP: &str = if cfg!(target_os = "macos") {
-    "Settings (Cmd+,)"
+    mark("Settings (Cmd+,)")
 } else {
-    "Settings (Ctrl+,)"
+    mark("Settings (Ctrl+,)")
 };
 
 const SEARCH_HINT: &str = if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl K" };
@@ -147,7 +149,7 @@ fn header(
                 icon_button(
                     "sidebar-toggle",
                     IconName::PanelLeftClose,
-                    "Hide Sidebar (Ctrl+B)",
+                    tr("Hide Sidebar (Ctrl+B)"),
                 )
                 .size(ButtonSize::Icon)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_explorer(cx))),
@@ -187,7 +189,7 @@ fn command_bar(p: &Palette, cx: &mut Context<Shell>) -> Div {
                     .size(ui_rem(13.))
                     .text_color(rgb(p.muted)),
             )
-            .child(div().flex_1().min_w_0().truncate().child("Search or run…"))
+            .child(div().flex_1().min_w_0().truncate().child(tr("Search or run…")))
             .child(
                 div()
                     .flex_none()
@@ -210,9 +212,9 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
     let has_connections = matches!(&shell.connections, Loadable::Ready(list) if !list.is_empty());
 
     let body = match &shell.connections {
-        Loadable::Loading => empty_state(p, "Loading connections…").into_any_element(),
+        Loadable::Loading => empty_state(p, tr("Loading connections…")).into_any_element(),
         Loadable::Failed(err) => error_state(
-            format!("Could not read connections: {err}"),
+            trf!("Could not read connections: {err}", err = err),
             "retry-connections",
             cx.listener(|this, _: &ClickEvent, _, cx| this.reload_connections(cx)),
             cx,
@@ -223,7 +225,7 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                 && shell.connection_groups.is_empty()
                 && shell.group_edit.is_none() =>
         {
-            empty_view(IconName::Database, "No connections yet", cx)
+            empty_view(IconName::Database, tr("No connections yet"), cx)
                 .child(
                     div()
                         .flex()
@@ -233,7 +235,7 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                         .child(
                             primary_button(
                                 "empty-new-connection",
-                                "New connection",
+                                tr("New connection"),
                                 Some(IconName::Plus),
                             )
                             .on_click(cx.listener(
@@ -243,7 +245,7 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                         .child(
                             ghost_button(
                                 "empty-import-connections",
-                                "Import / Detect…",
+                                tr("Import / Detect…"),
                                 Some(IconName::Import),
                             )
                             .on_click(cx.listener(
@@ -259,7 +261,7 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                         .child(
                             ghost_button(
                                 "empty-open-data-file",
-                                "Open Data File…",
+                                tr("Open Data File…"),
                                 Some(IconName::File),
                             )
                             .on_click(cx.listener(
@@ -271,7 +273,7 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                         .child(
                             ghost_button(
                                 "empty-manta-bundle",
-                                "Team / .manta…",
+                                tr("Team / .manta…"),
                                 Some(IconName::Folder),
                             )
                             .on_click(cx.listener(
@@ -297,10 +299,10 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                         div()
                             .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
-                            .child("No matching connections"),
+                            .child(tr("No matching connections")),
                     )
                     .child(
-                        ghost_button("clear-conn-filters", "Clear filters", None)
+                        ghost_button("clear-conn-filters", tr("Clear filters"), None)
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.clear_connection_filters(window, cx)
                             })),
@@ -365,7 +367,7 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                     div()
                         .type_role(TypeRole::GroupLabel)
                         .text_color(rgb(p.muted))
-                        .child("Connections"),
+                        .child(tr("Connections")),
                 )
                 .child(div().flex_1())
                 .when(has_connections, |d| {
@@ -374,9 +376,9 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                             "toggle-conn-filter",
                             IconName::Search,
                             if filter_visible {
-                                "Hide filter"
+                                tr("Hide filter")
                             } else {
-                                "Filter connections & tables"
+                                tr("Filter connections & tables")
                             },
                         )
                         .size(ButtonSize::IconSm)
@@ -391,14 +393,14 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                     icon_button(
                         "conn-view-options",
                         IconName::Ellipsis,
-                        "Connection options",
+                        tr("Connection options"),
                     )
                     .size(ButtonSize::IconSm)
                     .dropdown_menu(move |menu, _, _| {
                         let (group_this, import_this, collapse_this) =
                             (view_this.clone(), view_this.clone(), view_this.clone());
                         menu.item(
-                            MenuItem::new("New group")
+                            MenuItem::new(tr("New group"))
                                 .icon(IconName::Folder)
                                 .disabled(!can_new_group)
                                 .on_click(move |_, window, cx| {
@@ -410,7 +412,7 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                                 }),
                         )
                         .item(
-                            MenuItem::new("Import / Detect…")
+                            MenuItem::new(tr("Import / Detect…"))
                                 .icon(IconName::Import)
                                 .on_click(move |_, window, cx| {
                                     import_this
@@ -426,7 +428,7 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                         )
                         .separator()
                         .item(
-                            MenuItem::new("Collapse all")
+                            MenuItem::new(tr("Collapse all"))
                                 .icon(IconName::ChevronsDownUp)
                                 .on_click(move |_, _, cx| {
                                     collapse_this
@@ -442,7 +444,7 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                         .corner_sm()
                         .bg(with_alpha(p.text, 0.08))
                         .child(
-                            icon_button("new-connection", IconName::Plus, "New connection")
+                            icon_button("new-connection", IconName::Plus, tr("New connection"))
                                 .size(ButtonSize::IconSm)
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.open_form(window, cx)
@@ -501,7 +503,7 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                                 icon_button(
                                     "clear-conn-search",
                                     IconName::Close,
-                                    "Close filter",
+                                    tr("Close filter"),
                                 )
                                 .size(ButtonSize::IconSm)
                                 .on_click(cx.listener(
@@ -577,14 +579,14 @@ fn agents(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                 .items_center()
                 .type_role(TypeRole::GroupLabel)
                 .text_color(rgb(p.muted))
-                .child(format!("Agents {total}")),
+                .child(trf!("Agents {total}", total = total)),
         )
         .child(if total == 0 {
             div()
                 .px_3()
                 .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
-                .child("No agents running")
+                .child(tr("No agents running"))
                 .into_any_element()
         } else {
             list.id("agent-list").flex_1().overflow_y_scroll().into_any_element()
@@ -642,7 +644,7 @@ fn agent_row(
                     .flex_none()
                     .type_role(TypeRole::Micro)
                     .text_color(rgb(p.muted))
-                    .child("settled"),
+                    .child(tr("settled")),
             )
         })
         .child(
@@ -704,25 +706,25 @@ fn display_popover(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> impl 
         [
             seg(
                 "display-by-none",
-                "None",
+                tr("None"),
                 view.group_by == GroupBy::None,
                 |v| v.group_by = GroupBy::None,
             ),
             seg(
                 "display-by-group",
-                "Group",
+                tr("Group"),
                 view.group_by == GroupBy::Group,
                 |v| v.group_by = GroupBy::Group,
             ),
             seg(
                 "display-by-tag",
-                "Tag",
+                tr("Tag"),
                 view.group_by == GroupBy::Tag,
                 |v| v.group_by = GroupBy::Tag,
             ),
             seg(
                 "display-by-engine",
-                "Engine",
+                tr("Engine"),
                 view.group_by == GroupBy::Engine,
                 |v| v.group_by = GroupBy::Engine,
             ),
@@ -733,13 +735,13 @@ fn display_popover(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> impl 
         [
             seg(
                 "display-sort-manual",
-                "Manual",
+                tr("Manual"),
                 view.sort_by == SortBy::Manual,
                 |v| v.sort_by = SortBy::Manual,
             ),
             seg(
                 "display-sort-name",
-                "Name A–Z",
+                tr("Name A–Z"),
                 view.sort_by == SortBy::Name,
                 |v| v.sort_by = SortBy::Name,
             ),
@@ -750,13 +752,13 @@ fn display_popover(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> impl 
         [
             seg(
                 "display-order-manual",
-                "Manual",
+                tr("Manual"),
                 view.group_order == GroupOrder::Manual,
                 |v| v.group_order = GroupOrder::Manual,
             ),
             seg(
                 "display-order-name",
-                "Name A–Z",
+                tr("Name A–Z"),
                 view.group_order == GroupOrder::Name,
                 |v| v.group_order = GroupOrder::Name,
             ),
@@ -780,21 +782,21 @@ fn display_popover(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> impl 
         .gap_1p5()
         .child(pill(
             "display-show-group",
-            "Group",
+            tr("Group"),
             IconName::Folder,
             view.show_group,
             |v| v.show_group = !v.show_group,
         ))
         .child(pill(
             "display-show-tags",
-            "Tags",
+            tr("Tags"),
             IconName::Tag,
             view.show_tags,
             |v| v.show_tags = !v.show_tags,
         ));
     let favorites = MantaSwitch::new("display-favorites-only")
         .checked(view.favorites_only)
-        .label("Favorites only")
+        .label(tr("Favorites only"))
         .on_click(move |checked, _, cx| {
             let checked = *checked;
             weak_fav
@@ -812,7 +814,7 @@ fn display_popover(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> impl 
                 .ok();
         })
         .trigger(
-            icon_button("conn-display", IconName::SlidersHorizontal, "Display")
+            icon_button("conn-display", IconName::SlidersHorizontal, tr("Display"))
                 .size(ButtonSize::IconSm)
                 .selected(open || !view.is_default_view()),
         )
@@ -825,14 +827,14 @@ fn display_popover(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> impl 
                     .flex()
                     .flex_col()
                     .gap_1p5()
-                    .child(label("Group by"))
+                    .child(label(tr("Group by")))
                     .child(group_by.w_full())
-                    .child(label("Sort"))
+                    .child(label(tr("Sort")))
                     .child(sort.w_full())
                     .when(view.group_by == GroupBy::Group, |d| {
-                        d.child(label("Group order")).child(group_order.w_full())
+                        d.child(label(tr("Group order"))).child(group_order.w_full())
                     })
-                    .child(label("Show on row"))
+                    .child(label(tr("Show on row")))
                     .child(show_on_row)
                     .child(div().pt_1().child(favorites)),
             )
@@ -853,7 +855,7 @@ fn footer(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
             icon_button(
                 "explorer-help-btn",
                 IconName::CircleQuestionMark,
-                "Help & Shortcuts",
+                tr("Help & Shortcuts"),
             )
             .size(ButtonSize::Icon)
             .selected(shell.help_menu_open),
@@ -874,9 +876,9 @@ fn footer(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                     .content_gap(9.)
                     .text_color(rgb(p.muted))
                     .tooltip(if mcp_active {
-                        "MCP Server (Active)"
+                        tr("MCP Server (Active)")
                     } else {
-                        "MCP Server"
+                        tr("MCP Server")
                     })
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.open_mcp_dialog(window, cx)
@@ -913,7 +915,7 @@ fn footer(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                         .child(
                             ghost_button(
                                 "explorer-settings-btn",
-                                "Settings",
+                                tr("Settings"),
                                 Some(IconName::Settings),
                             )
                             .size(ButtonSize::Regular)
@@ -921,7 +923,7 @@ fn footer(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                             .icon_size(15.)
                             .content_gap(9.)
                             .text_color(rgb(p.muted))
-                            .tooltip(SETTINGS_TOOLTIP)
+                            .tooltip(tr(SETTINGS_TOOLTIP))
                             .on_click(cx.listener(
                                 |this, _: &ClickEvent, window, cx| {
                                     this.open_settings_dialog(window, cx)
@@ -937,7 +939,7 @@ fn footer(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                             .flex_none()
                             .type_role(TypeRole::Micro)
                             .text_color(rgb(p.accent))
-                            .child("Copied"),
+                            .child(tr("Copied")),
                     )
                 })
                 .child(mcp_button),
@@ -976,7 +978,7 @@ fn render_help_menu(cx: &mut Context<Shell>) -> Div {
             menu_item(
                 "help-menu-shortcuts",
                 IconName::Keyboard,
-                "Keyboard Shortcuts",
+                tr("Keyboard Shortcuts"),
                 cx,
             )
             .child(kbd(SHORTCUTS_SHORTCUT_LABEL, cx).flex_none())
@@ -989,7 +991,7 @@ fn render_help_menu(cx: &mut Context<Shell>) -> Div {
         .child(help_url_item(
             "help-menu-docs",
             IconName::BookOpen,
-            "Docs",
+            tr("Docs"),
             DOCS_URL,
             &p,
             cx,
@@ -997,7 +999,7 @@ fn render_help_menu(cx: &mut Context<Shell>) -> Div {
         .child(help_url_item(
             "help-menu-changelog",
             IconName::ScrollText,
-            "Changelog",
+            tr("Changelog"),
             CHANGELOG_URL,
             &p,
             cx,
@@ -1005,7 +1007,7 @@ fn render_help_menu(cx: &mut Context<Shell>) -> Div {
         .child(help_url_item(
             "help-menu-issues",
             IconName::MessageSquare,
-            "Send Feedback / Issues",
+            tr("Send Feedback / Issues"),
             ISSUES_URL,
             &p,
             cx,
@@ -1027,7 +1029,7 @@ fn render_help_menu(cx: &mut Context<Shell>) -> Div {
                         .flex_none()
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
-                        .child("Copy"),
+                        .child(tr("Copy")),
                 )
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.copy_version_info(cx);

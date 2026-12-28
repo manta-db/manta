@@ -1,6 +1,8 @@
 //! Right panel: a card hosting one of three panels (`Inspector`, `Approvals`, `History`),
 //! switched by the toggles at the right of the workspace tab row.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -140,7 +142,7 @@ pub fn render(shell: &Shell, inspector: Option<AnyElement>, cx: &mut Context<She
     let tab = shell.right_dock.tab;
     let (cards, waiting) = collect_approvals(shell);
     let subtitle = match tab {
-        RightDockTab::Approvals => (waiting > 0).then(|| format!("{waiting} waiting")),
+        RightDockTab::Approvals => (waiting > 0).then(|| trf!("{n} waiting", n = waiting)),
         _ => None,
     };
 
@@ -157,7 +159,7 @@ pub fn render(shell: &Shell, inspector: Option<AnyElement>, cx: &mut Context<She
             icon_button(
                 "right-dock-close",
                 IconName::Close,
-                "Close Right Panel (Ctrl+Shift+B)",
+                tr("Close Right Panel (Ctrl+Shift+B)"),
             )
             .size(ButtonSize::IconSm)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -175,7 +177,7 @@ pub fn render(shell: &Shell, inspector: Option<AnyElement>, cx: &mut Context<She
         RightDockTab::History => approval_drawer::history_list(&collect_history(shell), cx),
         RightDockTab::Inspector => match inspector {
             Some(el) => div().flex_1().min_h_0().flex().flex_col().child(el),
-            None => placeholder("Select a cell, table, or session to inspect"),
+            None => placeholder(tr("Select a cell, table, or session to inspect")),
         },
         RightDockTab::Approvals => {
             // A decided card is no longer a review target, so its highlight lapses with it.
@@ -219,7 +221,7 @@ pub fn render(shell: &Shell, inspector: Option<AnyElement>, cx: &mut Context<She
                 items,
                 highlighted,
                 &shell.approvals_scroll,
-                APPROVALS_EMPTY_TEXT,
+                tr(APPROVALS_EMPTY_TEXT),
             )
         }
     };

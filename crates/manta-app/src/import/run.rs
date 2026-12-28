@@ -1,5 +1,7 @@
 //! Async streaming orchestrator connecting file readers to `DriverAdapter::{import_rows, import_sql}`.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -126,7 +128,7 @@ fn record_failed_row(
     {
         let mut fe = first_error.lock().unwrap_or_else(|e| e.into_inner());
         if fe.is_none() {
-            *fe = Some(format!("row {row_number}: {error}"));
+            *fe = Some(trf!("row {row}: {error}", row = row_number, error = error));
         }
     }
     let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -149,16 +151,16 @@ pub async fn run_data_import(
     if access == AccessMode::ReadOnly {
         return Err(ImportFailure {
             cancelled: false,
-            at_label: "Import blocked".into(),
-            reason: "Connection is read-only".into(),
+            at_label: tr("Import blocked").into(),
+            reason: tr("Connection is read-only").into(),
             rolled_back: false,
         });
     }
     if req.mapped_columns.is_empty() {
         return Err(ImportFailure {
             cancelled: false,
-            at_label: "Import invalid".into(),
-            reason: "No columns mapped".into(),
+            at_label: tr("Import invalid").into(),
+            reason: tr("No columns mapped").into(),
             rolled_back: false,
         });
     }
@@ -211,7 +213,7 @@ pub async fn run_data_import(
         }
         .map_err(|reason| ImportFailure {
             cancelled: false,
-            at_label: "Could not open file".into(),
+            at_label: tr("Could not open file").into(),
             reason,
             rolled_back: false,
         })?;
@@ -222,8 +224,8 @@ pub async fn run_data_import(
             if prod_cancel.load(Ordering::Relaxed) {
                 return Err(ImportFailure {
                     cancelled: true,
-                    at_label: "Import cancelled".into(),
-                    reason: "Cancelled by user".into(),
+                    at_label: tr("Import cancelled").into(),
+                    reason: tr("Cancelled by user").into(),
                     rolled_back: prod_req.single_transaction,
                 });
             }
@@ -246,7 +248,7 @@ pub async fn run_data_import(
                     RowErrorPolicy::Rollback => {
                         return Err(ImportFailure {
                             cancelled: false,
-                            at_label: format!("Import failed at row {}", err.row_number),
+                            at_label: trf!("Import failed at row {row}", row = err.row_number),
                             reason: err.error,
                             rolled_back: prod_req.single_transaction,
                         });
@@ -259,7 +261,7 @@ pub async fn run_data_import(
                         let _ = batch_tx.blocking_send(ImportBatchMsg::Finish);
                         return Err(ImportFailure {
                             cancelled: false,
-                            at_label: format!("Import stopped at row {}", err.row_number),
+                            at_label: trf!("Import stopped at row {row}", row = err.row_number),
                             reason: err.error,
                             rolled_back: false,
                         });
@@ -306,7 +308,7 @@ pub async fn run_data_import(
                     RowErrorPolicy::Rollback => {
                         return Err(ImportFailure {
                             cancelled: false,
-                            at_label: format!("Import failed at row {}", parsed.row_number),
+                            at_label: trf!("Import failed at row {row}", row = parsed.row_number),
                             reason: err_msg,
                             rolled_back: prod_req.single_transaction,
                         });
@@ -319,7 +321,7 @@ pub async fn run_data_import(
                         let _ = batch_tx.blocking_send(ImportBatchMsg::Finish);
                         return Err(ImportFailure {
                             cancelled: false,
-                            at_label: format!("Import stopped at row {}", parsed.row_number),
+                            at_label: trf!("Import stopped at row {row}", row = parsed.row_number),
                             reason: err_msg,
                             rolled_back: false,
                         });
@@ -349,8 +351,8 @@ pub async fn run_data_import(
         if prod_cancel.load(Ordering::Relaxed) {
             return Err(ImportFailure {
                 cancelled: true,
-                at_label: "Import cancelled".into(),
-                reason: "Cancelled by user".into(),
+                at_label: tr("Import cancelled").into(),
+                reason: tr("Cancelled by user").into(),
                 rolled_back: prod_req.single_transaction,
             });
         }
@@ -400,8 +402,8 @@ pub async fn run_data_import(
     let drv_res = driver.import_rows(&database, plan, batch_rx, prog_tx).await;
     let prod_res = producer.await.map_err(|e| ImportFailure {
         cancelled: false,
-        at_label: "Import failed".into(),
-        reason: format!("Reader task failed: {e}"),
+        at_label: tr("Import failed").into(),
+        reason: trf!("Reader task failed: {err}", err = e),
         rolled_back: req.single_transaction,
     })?;
     let _ = collector.await;
@@ -411,13 +413,13 @@ pub async fn run_data_import(
     match drv_res {
         Err(MantaError::Cancelled) => Err(ImportFailure {
             cancelled: true,
-            at_label: "Import cancelled".into(),
-            reason: "Cancelled by user".into(),
+            at_label: tr("Import cancelled").into(),
+            reason: tr("Cancelled by user").into(),
             rolled_back: req.single_transaction,
         }),
         Err(e) => Err(ImportFailure {
             cancelled: false,
-            at_label: "Import failed".into(),
+            at_label: tr("Import failed").into(),
             reason: e.to_string(),
             rolled_back: req.single_transaction,
         }),
@@ -425,7 +427,7 @@ pub async fn run_data_import(
             if let Some(fatal) = outcome.fatal_error {
                 return Err(ImportFailure {
                     cancelled: false,
-                    at_label: format!("Import failed at row {}", fatal.row_number),
+                    at_label: trf!("Import failed at row {row}", row = fatal.row_number),
                     reason: fatal.error,
                     rolled_back: outcome.rolled_back,
                 });
@@ -465,8 +467,8 @@ pub async fn run_sql_import(
     if access == AccessMode::ReadOnly {
         return Err(ImportFailure {
             cancelled: false,
-            at_label: "Import blocked".into(),
-            reason: "Connection is read-only".into(),
+            at_label: tr("Import blocked").into(),
+            reason: tr("Connection is read-only").into(),
             rolled_back: false,
         });
     }
@@ -486,7 +488,7 @@ pub async fn run_sql_import(
     let producer = tokio::task::spawn_blocking(move || -> Result<(), ImportFailure> {
         let file = File::open(&prod_req.path).map_err(|e| ImportFailure {
             cancelled: false,
-            at_label: "Could not open SQL file".into(),
+            at_label: tr("Could not open SQL file").into(),
             reason: e.to_string(),
             rolled_back: false,
         })?;
@@ -502,21 +504,21 @@ pub async fn run_sql_import(
             if prod_cancel.load(Ordering::Relaxed) {
                 return Err(ImportFailure {
                     cancelled: true,
-                    at_label: "SQL import cancelled".into(),
-                    reason: "Cancelled by user".into(),
+                    at_label: tr("SQL import cancelled").into(),
+                    reason: tr("Cancelled by user").into(),
                     rolled_back: prod_req.single_transaction,
                 });
             }
             let chunk = item.map_err(|e| ImportFailure {
                 cancelled: false,
-                at_label: format!("SQL parse error at line {}", e.line),
+                at_label: trf!("SQL parse error at line {line}", line = e.line),
                 reason: e.message,
                 rolled_back: prod_req.single_transaction,
             })?;
             if let Err(scope_err) = check_statement_scope(prod_req.engine, &prod_db, &chunk.sql) {
                 return Err(ImportFailure {
                     cancelled: false,
-                    at_label: format!("Blocked at statement {} (line {})", chunk.index, chunk.line),
+                    at_label: trf!("Blocked at statement {index} (line {line})", index = chunk.index, line = chunk.line),
                     reason: scope_err,
                     rolled_back: prod_req.single_transaction,
                 });
@@ -528,8 +530,8 @@ pub async fn run_sql_import(
         if prod_cancel.load(Ordering::Relaxed) {
             return Err(ImportFailure {
                 cancelled: true,
-                at_label: "SQL import cancelled".into(),
-                reason: "Cancelled by user".into(),
+                at_label: tr("SQL import cancelled").into(),
+                reason: tr("Cancelled by user").into(),
                 rolled_back: prod_req.single_transaction,
             });
         }
@@ -549,7 +551,7 @@ pub async fn run_sql_import(
                 {
                     let mut fe = col_first_err.lock().unwrap_or_else(|e| e.into_inner());
                     if fe.is_none() {
-                        *fe = Some(format!("statement {} (line {}): {}", f.index, f.line, f.error));
+                        *fe = Some(trf!("statement {index} (line {line}): {error}", index = f.index, line = f.line, error = f.error));
                     }
                 }
                 let mut guard = col_log.lock().unwrap_or_else(|e| e.into_inner());
@@ -574,8 +576,8 @@ pub async fn run_sql_import(
         .await;
     let prod_res = producer.await.map_err(|e| ImportFailure {
         cancelled: false,
-        at_label: "SQL import failed".into(),
-        reason: format!("SQL reader task failed: {e}"),
+        at_label: tr("SQL import failed").into(),
+        reason: trf!("SQL reader task failed: {err}", err = e),
         rolled_back: req.single_transaction,
     })?;
     let _ = collector.await;
@@ -585,13 +587,13 @@ pub async fn run_sql_import(
     match drv_res {
         Err(MantaError::Cancelled) => Err(ImportFailure {
             cancelled: true,
-            at_label: "SQL import cancelled".into(),
-            reason: "Cancelled by user".into(),
+            at_label: tr("SQL import cancelled").into(),
+            reason: tr("Cancelled by user").into(),
             rolled_back: req.single_transaction,
         }),
         Err(e) => Err(ImportFailure {
             cancelled: false,
-            at_label: "SQL import failed".into(),
+            at_label: tr("SQL import failed").into(),
             reason: e.to_string(),
             rolled_back: req.single_transaction,
         }),
@@ -599,10 +601,7 @@ pub async fn run_sql_import(
             if let Some(fatal) = outcome.fatal_error {
                 return Err(ImportFailure {
                     cancelled: false,
-                    at_label: format!(
-                        "SQL import failed at statement {} (line {})",
-                        fatal.index, fatal.line
-                    ),
+                    at_label: trf!("SQL import failed at statement {index} (line {line})", index = fatal.index, line = fatal.line),
                     reason: fatal.error,
                     rolled_back: outcome.rolled_back,
                 });

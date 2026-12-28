@@ -101,6 +101,8 @@ manta classifies every agent statement, in SQL, MongoDB MQL or Redis commands, b
 
 features marked `Pro` need a [Manta Pro](https://mantadb.dev/pricing) license. the full list: Data Rewind, Compare & Sync, Query Insights, Encrypted export, Linked Connection Folders. everything else is free.
 
+the app speaks 14 languages and starts in the one your system uses. to change it, open **Settings → Appearance**.
+
 ### supported engines
 
 | group | engines |

@@ -1,6 +1,8 @@
 //! Canonical Extended JSON type classification, display formatting, Relaxed conversion,
 //! and typed BSON leaf parsing.
 
+use crate::i18n::tr;
+use crate::trf;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, SecondsFormat};
@@ -206,7 +208,7 @@ pub fn format_bson_badge(val: &JsonValue) -> (BsonDisplayKind, String) {
                 .and_then(|b64| BASE64_STANDARD.decode(b64).ok())
                 .map(|b| b.len())
                 .unwrap_or(0);
-            format!("Binary(0x{sub}, {byte_len} bytes)")
+            trf!("Binary(0x{sub}, {count} bytes)", sub = sub, count = byte_len)
         }
         BsonDisplayKind::Regex => {
             let re = val.get("$regularExpression").and_then(JsonValue::as_object);
@@ -224,16 +226,16 @@ pub fn format_bson_badge(val: &JsonValue) -> (BsonDisplayKind, String) {
             let len = val.as_object().map(Map::len).unwrap_or(0);
             match len {
                 0 => "{}".to_string(),
-                1 => "{1 field}".to_string(),
-                n => format!("{{{n} fields}}"),
+                1 => format!("{{{}}}", tr("1 field")),
+                n => trf!("{{{n} fields}}", n = n),
             }
         }
         BsonDisplayKind::Array => {
             let len = val.as_array().map(Vec::len).unwrap_or(0);
             match len {
                 0 => "[]".to_string(),
-                1 => "[1 item]".to_string(),
-                n => format!("[{n} items]"),
+                1 => tr("[1 item]").to_string(),
+                n => trf!("[{n} items]", n = n),
             }
         }
     };
@@ -310,25 +312,25 @@ pub fn parse_typed_bson_input(kind: BsonDisplayKind, raw: &str) -> Result<JsonVa
             if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
                 Ok(JsonValue::Null)
             } else {
-                Err(format!("expected `null`, got `{trimmed}`"))
+                Err(trf!("expected `null`, got `{value}`", value = trimmed))
             }
         }
         BsonDisplayKind::Bool => match trimmed.to_ascii_lowercase().as_str() {
             "true" => Ok(JsonValue::Bool(true)),
             "false" => Ok(JsonValue::Bool(false)),
-            _ => Err(format!("expected `true` or `false`, got `{trimmed}`")),
+            _ => Err(trf!("expected `true` or `false`, got `{value}`", value = trimmed)),
         },
         BsonDisplayKind::String => Ok(JsonValue::String(raw.to_string())),
         BsonDisplayKind::Int32 => {
             let n = trimmed
                 .parse::<i32>()
-                .map_err(|_| format!("invalid Int32 value `{trimmed}`"))?;
+                .map_err(|_| trf!("invalid Int32 value `{value}`", value = trimmed))?;
             Ok(serde_json::json!({ "$numberInt": n.to_string() }))
         }
         BsonDisplayKind::Int64 => {
             let n = trimmed
                 .parse::<i64>()
-                .map_err(|_| format!("invalid Int64 value `{trimmed}`"))?;
+                .map_err(|_| trf!("invalid Int64 value `{value}`", value = trimmed))?;
             Ok(serde_json::json!({ "$numberLong": n.to_string() }))
         }
         BsonDisplayKind::Double => {
@@ -337,23 +339,21 @@ pub fn parse_typed_bson_input(kind: BsonDisplayKind, raw: &str) -> Result<JsonVa
             }
             let f = trimmed
                 .parse::<f64>()
-                .map_err(|_| format!("invalid Double value `{trimmed}`"))?;
+                .map_err(|_| trf!("invalid Double value `{value}`", value = trimmed))?;
             if !f.is_finite() {
-                return Err(format!("invalid Double value `{trimmed}`"));
+                return Err(trf!("invalid Double value `{value}`", value = trimmed));
             }
             Ok(serde_json::json!({ "$numberDouble": trimmed }))
         }
         BsonDisplayKind::Decimal128 => {
             if !is_valid_decimal128_str(trimmed) {
-                return Err(format!("invalid Decimal128 value `{trimmed}`"));
+                return Err(trf!("invalid Decimal128 value `{value}`", value = trimmed));
             }
             Ok(serde_json::json!({ "$numberDecimal": trimmed }))
         }
         BsonDisplayKind::ObjectId => {
             if trimmed.len() != 24 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(format!(
-                    "ObjectId must be exactly 24 hex characters, got `{trimmed}`"
-                ));
+                return Err(trf!("ObjectId must be exactly 24 hex characters, got `{value}`", value = trimmed));
             }
             Ok(serde_json::json!({ "$oid": trimmed.to_ascii_lowercase() }))
         }
@@ -363,15 +363,13 @@ pub fn parse_typed_bson_input(kind: BsonDisplayKind, raw: &str) -> Result<JsonVa
             } else if let Ok(n) = trimmed.parse::<i64>() {
                 n
             } else {
-                return Err(format!(
-                    "Date must be RFC3339 ISO-8601 (e.g. 2024-01-15T12:00:00Z) or epoch ms, got `{trimmed}`"
-                ));
+                return Err(trf!("Date must be RFC3339 ISO-8601 (e.g. 2024-01-15T12:00:00Z) or epoch ms, got `{value}`", value = trimmed));
             };
             Ok(serde_json::json!({ "$date": { "$numberLong": ms.to_string() } }))
         }
         BsonDisplayKind::Uuid => {
             let parsed = Uuid::parse_str(trimmed)
-                .map_err(|e| format!("invalid UUID `{trimmed}`: {e}"))?;
+                .map_err(|e| trf!("invalid UUID `{value}`: {err}", value = trimmed, err = e))?;
             let b64 = BASE64_STANDARD.encode(parsed.as_bytes());
             Ok(serde_json::json!({ "$binary": { "base64": b64, "subType": "04" } }))
         }
@@ -384,7 +382,7 @@ pub fn parse_typed_bson_input(kind: BsonDisplayKind, raw: &str) -> Result<JsonVa
             };
             BASE64_STANDARD
                 .decode(b64)
-                .map_err(|e| format!("invalid base64 Binary payload: {e}"))?;
+                .map_err(|e| trf!("invalid base64 Binary payload: {err}", err = e))?;
             Ok(serde_json::json!({ "$binary": { "base64": b64, "subType": sub_type } }))
         }
         BsonDisplayKind::Regex => {
@@ -405,18 +403,18 @@ pub fn parse_typed_bson_input(kind: BsonDisplayKind, raw: &str) -> Result<JsonVa
         BsonDisplayKind::Object => {
             let normalized = normalize_relaxed_mql_json(trimmed)?;
             let parsed: JsonValue = serde_json::from_str(&normalized)
-                .map_err(|e| format!("invalid Object JSON: {e}"))?;
+                .map_err(|e| trf!("invalid Object JSON: {err}", err = e))?;
             if !parsed.is_object() {
-                return Err("expected a JSON object `{ ... }`".into());
+                return Err(tr("expected a JSON object `{ ... }`").into());
             }
             Ok(parsed)
         }
         BsonDisplayKind::Array => {
             let normalized = normalize_relaxed_mql_json(trimmed)?;
             let parsed: JsonValue = serde_json::from_str(&normalized)
-                .map_err(|e| format!("invalid Array JSON: {e}"))?;
+                .map_err(|e| trf!("invalid Array JSON: {err}", err = e))?;
             if !parsed.is_array() {
-                return Err("expected a JSON array `[ ... ]`".into());
+                return Err(tr("expected a JSON array `[ ... ]`").into());
             }
             Ok(parsed)
         }

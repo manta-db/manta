@@ -1,5 +1,7 @@
 //! The update card in the bottom-right corner, above the status bar.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -26,58 +28,55 @@ pub fn card_copy(model: &UpdateModel) -> Option<CardCopy> {
     }
     let (title, lines, primary) = match &model.phase {
         Phase::Available(m) => (
-            "Update Available",
-            vec![format!("Manta v{} is ready.", m.version)],
-            Some("Update"),
+            tr("Update Available"),
+            vec![trf!("Manta v{version} is ready.", version = m.version)],
+            Some(tr("Update")),
         ),
         Phase::Downloading { .. } => (
-            "Downloading Update",
-            vec![format!("Downloading… {}%", model.percent().unwrap_or(0))],
+            tr("Downloading Update"),
+            vec![trf!("Downloading… {percent}%", percent = model.percent().unwrap_or(0))],
             None,
         ),
         Phase::Ready { m, .. } => (
-            "Ready to Install",
+            tr("Ready to Install"),
             vec![
-                format!("Manta v{} is downloaded. Restart when you're ready.", m.version),
-                "Your tabs and drafts come back after the restart.".into(),
+                trf!("Manta v{version} is downloaded. Restart when you're ready.", version = m.version),
+                tr("Your tabs and drafts come back after the restart.").into(),
             ],
-            Some("Restart to Update"),
+            Some(tr("Restart to Update")),
         ),
         Phase::Manual {
             m, command, copied, ..
         } => match (command, copied) {
             // Only the macOS disk image comes without a command.
             (None, _) => (
-                "Manual Install Required",
+                tr("Manual Install Required"),
                 vec![
-                    "Manta can't replace itself in this folder. Open the downloaded disk image and drag Manta to Applications."
+                    tr("Manta can't replace itself in this folder. Open the downloaded disk image and drag Manta to Applications.")
                         .into(),
                 ],
-                Some("Open Disk Image"),
+                Some(tr("Open Disk Image")),
             ),
             (Some(_), false) => (
-                "Manual Install Required",
+                tr("Manual Install Required"),
                 vec![
-                    "Manta downloaded the system package. Quit Manta, then run this in a terminal."
+                    tr("Manta downloaded the system package. Quit Manta, then run this in a terminal.")
                         .into(),
                 ],
-                Some("Copy Install Command"),
+                Some(tr("Copy Install Command")),
             ),
             (Some(_), true) => (
-                "Manual Install Required",
-                vec![format!(
-                    "Command copied. Quit Manta, run it in a terminal to install v{}, then reopen Manta.",
-                    m.version
-                )],
-                Some("Copy Install Command"),
+                tr("Manual Install Required"),
+                vec![trf!("Command copied. Quit Manta, run it in a terminal to install v{version}, then reopen Manta.", version = m.version)],
+                Some(tr("Copy Install Command")),
             ),
         },
         Phase::Blocked { .. } => (
-            "Update Error",
-            vec!["Close programs using Manta, then try again.".into()],
-            Some("Try Again"),
+            tr("Update Error"),
+            vec![tr("Close programs using Manta, then try again.").into()],
+            Some(tr("Try Again")),
         ),
-        Phase::Error { message, .. } => ("Update Error", vec![message.clone()], Some("Try Again")),
+        Phase::Error { message, .. } => (tr("Update Error"), vec![message.clone()], Some(tr("Try Again"))),
         Phase::Idle | Phase::Checking | Phase::UpToDate => return None,
     };
     Some(CardCopy {
@@ -102,10 +101,10 @@ pub fn render(model: &UpdateModel, cx: &mut Context<Shell>) -> Option<Stateful<D
         icon_button(
             "update-card-close",
             IconName::WindowMinimize,
-            "Minimize to status bar",
+            tr("Minimize to status bar"),
         )
     } else {
-        icon_button("update-card-close", IconName::Close, "Dismiss")
+        icon_button("update-card-close", IconName::Close, tr("Dismiss"))
     }
     .flex_none()
     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.hide_update_card(cx)));

@@ -1,5 +1,7 @@
 //! The dialog that deletes all keys of a key-value database.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -265,9 +267,9 @@ impl Shell {
         let ended = confirm.error.is_some();
         let (size, policy, allow_esc) = modal_spec(ModalKind::Confirm, confirm.running, false);
         let cancel = if ended {
-            primary_button("flush-close", "Close", None)
+            primary_button("flush-close", tr("Close"), None)
         } else {
-            ghost_button("flush-cancel", "Cancel", None)
+            ghost_button("flush-cancel", tr("Cancel"), None)
         };
         let buttons = div()
             .flex()
@@ -284,7 +286,7 @@ impl Shell {
             )
             .when(!ended, |d| {
                 d.child(
-                    danger_button("flush-confirm", "Flush", None)
+                    danger_button("flush-confirm", tr("Flush"), None)
                         .size(ButtonSize::Dialog)
                         .loading(confirm.running)
                         .disabled(!confirm.running && !confirm.can_confirm(cx))
@@ -294,9 +296,9 @@ impl Shell {
                 )
             });
         let keys = match confirm.keys {
-            KeyCount::Counting => "Counting…".into(),
+            KeyCount::Counting => tr("Counting…").into(),
             KeyCount::Known(keys) => thousands(keys),
-            KeyCount::Unknown => "Unknown".into(),
+            KeyCount::Unknown => tr("Unknown").into(),
         };
         let body = div()
             .id("flush-body")
@@ -313,15 +315,15 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(fact_row("Connection", confirm.connection.name.clone(), &p))
-                    .child(fact_row("Database", confirm.key.database.clone(), &p))
-                    .child(fact_row("Keys", keys, &p)),
+                    .child(fact_row(tr("Connection"), confirm.connection.name.clone(), &p))
+                    .child(fact_row(tr("Database"), confirm.key.database.clone(), &p))
+                    .child(fact_row(tr("Keys"), keys, &p)),
             )
             .when(!ended, |d| {
-                d.child("Deletes all keys of this database. This cannot be undone.")
+                d.child(tr("Deletes all keys of this database. This cannot be undone."))
             })
             .when(confirm.needs_typing(), |d| {
-                let label = format!("Type {} to confirm", confirm.key.database);
+                let label = trf!("Type {database} to confirm", database = confirm.key.database);
                 d.child(
                     div()
                         .flex()
@@ -358,8 +360,8 @@ impl Shell {
                         .ok();
                 },
                 match ended {
-                    true => format!("Flush {}", confirm.key.database),
-                    false => format!("Flush {}?", confirm.key.database),
+                    true => trf!("Flush {database}", database = confirm.key.database),
+                    false => trf!("Flush {database}?", database = confirm.key.database),
                 },
                 Some(env_dot(confirm.connection.env_tag, cx).into_any_element()),
                 body,

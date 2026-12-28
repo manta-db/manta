@@ -6,6 +6,8 @@
 //! - Standalone `TabKind::Schema`
 //! - `TabKind::NewTable` (`EditorMode::Create`)
 
+use manta_app::i18n::{mark, tr};
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _, popover_frame, tooltip_sized};
 use std::cell::Cell;
@@ -437,9 +439,9 @@ impl StructureEditor {
 
     fn read_only_reason(&self) -> Option<&'static str> {
         if self.access == AccessMode::ReadOnly {
-            Some("Connection is read-only")
+            Some(tr("Connection is read-only"))
         } else if self.state.is_view() {
-            Some("Views are read-only")
+            Some(tr("Views are read-only"))
         } else {
             None
         }
@@ -763,7 +765,7 @@ impl StructureEditor {
                 .objects
                 .into_iter()
                 .next()
-                .ok_or_else(|| format!("Table \"{target}\" not found"))?;
+                .ok_or_else(|| trf!("Table \"{table}\" not found", table = target))?;
             Ok::<_, String>(
                 obj.columns
                     .into_iter()
@@ -781,7 +783,7 @@ impl StructureEditor {
             let result = match job.await {
                 Ok(r) => r,
                 Err(e) if e.is_cancelled() => return,
-                Err(e) => Err(format!("Failed to load columns: {e}")),
+                Err(e) => Err(trf!("Failed to load columns: {err}", err = e)),
             };
             this.update(cx, |view, cx| {
                 view.target_fetch_tasks.remove(&table);
@@ -941,10 +943,7 @@ impl StructureEditor {
                     Ok(qr) => {
                         view.show_preview = false;
                         if is_create {
-                            view.commit_status = Some(CommitStatus::Done(format!(
-                                "Table created ({} ms)",
-                                qr.execution_time_ms
-                            )));
+                            view.commit_status = Some(CommitStatus::Done(trf!("Table created ({ms} ms)", ms = qr.execution_time_ms)));
                             cx.emit(StructureEvent::TableCreated {
                                 object: target_object,
                             });
@@ -956,10 +955,7 @@ impl StructureEditor {
                                 view.state.active_tab = active_tab;
                             }
                             view.sync_dirty(cx);
-                            view.commit_status = Some(CommitStatus::Done(format!(
-                                "Schema updated ({} ms)",
-                                qr.execution_time_ms
-                            )));
+                            view.commit_status = Some(CommitStatus::Done(trf!("Schema updated ({ms} ms)", ms = qr.execution_time_ms)));
                             cx.emit(StructureEvent::SchemaCommitted {
                                 object: target_object,
                             });
@@ -1161,19 +1157,19 @@ impl StructureEditor {
         let tabs: [(SubTab, &'static str, Option<usize>, bool); 4] = [
             (
                 SubTab::Columns,
-                "Columns",
+                tr("Columns"),
                 Some(self.state.columns.len()),
                 dirty.columns,
             ),
             (
                 SubTab::Indexes,
-                "Indexes",
+                tr("Indexes"),
                 Some(self.state.indexes.len()),
                 dirty.indexes,
             ),
             (
                 SubTab::ForeignKeys,
-                "Foreign Keys",
+                tr("Foreign Keys"),
                 Some(self.state.foreign_keys.len()),
                 dirty.foreign_keys,
             ),
@@ -1184,28 +1180,28 @@ impl StructureEditor {
             SubTab::Ddl => None,
             SubTab::Columns | SubTab::Indexes | SubTab::ForeignKeys => {
                 let label = match active {
-                    SubTab::Columns => "Column",
-                    SubTab::Indexes => "Index",
-                    SubTab::ForeignKeys => "Foreign Key",
+                    SubTab::Columns => tr("Column"),
+                    SubTab::Indexes => tr("Index"),
+                    SubTab::ForeignKeys => tr("Foreign Key"),
                     SubTab::Ddl => "",
                 };
                 let disabled_reason = if let Some(reason) = self.read_only_reason() {
                     Some(reason)
                 } else if self.committing {
-                    Some("Commit in progress")
+                    Some(tr("Commit in progress"))
                 } else {
                     match active {
                         SubTab::Columns if !caps.can_add_column => {
-                            Some("Adding columns is not supported for this engine")
+                            Some(tr("Adding columns is not supported for this engine"))
                         }
                         SubTab::Indexes if !caps.can_alter_indexes => {
-                            Some("Altering indexes is not supported for this engine")
+                            Some(tr("Altering indexes is not supported for this engine"))
                         }
                         SubTab::ForeignKeys if !caps.can_alter_foreign_keys => Some(
                             ddl_dialect(self.state.engine)
                                 .as_supported()
                                 .and_then(|d| d.alter_fk_locked_reason())
-                                .unwrap_or("Altering foreign keys is not supported for this engine"),
+                                .unwrap_or(tr("Altering foreign keys is not supported for this engine")),
                         ),
                         _ => None,
                     }
@@ -1294,7 +1290,7 @@ impl StructureEditor {
                         ),
                 )
                 .child(
-                    ghost_button("sqlite-open-query", "Open Query", Some(IconName::Code))
+                    ghost_button("sqlite-open-query", tr("Open Query"), Some(IconName::Code))
                         .flex_none()
                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                             cx.emit(StructureEvent::OpenQueryRequested {
@@ -1320,7 +1316,7 @@ impl StructureEditor {
         let col_def_lock_reason = ddl_dialect(self.state.engine)
             .as_supported()
             .and_then(|d| d.alter_column_def_locked_reason())
-            .unwrap_or("Cannot alter existing column definitions natively");
+            .unwrap_or(tr("Cannot alter existing column definitions natively"));
 
         let col_header = div()
             .flex()
@@ -1333,10 +1329,10 @@ impl StructureEditor {
             .border_color(rgb(p.border))
             .type_role(TypeRole::ColHeader)
             .text_color(rgb(p.text))
-            .child(header_cell("Name", false, p).flex_1().min_w_0())
+            .child(header_cell(mark("Name"), false, p).flex_1().min_w_0())
             .child(
                 header_cell_with_lock(
-                    "Type",
+                    mark("Type"),
                     alter_col_def_locked,
                     col_def_lock_reason,
                     p,
@@ -1346,7 +1342,7 @@ impl StructureEditor {
             )
             .child(
                 header_cell_with_lock(
-                    "Null",
+                    mark("Null"),
                     alter_col_def_locked,
                     col_def_lock_reason,
                     p,
@@ -1355,9 +1351,9 @@ impl StructureEditor {
                 .flex_none()
                 .w(px(52.)),
             )
-            .child(header_cell("Default", false, p).flex_1().min_w_0())
+            .child(header_cell(mark("Default"), false, p).flex_1().min_w_0())
             .child(header_cell("PK", false, p).justify_center().flex_none().w(px(46.)))
-            .child(header_cell("Auto", false, p).justify_center().flex_none().w(px(50.)))
+            .child(header_cell(mark("Auto"), false, p).justify_center().flex_none().w(px(50.)))
             .child(header_cell("", true, p).flex_none().w(px(64.)));
 
         let rows: Vec<AnyElement> = self
@@ -1383,7 +1379,7 @@ impl StructureEditor {
                 let locked_def_reason = if read_only {
                     self.read_only_reason()
                 } else if col.is_generated && !is_dropped {
-                    Some("Generated columns cannot be modified in place")
+                    Some(tr("Generated columns cannot be modified in place"))
                 } else if col.original.is_some() && !caps.can_alter_column_def && !is_dropped {
                     Some(col_def_lock_reason)
                 } else {
@@ -1419,7 +1415,7 @@ impl StructureEditor {
                         field: ColField::Type,
                     },
                     &col.data_type,
-                    "type",
+                    tr("type"),
                     col_state.type_changed,
                     None,
                     is_dropped,
@@ -1433,13 +1429,13 @@ impl StructureEditor {
 
                 // Null cell
                 let null_locked_reason = if self.committing {
-                    Some("Commit in progress")
+                    Some(tr("Commit in progress"))
                 } else if is_dropped {
-                    Some("Column marked for drop")
+                    Some(tr("Column marked for drop"))
                 } else if let Some(reason) = locked_def_reason {
                     Some(reason)
                 } else if self.state.is_create() && col.is_primary_key {
-                    Some("Primary key columns are NOT NULL")
+                    Some(tr("Primary key columns are NOT NULL"))
                 } else {
                     None
                 };
@@ -1492,7 +1488,7 @@ impl StructureEditor {
                 );
 
                 // PK cell
-                let pk_locked_reason = self.committing.then_some("Commit in progress");
+                let pk_locked_reason = self.committing.then_some(tr("Commit in progress"));
                 let pk_cell = grid_cell_shell(
                     ("col-pk", id),
                     col_state.pk_changed,
@@ -1524,7 +1520,7 @@ impl StructureEditor {
                 } else if col.is_primary_key {
                     render_pk_badge(
                         ("col-pk-badge", id),
-                        "Primary key membership is read-only on existing tables",
+                        tr("Primary key membership is read-only on existing tables"),
                         p,
                     )
                     .into_any_element()
@@ -1534,13 +1530,13 @@ impl StructureEditor {
 
                 // Auto cell
                 let auto_locked_reason = if self.committing {
-                    Some("Commit in progress")
+                    Some(tr("Commit in progress"))
                 } else if is_dropped {
-                    Some("Column marked for drop")
+                    Some(tr("Column marked for drop"))
                 } else if read_only {
                     self.read_only_reason()
                 } else if !caps.can_edit_auto {
-                    Some("Auto-increment cannot be changed on existing columns")
+                    Some(tr("Auto-increment cannot be changed on existing columns"))
                 } else {
                     auto_lock_reason(&self.state, col)
                 };
@@ -1587,9 +1583,9 @@ impl StructureEditor {
                     .children(render_row_error_icon(("col-err-icon", id), &row_issues, p))
                     .when(can_revert, |d| {
                         let tip = if is_dropped {
-                            "Restore column"
+                            tr("Restore column")
                         } else {
-                            "Revert column changes"
+                            tr("Revert column changes")
                         };
                         d.child(
                             icon_button(("col-revert", id), IconName::RotateCcw, tip)
@@ -1606,9 +1602,9 @@ impl StructureEditor {
                     })
                     .when(can_drop, |d| {
                         let (icon, tip) = if is_added {
-                            (IconName::X, "Remove column")
+                            (IconName::X, tr("Remove column"))
                         } else {
-                            (IconName::Trash, "Drop column")
+                            (IconName::Trash, tr("Drop column"))
                         };
                         d.child(
                             icon_button(("col-drop", id), icon, tip)
@@ -1651,7 +1647,7 @@ impl StructureEditor {
             })
             .collect();
 
-        table_frame(p, col_header, rows, "No columns")
+        table_frame(p, col_header, rows, tr("No columns"))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1718,16 +1714,13 @@ impl StructureEditor {
                         div()
                             .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
-                            .child(format!(
-                                "{} type presets (or enter any custom type)",
-                                engine_label(engine)
-                            )),
+                            .child(trf!("{engine} type presets (or enter any custom type)", engine = engine_label(engine))),
                     )
                     .child(if presets.is_empty() {
                         div()
                             .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
-                            .child("Custom type — press Enter or Tab to apply")
+                            .child(tr("Custom type — press Enter or Tab to apply"))
                     } else {
                         div()
                             .flex()
@@ -1872,16 +1865,16 @@ impl StructureEditor {
             .border_color(rgb(p.border))
             .type_role(TypeRole::ColHeader)
             .text_color(rgb(p.text))
-            .child(header_cell("Index Name", false, p).flex_1().min_w_0())
-            .child(header_cell("Columns", false, p).flex_1().min_w_0())
+            .child(header_cell(mark("Index Name"), false, p).flex_1().min_w_0())
+            .child(header_cell(mark("Columns"), false, p).flex_1().min_w_0())
             .child(
-                header_cell("Unique", false, p)
+                header_cell(mark("Unique"), false, p)
                     .justify_center()
                     .flex_none()
                     .w(px(62.)),
             )
             .child(
-                header_cell("Primary", false, p)
+                header_cell(mark("Primary"), false, p)
                     .justify_center()
                     .flex_none()
                     .w(px(64.)),
@@ -1934,7 +1927,7 @@ impl StructureEditor {
                     ActivePopover::IndexColumns(id),
                     can_edit_draft,
                     is_dropped,
-                    "Select columns…",
+                    tr("Select columns…"),
                     &idx.columns,
                     &effective_cols,
                     p,
@@ -1958,11 +1951,11 @@ impl StructureEditor {
 
                 // Unique cell
                 let uniq_locked = if self.committing {
-                    Some("Commit in progress")
+                    Some(tr("Commit in progress"))
                 } else if is_dropped {
-                    Some("Index marked for drop")
+                    Some(tr("Index marked for drop"))
                 } else if !is_draft {
-                    Some("Existing index uniqueness cannot be altered")
+                    Some(tr("Existing index uniqueness cannot be altered"))
                 } else if read_only {
                     self.read_only_reason()
                 } else {
@@ -1995,7 +1988,7 @@ impl StructureEditor {
                     .w(px(64.))
                     .justify_center()
                     .child(if idx.is_primary {
-                        render_pk_badge(("idx-pk-badge", id), "Primary key index", p)
+                        render_pk_badge(("idx-pk-badge", id), tr("Primary key index"), p)
                             .into_any_element()
                     } else {
                         div().into_any_element()
@@ -2005,9 +1998,9 @@ impl StructureEditor {
                 let droppable =
                     !read_only && caps.can_alter_indexes && !idx.is_primary && !idx.is_immutable;
                 let locked_tip = if idx.is_primary {
-                    "Primary key index cannot be dropped"
+                    tr("Primary key index cannot be dropped")
                 } else {
-                    "Engine-managed index cannot be dropped"
+                    tr("Engine-managed index cannot be dropped")
                 };
                 let actions_cell = div()
                     .flex()
@@ -2025,7 +2018,7 @@ impl StructureEditor {
                             is_added,
                             is_dropped,
                             self.committing,
-                            ("Remove index", "Restore index", "Drop index"),
+                            (tr("Remove index"), tr("Restore index"), tr("Drop index")),
                             cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 if matches!(this.editing, Some(EditTarget::IndexName { id: eid }) if eid == id) {
                                     this.editing = None;
@@ -2062,7 +2055,7 @@ impl StructureEditor {
             })
             .collect();
 
-        table_frame(p, header, rows, "No indexes")
+        table_frame(p, header, rows, tr("No indexes"))
     }
 
     fn render_foreign_keys_tab(
@@ -2094,11 +2087,11 @@ impl StructureEditor {
             .border_color(rgb(p.border))
             .type_role(TypeRole::ColHeader)
             .text_color(rgb(p.text))
-            .child(header_cell("Constraint Name", false, p).flex_1().min_w_0())
-            .child(header_cell("Columns", false, p).flex_1().min_w_0())
-            .child(header_cell("References", false, p).flex_1().min_w_0())
-            .child(header_cell("On Delete", false, p).flex_none().w(px(110.)))
-            .child(header_cell("On Update", false, p).flex_none().w(px(110.)))
+            .child(header_cell(mark("Constraint Name"), false, p).flex_1().min_w_0())
+            .child(header_cell(mark("Columns"), false, p).flex_1().min_w_0())
+            .child(header_cell(mark("References"), false, p).flex_1().min_w_0())
+            .child(header_cell(mark("On Delete"), false, p).flex_none().w(px(110.)))
+            .child(header_cell(mark("On Update"), false, p).flex_none().w(px(110.)))
             .child(header_cell("", true, p).flex_none().w(px(64.)));
 
         let rows: Vec<AnyElement> = self
@@ -2125,7 +2118,7 @@ impl StructureEditor {
                     ("fk-name", id),
                     EditTarget::FkName { id },
                     &fk.name,
-                    "auto (fk_...)",
+                    tr("auto (fk_...)"),
                     false,
                     is_added
                         .then_some(('+', p.success))
@@ -2148,7 +2141,7 @@ impl StructureEditor {
                     ActivePopover::FkColumns(id),
                     can_edit_draft,
                     is_dropped,
-                    "Columns…",
+                    tr("Columns…"),
                     &fk.columns,
                     &effective_cols,
                     p,
@@ -2226,7 +2219,7 @@ impl StructureEditor {
                     ddl_dialect(self.state.engine)
                         .as_supported()
                         .and_then(|d| d.alter_fk_locked_reason())
-                        .unwrap_or("Cannot drop foreign keys via ALTER TABLE on this engine")
+                        .unwrap_or(tr("Cannot drop foreign keys via ALTER TABLE on this engine"))
                 });
                 let actions_cell = div()
                     .flex()
@@ -2245,9 +2238,9 @@ impl StructureEditor {
                             is_dropped,
                             self.committing,
                             (
-                                "Remove foreign key",
-                                "Restore foreign key",
-                                "Drop foreign key",
+                                tr("Remove foreign key"),
+                                tr("Restore foreign key"),
+                                tr("Drop foreign key"),
                             ),
                             cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 if matches!(this.editing, Some(EditTarget::FkName { id: eid }) if eid == id) {
@@ -2284,7 +2277,7 @@ impl StructureEditor {
             })
             .collect();
 
-        table_frame(p, header, rows, "No foreign keys")
+        table_frame(p, header, rows, tr("No foreign keys"))
     }
 
     fn render_fk_references_editor(
@@ -2298,7 +2291,7 @@ impl StructureEditor {
         let weak_tbl = cx.entity().downgrade();
         let tbl_open = self.active_popover == Some(ActivePopover::FkTargetTable(fk_id));
         let tbl_label = if fk.referenced_table.is_empty() {
-            "Table…".to_string()
+            tr("Table…").to_string()
         } else {
             fk.referenced_table.clone()
         };
@@ -2339,7 +2332,7 @@ impl StructureEditor {
                     .py_1p5()
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
-                    .child("No tables available")
+                    .child(tr("No tables available"))
                     .into_any_element()
             } else {
                 div()
@@ -2382,7 +2375,7 @@ impl StructureEditor {
             });
 
         let cols_label = if fk.referenced_columns.is_empty() {
-            "(cols…)".to_string()
+            tr("(cols…)").to_string()
         } else {
             format!("({})", fk.referenced_columns.join(", "))
         };
@@ -2401,7 +2394,7 @@ impl StructureEditor {
                 .child(
                     cols_btn
                         .disabled(true)
-                        .tooltip("Select a referenced table first"),
+                        .tooltip(tr("Select a referenced table first")),
                 )
                 .into_any_element()
         } else {
@@ -2419,7 +2412,7 @@ impl StructureEditor {
                     .py_1p5()
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
-                    .child("Loading columns…")
+                    .child(tr("Loading columns…"))
                     .into_any_element(),
                 Some(TargetColumnsState::Failed(err)) => {
                     let retry_tbl = ref_table_name.clone();
@@ -2436,7 +2429,7 @@ impl StructureEditor {
                                 .child(err),
                         )
                         .child(
-                            ghost_button(("fk-target-retry", fk_id), "Retry", Some(IconName::RefreshCw))
+                            ghost_button(("fk-target-retry", fk_id), tr("Retry"), Some(IconName::RefreshCw))
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.fetch_target_columns(
                                         retry_tbl.clone(),
@@ -2453,7 +2446,7 @@ impl StructureEditor {
                     .py_1p5()
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
-                    .child("No columns found")
+                    .child(tr("No columns found"))
                     .into_any_element(),
                 Some(TargetColumnsState::Ready(cols)) => div()
                     .id(("fk-ref-cols-list", fk_id))
@@ -2702,9 +2695,9 @@ impl StructureEditor {
         let copy_ddl = ddl.clone();
         let copied = self.copied_kind == Some(CopiedKind::Ddl);
         let caption = if self.state.is_create() {
-            "Live CREATE TABLE preview"
+            tr("Live CREATE TABLE preview")
         } else {
-            "Reconstructed from metadata"
+            tr("Reconstructed from metadata")
         };
 
         div()
@@ -2725,7 +2718,7 @@ impl StructureEditor {
                     )
                     .child(self.render_copy_button(
                         "structure-copy-ddl",
-                        "Copy DDL",
+                        tr("Copy DDL"),
                         copied,
                         copy_ddl,
                         CopiedKind::Ddl,
@@ -2787,7 +2780,7 @@ impl StructureEditor {
                             .child(
                                 self.render_copy_button(
                                     "structure-copy-preview-sql",
-                                    "Copy SQL",
+                                    tr("Copy SQL"),
                                     copied,
                                     copy_sql,
                                     CopiedKind::PreviewSql,
@@ -2822,7 +2815,7 @@ impl StructureEditor {
                         .type_role(TypeRole::Secondary)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(p.danger))
-                        .child("Resolve validation issues to generate SQL:"),
+                        .child(tr("Resolve validation issues to generate SQL:")),
                 )
                 .children(issues.iter().map(|iss| {
                     div()
@@ -2886,14 +2879,11 @@ impl StructureEditor {
                         .type_role(TypeRole::Micro)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(pill_fg))
-                        .child(format!(
-                            "{count_total} staged {}",
-                            if count_total == 1 {
-                                "change"
-                            } else {
-                                "changes"
-                            }
-                        )),
+                        .child(if count_total == 1 {
+                            tr("1 staged change").to_string()
+                        } else {
+                            trf!("{n} staged changes", n = count_total)
+                        }),
                 )
                 .when(!breakdown.is_empty(), |d| {
                     d.child(
@@ -2912,9 +2902,9 @@ impl StructureEditor {
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child(if is_create {
-                            "Creating table…"
+                            tr("Creating table…")
                         } else {
-                            "Committing schema changes…"
+                            tr("Committing schema changes…")
                         }),
                 )
             })
@@ -2948,7 +2938,7 @@ impl StructureEditor {
                             div()
                                 .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
-                                .child("Commit cancelled — staged changes kept"),
+                                .child(tr("Commit cancelled — staged changes kept")),
                         ),
                         CommitStatus::Failed(_) => d,
                     }
@@ -2982,29 +2972,29 @@ impl StructureEditor {
         let commit_disabled_reason = if let Some(reason) = self.read_only_reason() {
             Some(reason.to_string())
         } else if !is_create && summary.is_empty() {
-            Some("No staged changes".to_string())
+            Some(tr("No staged changes").to_string())
         } else {
             issues.first().map(|i| i.message.clone())
         };
 
         let commit_blocked = read_only || commit_disabled_reason.is_some();
         let primary_label = if self.committing {
-            "Cancel".to_string()
+            tr("Cancel").to_string()
         } else if is_create {
-            "Create Table".to_string()
+            tr("Create Table").to_string()
         } else if confirming_drop {
-            "Drop and commit".to_string()
+            tr("Drop and commit").to_string()
         } else if summary.dropped() > 0 {
-            format!("Commit ({} drops)", summary.dropped())
+            trf!("Commit ({n} drops)", n = summary.dropped())
         } else {
-            "Commit".to_string()
+            tr("Commit").to_string()
         };
         let (actions_in_menu, primary_in_menu) = footer_folds(self.view_width_px());
         let committing = self.committing;
         let show_preview = self.show_preview;
         let can_discard = !is_create && !summary.is_empty();
         let weak_more = cx.entity().downgrade();
-        let more_menu = icon_button("structure-footer-more", IconName::Ellipsis, "More actions")
+        let more_menu = icon_button("structure-footer-more", IconName::Ellipsis, tr("More actions"))
             .size(ButtonSize::IconSm)
             .flex_none()
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
@@ -3027,7 +3017,7 @@ impl StructureEditor {
                 }
                 let w = weak_more.clone();
                 menu = menu.item(
-                    MenuItem::new("Preview SQL")
+                    MenuItem::new(tr("Preview SQL"))
                         .checked(show_preview)
                         .disabled(preview_disabled)
                         .on_click(move |_, _, cx| {
@@ -3042,7 +3032,7 @@ impl StructureEditor {
                 if can_discard {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        MenuItem::new("Discard")
+                        MenuItem::new(tr("Discard"))
                             .disabled(committing)
                             .on_click(move |_, window, cx| {
                                 w.update(cx, |this, cx| this.discard(window, cx)).ok();
@@ -3053,7 +3043,7 @@ impl StructureEditor {
             });
 
         let primary_action: AnyElement = if self.committing {
-            danger_button("structure-cancel", "Cancel", Some(IconName::X))
+            danger_button("structure-cancel", tr("Cancel"), Some(IconName::X))
                 .size(ButtonSize::Compact)
                 .flex_none()
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -3063,20 +3053,21 @@ impl StructureEditor {
         } else {
             let drops = summary.dropped();
             let btn = if is_create {
-                primary_button("structure-commit", "Create Table", None)
+                primary_button("structure-commit", tr("Create Table"), None)
             } else if confirming_drop {
                 MantaButton::new("structure-commit")
-                    .label("Drop and commit")
+                    .label(tr("Drop and commit"))
                     .danger()
             } else if drops > 0 {
                 MantaButton::new("structure-commit")
-                    .label(format!(
-                        "Commit ({drops} {})",
-                        if drops == 1 { "drop" } else { "drops" }
-                    ))
+                    .label(if drops == 1 {
+                        tr("Commit (1 drop)").to_string()
+                    } else {
+                        trf!("Commit ({n} drops)", n = drops)
+                    })
                     .danger()
             } else {
-                primary_button("structure-commit", "Commit", None)
+                primary_button("structure-commit", tr("Commit"), None)
             };
             btn.size(ButtonSize::Compact)
                 .flex_none()
@@ -3123,7 +3114,7 @@ impl StructureEditor {
                         .child(
                             self.render_copy_button(
                                 "structure-copy-error",
-                                "Copy",
+                                tr("Copy"),
                                 copied,
                                 err_copy,
                                 CopiedKind::Error,
@@ -3161,9 +3152,9 @@ impl StructureEditor {
                                 .when(!actions_in_menu, |d| d.child(
                                     MantaButton::new("structure-preview-toggle")
                                         .label(if self.show_preview {
-                                            "Hide SQL"
+                                            tr("Hide SQL")
                                         } else {
-                                            "Preview SQL"
+                                            tr("Preview SQL")
                                         })
                                         .outline()
                                         .size(ButtonSize::Compact)
@@ -3177,7 +3168,7 @@ impl StructureEditor {
                                 ))
                                 .when(!actions_in_menu && can_discard, |d| {
                                     d.child(
-                                        ghost_button("structure-discard", "Discard", None)
+                                        ghost_button("structure-discard", tr("Discard"), None)
                                             .size(ButtonSize::Compact)
                                             .disabled(self.committing)
                                             .on_click(cx.listener(
@@ -3189,10 +3180,10 @@ impl StructureEditor {
                                 })
                                 .when(confirming_drop, |d| {
                                     d.child(
-                                        ghost_button("structure-drop-keep", "Keep", None)
+                                        ghost_button("structure-drop-keep", tr("Keep"), None)
                                             .size(ButtonSize::Compact)
                                             .flex_none()
-                                            .tooltip("Don't drop; keep editing")
+                                            .tooltip(tr("Don't drop; keep editing"))
                                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                                 this.drop_confirm_sql = None;
                                                 cx.notify();
@@ -3286,7 +3277,7 @@ fn header_cell_with_lock(
         .py_1p5()
         .border_r_1()
         .border_color(rgb(p.grid_line))
-        .child(div().min_w_0().truncate().child(label))
+        .child(div().min_w_0().truncate().child(tr(label)))
         .when(locked, |d| {
             d.tooltip(move |window, cx| tooltip_sized(Tooltip::new(tooltip_text)).build(window, cx))
                 .child(
@@ -3498,7 +3489,7 @@ impl StructureEditor {
     ) -> MantaButton {
         ghost_button(
             id,
-            if copied { "Copied" } else { label },
+            if copied { tr("Copied") } else { label },
             Some(if copied {
                 IconName::Check
             } else {
@@ -3706,7 +3697,7 @@ fn render_column_checklist(
             .py_1p5()
             .type_role(TypeRole::Secondary)
             .text_color(rgb(p.muted))
-            .child("Add at least one named column first")
+            .child(tr("Add at least one named column first"))
             .into_any_element();
     }
     let on_toggle = Arc::new(on_toggle);
@@ -3887,19 +3878,25 @@ fn format_change_breakdown(summary: ChangeSummary) -> String {
     let edits = summary.modified();
     let drops = summary.dropped();
     if adds > 0 {
-        parts.push(format!("{adds} {}", if adds == 1 { "add" } else { "adds" }));
+        parts.push(if adds == 1 {
+            tr("1 add").to_string()
+        } else {
+            trf!("{n} adds", n = adds)
+        });
     }
     if edits > 0 {
-        parts.push(format!(
-            "{edits} {}",
-            if edits == 1 { "edit" } else { "edits" }
-        ));
+        parts.push(if edits == 1 {
+            tr("1 edit").to_string()
+        } else {
+            trf!("{n} edits", n = edits)
+        });
     }
     if drops > 0 {
-        parts.push(format!(
-            "{drops} {}",
-            if drops == 1 { "drop" } else { "drops" }
-        ));
+        parts.push(if drops == 1 {
+            tr("1 drop").to_string()
+        } else {
+            trf!("{n} drops", n = drops)
+        });
     }
     parts.join(" · ")
 }
@@ -3912,20 +3909,23 @@ fn needs_drop_confirmation(compiled: &CompiledDdl, confirmed_sql: Option<&str>) 
 
 /// What a drop commit loses, shown while it waits for confirmation.
 fn drop_warning(summary: ChangeSummary) -> String {
-    let count = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     let mut parts = Vec::new();
     match summary.columns_dropped {
         0 => {}
-        1 => parts.push("1 column and its data".to_string()),
-        n => parts.push(format!("{n} columns and their data")),
+        1 => parts.push(tr("1 column and its data").to_string()),
+        n => parts.push(trf!("{n} columns and their data", n = n)),
     }
-    if summary.indexes_dropped > 0 {
-        parts.push(count(summary.indexes_dropped, "index", "indexes"));
+    match summary.indexes_dropped {
+        0 => {}
+        1 => parts.push(tr("1 index").to_string()),
+        n => parts.push(trf!("{n} indexes", n = n)),
     }
-    if summary.fks_dropped > 0 {
-        parts.push(count(summary.fks_dropped, "foreign key", "foreign keys"));
+    match summary.fks_dropped {
+        0 => {}
+        1 => parts.push(tr("1 foreign key").to_string()),
+        n => parts.push(trf!("{n} foreign keys", n = n)),
     }
-    format!("Drops {}. This can't be undone.", parts.join(", "))
+    trf!("Drops {items}. This can't be undone.", items = parts.join(", "))
 }
 
 fn toggle_column_in_list(list: &mut Vec<String>, column: &str) {
@@ -3969,7 +3969,7 @@ fn auto_lock_reason(state: &SchemaEditorState, col: &ColumnDraft) -> Option<&'st
         .filter(|c| !c.dropped && c.is_primary_key)
         .count();
     ddl_dialect(state.engine).as_supported().map_or(
-        Some("Auto-increment is not supported for this engine"),
+        Some(tr("Auto-increment is not supported for this engine")),
         |d| d.auto_increment_lock_reason(col.is_primary_key, pk_count, &col.data_type),
     )
 }

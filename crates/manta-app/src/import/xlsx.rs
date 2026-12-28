@@ -1,5 +1,7 @@
 //! Reads the first worksheet of an Excel `.xlsx` workbook for import.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::path::Path;
 
 use calamine::{Data, Reader, Xlsx, open_workbook};
@@ -17,15 +19,15 @@ pub struct Sheet {
 /// `col_N`); fully empty rows are skipped and every row is padded to the header's width.
 pub fn read_first_sheet(path: &Path) -> Result<Sheet, String> {
     let mut book: Xlsx<_> =
-        open_workbook(path).map_err(|e| format!("Cannot open Excel file: {e}"))?;
+        open_workbook(path).map_err(|e| trf!("Cannot open Excel file: {err}", err = e))?;
     let range = book
         .worksheet_range_at(0)
-        .ok_or("The workbook has no worksheets")?
-        .map_err(|e| format!("Cannot read the first worksheet: {e}"))?;
+        .ok_or(tr("The workbook has no worksheets"))?
+        .map_err(|e| trf!("Cannot read the first worksheet: {err}", err = e))?;
     let mut rows = range
         .rows()
         .filter(|row| row.iter().any(|c| !matches!(c, Data::Empty)));
-    let header = rows.next().ok_or("The first worksheet is empty")?;
+    let header = rows.next().ok_or(tr("The first worksheet is empty"))?;
     // Trailing blank header cells are only formatting, not columns.
     let width = header
         .iter()

@@ -6,6 +6,8 @@ use std::time::Instant;
 
 use gpui_kit::*;
 use manta_app::history::{NewRun, Outcome, Source};
+use manta_app::i18n::mark;
+use manta_app::trf;
 use manta_app::keyvalue::staged::refusal;
 use manta_app::keyvalue::{
     DeleteEnd, DeleteJob, DeleteResult, driver_for, flush_history, run_delete, save_history,
@@ -120,7 +122,7 @@ impl Writer {
             move |result| {
                 // The error can name a key.
                 let outcome = match result.error() {
-                    Some(_) => Outcome::Error("The delete did not finish.".into()),
+                    Some(_) => Outcome::Error(mark("The delete did not finish.").into()),
                     None => Outcome::Affected(result.deleted),
                 };
                 Some((result.history(&pattern), outcome))
@@ -141,7 +143,7 @@ impl Writer {
         let name = database.clone();
         let flush = async move {
             let driver = driver_for(&manager, &connection).await?;
-            check(&store, &connection, true).map_err(|why| format!("{why} No key was deleted."))?;
+            check(&store, &connection, true).map_err(|why| trf!("{why} No key was deleted.", why = why))?;
             let result = driver.execute_write(&database, "FLUSHDB ASYNC").await;
             result.map(|_| ()).map_err(|e| e.to_string())
         };
@@ -160,7 +162,7 @@ impl Writer {
                 )),
                 Err(error) if error.contains(MAYBE_SAVED) => Some((
                     flush_history(&name, keys, true),
-                    Outcome::Error("The result is unknown.".into()),
+                    Outcome::Error(mark("The result is unknown.").into()),
                 )),
                 Err(_) => None,
             },
@@ -235,6 +237,6 @@ async fn send(
     // Before the write: afterwards a lost connection would delay the answer.
     let delete_command = driver.kv_capabilities().await.map_or("UNLINK", |c| c.delete_command());
     summary.set(change.summary_lines(delete_command).join("\n")).ok();
-    check(&store, &edited, false).map_err(|why| format!("{why} Nothing was saved."))?;
+    check(&store, &edited, false).map_err(|why| trf!("{why} Nothing was saved.", why = why))?;
     driver.kv_apply(&database, change).await.map_err(|e| e.to_string())
 }

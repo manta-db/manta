@@ -1,5 +1,6 @@
 //! Fetching manifests over the system `curl`, and choosing an offer.
 
+use crate::i18n::tr;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -110,7 +111,7 @@ struct GhAsset {
 /// `(version, manifest_url, sig_url)`.
 pub fn pick_beta(releases_json: &[u8]) -> Result<Option<(String, String, String)>, String> {
     let releases: Vec<GhRelease> = serde_json::from_slice(releases_json)
-        .map_err(|_| "unexpected reply from GitHub".to_string())?;
+        .map_err(|_| tr("unexpected reply from GitHub").to_string())?;
     let mut best: Option<(String, String, String)> = None;
     for r in releases {
         let url = |name: &str| {

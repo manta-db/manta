@@ -1,6 +1,8 @@
 //! Standalone Data Files view (no database connection required): inspect, filter, find & replace,
 //! deduplicate, view column statistics, and save CSV / TSV / JSON / JSONL (XLSX opens read-only).
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -81,16 +83,16 @@ impl DataFileView {
         let m = Self::grid_metrics(cx);
         let col_widths = RefCell::new((m, column_widths_with_metrics(&filtered, m)));
         let filter_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Filter rows (or column:term)…")
+            InputState::new(window, cx).placeholder(tr("Filter rows (or column:term)…"))
         });
         let sql_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
-                .placeholder("DuckDB SQL over table `data` (e.g. SELECT * FROM data LIMIT 100)");
+                .placeholder(tr("DuckDB SQL over table `data` (e.g. SELECT * FROM data LIMIT 100)"));
             s.set_value("SELECT * FROM data LIMIT 100", window, cx);
             s
         });
-        let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find text…"));
-        let replace_input = cx.new(|cx| InputState::new(window, cx).placeholder("Replace with…"));
+        let find_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Find text…")));
+        let replace_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Replace with…")));
         let s1 = cx.subscribe(&filter_input, |this: &mut Self, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.sql_active = false;
@@ -206,7 +208,7 @@ impl DataFileView {
                         this.sql_active = true;
                         this.status = Some((
                             true,
-                            format!("DuckDB SQL: {} row(s) in {ms} ms.", thousands(count as u64)),
+                            trf!("DuckDB SQL: {count} row(s) in {ms} ms.", count = thousands(count as u64), ms = ms),
                         ));
                     }
                     Err(e) => {
@@ -250,7 +252,7 @@ impl DataFileView {
                     });
                 }
                 Err(e) => {
-                    self.status = Some((false, format!("Could not stage rows for import: {e}")));
+                    self.status = Some((false, trf!("Could not stage rows for import: {err}", err = e)));
                     cx.notify();
                 }
             }
@@ -267,7 +269,7 @@ impl DataFileView {
         let repl = self.replace_input.read(cx).value().to_string();
         match self.doc.find_and_replace(&find, &repl, self.replace_col) {
             Ok(n) => {
-                self.status = Some((true, format!("Replaced {n} cell(s).")));
+                self.status = Some((true, trf!("Replaced {count} cell(s).", count = n)));
                 self.refresh_filtered(cx);
             }
             Err(e) => {
@@ -283,9 +285,9 @@ impl DataFileView {
                 self.status = Some((
                     true,
                     if n == 0 {
-                        "No duplicate rows found.".into()
+                        tr("No duplicate rows found.").into()
                     } else {
-                        format!("Removed {} duplicate row(s).", thousands(n as u64))
+                        trf!("Removed {count} duplicate row(s).", count = thousands(n as u64))
                     },
                 ));
                 self.refresh_filtered(cx);
@@ -301,7 +303,7 @@ impl DataFileView {
         match self.doc.save() {
             Ok(()) => {
                 self.confirm_discard = false;
-                self.status = Some((true, format!("Saved {}.", self.doc.file_name)));
+                self.status = Some((true, trf!("Saved {file}.", file = self.doc.file_name)));
                 cx.notify();
             }
             Err(e) => {
@@ -361,12 +363,12 @@ impl DataFileView {
                             .file_name()
                             .and_then(|s| s.to_str())
                             .unwrap_or("filtered.csv");
-                        format!("Exported {} filtered row(s) to {name}.", subset.rows.len())
+                        trf!("Exported {count} filtered row(s) to {file}.", count = subset.rows.len(), file = name)
                     })
                 } else {
                     v.doc.save_as(path.clone()).map(|()| {
                         v.confirm_discard = false;
-                        format!("Saved as {}.", v.doc.file_name)
+                        trf!("Saved as {file}.", file = v.doc.file_name)
                     })
                 };
                 match res {
@@ -405,7 +407,7 @@ impl Render for DataFileView {
             self.doc.file_name.clone()
         };
         let fmt_label = if self.doc.read_only {
-            format!("{} · Read-only", self.doc.format.label())
+            format!("{} · {}", self.doc.format.label(), tr("Read-only"))
         } else {
             self.doc.format.label().to_string()
         };
@@ -413,13 +415,13 @@ impl Render for DataFileView {
         let filter_active = !self.filter_input.read(cx).value().trim().is_empty();
         let save_disabled = !self.doc.dirty || self.doc.read_only || self.doc.result.truncated;
         let save_tooltip = if self.doc.read_only {
-            "XLSX files are read-only in place — use Save As… to export CSV/JSON"
+            tr("XLSX files are read-only in place — use Save As… to export CSV/JSON")
         } else if self.doc.result.truncated {
-            "File truncated at 100,000 rows — use Save As… to avoid overwriting omitted rows"
+            tr("File truncated at 100,000 rows — use Save As… to avoid overwriting omitted rows")
         } else if !self.doc.dirty {
-            "No unsaved changes"
+            tr("No unsaved changes")
         } else {
-            "Save changes in place (Ctrl+S)"
+            tr("Save changes in place (Ctrl+S)")
         };
 
         // Narrow views fold the header: below 420px the filter moves to a strip under it, below
@@ -435,14 +437,14 @@ impl Render for DataFileView {
             (self.show_replace, self.show_stats, self.show_sql || self.sql_active);
         let save_filtered = filter_active || self.sql_active;
         // Save stays in the header; every other control of the old toolbar lives in `⋯`.
-        let more_menu = icon_button("df-more-actions", IconName::Ellipsis, "More actions")
+        let more_menu = icon_button("df-more-actions", IconName::Ellipsis, tr("More actions"))
             .size(ButtonSize::IconSm)
             .flex_none()
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, window, cx| {
                 if save_in_menu {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        MenuItem::new("Save")
+                        MenuItem::new(tr("Save"))
                             .icon(IconName::Save)
                             .disabled(save_label_disabled)
                             .on_click(move |_, _, cx| {
@@ -452,7 +454,7 @@ impl Render for DataFileView {
                 }
                 let w = weak_more.clone();
                 menu = menu.item(
-                    MenuItem::new("Find & Replace")
+                    MenuItem::new(tr("Find & Replace"))
                         .icon(IconName::Search)
                         .checked(show_replace)
                         .disabled(read_only)
@@ -469,7 +471,7 @@ impl Render for DataFileView {
                 );
                 let w = weak_more.clone();
                 menu = menu.item(
-                    MenuItem::new("Deduplicate")
+                    MenuItem::new(tr("Deduplicate"))
                         .icon(IconName::BroomSparkles)
                         .disabled(read_only)
                         .on_click(move |_, _, cx| {
@@ -478,7 +480,7 @@ impl Render for DataFileView {
                 );
                 let w = weak_more.clone();
                 menu = menu.item(
-                    MenuItem::new("Column Stats")
+                    MenuItem::new(tr("Column Stats"))
                         .icon(IconName::Columns3)
                         .checked(show_stats)
                         .on_click(move |_, _, cx| {
@@ -491,7 +493,7 @@ impl Render for DataFileView {
                 );
                 let w = weak_more.clone();
                 menu = menu.item(
-                    MenuItem::new("SQL Query")
+                    MenuItem::new(tr("SQL Query"))
                         .icon(IconName::Terminal)
                         .checked(show_sql)
                         .on_click(move |_, window, cx| {
@@ -509,7 +511,7 @@ impl Render for DataFileView {
                 if !conns.is_empty() {
                     let w_sub = weak_more.clone();
                     let conns_sub = conns.clone();
-                    menu = menu.submenu("Import to DB", window, cx, move |mut sub, _, _| {
+                    menu = menu.submenu(tr("Import to DB"), window, cx, move |mut sub, _, _| {
                         sub = sub.scrollable(true).max_h(px(260.)).min_w(px(200.));
                         for (cid, cname, engine) in &conns_sub {
                             let id = cid.clone();
@@ -530,7 +532,7 @@ impl Render for DataFileView {
                 if save_filtered {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        MenuItem::new("Save Filtered…")
+                        MenuItem::new(tr("Save Filtered…"))
                             .icon(IconName::Download)
                             .disabled(saving)
                             .on_click(move |_, window, cx| {
@@ -541,7 +543,7 @@ impl Render for DataFileView {
                 }
                 let w = weak_more.clone();
                 menu.item(
-                    MenuItem::new("Save As…")
+                    MenuItem::new(tr("Save As…"))
                         .icon(IconName::Download)
                         .disabled(saving)
                         .on_click(move |_, window, cx| {
@@ -584,7 +586,7 @@ impl Render for DataFileView {
             })
             .when(!save_in_menu, |d| {
                 d.child(
-                    primary_button("df-save", "Save", Some(IconName::Save))
+                    primary_button("df-save", tr("Save"), Some(IconName::Save))
                         .flex_none()
                         .disabled(save_disabled)
                         .tooltip(save_tooltip)
@@ -595,7 +597,7 @@ impl Render for DataFileView {
             })
             .child(more_menu)
             .child(
-                icon_button("df-close", IconName::Close, "Close data file")
+                icon_button("df-close", IconName::Close, tr("Close data file"))
                     .size(ButtonSize::IconSm)
                     .flex_none()
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -620,11 +622,11 @@ impl Render for DataFileView {
                     div()
                         .flex_1()
                         .text_color(rgb(p.warning))
-                        .child(format!("Unsaved changes in {}. Discard?", self.doc.file_name)),
+                        .child(trf!("Unsaved changes in {file}. Discard?", file = self.doc.file_name)),
                 )
                 .when(!save_disabled, |d| {
                     d.child(
-                        primary_button("df-discard-save", "Save", None)
+                        primary_button("df-discard-save", tr("Save"), None)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.save_doc(cx);
                                 if !this.doc.dirty {
@@ -634,7 +636,7 @@ impl Render for DataFileView {
                     )
                 })
                 .child(
-                    danger_button("df-discard-yes", "Discard & Close", None)
+                    danger_button("df-discard-yes", tr("Discard & Close"), None)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.doc.dirty = false;
                             this.confirm_discard = false;
@@ -642,7 +644,7 @@ impl Render for DataFileView {
                         })),
                 )
                 .child(
-                    ghost_button("df-discard-cancel", "Cancel", None)
+                    ghost_button("df-discard-cancel", tr("Cancel"), None)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.confirm_discard = false;
                             cx.notify();
@@ -668,7 +670,7 @@ impl Render for DataFileView {
                         .child(Input::new(&self.sql_input).manta_input(InputSize::Regular)),
                 )
                 .child(
-                    primary_button("df-sql-run", "Run SQL", Some(IconName::Play))
+                    primary_button("df-sql-run", tr("Run SQL"), Some(IconName::Play))
                         .loading(self.sql_running)
                         .disabled(self.sql_running)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -677,7 +679,7 @@ impl Render for DataFileView {
                 )
                 .when(self.sql_active, |d| {
                     d.child(
-                        ghost_button("df-sql-reset", "Reset to File", None)
+                        ghost_button("df-sql-reset", tr("Reset to File"), None)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.reset_sql_view(cx);
                             })),
@@ -696,15 +698,15 @@ impl Render for DataFileView {
             let scope_label = self
                 .replace_col
                 .and_then(|i| col_names.get(i))
-                .map(|c| format!("Col: {c}"))
-                .unwrap_or_else(|| "All columns".into());
+                .map(|c| trf!("Col: {column}", column = c))
+                .unwrap_or_else(|| tr("All columns").into());
             let selected_col = self.replace_col;
             let weak_rc = cx.entity().downgrade();
             let col_picker = ghost_button("df-replace-col", scope_label, Some(IconName::ChevronDown))
                 .dropdown_menu(move |mut m, _, _| {
                     let w0 = weak_rc.clone();
                     m = m.item(
-                        MenuItem::new("All columns")
+                        MenuItem::new(tr("All columns"))
                             .checked(selected_col.is_none())
                             .on_click(move |_, _, cx| {
                                 w0.update(cx, |this, cx| {
@@ -745,7 +747,7 @@ impl Render for DataFileView {
                         .child(Input::new(&self.replace_input).manta_input(InputSize::Regular)),
                 )
                 .child(
-                    primary_button("df-replace-all", "Replace All", None)
+                    primary_button("df-replace-all", tr("Replace All"), None)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.run_replace(cx);
                         })),
@@ -753,7 +755,7 @@ impl Render for DataFileView {
         });
 
         let grid: AnyElement = if self.filtered.columns.is_empty() {
-            empty_state(&p, "Empty file — no columns found").into_any_element()
+            empty_state(&p, tr("Empty file — no columns found")).into_any_element()
         } else {
             let m = Self::grid_metrics(cx);
             let widths = self.widths_for(m);
@@ -867,7 +869,7 @@ impl Render for DataFileView {
                             div()
                                 .type_role(TypeRole::GroupLabel)
                                 .text_color(rgb(p.muted))
-                                .child("COLUMN STATS"),
+                                .child(tr("COLUMN STATS")),
                         )
                         .child(col_picker),
                 )
@@ -875,26 +877,23 @@ impl Render for DataFileView {
                     div()
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
-                        .child(format!(
-                            "Stats cover full loaded file ({} rows)",
-                            thousands(self.doc.result.rows.len() as u64)
-                        )),
+                        .child(trf!("Stats cover full loaded file ({count} rows)", count = thousands(self.doc.result.rows.len() as u64))),
                 )
                 .when_some(stats, |d, st| {
-                    d.child(kv("Rows", thousands(st.total_rows as u64)))
-                        .child(kv("Nulls", thousands(st.null_count as u64)))
-                        .child(kv("Distinct", thousands(st.distinct_count as u64)))
-                        .when_some(st.min_num, |d, v| d.child(kv("Min", format_compact_num(v))))
-                        .when_some(st.max_num, |d, v| d.child(kv("Max", format_compact_num(v))))
-                        .when_some(st.avg_num, |d, v| d.child(kv("Avg", format_compact_num(v))))
-                        .when_some(st.sum_num, |d, v| d.child(kv("Sum", format_compact_num(v))))
+                    d.child(kv(tr("Rows"), thousands(st.total_rows as u64)))
+                        .child(kv(tr("Nulls"), thousands(st.null_count as u64)))
+                        .child(kv(tr("Distinct"), thousands(st.distinct_count as u64)))
+                        .when_some(st.min_num, |d, v| d.child(kv(tr("Min"), format_compact_num(v))))
+                        .when_some(st.max_num, |d, v| d.child(kv(tr("Max"), format_compact_num(v))))
+                        .when_some(st.avg_num, |d, v| d.child(kv(tr("Avg"), format_compact_num(v))))
+                        .when_some(st.sum_num, |d, v| d.child(kv(tr("Sum"), format_compact_num(v))))
                         .when(!st.top_values.is_empty(), |d| {
                             d.child(
                                 div()
                                     .pt_2()
                                     .type_role(TypeRole::GroupLabel)
                                     .text_color(rgb(p.muted))
-                                    .child("TOP VALUES"),
+                                    .child(tr("TOP VALUES")),
                             )
                             .children(st.top_values.into_iter().map(|(val, cnt)| {
                                 div()
@@ -925,17 +924,21 @@ impl Render for DataFileView {
                 div()
                     .min_w_0()
                     .truncate()
-                    .child(format!(
-                        "{} / {} rows · {} cols{}",
-                        thousands(self.filtered.rows.len() as u64),
-                        thousands(self.doc.result.rows.len() as u64),
-                        self.doc.result.columns.len(),
+                    .child({
+                        let shown = thousands(self.filtered.rows.len() as u64);
+                        let total = thousands(self.doc.result.rows.len() as u64);
+                        let cols = self.doc.result.columns.len();
                         if self.doc.result.truncated {
-                            " (capped at 100,000)"
+                            trf!(
+                                "{shown} / {total} rows · {cols} cols (capped at 100,000)",
+                                shown = shown,
+                                total = total,
+                                cols = cols
+                            )
                         } else {
-                            ""
+                            trf!("{shown} / {total} rows · {cols} cols", shown = shown, total = total, cols = cols)
                         }
-                    )),
+                    }),
             )
             .child(div().flex_1())
             .when_some(self.status.as_ref(), |d, (ok, msg)| {

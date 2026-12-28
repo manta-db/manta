@@ -4,6 +4,8 @@
 //! Secrets (password, SSH password/passphrase, SQLCipher key, mTLS client key) only ever land in
 //! `ResolvedSecrets`; the config never carries them.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -34,9 +36,9 @@ pub enum Category {
 impl Category {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Relational => "Relational",
-            Self::Analytics => "Analytics",
-            Self::DocumentKeyValue => "Document & key-value",
+            Self::Relational => tr("Relational"),
+            Self::Analytics => tr("Analytics"),
+            Self::DocumentKeyValue => tr("Document & key-value"),
         }
     }
 }
@@ -312,25 +314,25 @@ pub fn format_oauth_status_pill(
     now_unix: i64,
 ) -> String {
     if in_progress {
-        return "Waiting for browser sign-in…".into();
+        return tr("Waiting for browser sign-in…").into();
     }
     match status {
-        OAuthUiStatus::NotSignedIn => "Not signed in".into(),
-        OAuthUiStatus::SignedIn { expires_at: None } => "Signed in".into(),
+        OAuthUiStatus::NotSignedIn => tr("Not signed in").into(),
+        OAuthUiStatus::SignedIn { expires_at: None } => tr("Signed in").into(),
         OAuthUiStatus::SignedIn {
             expires_at: Some(ts),
         } => {
             let remaining = ts.saturating_sub(now_unix);
             if remaining <= 0 {
-                "Signed in · session expired (will refresh)".into()
+                tr("Signed in · session expired (will refresh)").into()
             } else if remaining >= 3600 {
                 let hours = remaining / 3600;
                 let mins = (remaining % 3600) / 60;
-                format!("Signed in · expires in {hours}h {mins}m")
+                trf!("Signed in · expires in {hours}h {mins}m", hours = hours, mins = mins)
             } else if remaining >= 60 {
-                format!("Signed in · expires in {}m", remaining / 60)
+                trf!("Signed in · expires in {mins}m", mins = remaining / 60)
             } else {
-                format!("Signed in · expires in {remaining}s")
+                trf!("Signed in · expires in {secs}s", secs = remaining)
             }
         }
     }
@@ -692,37 +694,37 @@ fn validate_declarative_field(
         if is_secret {
             let kept = stored.has_field(id) && !cleared.has_field(id);
             if secret(raw).is_none() && !kept {
-                errors.push(FieldError::new(field, format!("{label} is required")));
+                errors.push(FieldError::new(field, trf!("{label} is required", label = tr(label))));
             }
         } else if trimmed(raw).is_none() {
-            errors.push(FieldError::new(field, format!("{label} is required")));
+            errors.push(FieldError::new(field, trf!("{label} is required", label = tr(label))));
         }
     }
     if !raw.trim().is_empty() {
         match kind {
             CloudFieldKind::Port => {
                 if port(raw).is_none() {
-                    errors.push(FieldError::new(field, format!("{label} must be 1-65535")));
+                    errors.push(FieldError::new(field, trf!("{label} must be 1-65535", label = tr(label))));
                 }
             }
             CloudFieldKind::Integer => {
                 if uint_u64(raw).is_none() {
                     errors.push(FieldError::new(
                         field,
-                        format!("{label} must be a whole number"),
+                        trf!("{label} must be a whole number", label = tr(label)),
                     ));
                 }
             }
             CloudFieldKind::Select(values) => {
                 if !values.iter().any(|(value, _)| *value == raw.trim()) {
-                    let labels: Vec<_> = values.iter().map(|(_, label)| *label).collect();
-                    let message = format!("{label} must be one of {}", labels.join(", "));
+                    let labels: Vec<_> = values.iter().map(|(_, label)| tr(label)).collect();
+                    let message = trf!("{label} must be one of {labels}", label = tr(label), labels = labels.join(", "));
                     errors.push(FieldError::new(field, message));
                 }
             }
             CloudFieldKind::Toggle => {
                 if parse_bool_extra(Some(raw)).is_err() {
-                    errors.push(FieldError::new(field, format!("{label} must be true or false")));
+                    errors.push(FieldError::new(field, trf!("{label} must be true or false", label = tr(label))));
                 }
             }
             CloudFieldKind::Text
@@ -955,13 +957,13 @@ impl ConnectionForm {
     ) -> manta_core::Result<CloudOAuthLaunch> {
         let ConnectionFormKind::Cloud(cloud) = spec.form_kind else {
             return Err(manta_core::MantaError::Unsupported(
-                "Browser OAuth is only supported for cloud engines".into(),
+                tr("Browser OAuth is only supported for cloud engines").into(),
             ));
         };
         let active_mode = self.active_cloud_auth_mode(cloud);
         if !active_mode.is_some_and(|m| m.uses_interactive_oauth) {
             return Err(manta_core::MantaError::Unsupported(
-                "Selected authentication mode does not use browser OAuth".into(),
+                tr("Selected authentication mode does not use browser OAuth").into(),
             ));
         }
 
@@ -990,7 +992,7 @@ impl ConnectionForm {
             EngineOptionsKind::Snowflake => {
                 let account = cloud_val("account").ok_or_else(|| {
                     manta_core::MantaError::Auth(
-                        "Snowflake account identifier is required before signing in".into(),
+                        tr("Snowflake account identifier is required before signing in").into(),
                     )
                 })?;
                 let mode_id = active_mode.map(|m| m.id).unwrap_or("");
@@ -1010,7 +1012,7 @@ impl ConnectionForm {
                 } else {
                     let client_id = cloud_val("oauth_client_id").ok_or_else(|| {
                         manta_core::MantaError::Auth(
-                            "OAuth Client ID is required before signing in".into(),
+                            tr("OAuth Client ID is required before signing in").into(),
                         )
                     })?;
                     let scope = cloud_val("oauth_scope");
@@ -1032,7 +1034,7 @@ impl ConnectionForm {
             EngineOptionsKind::Databricks => {
                 let workspace_host = cloud_val("workspace_host").ok_or_else(|| {
                     manta_core::MantaError::Auth(
-                        "Databricks workspace host is required before signing in".into(),
+                        tr("Databricks workspace host is required before signing in").into(),
                     )
                 })?;
                 Ok(CloudOAuthLaunch::DatabricksPkce {
@@ -1051,7 +1053,7 @@ impl ConnectionForm {
             | EngineOptionsKind::Athena
             | EngineOptionsKind::MongoDb
             | EngineOptionsKind::Redis => Err(manta_core::MantaError::Unsupported(
-                "This engine does not support interactive browser OAuth".into(),
+                tr("This engine does not support interactive browser OAuth").into(),
             )),
         }
     }
@@ -1109,14 +1111,14 @@ impl ConnectionForm {
     /// The labels of Host and Port.
     pub fn address_labels(&self) -> (&'static str, &'static str) {
         match self.kv_topology() {
-            KvTopology::Standalone | KvTopology::Cluster => ("Host", "Port"),
-            KvTopology::Sentinel => ("First Sentinel host", "Sentinel port"),
+            KvTopology::Standalone | KvTopology::Cluster => (tr("Host"), tr("Port")),
+            KvTopology::Sentinel => (tr("First Sentinel host"), tr("Sentinel port")),
         }
     }
 
     pub fn port_placeholder(&self) -> String {
         match self.kv_topology() {
-            KvTopology::Standalone | KvTopology::Cluster => "Port".into(),
+            KvTopology::Standalone | KvTopology::Cluster => tr("Port").into(),
             topology @ KvTopology::Sentinel => topology.default_port().to_string(),
         }
     }
@@ -1153,7 +1155,10 @@ impl ConnectionForm {
     /// Says that Manta cannot connect to this kind of server.
     pub fn topology_notice(&self) -> Option<String> {
         let why = self.kv_topology().unsupported(self.engine.spec().kv_topologies)?;
-        Some(format!("{why} You can save the connection, and its settings are kept."))
+        Some(format!(
+            "{why} {}",
+            tr("You can save the connection, and its settings are kept.")
+        ))
     }
 
     /// [`ConnectionConfig::topology_problems`] of the config that this form makes.
@@ -1185,12 +1190,12 @@ impl ConnectionForm {
     ) -> Vec<FieldError> {
         let mut errors = Vec::new();
         if trimmed(&self.name).is_none() {
-            errors.push(FieldError::new(Field::Name, "Name is required"));
+            errors.push(FieldError::new(Field::Name, tr("Name is required")));
         }
         if agent_query_timeout(&self.agent_query_timeout).is_none() {
             errors.push(FieldError::new(
                 Field::AgentQueryTimeout,
-                "Agent query timeout must be a whole number of seconds (0 = no limit)",
+                tr("Agent query timeout must be a whole number of seconds (0 = no limit)"),
             ));
         }
 
@@ -1199,7 +1204,7 @@ impl ConnectionForm {
                 if trimmed(&self.file_path).is_none() {
                     errors.push(FieldError::new(
                         Field::FilePath,
-                        "Database file path is required",
+                        tr("Database file path is required"),
                     ));
                 }
                 if spec.features.supports_ssh_tunnel {
@@ -1209,7 +1214,7 @@ impl ConnectionForm {
             }
             ConnectionFormKind::Server => {
                 if trimmed(&self.host).is_none() {
-                    errors.push(FieldError::new(Field::Host, "Host is required"));
+                    errors.push(FieldError::new(Field::Host, tr("Host is required")));
                 }
                 let mongo_srv = if spec.options_kind == EngineOptionsKind::MongoDb {
                     match parse_bool_extra(self.extra_fields.get("use_srv").map(String::as_str)) {
@@ -1217,7 +1222,7 @@ impl ConnectionForm {
                         Err(()) => {
                             errors.push(FieldError::new(
                                 Field::ExtraField("use_srv"),
-                                "SRV DNS discovery must be true or false",
+                                tr("SRV DNS discovery must be true or false"),
                             ));
                             false
                         }
@@ -1229,11 +1234,11 @@ impl ConnectionForm {
                     if !self.port.trim().is_empty() {
                         errors.push(FieldError::new(
                             Field::Port,
-                            "Port cannot be set when SRV DNS discovery is enabled",
+                            tr("Port cannot be set when SRV DNS discovery is enabled"),
                         ));
                     }
                 } else if port(&self.port).is_none() {
-                    errors.push(FieldError::new(Field::Port, "Port must be 1-65535"));
+                    errors.push(FieldError::new(Field::Port, tr("Port must be 1-65535")));
                 }
                 if spec.options_kind == EngineOptionsKind::MongoDb {
                     let additional_hosts = parse_additional_hosts(
@@ -1247,19 +1252,19 @@ impl ConnectionForm {
                         if !additional_hosts.is_empty() {
                             errors.push(FieldError::new(
                                 Field::ExtraField("additional_hosts"),
-                                "Additional hosts cannot be combined with SRV DNS discovery",
+                                tr("Additional hosts cannot be combined with SRV DNS discovery"),
                             ));
                         }
                         if has_ssh {
                             errors.push(FieldError::new(
                                 Field::ExtraField("use_srv"),
-                                "SRV DNS discovery cannot be combined with an SSH tunnel",
+                                tr("SRV DNS discovery cannot be combined with an SSH tunnel"),
                             ));
                         }
                     } else if !additional_hosts.is_empty() && has_ssh {
                         errors.push(FieldError::new(
                             Field::ExtraField("additional_hosts"),
-                            "Additional hosts cannot be combined with an SSH tunnel",
+                            tr("Additional hosts cannot be combined with an SSH tunnel"),
                         ));
                     }
                 }
@@ -1328,7 +1333,7 @@ impl ConnectionForm {
                     if secret(raw_json).is_none() && !kept_json && trimmed(raw_path).is_none() {
                         errors.push(FieldError::new(
                             Field::CloudField("service_account_json"),
-                            "Provide Service Account JSON or a Service Account Key Path",
+                            tr("Provide Service Account JSON or a Service Account Key Path"),
                         ));
                     }
                 }
@@ -1345,13 +1350,13 @@ impl ConnectionForm {
             if key && !cert {
                 errors.push(FieldError::new(
                     Field::TlsClientCert,
-                    "Client certificate is required with a client key",
+                    tr("Client certificate is required with a client key"),
                 ));
             }
             if cert && !key && !stored_tls_key {
                 errors.push(FieldError::new(
                     Field::TlsClientKey,
-                    "Client key is required with a client certificate",
+                    tr("Client key is required with a client certificate"),
                 ));
             }
         }
@@ -1974,7 +1979,7 @@ impl ConnectionForm {
                 let pem = std::fs::read_to_string(&path).map_err(|e| {
                     vec![FieldError::new(
                         Field::TlsClientKey,
-                        format!("Cannot read client key {}: {e}", path.display()),
+                        trf!("Cannot read client key {path}: {err}", path = path.display(), err = e),
                     )]
                 })?;
                 secrets.tls_client_key_pem = Some(pem);
@@ -2169,40 +2174,40 @@ impl ConnectionForm {
             TunnelMode::Off => {}
             TunnelMode::Ssh => {
                 if trimmed(&self.ssh_host).is_none() {
-                    errors.push(FieldError::new(Field::SshHost, "SSH host is required"));
+                    errors.push(FieldError::new(Field::SshHost, tr("SSH host is required")));
                 }
                 if port(&self.ssh_port).is_none() {
-                    errors.push(FieldError::new(Field::SshPort, "SSH port must be 1-65535"));
+                    errors.push(FieldError::new(Field::SshPort, tr("SSH port must be 1-65535")));
                 }
                 if trimmed(&self.ssh_username).is_none() {
                     errors.push(FieldError::new(
                         Field::SshUsername,
-                        "SSH username is required",
+                        tr("SSH username is required"),
                     ));
                 }
                 if self.ssh_auth == SshAuth::PrivateKey && trimmed(&self.ssh_key_path).is_none() {
                     errors.push(FieldError::new(
                         Field::SshKeyPath,
-                        "Private key path is required",
+                        tr("Private key path is required"),
                     ));
                 }
                 if self.jump_enabled {
                     if trimmed(&self.jump_host).is_none() {
                         errors.push(FieldError::new(
                             Field::JumpHost,
-                            "Jump host is required",
+                            tr("Jump host is required"),
                         ));
                     }
                     if port(&self.jump_port).is_none() {
                         errors.push(FieldError::new(
                             Field::JumpPort,
-                            "Jump port must be 1-65535",
+                            tr("Jump port must be 1-65535"),
                         ));
                     }
                     if trimmed(&self.jump_username).is_none() {
                         errors.push(FieldError::new(
                             Field::JumpUsername,
-                            "Jump username is required",
+                            tr("Jump username is required"),
                         ));
                     }
                     if self.jump_auth == SshAuth::PrivateKey
@@ -2210,7 +2215,7 @@ impl ConnectionForm {
                     {
                         errors.push(FieldError::new(
                             Field::JumpKeyPath,
-                            "Jump private key path is required",
+                            tr("Jump private key path is required"),
                         ));
                     }
                 }
@@ -2220,7 +2225,7 @@ impl ConnectionForm {
                 if cmd.is_none() {
                     errors.push(FieldError::new(
                         Field::TunnelCommand,
-                        "Tunnel command is required",
+                        tr("Tunnel command is required"),
                     ));
                 }
                 let local_port_str = self.tunnel_local_port.trim();
@@ -2229,7 +2234,7 @@ impl ConnectionForm {
                 } else if port(local_port_str).is_none() {
                     errors.push(FieldError::new(
                         Field::TunnelLocalPort,
-                        "Local port must be 1-65535",
+                        tr("Local port must be 1-65535"),
                     ));
                     true
                 } else {
@@ -2242,13 +2247,13 @@ impl ConnectionForm {
                 {
                     errors.push(FieldError::new(
                         Field::TunnelCommand,
-                        "Include {local_port} in the command or set a fixed local port",
+                        tr("Include {local_port} in the command or set a fixed local port"),
                     ));
                 }
                 if tunnel_ready_timeout(&self.tunnel_ready_timeout).is_none() {
                     errors.push(FieldError::new(
                         Field::TunnelReadyTimeout,
-                        "Ready timeout must be at least 1 second",
+                        tr("Ready timeout must be at least 1 second"),
                     ));
                 }
             }

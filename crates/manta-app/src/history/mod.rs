@@ -4,6 +4,7 @@
 //! GPUI-free so it can be unit-tested; the app wraps the store in an entity that writes off the
 //! UI thread.
 
+use crate::i18n::tr;
 use std::path::Path;
 
 use manta_core::classifier::QueryClassifier;
@@ -133,9 +134,9 @@ impl OutcomeFilter {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Any => "All results",
-            Self::Succeeded => "Succeeded",
-            Self::Failed => "Failed",
+            Self::Any => tr("All results"),
+            Self::Succeeded => tr("Succeeded"),
+            Self::Failed => tr("Failed"),
         }
     }
 }
@@ -154,9 +155,9 @@ impl ScopeKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Database => "This database",
-            Self::Connection => "This connection",
-            Self::All => "All",
+            Self::Database => tr("This database"),
+            Self::Connection => tr("This connection"),
+            Self::All => tr("All"),
         }
     }
 
@@ -192,11 +193,11 @@ impl TimeRange {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "All time",
-            Self::LastHour => "Last hour",
-            Self::Today => "Today",
-            Self::Last7Days => "Last 7 days",
-            Self::Last4Weeks => "Last 4 weeks",
+            Self::All => tr("All time"),
+            Self::LastHour => tr("Last hour"),
+            Self::Today => tr("Today"),
+            Self::Last7Days => tr("Last 7 days"),
+            Self::Last4Weeks => tr("Last 4 weeks"),
         }
     }
 }

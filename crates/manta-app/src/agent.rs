@@ -2,6 +2,8 @@
 //! worktree, prepares the per-session context bundle outside the user's repo, and builds the
 //! process spec. The window only spawns the PTY and shows it.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -222,10 +224,7 @@ impl AgentLaunchRequest {
                     .to_string();
                 self.account_env = resolve_account_env(&self.data_dir, b, &account);
                 self.account_id = Some(account);
-                let not_resumed = Some(format!(
-                    "Previous {} conversation could not be resumed; started a new one.",
-                    b.display_name()
-                ));
+                let not_resumed = Some(trf!("Previous {agent} conversation could not be resumed; started a new one.", agent = b.display_name()));
                 if kept.is_none() {
                     self.session = fresh_session(b, &self.data_dir).map(SessionStart::Fresh);
                     return not_resumed;
@@ -270,10 +269,7 @@ impl AgentLaunchRequest {
             AgentId::AdHocCustom => self.custom_command = rec.custom_command.clone(),
         }
         (!matches!(rec.agent, AgentId::BuiltIn(_))).then(|| {
-            format!(
-                "{} started a new session (custom agents can't resume).",
-                self.display_name()
-            )
+            trf!("{agent} started a new session (custom agents can't resume).", agent = self.display_name())
         })
     }
 }
@@ -360,7 +356,7 @@ pub async fn launch_agent(
         AgentId::CustomProfile(_) => match &request.custom_profile {
             Some(profile) => build_custom_profile_launch(profile, &ctx),
             None => Err(MantaError::Unsupported(
-                "custom agent profile not found".into(),
+                tr("custom agent profile not found").into(),
             )),
         },
         AgentId::AdHocCustom => registry.build_ad_hoc_launch(&ctx),

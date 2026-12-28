@@ -10,6 +10,8 @@ pub mod sequel_ace;
 pub mod tableplus;
 pub mod xml;
 
+use crate::i18n::tr;
+use crate::trf;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -56,8 +58,8 @@ impl ClientKind {
             Self::DBeaver => "data-sources.json",
             Self::DataGrip => "dataSources.xml",
             Self::SequelAce => "Favorites.plist",
-            Self::Beekeeper => "app.db or .json",
-            Self::Navicat => ".ncx export",
+            Self::Beekeeper => tr("app.db or .json"),
+            Self::Navicat => tr(".ncx export"),
         }
     }
 
@@ -166,9 +168,7 @@ pub fn is_sqlite_memory(path: &str) -> bool {
 /// Appends a standardized warning when an external client had an mTLS client certificate
 /// configured (Manta requires selecting both cert and key in Edit to enable mTLS).
 pub fn push_mtls_warning(warnings: &mut Vec<String>, conn_name: &str) {
-    warnings.push(format!(
-        "{conn_name}: TLS client certificate skipped — select the client certificate and key in Edit to enable mTLS"
-    ));
+    warnings.push(trf!("{name}: TLS client certificate skipped — select the client certificate and key in Edit to enable mTLS", name = conn_name));
 }
 
 /// Non-empty trimmed string helper.

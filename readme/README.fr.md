@@ -103,6 +103,8 @@ Manta classe chaque instruction d’un agent (SQL, MongoDB MQL ou commandes Redi
 
 Les fonctionnalités marquées `Pro` nécessitent une licence [Manta Pro](https://mantadb.dev/pricing). Liste complète : Data Rewind, Compare & Sync, Query Insights, Encrypted export, Linked Connection Folders. Tout le reste est gratuit.
 
+L’application existe en 14 langues et s’ouvre dans celle du système. Pour en changer, ouvrez **Paramètres → Apparence**.
+
 ### Moteurs pris en charge
 
 | Groupe | Moteurs |

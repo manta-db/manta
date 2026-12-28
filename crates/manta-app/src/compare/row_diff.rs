@@ -1,5 +1,7 @@
 //! Bounded streaming row diff, target-type-aware value normalization, and duplicate-key isolation.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::collections::{BTreeMap, HashMap};
 use std::collections::hash_map::Entry;
 
@@ -165,7 +167,7 @@ fn align_columns(
 ) -> Result<ColumnAlignment> {
     if key_columns.is_empty() {
         return Err(MantaError::QueryRejected(
-            "at least one key column is required for row comparison".into(),
+            tr("at least one key column is required for row comparison").into(),
         ));
     }
 
@@ -211,14 +213,10 @@ fn align_columns(
             .iter()
             .position(|c| names_match(case_sensitive, &c.source_info.name, key_name))
         else {
-            return Err(MantaError::QueryRejected(format!(
-                "key column '{key_name}' must exist in both source and target tables"
-            )));
+            return Err(MantaError::QueryRejected(trf!("key column '{column}' must exist in both source and target tables", column = key_name)));
         };
         if key_col_indices.contains(&col_idx) {
-            return Err(MantaError::QueryRejected(format!(
-                "duplicate key column '{key_name}' in key specification"
-            )));
+            return Err(MantaError::QueryRejected(trf!("duplicate key column '{column}' in key specification", column = key_name)));
         }
         key_col_indices.push(col_idx);
     }
@@ -242,12 +240,12 @@ pub fn build_ordered_select_sql(
 ) -> Result<String> {
     if columns.is_empty() {
         return Err(MantaError::QueryRejected(
-            "at least one column is required for row comparison".into(),
+            tr("at least one column is required for row comparison").into(),
         ));
     }
     if key_columns.is_empty() {
         return Err(MantaError::QueryRejected(
-            "at least one key column is required for ordered row streaming".into(),
+            tr("at least one key column is required for ordered row streaming").into(),
         ));
     }
 

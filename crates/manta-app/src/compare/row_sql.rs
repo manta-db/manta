@@ -1,5 +1,7 @@
 //! Target-dialect row sync DML compiler and cross-engine literal coercion.
 
+use crate::i18n::{mark, tr};
+use crate::trf;
 use manta_core::connection::EngineKind;
 use manta_core::driver::{ColumnInfo, Value};
 use manta_core::engine_spec::SqlParserDialectKind;
@@ -11,7 +13,7 @@ use crate::compare::schema_sql::CompiledSyncScript;
 use crate::export::value_text::{is_exact_number_type, sql_literal};
 use crate::grid::split_object_ref;
 
-const NOTE_TRANSACTIONAL: &str = "Runs atomically in one transaction";
+const NOTE_TRANSACTIONAL: &str = mark("Runs atomically in one transaction");
 
 fn base_type_word(data_type: &str) -> String {
     let lower = data_type.trim().to_ascii_lowercase();
@@ -126,25 +128,18 @@ fn build_key_predicates(
     validation_issues: &mut Vec<String>,
 ) -> Option<Vec<String>> {
     if diff.key_col_indices.is_empty() {
-        validation_issues.push(format!(
-            "Row {key_display}: missing key columns for WHERE predicate."
-        ));
+        validation_issues.push(trf!("Row {row}: missing key columns for WHERE predicate.", row = key_display));
         return None;
     }
 
     let mut predicates = Vec::with_capacity(diff.key_col_indices.len());
     for &key_idx in &diff.key_col_indices {
         let Some(col) = diff.compared_columns.get(key_idx) else {
-            validation_issues.push(format!(
-                "Row {key_display}: key column index {key_idx} is out of bounds."
-            ));
+            validation_issues.push(trf!("Row {row}: key column index {index} is out of bounds.", row = key_display, index = key_idx));
             return None;
         };
         let Some(val) = row_values.get(key_idx) else {
-            validation_issues.push(format!(
-                "Row {key_display}: target row is missing key column \"{}\".",
-                col.target_info.name
-            ));
+            validation_issues.push(trf!("Row {row}: target row is missing key column \"{column}\".", row = key_display, column = col.target_info.name));
             return None;
         };
         let col_sql = quote_ident(target_engine, &col.target_info.name);
@@ -173,10 +168,7 @@ fn compile_insert(
     let mut vals = Vec::with_capacity(writable_cols.len());
     for &(col_idx, col) in writable_cols {
         let Some(val) = entry.source_values.get(col_idx) else {
-            validation_issues.push(format!(
-                "Row {}: source row is missing column \"{}\".",
-                entry.key_display, col.target_info.name
-            ));
+            validation_issues.push(trf!("Row {row}: source row is missing column \"{column}\".", row = entry.key_display, column = col.target_info.name));
             return None;
         };
         cols.push(quote_ident(target_engine, &col.target_info.name));
@@ -210,10 +202,7 @@ fn compile_update(
             continue;
         }
         let Some(val) = entry.source_values.get(col_idx) else {
-            validation_issues.push(format!(
-                "Row {}: source row is missing column \"{}\".",
-                entry.key_display, col.target_info.name
-            ));
+            validation_issues.push(trf!("Row {row}: source row is missing column \"{column}\".", row = entry.key_display, column = col.target_info.name));
             return None;
         };
         sets.push(format!(
@@ -319,7 +308,7 @@ pub fn compile_row_sync(
         statements,
         sql,
         wrap_tx,
-        note: NOTE_TRANSACTIONAL,
+        note: tr(NOTE_TRANSACTIONAL),
         destructive_count,
         skipped_unsupported: 0,
         validation_issues,

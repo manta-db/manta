@@ -1,5 +1,7 @@
 //! Server Dashboard dialect of Redis and the servers that speak its protocol: `CLIENT LIST`, `INFO`, slow log, saves and ACL users.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::collections::HashMap;
 
 use chrono::{Local, TimeZone as _};
@@ -124,7 +126,7 @@ fn last_save<'a>(
     let (count, mut never, mut oldest) = (nodes.len(), 0, 0);
     for info in nodes {
         if info.get("rdb_bgsave_in_progress").is_some_and(|running| running == "1") {
-            return Some("running".into());
+            return Some(tr("running").into());
         }
         let number = |name: &str| info.get(name)?.parse::<u64>().ok();
         let age = (number("server_time_usec")? / 1_000_000)
@@ -135,10 +137,10 @@ fn last_save<'a>(
     }
     Some(match (never, count) {
         (_, 0) => return None,
-        (1, 1) => "none since start".into(),
-        (0, 1) => format!("{} ago", format_uptime(oldest)),
-        (0, _) => format!("oldest {} ago", format_uptime(oldest)),
-        (never, count) => format!("none since start on {never} of {count} nodes"),
+        (1, 1) => tr("none since start").into(),
+        (0, 1) => trf!("{duration} ago", duration = format_uptime(oldest)),
+        (0, _) => trf!("oldest {duration} ago", duration = format_uptime(oldest)),
+        (never, count) => trf!("none since start on {never} of {count} nodes", never = never, count = count),
     })
 }
 
@@ -226,7 +228,7 @@ fn slow_log_entry(cell: &Value) -> Option<[String; 4]> {
 
 fn slow_log_lines(result: &QueryResult) -> Vec<String> {
     if result.rows.is_empty() {
-        return vec!["The slow log is empty.".into()];
+        return vec![tr("The slow log is empty.").into()];
     }
     let mut entries = Vec::new();
     for (node, part) in by_node(result) {
@@ -240,7 +242,8 @@ fn slow_log_lines(result: &QueryResult) -> Vec<String> {
     let width = |texts: &mut dyn Iterator<Item = &String>| {
         texts.map(|text| text.chars().count()).max().unwrap_or(0)
     };
-    let client = width(&mut entries.iter().flat_map(|(_, e)| e).map(|e| &e[2])).max(6);
+    let client = width(&mut entries.iter().flat_map(|(_, e)| e).map(|e| &e[2]))
+        .max(tr("Client").chars().count());
     let node = width(&mut entries.iter().map(|(node, _)| node));
     let line = |on: &str, entry: Result<[String; 4], String>| {
         let on = if node == 0 { String::new() } else { format!("{on:<node$}  ") };
@@ -251,8 +254,8 @@ fn slow_log_lines(result: &QueryResult) -> Vec<String> {
             Err(raw) => format!("{on}{raw}"),
         }
     };
-    let header = ["Time", "Duration", "Client", "Command"].map(String::from);
-    let mut lines = vec![line("Node", Ok(header))];
+    let header = [tr("Time"), tr("Duration"), tr("Client"), tr("Command")].map(String::from);
+    let mut lines = vec![line(tr("Node"), Ok(header))];
     lines.extend(entries.into_iter().map(|(on, entry)| line(&on, entry)));
     lines
 }
@@ -272,24 +275,24 @@ fn role_rights(result: &QueryResult) -> Option<Vec<String>> {
             other => Some(other.to_string().into()),
         })
         .collect();
-    let or_none = |text: String| if text.is_empty() { "none".into() } else { text };
+    let or_none = |text: String| if text.is_empty() { tr("none").into() } else { text };
     let mut lines = Vec::new();
     for [name, value] in cells.as_chunks().0 {
         let texts = words(value);
         match name.as_str().unwrap_or_default() {
-            "flags" => lines.push(format!("Flags: {}", texts.join(" "))),
+            "flags" => lines.push(trf!("Flags: {flags}", flags = texts.join(" "))),
             // Only the number: the reply holds the hashes.
-            "passwords" if texts.is_empty() => lines.push("Passwords: none".into()),
-            "passwords" => lines.push(format!("Passwords: {}", texts.len())),
-            "commands" => lines.push(format!("Commands: {}", or_none(texts.join(" ")))),
-            "keys" => lines.push(format!("Keys: {}", or_none(texts.join(" ")))),
-            "channels" => lines.push(format!("Channels: {}", or_none(texts.join(" ")))),
+            "passwords" if texts.is_empty() => lines.push(tr("Passwords: none").into()),
+            "passwords" => lines.push(trf!("Passwords: {count}", count = texts.len())),
+            "commands" => lines.push(trf!("Commands: {rules}", rules = or_none(texts.join(" ")))),
+            "keys" => lines.push(trf!("Keys: {patterns}", patterns = or_none(texts.join(" ")))),
+            "channels" => lines.push(trf!("Channels: {patterns}", patterns = or_none(texts.join(" ")))),
             "selectors" => {
                 for selector in value.as_array().into_iter().flatten() {
                     let pairs = selector.as_array().map(Vec::as_slice).unwrap_or_default();
                     let rules: Vec<&str> =
                         pairs.as_chunks::<2>().0.iter().flat_map(|[_, v]| words(v)).collect();
-                    lines.push(format!("Selector: {}", rules.join(" ")));
+                    lines.push(trf!("Selector: {rules}", rules = rules.join(" ")));
                 }
             }
             _ => {}
@@ -385,36 +388,40 @@ impl DashboardDialect for RedisDashboard {
             })
         });
         let replicas = match sum("connected_slaves") {
-            None | Some(0) => String::new(),
-            Some(1) => ", 1 replica".to_string(),
-            Some(n) => format!(", {n} replicas"),
+            None | Some(0) => None,
+            Some(1) => Some(tr("1 replica").to_string()),
+            Some(n) => Some(trf!("{n} replicas", n = n)),
+        };
+        let with_replicas = |text: String| match &replicas {
+            Some(replicas) => format!("{text}, {replicas}"),
+            None => text,
         };
         let role = match &*nodes {
             [(_, info)] => match text(info, "role").as_deref() {
-                Some("master") => Some(format!("primary{replicas}")),
+                Some("master") => Some(with_replicas(tr("primary").to_string())),
                 Some("slave") => text(info, "master_host")
                     .zip(text(info, "master_port"))
-                    .map(|(host, port)| format!("replica of {host}:{port}")),
+                    .map(|(host, port)| trf!("replica of {host}:{port}", host = host, port = port)),
                 other => other.map(String::from),
             },
             [] => None,
-            nodes => Some(format!("{} primaries{replicas}", nodes.len())),
+            nodes => Some(with_replicas(trf!("{n} primaries", n = nodes.len()))),
         };
         let aof = match &*texts("aof_enabled") {
             [] => None,
             [all] => Some(if all == "1" { "on" } else { "off" }.to_string()),
             _ => {
                 let on = sum("aof_enabled").unwrap_or(0);
-                Some(format!("on for {on} of {} nodes", nodes.len()))
+                Some(trf!("on for {on} of {count} nodes", on = on, count = nodes.len()))
             }
         };
         metrics.extra = [
-            ("Memory", memory),
-            ("Ops/s", sum("instantaneous_ops_per_sec").map(|ops| ops.to_string())),
-            ("Hit rate", hit_rate),
-            ("Role", role),
-            ("Last save", last_save(nodes.iter().map(|(_, info)| info))),
-            ("Unsaved changes", sum("rdb_changes_since_last_save").map(|n| n.to_string())),
+            (tr("Memory"), memory),
+            (tr("Ops/s"), sum("instantaneous_ops_per_sec").map(|ops| ops.to_string())),
+            (tr("Hit rate"), hit_rate),
+            (tr("Role"), role),
+            (tr("Last save"), last_save(nodes.iter().map(|(_, info)| info))),
+            (tr("Unsaved changes"), sum("rdb_changes_since_last_save").map(|n| n.to_string())),
             ("AOF", aof),
         ]
         .into_iter()
@@ -422,10 +429,10 @@ impl DashboardDialect for RedisDashboard {
         .collect();
 
         let problems = [
-            ("rdb_last_bgsave_status", "err", "The last RDB save failed."),
-            ("aof_last_write_status", "err", "The last write to the AOF failed."),
-            ("aof_last_bgrewrite_status", "err", "The last AOF rewrite failed."),
-            ("master_link_status", "down", "The link to the primary is down."),
+            ("rdb_last_bgsave_status", "err", tr("The last RDB save failed.")),
+            ("aof_last_write_status", "err", tr("The last write to the AOF failed.")),
+            ("aof_last_bgrewrite_status", "err", tr("The last AOF rewrite failed.")),
+            ("master_link_status", "down", tr("The link to the primary is down.")),
         ];
         for (node, info) in &nodes {
             for (name, bad, problem) in problems {
@@ -451,9 +458,7 @@ impl DashboardDialect for RedisDashboard {
     fn session_action_problem(&self, id: &str, result: &QueryResult) -> Option<String> {
         // The server never closes the connection that sends the command.
         (val_str(result.rows.first()?, 0) == "0").then(|| {
-            format!(
-                "No client was disconnected. Client {id} has already gone, or it is Manta's own connection."
-            )
+            trf!("No client was disconnected. Client {id} has already gone, or it is Manta's own connection.", id = id)
         })
     }
 
@@ -477,7 +482,7 @@ impl DashboardDialect for RedisDashboard {
             MaintenanceOp::RedisSlowLogReset => Ok("SLOWLOG RESET".into()),
             MaintenanceOp::RedisBgSave => Ok("BGSAVE".into()),
             MaintenanceOp::RedisRewriteAof => Ok("BGREWRITEAOF".into()),
-            other => Err(format!("{} is not supported on {}.", other.label(), self.label)),
+            other => Err(trf!("{operation} is not supported on {server}.", operation = other.label(), server = self.label)),
         }
     }
 
@@ -524,7 +529,7 @@ impl DashboardDialect for RedisDashboard {
     fn users_error(&self, error: String) -> String {
         let lower = error.to_lowercase();
         if lower.contains("err unknown command") || lower.contains("err unknown subcommand") {
-            "This server does not support ACL users.".into()
+            tr("This server does not support ACL users.").into()
         } else {
             error
         }
@@ -539,12 +544,12 @@ impl DashboardDialect for RedisDashboard {
             by_node(result).into_iter().map(|(node, reply)| (node, role_rights(&reply))).collect();
         let first = nodes.first().and_then(|(_, rights)| rights.clone());
         if nodes.iter().all(|(_, rights)| *rights == first) {
-            return first.unwrap_or_else(|| vec!["This user no longer exists.".into()]);
+            return first.unwrap_or_else(|| vec![tr("This user no longer exists.").into()]);
         }
-        let mut lines = vec!["The nodes of the cluster do not agree about this user.".into()];
+        let mut lines = vec![tr("The nodes of the cluster do not agree about this user.").into()];
         for (node, rights) in nodes {
-            lines.push(format!("On {}:", node.unwrap_or_default()));
-            lines.extend(rights.unwrap_or_else(|| vec!["This user does not exist.".into()]));
+            lines.push(trf!("On {node}:", node = node.unwrap_or_default()));
+            lines.extend(rights.unwrap_or_else(|| vec![tr("This user does not exist.").into()]));
         }
         lines
     }
@@ -593,9 +598,9 @@ impl DashboardDialect for RedisDashboard {
 
     fn grant_note(&self) -> Option<&'static str> {
         Some(
-            "These rights hold for the whole server, not for one database. Changes last until the \
+            tr("These rights hold for the whole server, not for one database. Changes last until the \
              server restarts unless they are saved with ACL SAVE or CONFIG REWRITE. In a \
-             cluster, a change goes to every primary, but not to the replicas.",
+             cluster, a change goes to every primary, but not to the replicas."),
         )
     }
 
@@ -608,16 +613,11 @@ impl DashboardDialect for RedisDashboard {
         let who = match connected_user {
             _ if action == GrantAction::Grant => return None,
             Some(connected) if connected != role.name => return None,
-            Some(connected) => format!("Manta is connected as {connected}."),
-            None => format!(
-                "Manta could not find out which user it is connected as. It may be {}.",
-                role.name
-            ),
+            Some(connected) => trf!("Manta is connected as {user}.", user = connected),
+            None => trf!("Manta could not find out which user it is connected as. It may be {user}.", user = role.name),
         };
-        Some(format!(
-            "{who} Without these rights, this connection may stop working, and you may not be able \
-             to grant them again from here."
-        ))
+        Some(format!("{who} {}", tr("Without these rights, this connection may stop working, and you may not be able \
+             to grant them again from here.")))
     }
 
     fn build_grant_sql(
@@ -641,7 +641,7 @@ impl DashboardDialect for RedisDashboard {
             .map(|p| format!("{sign}{}", p.sql_keyword()))
             .collect();
         if rules.is_empty() {
-            return Err("Select at least one command category.".into());
+            return Err(tr("Select at least one command category.").into());
         }
         Ok(format!("ACL SETUSER {} {}", user_token(&role.name)?, rules.join(" ")))
     }

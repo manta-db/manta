@@ -3,6 +3,8 @@
 //! button has keyboard focus when a dialog opens; Esc takes it. While one is open the app
 //! shortcuts do nothing and a click outside the panel only keeps focus in it.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use gpui_kit::base::FocusTrapElement as _;
@@ -59,7 +61,7 @@ pub fn render(
         .items_center()
         .gap_2()
         .child(
-            ghost_button("delete-connection-cancel", "Cancel", None)
+            ghost_button("delete-connection-cancel", tr("Cancel"), None)
                 .size(ButtonSize::Dialog)
                 .track_focus(&state.cancel_focus)
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -67,7 +69,7 @@ pub fn render(
                 })),
         )
         .child(
-            danger_button("delete-connection-confirm", "Delete", None).size(ButtonSize::Dialog).on_click(cx.listener(
+            danger_button("delete-connection-confirm", tr("Delete"), None).size(ButtonSize::Dialog).on_click(cx.listener(
                 |this, _: &ClickEvent, window, cx| this.confirm_delete(window, cx),
             )),
         );
@@ -85,7 +87,7 @@ pub fn render(
                     .ok();
             }
         },
-        format!("Delete \"{}\"?", state.name),
+        trf!("Delete \"{name}\"?", name = state.name),
         Some(env_dot(state.env_tag, cx).into_any_element()),
         body,
         None,
@@ -117,21 +119,17 @@ pub fn render_group_delete(
 ) -> impl IntoElement {
     let (size, policy, allow_esc) = modal_spec(ModalKind::Confirm, false, false);
     let shell = cx.entity().downgrade();
-    let body = div().p(ui_rem(18.)).type_role(TypeRole::Body).text_color(rgb(palette(cx).muted)).child(format!(
-        "{} {} Ungrouped.",
-        state.count,
-        if state.count == 1 {
-            "connection will move to"
-        } else {
-            "connections will move to"
-        }
-    ));
+    let body = div().p(ui_rem(18.)).type_role(TypeRole::Body).text_color(rgb(palette(cx).muted)).child(if state.count == 1 {
+        tr("1 connection will move to Ungrouped.").to_string()
+    } else {
+        trf!("{count} connections will move to Ungrouped.", count = state.count)
+    });
     let footer_right = div()
         .flex()
         .items_center()
         .gap_2()
         .child(
-            ghost_button("delete-group-cancel", "Cancel", None)
+            ghost_button("delete-group-cancel", tr("Cancel"), None)
                 .size(ButtonSize::Dialog)
                 .track_focus(&state.cancel_focus)
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -139,7 +137,7 @@ pub fn render_group_delete(
                 })),
         )
         .child(
-            danger_button("delete-group-confirm", "Delete group", None).size(ButtonSize::Dialog).on_click(cx.listener(
+            danger_button("delete-group-confirm", tr("Delete group"), None).size(ButtonSize::Dialog).on_click(cx.listener(
                 |this, _: &ClickEvent, window, cx| this.confirm_group_delete(window, cx),
             )),
         );
@@ -157,7 +155,7 @@ pub fn render_group_delete(
                     .ok();
             }
         },
-        format!("Delete group \"{}\"?", state.name),
+        trf!("Delete group \"{name}\"?", name = state.name),
         None,
         body,
         None,
@@ -183,34 +181,34 @@ impl CloseReason {
     fn copy(self) -> (&'static str, &'static str, &'static str, &'static str) {
         match self {
             Self::Export => (
-                "Cancel running export?",
-                "An export is running. Cancel it and close?",
-                "Keep exporting",
-                "Cancel export and close",
+                tr("Cancel running export?"),
+                tr("An export is running. Cancel it and close?"),
+                tr("Keep exporting"),
+                tr("Cancel export and close"),
             ),
             Self::Agent => (
-                "Stop running agent?",
-                "The agent is still running. Closing stops it and cancels its pending approvals.",
-                "Keep open",
-                "Stop agent and close",
+                tr("Stop running agent?"),
+                tr("The agent is still running. Closing stops it and cancels its pending approvals."),
+                tr("Keep open"),
+                tr("Stop agent and close"),
             ),
             Self::Terminal => (
-                "Stop running terminal?",
-                "The terminal session is still running. Closing stops it.",
-                "Keep open",
-                "Stop and close",
+                tr("Stop running terminal?"),
+                tr("The terminal session is still running. Closing stops it."),
+                tr("Keep open"),
+                tr("Stop and close"),
             ),
             Self::Saving => (
-                "Close while saving?",
-                "The save goes on after closing. If it fails, the edits are lost.",
-                "Keep open",
-                "Close",
+                tr("Close while saving?"),
+                tr("The save goes on after closing. If it fails, the edits are lost."),
+                tr("Keep open"),
+                tr("Close"),
             ),
             Self::Unsaved => (
-                "Discard unsaved changes?",
-                "This pane has unsaved changes. Closing discards them.",
-                "Keep open",
-                "Discard and close",
+                tr("Discard unsaved changes?"),
+                tr("This pane has unsaved changes. Closing discards them."),
+                tr("Keep open"),
+                tr("Discard and close"),
             ),
         }
     }
@@ -218,11 +216,11 @@ impl CloseReason {
     /// What closing loses, for the summary when several reasons apply.
     fn lost(self) -> &'static str {
         match self {
-            Self::Export => "a running export",
-            Self::Agent => "a running agent and its pending approvals",
-            Self::Terminal => "a running terminal session",
-            Self::Saving => "the edits of a running save if it fails",
-            Self::Unsaved => "unsaved changes",
+            Self::Export => tr("a running export"),
+            Self::Agent => tr("a running agent and its pending approvals"),
+            Self::Terminal => tr("a running terminal session"),
+            Self::Saving => tr("the edits of a running save if it fails"),
+            Self::Unsaved => tr("unsaved changes"),
         }
     }
 }
@@ -236,10 +234,10 @@ fn close_copy(reasons: &[CloseReason]) -> (&'static str, String, &'static str, &
     }
     let lost: Vec<&str> = reasons.iter().map(|r| r.lost()).collect();
     (
-        "Close with live work?",
-        format!("Closing loses {}.", lost.join(", ")),
-        "Keep open",
-        "Close anyway",
+        tr("Close with live work?"),
+        trf!("Closing loses {lost}.", lost = lost.join(", ")),
+        tr("Keep open"),
+        tr("Close anyway"),
     )
 }
 
@@ -351,7 +349,7 @@ pub fn restart_title(reasons: &[String]) -> String {
     let joined = reasons.join(", ");
     let mut chars = joined.chars();
     let first = chars.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
-    format!("{first}{}. Restart anyway?", chars.as_str())
+    trf!("{reasons}. Restart anyway?", reasons = format!("{first}{}", chars.as_str()))
 }
 
 /// The dialog over the whole window; the backdrop takes every press.
@@ -366,13 +364,13 @@ pub fn render_update_restart(
         .p(ui_rem(18.))
         .type_role(TypeRole::Body)
         .text_color(rgb(palette(cx).muted))
-        .child("Your tabs and drafts come back after the restart.");
+        .child(tr("Your tabs and drafts come back after the restart."));
     let footer_right = div()
         .flex()
         .items_center()
         .gap_2()
         .child(
-            ghost_button("update-restart-cancel", "Cancel", None)
+            ghost_button("update-restart-cancel", tr("Cancel"), None)
                 .size(ButtonSize::Dialog)
                 .track_focus(&state.keep_focus)
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -380,7 +378,7 @@ pub fn render_update_restart(
                 })),
         )
         .child(
-            primary_button("update-restart-confirm", "Restart", None).size(ButtonSize::Dialog).on_click(
+            primary_button("update-restart-confirm", tr("Restart"), None).size(ButtonSize::Dialog).on_click(
                 cx.listener(|this, _: &ClickEvent, _, cx| this.confirm_update_restart(cx)),
             ),
         );
@@ -446,51 +444,51 @@ pub fn render_table_op(
     let is_doc = state.state.is_document_model();
     let (title, consequence, confirm_label, is_danger) = match (state.state.kind, is_doc) {
         (TableOpKind::Rename, true) => (
-            format!("Rename collection \"{bare_name}\""),
-            format!("Rename collection \"{}\" in this database.", state.state.object),
-            if state.running { "Renaming…" } else { "Rename" },
+            trf!("Rename collection \"{name}\"", name = bare_name),
+            trf!("Rename collection \"{name}\" in this database.", name = state.state.object),
+            if state.running { tr("Renaming…") } else { tr("Rename") },
             false,
         ),
         (TableOpKind::Rename, false) => (
-            format!("Rename \"{bare_name}\""),
-            format!("Rename \"{}\" in this database.", state.state.object),
-            if state.running { "Renaming…" } else { "Rename" },
+            trf!("Rename \"{name}\"", name = bare_name),
+            trf!("Rename \"{name}\" in this database.", name = state.state.object),
+            if state.running { tr("Renaming…") } else { tr("Rename") },
             false,
         ),
         (TableOpKind::Truncate, true) => (
-            format!("Empty collection \"{bare_name}\"?"),
-            "Deletes every document in this collection while keeping its indexes. This cannot be undone."
+            trf!("Empty collection \"{name}\"?", name = bare_name),
+            tr("Deletes every document in this collection while keeping its indexes. This cannot be undone.")
                 .to_string(),
             if state.running {
-                "Emptying…"
+                tr("Emptying…")
             } else {
-                "Empty Collection"
+                tr("Empty Collection")
             },
             true,
         ),
         (TableOpKind::Truncate, false) => (
-            format!("Truncate \"{bare_name}\"?"),
-            "Removes every row from the table while keeping its structure. This cannot be undone."
+            trf!("Truncate \"{name}\"?", name = bare_name),
+            tr("Removes every row from the table while keeping its structure. This cannot be undone.")
                 .to_string(),
             if state.running {
-                "Truncating…"
+                tr("Truncating…")
             } else {
-                "Truncate"
+                tr("Truncate")
             },
             true,
         ),
         (TableOpKind::Drop, true) => (
-            format!("Drop collection \"{bare_name}\"?"),
-            "Permanently deletes the collection, all documents, and all indexes. This cannot be undone."
+            trf!("Drop collection \"{name}\"?", name = bare_name),
+            tr("Permanently deletes the collection, all documents, and all indexes. This cannot be undone.")
                 .to_string(),
-            if state.running { "Dropping…" } else { "Drop Collection" },
+            if state.running { tr("Dropping…") } else { tr("Drop Collection") },
             true,
         ),
         (TableOpKind::Drop, false) => (
-            format!("Drop \"{bare_name}\"?"),
-            "Permanently deletes the table and all of its data. This cannot be undone."
+            trf!("Drop \"{name}\"?", name = bare_name),
+            tr("Permanently deletes the table and all of its data. This cannot be undone.")
                 .to_string(),
-            if state.running { "Dropping…" } else { "Drop" },
+            if state.running { tr("Dropping…") } else { tr("Drop") },
             true,
         ),
     };
@@ -532,17 +530,17 @@ pub fn render_table_op(
         .when(shows_input, |d| {
             let prompt = if state.state.kind == TableOpKind::Rename {
                 if is_doc {
-                    "New collection name".to_string()
+                    tr("New collection name").to_string()
                 } else {
-                    "New table name".to_string()
+                    tr("New table name").to_string()
                 }
             } else {
-                format!("Type \"{bare_name}\" to confirm")
+                trf!("Type \"{name}\" to confirm", name = bare_name)
             };
             let validation_line = validation.and_then(|msg| match state.state.kind {
                 TableOpKind::Rename => {
-                    let is_unchanged = msg == "Enter a different table name."
-                        || msg == "Enter a different collection name.";
+                    let is_unchanged = msg == tr("Enter a different table name.")
+                        || msg == tr("Enter a different collection name.");
                     Some((msg, if is_unchanged { p.muted } else { p.danger }))
                 }
                 TableOpKind::Truncate | TableOpKind::Drop => {
@@ -617,7 +615,7 @@ pub fn render_table_op(
         .items_center()
         .gap_2()
         .child(
-            ghost_button("table-op-cancel", "Cancel", None)
+            ghost_button("table-op-cancel", tr("Cancel"), None)
                 .size(ButtonSize::Dialog)
                 .disabled(state.running)
                 .track_focus(&state.cancel_focus)
@@ -673,13 +671,13 @@ impl NewCollectionDialog {
     pub fn build_mql(&self, cx: &App) -> Result<String, String> {
         let name = self.name_input.read(cx).value().trim().to_string();
         if name.is_empty() {
-            return Err("Enter a collection name.".into());
+            return Err(tr("Enter a collection name.").into());
         }
         if name.starts_with("system.") {
-            return Err("Collection names cannot start with `system.`.".into());
+            return Err(tr("Collection names cannot start with `system.`.").into());
         }
         if self.existing_names.iter().any(|n| n == &name) {
-            return Err(format!("Collection \"{name}\" already exists."));
+            return Err(trf!("Collection \"{name}\" already exists.", name = name));
         }
         let name_json = serde_json::to_string(&name).unwrap_or_else(|_| format!("\"{name}\""));
         if !self.capped {
@@ -690,7 +688,7 @@ impl NewCollectionDialog {
             .parse::<u64>()
             .ok()
             .filter(|&v| v > 0)
-            .ok_or_else(|| "Capped collection requires a positive max size in bytes.".to_string())?;
+            .ok_or_else(|| tr("Capped collection requires a positive max size in bytes.").to_string())?;
         let mut opts = vec![format!("\"capped\":true"), format!("\"size\":{size_bytes}")];
         let max_raw = self.max_docs_input.read(cx).value().trim().to_string();
         if !max_raw.is_empty() {
@@ -698,7 +696,7 @@ impl NewCollectionDialog {
                 .parse::<u64>()
                 .ok()
                 .filter(|&v| v > 0)
-                .ok_or_else(|| "Max documents must be a positive integer.".to_string())?;
+                .ok_or_else(|| tr("Max documents must be a positive integer.").to_string())?;
             opts.push(format!("\"max\":{max_docs}"));
         }
         Ok(format!(
@@ -741,7 +739,7 @@ pub fn render_new_collection(
                         .type_role(TypeRole::Body)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(p.text))
-                        .child("Collection name"),
+                        .child(tr("Collection name")),
                 )
                 .child(
                     div().font_family(mono_font(cx)).child(
@@ -754,7 +752,7 @@ pub fn render_new_collection(
         .child(
             checkbox_sized(
                 Checkbox::new("new-coll-capped")
-                    .label("Capped collection (fixed maximum size)")
+                    .label(tr("Capped collection (fixed maximum size)"))
                     .checked(state.capped)
                     .disabled(state.running),
             )
@@ -779,7 +777,7 @@ pub fn render_new_collection(
                                 div()
                                     .type_role(TypeRole::Secondary)
                                     .text_color(rgb(p.muted))
-                                    .child("Max size (bytes)"),
+                                    .child(tr("Max size (bytes)")),
                             )
                             .child(
                                 div().font_family(mono_font(cx)).child(
@@ -800,7 +798,7 @@ pub fn render_new_collection(
                                 div()
                                     .type_role(TypeRole::Secondary)
                                     .text_color(rgb(p.muted))
-                                    .child("Max documents (optional)"),
+                                    .child(tr("Max documents (optional)")),
                             )
                             .child(
                                 div().font_family(mono_font(cx)).child(
@@ -848,7 +846,7 @@ pub fn render_new_collection(
         .items_center()
         .gap_2()
         .child(
-            ghost_button("new-coll-cancel", "Cancel", None)
+            ghost_button("new-coll-cancel", tr("Cancel"), None)
                 .size(ButtonSize::Dialog)
                 .disabled(state.running)
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -859,9 +857,9 @@ pub fn render_new_collection(
             primary_button(
                 "new-coll-confirm",
                 if state.running {
-                    "Creating…"
+                    tr("Creating…")
                 } else {
-                    "Create Collection"
+                    tr("Create Collection")
                 },
                 None,
             )
@@ -886,7 +884,7 @@ pub fn render_new_collection(
                     .ok();
             }
         },
-        format!("New Collection in \"{}\"", state.key.database),
+        trf!("New Collection in \"{database}\"", database = state.key.database),
         Some(env_dot(state.env_tag, cx).flex_none().into_any_element()),
         body,
         None,

@@ -12,6 +12,8 @@ pub mod format;
 pub mod layout;
 mod parse;
 
+use crate::i18n::tr;
+use crate::trf;
 pub use dialect::{ExplainDialect, explain_dialect};
 pub use layout::{Diagram, Placed, card_width, diagram};
 
@@ -310,16 +312,16 @@ fn validate_explain_input(
 ) -> Result<(&'static dyn ExplainDialect, &str, bool), String> {
     let dialect = explain_dialect(engine)
         .as_supported()
-        .ok_or_else(|| format!("EXPLAIN is not supported for {engine:?}"))?;
+        .ok_or_else(|| trf!("EXPLAIN is not supported for {engine}", engine = format!("{:?}", engine)))?;
     let sql = sql
         .trim()
         .trim_end_matches(|c: char| c == ';' || c.is_whitespace());
     let class = QueryClassifier::classify(engine, sql);
     if class.statement_count != 1 {
-        return Err("Explain needs exactly one statement (select it first)".into());
+        return Err(tr("Explain needs exactly one statement (select it first)").into());
     }
     if class.kind != StatementKind::Read {
-        return Err("Explain works on read queries only".into());
+        return Err(tr("Explain works on read queries only").into());
     }
     let analyze = analyze && dialect.supports_analyze();
     Ok((dialect, sql, analyze))
@@ -362,7 +364,7 @@ pub async fn run_explain(
 pub fn parse_plan(engine: EngineKind, result: &QueryResult) -> Result<Plan, String> {
     let dialect = explain_dialect(engine)
         .as_supported()
-        .ok_or_else(|| format!("EXPLAIN is not supported for {engine:?}"))?;
+        .ok_or_else(|| trf!("EXPLAIN is not supported for {engine}", engine = format!("{:?}", engine)))?;
     dialect.parse_plan(result)
 }
 

@@ -1,5 +1,6 @@
 //! SQLite DDL dialect implementation.
 
+use crate::i18n::tr;
 use manta_core::connection::EngineKind;
 use manta_core::engine_spec::DdlSyncGroup;
 use manta_drivers::sql_util::quote_ident;
@@ -71,7 +72,7 @@ impl DdlDialect for SqliteDdl {
     }
 
     fn ddl_note(&self) -> &'static str {
-        NOTE_TRANSACTIONAL
+        tr(NOTE_TRANSACTIONAL)
     }
 
     fn default_pk_type(&self) -> &'static str {
@@ -95,7 +96,7 @@ impl DdlDialect for SqliteDdl {
         if is_pk && pk_count == 1 && self.is_integer_type(data_type) {
             None
         } else {
-            Some("SQLite AUTOINCREMENT requires a single INTEGER PRIMARY KEY column")
+            Some(tr("SQLite AUTOINCREMENT requires a single INTEGER PRIMARY KEY column"))
         }
     }
 
@@ -107,27 +108,27 @@ impl DdlDialect for SqliteDdl {
     }
 
     fn add_not_null_without_default_reason(&self) -> Option<&'static str> {
-        Some("SQLite ADD COLUMN with NOT NULL requires a DEFAULT value.")
+        Some(tr("SQLite ADD COLUMN with NOT NULL requires a DEFAULT value."))
     }
 
     fn alter_limitation_banner(&self) -> Option<&'static str> {
-        Some("SQLite supports adding, renaming, and dropping columns & indexes natively.")
+        Some(tr("SQLite supports adding, renaming, and dropping columns & indexes natively."))
     }
 
     fn alter_column_def_locked_reason(&self) -> Option<&'static str> {
-        Some("SQLite cannot alter column definitions natively — use Open Query")
+        Some(tr("SQLite cannot alter column definitions natively — use Open Query"))
     }
 
     fn alter_column_def_unsupported_reason(&self) -> Option<&'static str> {
-        Some("SQLite does not support ALTER COLUMN on existing tables")
+        Some(tr("SQLite does not support ALTER COLUMN on existing tables"))
     }
 
     fn alter_fk_locked_reason(&self) -> Option<&'static str> {
-        Some("SQLite cannot alter foreign keys via ALTER TABLE")
+        Some(tr("SQLite cannot alter foreign keys via ALTER TABLE"))
     }
 
     fn alter_fk_unsupported_reason(&self) -> Option<&'static str> {
-        Some("SQLite does not support adding or dropping foreign keys on existing tables")
+        Some(tr("SQLite does not support adding or dropping foreign keys on existing tables"))
     }
 
     fn supports_create_or_replace_view(&self) -> bool {

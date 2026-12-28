@@ -1,6 +1,8 @@
 //! Compact 32px SubStrip filter pill bar, visual filter builder, saved filters, and
 //! conditional row/cell highlight rules for the Data Grid (`TableView`).
 
+use manta_app::i18n::{mark, tr};
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{
     InputSize, MantaInputExt as _, checkbox_sized, popover_frame, tooltip_sized,
@@ -41,13 +43,13 @@ const POPOVER_LIST_MAX_HEIGHT: f32 = 240.;
 const HIGHLIGHT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
 
 const HIGHLIGHT_COLORS: [(HighlightColor, &str, &str); 7] = [
-    (HighlightColor::Red, "Red", "hi-sw-red"),
-    (HighlightColor::Amber, "Amber", "hi-sw-amber"),
-    (HighlightColor::Green, "Green", "hi-sw-green"),
-    (HighlightColor::Blue, "Blue", "hi-sw-blue"),
-    (HighlightColor::Purple, "Purple", "hi-sw-purple"),
-    (HighlightColor::Cyan, "Cyan", "hi-sw-cyan"),
-    (HighlightColor::Pink, "Pink", "hi-sw-pink"),
+    (HighlightColor::Red, mark("Red"), "hi-sw-red"),
+    (HighlightColor::Amber, mark("Amber"), "hi-sw-amber"),
+    (HighlightColor::Green, mark("Green"), "hi-sw-green"),
+    (HighlightColor::Blue, mark("Blue"), "hi-sw-blue"),
+    (HighlightColor::Purple, mark("Purple"), "hi-sw-purple"),
+    (HighlightColor::Cyan, mark("Cyan"), "hi-sw-cyan"),
+    (HighlightColor::Pink, mark("Pink"), "hi-sw-pink"),
 ];
 
 /// Events emitted by [`FilterBar`] for its host grid (`TableView`).
@@ -164,14 +166,14 @@ impl FilterBar {
         let loaded = prefs.get(&prefs_key);
         let filter_syntax = engine.spec().filter_syntax;
         let raw_placeholder = match filter_syntax {
-            FilterSyntax::RedisGlob => "Key pattern e.g. user:* or session:*",
-            FilterSyntax::MongoJson => r#"JSON filter e.g. {"status": "active"}"#,
-            FilterSyntax::SqlWhere => "e.g. amount > 10 AND kind = 'x'",
+            FilterSyntax::RedisGlob => tr("Key pattern e.g. user:* or session:*"),
+            FilterSyntax::MongoJson => tr("JSON filter e.g. {\"status\": \"active\"}"),
+            FilterSyntax::SqlWhere => tr("e.g. amount > 10 AND kind = 'x'"),
         };
         let raw_sql_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(raw_placeholder));
         let save_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Filter name…"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("Filter name…")));
 
         let mode = if let Some(ref sql) = initial_filter {
             raw_sql_input.update(cx, |s, cx| s.set_value(sql.clone(), window, cx));
@@ -404,7 +406,7 @@ impl FilterBar {
         cx: &mut Context<Self>,
     ) -> RuleInputs {
         let value = cx.new(|cx| InputState::new(window, cx).placeholder(value_placeholder(op)));
-        let value_end = cx.new(|cx| InputState::new(window, cx).placeholder("end"));
+        let value_end = cx.new(|cx| InputState::new(window, cx).placeholder(tr("end")));
         if !initial_value.is_empty() {
             let v = initial_value.to_string();
             value.update(cx, |s, cx| s.set_value(v, window, cx));
@@ -840,7 +842,7 @@ impl FilterBar {
     fn commit_save(&mut self, cx: &mut Context<Self>) {
         let name = self.save_name_input.read(cx).value().trim().to_string();
         if name.is_empty() {
-            self.save_error = Some("Enter a name for this filter".into());
+            self.save_error = Some(tr("Enter a name for this filter").into());
             cx.notify();
             return;
         }
@@ -1072,7 +1074,7 @@ impl FilterBar {
         let weak = cx.entity().downgrade();
         let filter_trigger = MantaButton::new("filter-add-btn")
             .icon(Icon::new(IconName::Plus))
-            .label("Filter")
+            .label(tr("Filter"))
             .outline();
 
         let filter_popover = Popover::new("filter-builder-popover")
@@ -1103,7 +1105,7 @@ impl FilterBar {
             .when(has_chips, |d| {
                 let raw_chip = self.active_raw_sql.as_ref().map(|sql| {
                     let display = format!("SQL: {}", sql_chip_summary(sql));
-                    let tip = format!("Raw SQL: {sql}");
+                    let tip = trf!("Raw SQL: {sql}", sql = sql);
                     render_filter_chip(
                         ("raw-sql-active-chip", 0u64),
                         ("raw-sql-chip-clear", 0u64),
@@ -1160,7 +1162,7 @@ impl FilterBar {
                     .label("SQL")
                     .ghost()
                     .flex_none()
-                    .tooltip("Switch to raw SQL WHERE editor (one-way)")
+                    .tooltip(tr("Switch to raw SQL WHERE editor (one-way)"))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.switch_to_raw_sql(window, cx);
                     })),
@@ -1191,7 +1193,7 @@ impl FilterBar {
             )
             .child(
                 MantaButton::new("filter-raw-apply")
-                    .label("Apply")
+                    .label(tr("Apply"))
                     .outline()
                     .flex_none()
                     .disabled(self.busy)
@@ -1201,7 +1203,7 @@ impl FilterBar {
             )
             .child(
                 MantaButton::new("filter-raw-clear")
-                    .label("Clear")
+                    .label(tr("Clear"))
                     .ghost()
                     .flex_none()
                     .disabled(self.busy || (!has_text && self.active_raw_sql.is_none()))
@@ -1212,10 +1214,10 @@ impl FilterBar {
             .child(
                 MantaButton::new("filter-mode-visual")
                     .icon(Icon::new(IconName::ListFilter))
-                    .label("Visual")
+                    .label(tr("Visual"))
                     .ghost()
                     .flex_none()
-                    .tooltip("Return to Visual Filter mode")
+                    .tooltip(tr("Return to Visual Filter mode"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.switch_to_visual(cx);
                     })),
@@ -1230,7 +1232,7 @@ impl FilterBar {
         let weak_saved = cx.entity().downgrade();
         let saved_btn = MantaButton::new("filter-saved-btn")
             .icon(Icon::new(IconName::Star))
-            .label("Saved")
+            .label(tr("Saved"))
             .dropdown_caret(true)
             .ghost();
         let saved_popover = Popover::new("filter-saved-popover")
@@ -1258,7 +1260,7 @@ impl FilterBar {
             });
 
         let weak_hi = cx.entity().downgrade();
-        let hi_label = format!("Highlights ({enabled_highlights})");
+        let hi_label = trf!("Highlights ({n})", n = enabled_highlights);
         let hi_btn = MantaButton::new("filter-highlights-btn")
             .icon(Icon::new(IconName::Palette))
             .label(hi_label)
@@ -1316,7 +1318,7 @@ impl FilterBar {
                 .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
                 .text_center()
-                .child("No filter rules. Add a rule or click Clear to show all rows.")
+                .child(tr("No filter rules. Add a rule or click Clear to show all rows."))
                 .into_any_element()
         } else {
             div()
@@ -1362,7 +1364,7 @@ impl FilterBar {
                 .type_role(TypeRole::Secondary)
                 .italic()
                 .text_color(rgb(p.muted))
-                .child("All rows (no enabled conditions)")
+                .child(tr("All rows (no enabled conditions)"))
                 .into_any_element(),
             Err(err) => div()
                 .px_2()
@@ -1387,13 +1389,13 @@ impl FilterBar {
                         div()
                             .type_role(TypeRole::SectionTitle)
                             .text_color(rgb(p.text))
-                            .child("Filter Builder"),
+                            .child(tr("Filter Builder")),
                     )
                     .child(
                         div()
                             .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
-                            .child("Enter to apply · Esc to close"),
+                            .child(tr("Enter to apply · Esc to close")),
                     ),
             )
             .child(rows_view)
@@ -1428,13 +1430,13 @@ impl FilterBar {
                             .items_center()
                             .gap_1()
                             .child(
-                                ghost_button("fb-add-rule", "Add rule", Some(IconName::Plus))
+                                ghost_button("fb-add-rule", tr("Add rule"), Some(IconName::Plus))
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         this.add_filter_rule(window, cx);
                                     })),
                             )
                             .child(
-                                ghost_button("fb-save-btn", "Save…", Some(IconName::Save))
+                                ghost_button("fb-save-btn", tr("Save…"), Some(IconName::Save))
                                     .disabled(!can_save)
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         this.begin_save(SaveTarget::FilterBuilder, window, cx);
@@ -1447,14 +1449,14 @@ impl FilterBar {
                             .items_center()
                             .gap_1p5()
                             .child(
-                                ghost_button("fb-clear-btn", "Clear", None)
+                                ghost_button("fb-clear-btn", tr("Clear"), None)
                                     .disabled(self.busy)
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         this.clear_visual_rules(window, cx);
                                     })),
                             )
                             .child(
-                                primary_button("fb-apply-btn", "Apply", None)
+                                primary_button("fb-apply-btn", tr("Apply"), None)
                                     .disabled(self.busy)
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.apply_visual_rules(cx);
@@ -1535,7 +1537,7 @@ impl FilterBar {
             .child(op_picker)
             .child(value_slot)
             .child(
-                icon_button(("fb-rule-del", id), IconName::X, "Remove rule")
+                icon_button(("fb-rule-del", id), IconName::X, tr("Remove rule"))
                     .size(ButtonSize::IconSm)
                     .flex_none()
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1619,7 +1621,7 @@ impl FilterBar {
                 .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
                 .text_center()
-                .child("No saved filters for this table yet.")
+                .child(tr("No saved filters for this table yet."))
                 .into_any_element()
         } else {
             div()
@@ -1692,7 +1694,7 @@ impl FilterBar {
                                 ),
                         )
                         .child(
-                            icon_button(("saved-filter-del", i), IconName::Trash, "Delete saved filter")
+                            icon_button(("saved-filter-del", i), IconName::Trash, tr("Delete saved filter"))
                                 .size(ButtonSize::IconSm)
                                 .flex_none()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -1719,7 +1721,7 @@ impl FilterBar {
                         div()
                             .type_role(TypeRole::SectionTitle)
                             .text_color(rgb(p.text))
-                            .child("Saved Filters"),
+                            .child(tr("Saved Filters")),
                     )
                     .child(
                         div()
@@ -1743,13 +1745,13 @@ impl FilterBar {
                         .child(
                             ghost_button(
                                 "saved-add-current",
-                                "Save current filter…",
+                                tr("Save current filter…"),
                                 Some(IconName::Plus),
                             )
                             .w_full()
                             .disabled(!can_save)
                             .when(!can_save, |b| {
-                                b.tooltip("Apply or add a filter rule first")
+                                b.tooltip(tr("Apply or add a filter rule first"))
                             })
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.begin_save(SaveTarget::SavedPopover, window, cx);
@@ -1776,7 +1778,7 @@ impl FilterBar {
                 .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
                 .text_center()
-                .child("No highlight rules yet. Rules tint matching rows or cells client-side.")
+                .child(tr("No highlight rules yet. Rules tint matching rows or cells client-side."))
                 .into_any_element()
         } else {
             div()
@@ -1805,13 +1807,13 @@ impl FilterBar {
                         div()
                             .type_role(TypeRole::SectionTitle)
                             .text_color(rgb(p.text))
-                            .child("Conditional Highlights"),
+                            .child(tr("Conditional Highlights")),
                     )
                     .child(
                         div()
                             .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
-                            .child("Cell rules override Row rules; first match wins"),
+                            .child(tr("Cell rules override Row rules; first match wins")),
                     ),
             )
             .child(list_view)
@@ -1824,7 +1826,7 @@ impl FilterBar {
                     .items_center()
                     .justify_between()
                     .child(
-                        ghost_button("hi-add-rule", "Add Rule", Some(IconName::Plus))
+                        ghost_button("hi-add-rule", tr("Add Rule"), Some(IconName::Plus))
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.add_highlight_rule(window, cx);
                             })),
@@ -1833,7 +1835,7 @@ impl FilterBar {
                         div()
                             .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
-                            .child("Saved automatically"),
+                            .child(tr("Saved automatically")),
                     ),
             )
     }
@@ -1879,8 +1881,8 @@ impl FilterBar {
             .overflow_hidden()
             .children(
                 [
-                    (HighlightScope::Row, "Row", "hi-scope-row"),
-                    (HighlightScope::Cell, "Cell", "hi-scope-cell"),
+                    (HighlightScope::Row, tr("Row"), "hi-scope-row"),
+                    (HighlightScope::Cell, tr("Cell"), "hi-scope-cell"),
                 ]
                 .map(|(scope, label, scope_id)| {
                     let active = rule.scope == scope;
@@ -1917,7 +1919,7 @@ impl FilterBar {
                 let selected = rule.color == *color;
                 let color_val = *color;
                 let swatch_rgb = highlight_swatch_rgb(color_val);
-                let tip = (*name).to_string();
+                let tip = tr(name).to_string();
                 div()
                     .id((*swatch_id, id))
                     .w(px(16.))
@@ -1982,7 +1984,7 @@ impl FilterBar {
                     .child(op_picker)
                     .child(value_slot)
                     .child(
-                        icon_button(("hi-up", id), IconName::ChevronUp, "Move up")
+                        icon_button(("hi-up", id), IconName::ChevronUp, tr("Move up"))
                             .size(ButtonSize::IconSm)
                             .flex_none()
                             .disabled(idx == 0)
@@ -1991,7 +1993,7 @@ impl FilterBar {
                             })),
                     )
                     .child(
-                        icon_button(("hi-down", id), IconName::ChevronDown, "Move down")
+                        icon_button(("hi-down", id), IconName::ChevronDown, tr("Move down"))
                             .size(ButtonSize::IconSm)
                             .flex_none()
                             .disabled(idx + 1 >= total)
@@ -2000,7 +2002,7 @@ impl FilterBar {
                             })),
                     )
                     .child(
-                        icon_button(("hi-del", id), IconName::X, "Delete rule")
+                        icon_button(("hi-del", id), IconName::X, tr("Delete rule"))
                             .size(ButtonSize::IconSm)
                             .flex_none()
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2072,7 +2074,7 @@ impl FilterBar {
             RuleKind::Highlight => NestedPopover::HighlightColumn(rule_id),
         };
         let label = if current.is_empty() {
-            if allow_any { "Any column" } else { "Column…" }
+            if allow_any { tr("Any column") } else { tr("Column…") }
         } else {
             current
         };
@@ -2110,7 +2112,7 @@ impl FilterBar {
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.set_rule_column(rule_kind, rule_id, String::new(), cx);
                         }))
-                        .child(div().type_role(TypeRole::Body).italic().child("Any column"))
+                        .child(div().type_role(TypeRole::Body).italic().child(tr("Any column")))
                         .when(selected, |d| {
                             d.child(Icon::new(IconName::Check).size_3().text_color(rgb(p.accent)))
                         })
@@ -2122,7 +2124,7 @@ impl FilterBar {
                         .py_1p5()
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
-                        .child("No columns loaded")
+                        .child(tr("No columns loaded"))
                 });
 
                 div()
@@ -2327,7 +2329,7 @@ impl FilterBar {
                     div()
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
-                        .child("and"),
+                        .child(tr("and")),
                 )
                 .child(
                     div()
@@ -2361,7 +2363,7 @@ impl FilterBar {
             .icon(Icon::new(IconName::ChevronDown))
             .size(ButtonSize::Icon)
             .outline()
-            .tooltip("Pick suggested value");
+            .tooltip(tr("Pick suggested value"));
 
             let mono_sug = mono.clone();
             d.child(self.nested_picker_popover(
@@ -2469,14 +2471,14 @@ impl FilterBar {
                         ),
                     )
                     .child(
-                        primary_button((id_prefix, 1usize), "Save", None)
+                        primary_button((id_prefix, 1usize), tr("Save"), None)
                             .flex_none()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.commit_save(cx);
                             })),
                     )
                     .child(
-                        ghost_button((id_prefix, 2usize), "Cancel", None)
+                        ghost_button((id_prefix, 2usize), tr("Cancel"), None)
                             .flex_none()
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.cancel_save(window, cx);
@@ -2527,7 +2529,7 @@ impl Render for FilterBar {
                     .child(right),
             )
             .when_some(self.filter_error.clone(), |d, err| {
-                d.child(error_line(&p, format!("Filter rejected: {err}")))
+                d.child(error_line(&p, trf!("Filter rejected: {err}", err = err)))
             })
             .when_some(self.page_error.clone(), |d, err| {
                 d.child(error_line(&p, err))
@@ -2618,9 +2620,9 @@ fn error_line(p: &Palette, text: impl Into<SharedString>) -> Div {
 fn value_placeholder(op: FilterOp) -> &'static str {
     match op {
         FilterOp::In | FilterOp::NotIn => "a, b, c",
-        FilterOp::Between => "start",
-        FilterOp::Regex => "regex pattern",
-        _ => "value",
+        FilterOp::Between => tr("start"),
+        FilterOp::Regex => tr("regex pattern"),
+        _ => tr("value"),
     }
 }
 
@@ -2653,11 +2655,11 @@ fn saved_filter_summary(body: &SavedFilterBody) -> (&'static str, String) {
                 parts.push(rule_chip_label(r));
             }
             let summary = if parts.is_empty() {
-                "No active conditions".to_string()
+                tr("No active conditions").to_string()
             } else {
                 parts.join(" ")
             };
-            ("Visual", summary)
+            (tr("Visual"), summary)
         }
     }
 }
@@ -2682,7 +2684,7 @@ fn resolve_saveable_body(
             None => None,
         };
         if checked.is_none() {
-            return Err("Enable at least one filter rule before saving".into());
+            return Err(tr("Enable at least one filter rule before saving").into());
         }
         Ok(SavedFilterBody::Visual {
             rules: rules.to_vec(),
@@ -2697,10 +2699,10 @@ fn resolve_saveable_body(
         FilterMode::RawSql => {
             let trimmed = raw_sql_input.trim();
             if trimmed.is_empty() {
-                return Err("Enter a WHERE filter before saving".into());
+                return Err(tr("Enter a WHERE filter before saving").into());
             }
             let checked = check_filter(engine, access, object, trimmed)?
-                .ok_or_else(|| "Enter a WHERE filter before saving".to_string())?;
+                .ok_or_else(|| tr("Enter a WHERE filter before saving").to_string())?;
             Ok(SavedFilterBody::RawSql { sql: checked })
         }
         FilterMode::Visual => {
@@ -2708,12 +2710,12 @@ fn resolve_saveable_body(
                 validate_visual(applied_rules)
             } else if let Some(raw) = active_raw_sql.map(str::trim).filter(|s| !s.is_empty()) {
                 let checked = check_filter(engine, access, object, raw)?
-                    .ok_or_else(|| "Apply or add a filter rule before saving".to_string())?;
+                    .ok_or_else(|| tr("Apply or add a filter rule before saving").to_string())?;
                 Ok(SavedFilterBody::RawSql { sql: checked })
             } else if draft_rules.iter().any(|r| r.enabled) {
                 validate_visual(draft_rules)
             } else {
-                Err("Apply or add a filter rule before saving".into())
+                Err(tr("Apply or add a filter rule before saving").into())
             }
         }
     }

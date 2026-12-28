@@ -5,6 +5,8 @@
 //! GPUI-free so it can be unit-tested; the app wraps it in an entity that writes snapshots
 //! through [`LibraryWriter`] on a background thread.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -109,7 +111,7 @@ impl QueryLibrary {
     ) -> Result<String, String> {
         let name = name.trim();
         if name.is_empty() {
-            return Err("Enter a name".into());
+            return Err(tr("Enter a name").into());
         }
         let entry = self.entry_mut(key);
         if entry
@@ -117,7 +119,7 @@ impl QueryLibrary {
             .iter()
             .any(|q| q.name.to_lowercase() == name.to_lowercase())
         {
-            return Err(format!("“{name}” already exists"));
+            return Err(trf!("“{name}” already exists", name = name));
         }
         let id = uuid::Uuid::new_v4().to_string();
         entry.saved.push(SavedQuery {

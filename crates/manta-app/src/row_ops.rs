@@ -1,6 +1,8 @@
 //! GUI-free staged row operations (inserts, deletes, cell edits), rectangular cell-range
 //! selection, duplicate-row PK stripping, draft cell parsing and SQL preview.
 
+use crate::i18n::tr;
+use crate::trf;
 use manta_core::connection::EngineKind;
 use manta_core::driver::{
     CellEdit, ColumnInfo, ObjectSchema, RowDelete, RowInsert, RowMutation, Value,
@@ -178,40 +180,46 @@ impl StagedChanges {
         }
         if non_zero == 1 {
             if edits > 0 {
-                return format!(
-                    "{edits} staged {}",
-                    if edits == 1 { "edit" } else { "edits" }
-                );
+                return if edits == 1 {
+                    tr("1 staged edit").to_string()
+                } else {
+                    trf!("{n} staged edits", n = edits)
+                };
             }
             if inserts > 0 {
-                return format!(
-                    "{inserts} staged {}",
-                    if inserts == 1 { "insert" } else { "inserts" }
-                );
+                return if inserts == 1 {
+                    tr("1 staged insert").to_string()
+                } else {
+                    trf!("{n} staged inserts", n = inserts)
+                };
             }
-            return format!(
-                "{deletes} staged {}",
-                if deletes == 1 { "delete" } else { "deletes" }
-            );
+            return if deletes == 1 {
+                tr("1 staged delete").to_string()
+            } else {
+                trf!("{n} staged deletes", n = deletes)
+            };
         }
         let mut parts = Vec::with_capacity(non_zero);
         if edits > 0 {
-            parts.push(format!(
-                "{edits} {}",
-                if edits == 1 { "edit" } else { "edits" }
-            ));
+            parts.push(if edits == 1 {
+                tr("1 edit").to_string()
+            } else {
+                trf!("{n} edits", n = edits)
+            });
         }
         if inserts > 0 {
-            parts.push(format!(
-                "{inserts} {}",
-                if inserts == 1 { "insert" } else { "inserts" }
-            ));
+            parts.push(if inserts == 1 {
+                tr("1 insert").to_string()
+            } else {
+                trf!("{n} inserts", n = inserts)
+            });
         }
         if deletes > 0 {
-            parts.push(format!(
-                "{deletes} {}",
-                if deletes == 1 { "delete" } else { "deletes" }
-            ));
+            parts.push(if deletes == 1 {
+                tr("1 delete").to_string()
+            } else {
+                trf!("{n} deletes", n = deletes)
+            });
         }
         parts.join(" · ")
     }
@@ -472,22 +480,22 @@ pub fn parse_new_cell_input(data_type: &str, text: &str) -> Result<Value, String
             .trim()
             .parse::<i64>()
             .map(Value::Int)
-            .map_err(|_| format!("“{text}” is not an integer")),
+            .map_err(|_| trf!("“{text}” is not an integer", text = text)),
         "real" | "float" | "float4" | "float8" | "double" | "double precision" => text
             .trim()
             .parse::<f64>()
             .map(Value::Float)
-            .map_err(|_| format!("“{text}” is not a number")),
+            .map_err(|_| trf!("“{text}” is not a number", text = text)),
         "bool" | "boolean" => match text.trim().to_ascii_lowercase().as_str() {
             "true" | "t" | "1" | "yes" => Ok(Value::Bool(true)),
             "false" | "f" | "0" | "no" => Ok(Value::Bool(false)),
-            _ => Err(format!("“{text}” is not true or false")),
+            _ => Err(trf!("“{text}” is not true or false", text = text)),
         },
         "json" | "jsonb" => serde_json::from_str(text)
             .map(Value::Json)
-            .map_err(|e| format!("invalid JSON: {e}")),
+            .map_err(|e| trf!("invalid JSON: {err}", err = e)),
         "bytea" | "blob" | "binary" | "varbinary" | "tinyblob" | "mediumblob" | "longblob" => {
-            Err("binary values cannot be edited as text".into())
+            Err(tr("binary values cannot be edited as text").into())
         }
         _ => Ok(Value::Text(text.to_string())),
     }

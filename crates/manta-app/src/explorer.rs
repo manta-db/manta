@@ -1,6 +1,8 @@
 //! GPUI-free model of the object explorer: async load states and the
 //! `Schemas -> kinds -> objects` grouping shown under a database.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -37,11 +39,11 @@ pub enum ConnStatus {
 impl ConnStatus {
     pub fn tooltip(self) -> &'static str {
         match self {
-            Self::NotConnected => "Not connected",
-            Self::Connecting => "Connecting…",
-            Self::Connected => "Connected",
-            Self::HostKey => "SSH host key",
-            Self::Error => "Connection error",
+            Self::NotConnected => tr("Not connected"),
+            Self::Connecting => tr("Connecting…"),
+            Self::Connected => tr("Connected"),
+            Self::HostKey => tr("SSH host key"),
+            Self::Error => tr("Connection error"),
         }
     }
 }
@@ -110,12 +112,22 @@ impl fmt::Display for LoadError {
                 port,
                 fingerprint,
                 ..
-            } => write!(f, "unknown SSH host key for {host}:{port} ({fingerprint})"),
+            } => f.write_str(&trf!(
+                "unknown SSH host key for {host}:{port} ({fingerprint})",
+                host = host,
+                port = port,
+                fingerprint = fingerprint
+            )),
             Self::HostKeyMismatch {
                 host,
                 port,
                 fingerprint,
-            } => write!(f, "SSH host key mismatch for {host}:{port} ({fingerprint})"),
+            } => f.write_str(&trf!(
+                "SSH host key mismatch for {host}:{port} ({fingerprint})",
+                host = host,
+                port = port,
+                fingerprint = fingerprint
+            )),
             Self::Other(msg) => f.write_str(msg),
         }
     }
@@ -234,6 +246,17 @@ pub fn shows_schema_level(database: &str, groups: &[SchemaGroup]) -> bool {
 
 /// Plural, capitalized heading for an object kind: `table` -> `Tables`.
 pub fn kind_heading(kind: &str) -> String {
+    let known = match kind {
+        "table" => tr("Tables"),
+        "view" => tr("Views"),
+        "materialized view" => tr("Materialized views"),
+        "foreign table" => tr("Foreign tables"),
+        "collection" => tr("Collections"),
+        _ => "",
+    };
+    if !known.is_empty() {
+        return known.into();
+    }
     let mut chars = kind.chars();
     match chars.next() {
         Some(first) => format!("{}{}s", first.to_uppercase(), chars.as_str()),

@@ -9,6 +9,7 @@ use super::{
     compile_create_table_with, compile_dialect_schema_sync, create_index_stmt, fk_clause,
     format_add_column_clause, push_rename_column_stmts, split_type_args, table_ident,
 };
+use crate::i18n::tr;
 use crate::compare::schema_diff::{DdlObjectKind, SchemaDiff};
 use crate::compare::schema_sql::CompiledSyncScript;
 use crate::grid::split_object_ref;
@@ -125,7 +126,7 @@ impl DdlDialect for PostgresDdl {
     }
 
     fn ddl_note(&self) -> &'static str {
-        NOTE_TRANSACTIONAL
+        tr(NOTE_TRANSACTIONAL)
     }
 
     fn normalize_type(&self, raw: &str) -> String {

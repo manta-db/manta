@@ -3,6 +3,7 @@
 //!
 //! Kept GPUI-free so all preset contrast checks and derivations are directly unit-tested.
 
+use crate::i18n::tr;
 use manta_terminal::colors::{TERMINAL_DARK, TERMINAL_LIGHT, TerminalPalette};
 use serde::{Deserialize, Serialize};
 
@@ -74,20 +75,20 @@ impl CoreColorField {
         Self::SqlString,
     ];
 
-    pub const fn label(&self) -> &'static str {
+    pub fn label(&self) -> &'static str {
         match self {
-            Self::Bg => "Background",
-            Self::Sidebar => "Secondary Surface",
-            Self::Panel => "Panel",
-            Self::Border => "Border",
-            Self::Text => "Text",
-            Self::Muted => "Muted Text",
-            Self::Accent => "Accent",
-            Self::Success => "Success",
-            Self::Warning => "Warning",
-            Self::Danger => "Danger",
-            Self::SqlKeyword => "SQL Keyword",
-            Self::SqlString => "SQL String",
+            Self::Bg => tr("Background"),
+            Self::Sidebar => tr("Secondary Surface"),
+            Self::Panel => tr("Panel"),
+            Self::Border => tr("Border"),
+            Self::Text => tr("Text"),
+            Self::Muted => tr("Muted Text"),
+            Self::Accent => tr("Accent"),
+            Self::Success => tr("Success"),
+            Self::Warning => tr("Warning"),
+            Self::Danger => tr("Danger"),
+            Self::SqlKeyword => tr("SQL Keyword"),
+            Self::SqlString => tr("SQL String"),
         }
     }
 

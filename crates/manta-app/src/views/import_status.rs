@@ -1,6 +1,8 @@
 //! Workspace-scoped import progress strip and completion/failure toasts (mirroring
 //! `export_status.rs`).
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::tooltip_sized;
 use std::sync::Arc;
@@ -103,25 +105,17 @@ pub fn render_strip(
     let pct = (share * 100.0).round() as u32;
     let count = progress.count.load(Ordering::Relaxed);
     let failed = progress.failed.load(Ordering::Relaxed);
-    let unit = if *is_sql {
-        if count == 1 {
-            "statement"
-        } else {
-            "statements"
-        }
+    let done = if !*is_sql {
+        rows_word(count)
     } else if count == 1 {
-        "row"
+        tr("1 statement").to_string()
     } else {
-        "rows"
+        trf!("{count} statements", count = thousands(count))
     };
     let label = if failed > 0 {
-        format!(
-            "{} {unit} · {} failed · {pct}%",
-            thousands(count),
-            thousands(failed)
-        )
+        format!("{done} · {} · {pct}%", trf!("{count} failed", count = thousands(failed)))
     } else {
-        format!("{} {unit} · {pct}%", thousands(count))
+        format!("{done} · {pct}%")
     };
     let tip = file_name.clone();
 
@@ -145,7 +139,7 @@ pub fn render_strip(
                     .gap_1()
                     .text_color(rgb(p.text))
                     .child(Icon::new(IconName::Upload).size_3p5())
-                    .child(div().flex_none().child("Importing"))
+                    .child(div().flex_none().child(tr("Importing")))
                     .child(
                         div()
                             .id("import-strip-file")
@@ -186,7 +180,7 @@ pub fn render_strip(
             )
             .child(div().flex_1())
             .child(
-                ghost_button("import-cancel", "Cancel", None)
+                ghost_button("import-cancel", tr("Cancel"), None)
                     .flex_none()
                     .on_click(on_cancel),
             ),
@@ -221,17 +215,13 @@ pub fn render_toast(
                 first_error,
                 ..
             } if *failed > 0 => {
-                let title = format!(
-                    "Imported {} · {} failed",
-                    rows_word(*inserted),
-                    thousands(*failed)
-                );
+                let title = trf!("Imported {rows} · {failed} failed", rows = rows_word(*inserted), failed = thousands(*failed));
                 let hint = first_error
                     .as_deref()
-                    .map(|e| format!("Skipped invalid rows (e.g. {e})."))
-                    .unwrap_or_else(|| "Skipped invalid rows.".into());
+                    .map(|e| trf!("Skipped invalid rows (e.g. {err}).", err = e))
+                    .unwrap_or_else(|| tr("Skipped invalid rows.").into());
                 let btn = failed_file.is_some().then(|| {
-                    ghost_button("import-save-failed", "Save failed rows…", None)
+                    ghost_button("import-save-failed", tr("Save failed rows…"), None)
                         .flex_none()
                         .on_click(actions.on_save_failed)
                         .into_any_element()
@@ -250,7 +240,7 @@ pub fn render_toast(
             } => (
                 IconName::CircleCheck,
                 p.success,
-                format!("Imported {} into {table}", rows_word(*inserted)),
+                trf!("Imported {rows} into {table}", rows = rows_word(*inserted), table = table),
                 Some(
                     detail_el()
                         .font_family(mono_font(cx))
@@ -269,17 +259,13 @@ pub fn render_toast(
                 error_log,
                 first_error,
             } if *failed > 0 => {
-                let title = format!(
-                    "Executed {} statements · {} failed",
-                    thousands(*executed),
-                    thousands(*failed)
-                );
+                let title = trf!("Executed {count} statements · {failed} failed", count = thousands(*executed), failed = thousands(*failed));
                 let hint = first_error
                     .as_deref()
-                    .map(|e| format!("First error: {e}"))
-                    .unwrap_or_else(|| "Some statements failed.".into());
+                    .map(|e| trf!("First error: {err}", err = e))
+                    .unwrap_or_else(|| tr("Some statements failed.").into());
                 let btn = error_log.is_some().then(|| {
-                    ghost_button("import-save-log", "Save error log…", None)
+                    ghost_button("import-save-log", tr("Save error log…"), None)
                         .flex_none()
                         .on_click(actions.on_save_failed)
                         .into_any_element()
@@ -294,15 +280,15 @@ pub fn render_toast(
                 )
             }
             ImportSuccessKind::Sql { executed, .. } => {
-                let word = if *executed == 1 {
-                    "statement"
+                let title = if *executed == 1 {
+                    tr("Executed 1 statement").to_string()
                 } else {
-                    "statements"
+                    trf!("Executed {count} statements", count = thousands(*executed))
                 };
                 (
                     IconName::CircleCheck,
                     p.success,
-                    format!("Executed {} {word}", thousands(*executed)),
+                    title,
                     Some(
                         detail_el()
                             .font_family(mono_font(cx))
@@ -318,13 +304,13 @@ pub fn render_toast(
             }
         },
         ImportWorktreeState::Failed { failure, retry } => {
-            let suffix = if failure.rolled_back {
-                " All changes were rolled back."
+            let text = if failure.rolled_back {
+                format!("{} {}", failure.reason, tr("All changes were rolled back."))
             } else {
-                ""
+                failure.reason.clone()
             };
             let btn = retry.is_some().then(|| {
-                ghost_button("import-retry", "Retry", Some(IconName::RefreshCw))
+                ghost_button("import-retry", tr("Retry"), Some(IconName::RefreshCw))
                     .flex_none()
                     .on_click(actions.on_retry)
                     .into_any_element()
@@ -333,7 +319,7 @@ pub fn render_toast(
                 IconName::CircleAlert,
                 p.danger,
                 failure.at_label.clone(),
-                Some(detail_el().child(format!("{}{suffix}", failure.reason))),
+                Some(detail_el().child(text)),
                 btn,
                 true,
             )
@@ -341,7 +327,7 @@ pub fn render_toast(
         ImportWorktreeState::Cancelled => (
             IconName::CircleAlert,
             p.muted,
-            "Import cancelled".to_string(),
+            tr("Import cancelled").to_string(),
             None,
             None,
             false,
@@ -392,7 +378,7 @@ pub fn render_toast(
             )
             .when(persistent, |d| {
                 d.child(
-                    icon_button("import-toast-close", IconName::Close, "Dismiss")
+                    icon_button("import-toast-close", IconName::Close, tr("Dismiss"))
                         .flex_none()
                         .on_click(actions.on_dismiss),
                 )

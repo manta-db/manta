@@ -1,5 +1,7 @@
 //! GPUI-free visual filter SQL compiler and client-side conditional highlight evaluator.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::cmp::Ordering;
 use std::fmt::Write as _;
 
@@ -76,18 +78,18 @@ impl FilterOp {
             Self::Lte => "<=",
             Self::Gt => ">",
             Self::Gte => ">=",
-            Self::Contains => "contains",
-            Self::NotContains => "not contains",
-            Self::StartsWith => "starts with",
-            Self::EndsWith => "ends with",
-            Self::In => "in",
-            Self::NotIn => "not in",
-            Self::Between => "between",
-            Self::IsNull => "is null",
-            Self::IsNotNull => "is not null",
-            Self::IsEmpty => "is empty",
-            Self::IsNotEmpty => "is not empty",
-            Self::Regex => "regex",
+            Self::Contains => tr("contains"),
+            Self::NotContains => tr("not contains"),
+            Self::StartsWith => tr("starts with"),
+            Self::EndsWith => tr("ends with"),
+            Self::In => tr("in"),
+            Self::NotIn => tr("not in"),
+            Self::Between => tr("between"),
+            Self::IsNull => tr("is null"),
+            Self::IsNotNull => tr("is not null"),
+            Self::IsEmpty => tr("is empty"),
+            Self::IsNotEmpty => tr("is not empty"),
+            Self::Regex => tr("regex"),
         }
     }
 
@@ -262,7 +264,7 @@ pub fn compile_filter_sql(
     rules: &[FilterRule],
 ) -> Result<Option<String>, String> {
     if engine.spec().filter_syntax != FilterSyntax::SqlWhere {
-        return Err(format!("{engine:?} does not support SQL filter compilation"));
+        return Err(trf!("{engine} does not support SQL filter compilation", engine = format!("{:?}", engine)));
     }
 
     let enabled: Vec<&FilterRule> = rules.iter().filter(|r| r.enabled).collect();
@@ -305,12 +307,11 @@ pub fn rule_chip_label(rule: &FilterRule) -> String {
     if rule.op.is_unary() {
         format!("{} {}", rule.column, rule.op.label())
     } else if rule.op.is_range() {
-        format!(
-            "{} {} {} and {}",
-            rule.column,
-            rule.op.label(),
-            rule.value,
-            rule.value_end
+        trf!(
+            "{column} between {start} and {end}",
+            column = rule.column,
+            start = rule.value,
+            end = rule.value_end
         )
     } else if matches!(rule.op, FilterOp::In | FilterOp::NotIn) {
         format!("{} {} ({})", rule.column, rule.op.label(), rule.value)
@@ -470,11 +471,7 @@ fn compile_rule(
                 .filter(|s| !s.is_empty())
                 .collect();
             if items.is_empty() {
-                return Err(format!(
-                    "'{}' requires at least one value for column '{}'",
-                    rule.op.label(),
-                    rule.column
-                ));
+                return Err(trf!("'{operator}' requires at least one value for column '{column}'", operator = rule.op.label(), column = rule.column));
             }
             let lits: Vec<String> = items
                 .into_iter()
@@ -491,10 +488,7 @@ fn compile_rule(
             let start = rule.value.trim();
             let end = rule.value_end.trim();
             if start.is_empty() || end.is_empty() {
-                return Err(format!(
-                    "'between' requires both start and end values for column '{}'",
-                    rule.column
-                ));
+                return Err(trf!("'between' requires both start and end values for column '{column}'", column = rule.column));
             }
             let start_lit = format_sql_literal(engine, kind, &rule.column, start)?;
             let end_lit = format_sql_literal(engine, kind, &rule.column, end)?;
@@ -502,10 +496,7 @@ fn compile_rule(
         }
         FilterOp::Regex => {
             if rule.value.is_empty() {
-                return Err(format!(
-                    "'regex' requires a non-empty pattern for column '{}'",
-                    rule.column
-                ));
+                return Err(trf!("'regex' requires a non-empty pattern for column '{column}'", column = rule.column));
             }
             let pat = quote_sql_string(engine, &rule.value);
             match parser_dialect(engine) {
@@ -616,15 +607,13 @@ fn format_sql_literal(
             if is_valid_sql_number(trimmed) {
                 Ok(trimmed.to_string())
             } else {
-                Err(format!(
-                    "Invalid numeric value '{trimmed}' for column '{col_name}'"
-                ))
+                Err(trf!("Invalid numeric value '{value}' for column '{column}'", value = trimmed, column = col_name))
             }
         }
         ColKind::Boolean => {
             let trimmed = raw.trim();
             let b = parse_bool(trimmed).ok_or_else(|| {
-                format!("Invalid boolean value '{trimmed}' for column '{col_name}'")
+                trf!("Invalid boolean value '{value}' for column '{column}'", value = trimmed, column = col_name)
             })?;
             Ok(format_bool_literal(engine, b))
         }
@@ -635,9 +624,7 @@ fn format_sql_literal(
             } else if is_valid_sql_int(trimmed) {
                 Ok(trimmed.to_string())
             } else {
-                Err(format!(
-                    "Invalid boolean value '{trimmed}' for column '{col_name}'"
-                ))
+                Err(trf!("Invalid boolean value '{value}' for column '{column}'", value = trimmed, column = col_name))
             }
         }
         ColKind::Text => Ok(quote_sql_string(engine, raw)),

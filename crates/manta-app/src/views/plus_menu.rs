@@ -4,6 +4,7 @@
 //! ↑/↓ move a highlight over the enabled entries and Enter runs it.
 //! Entries and filtering come from [`manta_app::plus_menu`].
 
+use manta_app::i18n::tr;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _, popover_frame, tooltip_sized};
 use gpui_kit::assets::IconName;
@@ -46,7 +47,7 @@ impl PlusMenuState {
     pub fn new(window: &mut Window, cx: &mut App) -> Self {
         Self {
             open: false,
-            search: cx.new(|cx| InputState::new(window, cx).placeholder("Search…")),
+            search: cx.new(|cx| InputState::new(window, cx).placeholder(tr("Search…"))),
             custom: cx.new(|cx| InputState::new(window, cx).placeholder("aider --model sonnet")),
             detected: Vec::new(),
             highlight: 0,
@@ -171,9 +172,9 @@ pub fn plus_menu(shell: &Shell, menu: &PlusMenuState, cx: &mut Context<Shell>) -
                 .type_role(TypeRole::GroupLabel)
                 .text_color(rgb(palette(cx).muted))
                 .child(match side {
-                    SplitSide::Right => "Open Right of Focused Pane",
-                    SplitSide::Down => "Open Below Focused Pane",
-                    _ => "Open Beside Focused Pane",
+                    SplitSide::Right => tr("Open Right of Focused Pane"),
+                    SplitSide::Down => tr("Open Below Focused Pane"),
+                    _ => tr("Open Beside Focused Pane"),
                 })
         });
     let rows: Vec<AnyElement> = if entries.is_empty() {
@@ -183,7 +184,7 @@ pub fn plus_menu(shell: &Shell, menu: &PlusMenuState, cx: &mut Context<Shell>) -
                 .py_1p5()
                 .type_role(TypeRole::Body)
                 .text_color(rgb(palette(cx).muted))
-                .child("No matches")
+                .child(tr("No matches"))
                 .into_any_element(),
         ]
     } else {
@@ -209,7 +210,7 @@ pub fn plus_menu(shell: &Shell, menu: &PlusMenuState, cx: &mut Context<Shell>) -
             })
             .ok();
         })
-        .trigger(tab_row_button(id, IconName::Plus, "New tab…").selected(open))
+        .trigger(tab_row_button(id, IconName::Plus, tr("New tab…")).selected(open))
         .map(|pop| popover_frame(pop, cx))
         .child(
             div()
@@ -300,7 +301,7 @@ fn custom_submenu(
     let as_tab = menu_row(
         SharedString::from(format!("plus-sub-{label}-tab")),
         IconName::SquarePlus.into(),
-        "Open as tab",
+        tr("Open as tab"),
         true,
         false,
         cx,

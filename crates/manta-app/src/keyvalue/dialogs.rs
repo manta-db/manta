@@ -1,5 +1,7 @@
 //! Which dialog of a tab is open, what waits for a save, and what a dialog knows of its key.
 
+use crate::i18n::tr;
+use crate::trf;
 use manta_core::keyvalue::{KvBytes, KvKeyInfo, KvType};
 
 use super::action::KeyAction;
@@ -149,12 +151,8 @@ impl KeyFacts {
     pub fn changed(&self) -> Option<String> {
         match &self.now {
             KeyNow::Same => None,
-            KeyNow::Replaced(info) => Some(format!(
-                "This key was replaced: its type was {} and is now {}.",
-                type_name(&self.kv_type),
-                type_name(&info.kv_type)
-            )),
-            KeyNow::Gone => Some("This key no longer exists.".into()),
+            KeyNow::Replaced(info) => Some(trf!("This key was replaced: its type was {old_type} and is now {new_type}.", old_type = type_name(&self.kv_type), new_type = type_name(&info.kv_type))),
+            KeyNow::Gone => Some(tr("This key no longer exists.").into()),
         }
     }
 }

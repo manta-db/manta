@@ -1,5 +1,7 @@
 //! Modal dialog for importing CSV / TSV / JSON / JSONL / XLSX into an existing or new table.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _, checkbox_sized, popover_frame};
 use gpui_kit::assets::IconName;
@@ -168,7 +170,7 @@ impl ImportDialog {
         for (idx, col) in self.model.inferred_cols.iter().enumerate() {
             let name_in = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("column")
+                    .placeholder(tr("column"))
                     .default_value(col.name.clone())
             });
             let type_in = cx.new(|cx| {
@@ -251,7 +253,7 @@ impl ImportDialog {
             .flex()
             .items_center()
             .gap_2p5()
-            .child(row_label(p, "Source file"))
+            .child(row_label(p, tr("Source file")))
             .child(
                 div()
                     .flex_1()
@@ -296,7 +298,7 @@ impl ImportDialog {
                     )
                     .child(div().flex_1())
                     .child(
-                        ghost_button("import-change-file", "Change file…", None)
+                        ghost_button("import-change-file", tr("Change file…"), None)
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                                 cx.emit(ImportDialogEvent::ChangeFile);
                             })),
@@ -313,9 +315,9 @@ impl ImportDialog {
             TargetMode::Existing => {
                 let current = self.model.existing_table.clone().unwrap_or_else(|| {
                     if is_doc {
-                        "Select collection…".into()
+                        tr("Select collection…").into()
                     } else {
-                        "Select table…".into()
+                        tr("Select table…").into()
                     }
                 });
                 let open = self.active_popover == Some(ActivePopover::ExistingTable);
@@ -459,7 +461,7 @@ impl ImportDialog {
             .flex_wrap()
             .items_center()
             .gap_2p5()
-            .child(row_label(p, "Target"))
+            .child(row_label(p, tr("Target")))
             .child(
                 div()
                     .flex()
@@ -471,9 +473,9 @@ impl ImportDialog {
                     .child(
                         MantaButton::new("import-mode-existing")
                             .label(if is_doc {
-                                "Existing collection"
+                                tr("Existing collection")
                             } else {
-                                "Existing table"
+                                tr("Existing table")
                             })
                             .ghost()
                             .selected(mode == TargetMode::Existing)
@@ -489,9 +491,9 @@ impl ImportDialog {
                     .child(
                         MantaButton::new("import-mode-new")
                             .label(if is_doc {
-                                "New collection"
+                                tr("New collection")
                             } else {
-                                "New table"
+                                tr("New table")
                             })
                             .ghost()
                             .selected(mode == TargetMode::New)
@@ -515,9 +517,9 @@ impl ImportDialog {
         }
         let opts = self.model.csv_opts;
         let delims = [
-            (Delimiter::Comma, "Comma"),
-            (Delimiter::Semicolon, "Semicolon"),
-            (Delimiter::Tab, "Tab"),
+            (Delimiter::Comma, tr("Comma")),
+            (Delimiter::Semicolon, tr("Semicolon")),
+            (Delimiter::Tab, tr("Tab")),
         ];
 
         Some(
@@ -526,7 +528,7 @@ impl ImportDialog {
                 .flex_wrap()
                 .items_center()
                 .gap_2p5()
-                .child(row_label(p, "CSV options"))
+                .child(row_label(p, tr("CSV options")))
                 .child(
                     div()
                         .flex()
@@ -548,7 +550,7 @@ impl ImportDialog {
                 )
                 .child(
                     checkbox_sized(Checkbox::new("import-csv-header"))
-                        .label("Header row")
+                        .label(tr("Header row"))
                         .checked(opts.has_header)
                         .on_click(cx.listener(|this, checked: &bool, window, cx| {
                             this.model.csv_opts.has_header = *checked;
@@ -557,7 +559,7 @@ impl ImportDialog {
                 )
                 .child(
                     checkbox_sized(Checkbox::new("import-csv-null"))
-                        .label("Empty → NULL")
+                        .label(tr("Empty → NULL"))
                         .checked(opts.null_empty)
                         .on_click(cx.listener(|this, checked: &bool, window, cx| {
                             this.model.csv_opts.null_empty = *checked;
@@ -566,7 +568,7 @@ impl ImportDialog {
                 )
                 .child(
                     checkbox_sized(Checkbox::new("import-csv-trim"))
-                        .label("Trim")
+                        .label(tr("Trim"))
                         .checked(opts.trim)
                         .on_click(cx.listener(|this, checked: &bool, window, cx| {
                             this.model.csv_opts.trim = *checked;
@@ -599,7 +601,7 @@ impl ImportDialog {
             let label = m
                 .target_column
                 .clone()
-                .unwrap_or_else(|| "— Skip —".to_string());
+                .unwrap_or_else(|| tr("— Skip —").to_string());
             let trigger = MantaButton::new(("imp-map-btn", idx))
                 .label(label)
                 .outline()
@@ -673,7 +675,7 @@ impl ImportDialog {
                                             this.active_popover = None;
                                             cx.notify();
                                         }))
-                                        .child("— Skip —"),
+                                        .child(tr("— Skip —")),
                                 )
                                 .children(opts.into_iter().enumerate().map(|(ci, (cname, cdesc))| {
                                     let selected = cur_target.as_deref() == Some(&cname);
@@ -745,9 +747,7 @@ impl ImportDialog {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(format!(
-                                        "Column mapping · {mapped} of {total} source columns mapped"
-                                    ))
+                                    .child(trf!("Column mapping · {mapped} of {total} source columns mapped", mapped = mapped, total = total))
                                     .when(self.restored_saved_mapping, |d| {
                                         d.child(
                                             div()
@@ -756,10 +756,10 @@ impl ImportDialog {
                                                 .corner_sm()
                                                 .bg(with_alpha(p.accent, 0.14))
                                                 .text_color(rgb(p.accent))
-                                                .child("Saved mapping"),
+                                                .child(tr("Saved mapping")),
                                         )
                                         .child(
-                                            ghost_button("import-reset-mapping", "Auto-match", None)
+                                            ghost_button("import-reset-mapping", tr("Auto-match"), None)
                                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                                     this.model.reset_mappings_to_auto();
                                                     this.restored_saved_mapping = false;
@@ -769,7 +769,7 @@ impl ImportDialog {
                                         )
                                     }),
                             )
-                            .child(format!("{} rows sampled", self.model.sample.rows.len())),
+                            .child(trf!("{count} rows sampled", count = self.model.sample.rows.len())),
                     )
                     .child(
                         div()
@@ -798,10 +798,7 @@ impl ImportDialog {
                                 .flex_none()
                                 .text_color(rgb(p.warning)),
                         )
-                        .child(format!(
-                            "Unmapped NOT NULL column(s) without default: {}. Rows may fail unless mapped.",
-                            warnings.join(", ")
-                        )),
+                        .child(trf!("Unmapped NOT NULL column(s) without default: {columns}. Rows may fail unless mapped.", columns = warnings.join(", "))),
                 )
             })
     }
@@ -844,7 +841,7 @@ impl ImportDialog {
                     )
                     .child(
                         checkbox_sized(Checkbox::new(("imp-col-null", idx)))
-                            .label("Nullable")
+                            .label(tr("Nullable"))
                             .checked(col.nullable)
                             .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                 if let Some(c) = this.model.inferred_cols.get_mut(idx) {
@@ -856,9 +853,9 @@ impl ImportDialog {
             });
 
         let ddl_toggle_label = if self.show_ddl {
-            "Hide Preview DDL"
+            tr("Hide Preview DDL")
         } else {
-            "Show Preview DDL"
+            tr("Show Preview DDL")
         };
 
         div()
@@ -879,10 +876,7 @@ impl ImportDialog {
                     .border_color(rgb(p.border))
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
-                    .child(format!(
-                        "Inferred columns ({} sampled rows)",
-                        self.model.sample.rows.len()
-                    ))
+                    .child(trf!("Inferred columns ({count} sampled rows)", count = self.model.sample.rows.len()))
                     .child(
                         ghost_button("import-toggle-ddl", ddl_toggle_label, None)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -928,10 +922,7 @@ impl ImportDialog {
             .bg(rgb(p.panel))
             .type_role(TypeRole::Secondary)
             .text_color(rgb(p.muted))
-            .child(format!(
-                "Raw document import ({} sampled documents): each JSON object is inserted directly without schema mapping or DDL. Extended JSON types ($oid, $date, $numberInt, $numberDecimal) are preserved.",
-                self.model.sample.rows.len()
-            ))
+            .child(trf!("Raw document import ({count} sampled documents): each JSON object is inserted directly without schema mapping or DDL. Extended JSON types ($oid, $date, $numberInt, $numberDecimal) are preserved.", count = self.model.sample.rows.len()))
     }
 
     fn render_document_fields_section(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
@@ -1040,10 +1031,7 @@ impl ImportDialog {
                     .border_color(rgb(p.border))
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
-                    .child(format!(
-                        "Document fields ({} sampled rows · each row inserted as a document)",
-                        self.model.sample.rows.len()
-                    )),
+                    .child(trf!("Document fields ({count} sampled rows · each row inserted as a document)", count = self.model.sample.rows.len())),
             )
             .child(
                 div()
@@ -1107,14 +1095,11 @@ impl ImportDialog {
                     .border_color(rgb(p.border))
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
-                    .child("Data preview (first rows)")
+                    .child(tr("Data preview (first rows)"))
                     .child(if !self.model.sample.malformed_in_sample.is_empty() {
-                        format!(
-                            "{} malformed row(s) in sample",
-                            self.model.sample.malformed_in_sample.len()
-                        )
+                        trf!("{count} malformed row(s) in sample", count = self.model.sample.malformed_in_sample.len())
                     } else {
-                        "Streaming in batches of 500".into()
+                        tr("Streaming in batches of 500").into()
                     }),
             )
             .child(
@@ -1131,7 +1116,7 @@ impl ImportDialog {
                                 .p_2p5()
                                 .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
-                                .child("No columns mapped yet."),
+                                .child(tr("No columns mapped yet.")),
                         )
                     })
                     .when(!cols.is_empty(), |d| {
@@ -1202,10 +1187,10 @@ impl ImportDialog {
             .flex_wrap()
             .items_center()
             .gap_2p5()
-            .child(row_label(p, "Safety"))
+            .child(row_label(p, tr("Safety")))
             .child(
                 checkbox_sized(Checkbox::new("import-single-tx"))
-                    .label("Run in a single transaction")
+                    .label(tr("Run in a single transaction"))
                     .checked(tx)
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.model.set_single_transaction(*checked);
@@ -1217,7 +1202,7 @@ impl ImportDialog {
                     .type_role(TypeRole::Body)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(p.muted))
-                    .child("On error:"),
+                    .child(tr("On error:")),
             )
             .child(
                 div()
@@ -1229,7 +1214,7 @@ impl ImportDialog {
                     .overflow_hidden()
                     .child(
                         MantaButton::new("import-err-rollback")
-                            .label("Roll back all")
+                            .label(tr("Roll back all"))
                             .ghost()
                             .selected(err_pol == RowErrorPolicy::Rollback)
                             .disabled(!tx)
@@ -1240,7 +1225,7 @@ impl ImportDialog {
                     )
                     .child(
                         MantaButton::new("import-err-stop")
-                            .label("Stop & keep")
+                            .label(tr("Stop & keep"))
                             .ghost()
                             .selected(err_pol == RowErrorPolicy::StopKeep)
                             .disabled(tx)
@@ -1251,7 +1236,7 @@ impl ImportDialog {
                     )
                     .child(
                         MantaButton::new("import-err-skip")
-                            .label("Skip failed rows")
+                            .label(tr("Skip failed rows"))
                             .ghost()
                             .selected(err_pol == RowErrorPolicy::Skip)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1267,10 +1252,13 @@ impl ImportDialog {
             return None;
         }
         let expected = self.model.prod_confirm_target();
-        let target_noun = if self.model.is_document_engine() {
-            "collection"
+        let prompt = if self.model.is_document_engine() {
+            trf!(
+                "Production connection: type \"{name}\" below to confirm importing into this collection.",
+                name = expected
+            )
         } else {
-            "table"
+            trf!("Production connection: type \"{name}\" below to confirm importing into this table.", name = expected)
         };
         Some(
             div()
@@ -1284,9 +1272,7 @@ impl ImportDialog {
                 .border_color(with_alpha(p.danger, 0.45))
                 .bg(with_alpha(p.danger, 0.11))
                 .type_role(TypeRole::Secondary)
-                .child(format!(
-                    "Production connection: type \"{expected}\" below to confirm importing into this {target_noun}."
-                ))
+                .child(prompt)
                 .child(
                     div()
                         .w(px(240.))
@@ -1302,12 +1288,12 @@ impl Render for ImportDialog {
         let (size, policy, allow_esc) = modal_spec(ModalKind::ImportData, false, false);
         let is_doc = self.model.is_document_engine();
         let title = match self.model.target_mode {
-            TargetMode::Existing => format!("Import data into {}", self.model.target_display_name()),
+            TargetMode::Existing => trf!("Import data into {target}", target = self.model.target_display_name()),
             TargetMode::New => {
                 if is_doc {
-                    "Import data into new collection".to_string()
+                    tr("Import data into new collection").to_string()
                 } else {
-                    "Import data into new table".to_string()
+                    tr("Import data into new table").to_string()
                 }
             }
         };
@@ -1316,12 +1302,12 @@ impl Render for ImportDialog {
         let is_prod = self.model.env_tag == EnvTag::Prod;
 
         let submit_btn = if is_prod {
-            danger_button("import-confirm", "Import", None)
+            danger_button("import-confirm", tr("Import"), None)
                 .size(ButtonSize::Dialog)
                 .disabled(!can_submit)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.confirm(cx)))
         } else {
-            primary_button("import-confirm", "Import", None)
+            primary_button("import-confirm", tr("Import"), None)
                 .size(ButtonSize::Dialog)
                 .disabled(!can_submit)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.confirm(cx)))
@@ -1404,7 +1390,7 @@ impl Render for ImportDialog {
                     } else {
                         p.muted
                     }))
-                    .child(validation.unwrap_or_else(|| "Ready to import".to_string())),
+                    .child(validation.unwrap_or_else(|| tr("Ready to import").to_string())),
             )
             .child(kbd("Esc", cx))
             .into_any_element();
@@ -1414,7 +1400,7 @@ impl Render for ImportDialog {
             .items_center()
             .gap_2()
             .child(
-                ghost_button("import-cancel-btn", "Cancel", None)
+                ghost_button("import-cancel-btn", tr("Cancel"), None)
                     .size(ButtonSize::Dialog)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
             )

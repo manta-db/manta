@@ -1,5 +1,6 @@
 //! Persisted named Compare & Sync presets (`<config_dir>/manta/compare_presets.json`).
 
+use crate::trf;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -52,10 +53,10 @@ impl ComparePresetStore {
     pub fn save_to(path: &Path, presets: &[ComparePreset]) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create preset directory: {e}"))?;
+                .map_err(|e| trf!("failed to create preset directory: {err}", err = e))?;
         }
         let json = serde_json::to_string_pretty(presets)
-            .map_err(|e| format!("failed to serialize compare presets: {e}"))?;
+            .map_err(|e| trf!("failed to serialize compare presets: {err}", err = e))?;
         let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
@@ -66,16 +67,16 @@ impl ComparePresetStore {
         }
         let mut f = options
             .open(&tmp)
-            .map_err(|e| format!("failed to open temp preset file: {e}"))?;
+            .map_err(|e| trf!("failed to open temp preset file: {err}", err = e))?;
         f.write_all(json.as_bytes())
             .and_then(|()| f.sync_all())
             .map_err(|e| {
                 let _ = std::fs::remove_file(&tmp);
-                format!("failed to write compare presets: {e}")
+                trf!("failed to write compare presets: {err}", err = e)
             })?;
         std::fs::rename(&tmp, path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
-            format!("failed to replace compare presets file: {e}")
+            trf!("failed to replace compare presets file: {err}", err = e)
         })
     }
 

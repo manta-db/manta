@@ -2,6 +2,8 @@
 //! GPUI-free [`ConnectionForm`]; this view owns the text inputs and saves through
 //! [`ConnectionStore`] off the UI thread.
 
+use manta_app::i18n::{mark, tr};
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _, tooltip_sized};
 use std::collections::BTreeMap;
@@ -77,7 +79,7 @@ pub enum FormEvent {
 const BODY_HEIGHT: f32 = 420.;
 
 /// Placeholder of a secret field whose value is stored (edit mode).
-const UNCHANGED: &str = "(unchanged)";
+const UNCHANGED: &str = mark("(unchanged)");
 
 /// A secret field of the form.
 #[derive(Clone, Copy)]
@@ -120,13 +122,13 @@ impl Secret {
     /// Placeholder while nothing is stored for it.
     fn placeholder(self) -> &'static str {
         match self {
-            Self::Password => "Password",
-            Self::SqlcipherKey => "SQLCipher key (optional)",
-            Self::SshPassword => "SSH password",
-            Self::SshPassphrase => "Key passphrase (optional)",
-            Self::JumpSshPassword => "Jump host password",
-            Self::JumpSshPassphrase => "Jump key passphrase (optional)",
-            Self::TlsClientKey => "Client key path (mTLS)",
+            Self::Password => tr("Password"),
+            Self::SqlcipherKey => tr("SQLCipher key (optional)"),
+            Self::SshPassword => tr("SSH password"),
+            Self::SshPassphrase => tr("Key passphrase (optional)"),
+            Self::JumpSshPassword => tr("Jump host password"),
+            Self::JumpSshPassphrase => tr("Jump key passphrase (optional)"),
+            Self::TlsClientKey => tr("Client key path (mTLS)"),
         }
     }
 
@@ -391,7 +393,7 @@ impl ConnectionFormView {
         let stored = editing.as_ref().map(|e| e.stored).unwrap_or_default();
         let mut secret = |which: Secret| {
             let placeholder = if which.is_set(&stored) {
-                UNCHANGED
+                tr(UNCHANGED)
             } else {
                 which.placeholder()
             };
@@ -422,15 +424,15 @@ impl ConnectionFormView {
             .map(|p| p.display().to_string())
             .unwrap_or_default();
         let inputs = Inputs {
-            name: text_input(window, cx, "My database", false, &model.name),
+            name: text_input(window, cx, tr("My database"), false, &model.name),
             host: text_input(window, cx, "localhost", false, &model.host),
-            port: text_input(window, cx, "Port", false, &model.port),
-            username: text_input(window, cx, "Username", false, &model.username),
+            port: text_input(window, cx, tr("Port"), false, &model.port),
+            username: text_input(window, cx, tr("Username"), false, &model.username),
             password,
             database: text_input(
                 window,
                 cx,
-                "Default database (optional)",
+                tr("Default database (optional)"),
                 false,
                 &model.database,
             ),
@@ -438,13 +440,13 @@ impl ConnectionFormView {
             sqlcipher_key,
             ssh_host: text_input(window, cx, "bastion.example.com", false, &model.ssh_host),
             ssh_port: text_input(window, cx, "22", false, &model.ssh_port),
-            ssh_username: text_input(window, cx, "SSH username", false, &model.ssh_username),
+            ssh_username: text_input(window, cx, tr("SSH username"), false, &model.ssh_username),
             ssh_password,
             ssh_key_path: text_input(window, cx, "~/.ssh/id_ed25519", false, &model.ssh_key_path),
             ssh_passphrase,
             jump_host: text_input(window, cx, "jump.example.com", false, &model.jump_host),
             jump_port: text_input(window, cx, "22", false, &model.jump_port),
-            jump_username: text_input(window, cx, "Jump username", false, &model.jump_username),
+            jump_username: text_input(window, cx, tr("Jump username"), false, &model.jump_username),
             jump_password,
             jump_key_path: text_input(
                 window,
@@ -464,7 +466,7 @@ impl ConnectionFormView {
             tunnel_local_port: text_input(
                 window,
                 cx,
-                "Auto (uses {local_port})",
+                tr("Auto (uses {local_port})"),
                 false,
                 &model.tunnel_local_port,
             ),
@@ -478,24 +480,24 @@ impl ConnectionFormView {
             tls_ca_cert: text_input(
                 window,
                 cx,
-                "CA certificate path (optional)",
+                tr("CA certificate path (optional)"),
                 false,
                 &model.tls_ca_cert_path,
             ),
             tls_client_cert: text_input(
                 window,
                 cx,
-                "Client certificate path (mTLS)",
+                tr("Client certificate path (mTLS)"),
                 false,
                 &model.tls_client_cert_path,
             ),
             tls_client_key,
-            repo_path: text_input(window, cx, "/path/to/project (optional)", false, &repo),
-            group: text_input(window, cx, "e.g. Work, Client A", false, &model.group),
+            repo_path: text_input(window, cx, tr("/path/to/project (optional)"), false, &repo),
+            group: text_input(window, cx, tr("e.g. Work, Client A"), false, &model.group),
             tags: text_input(
                 window,
                 cx,
-                "comma-separated, e.g. billing, replica",
+                tr("comma-separated, e.g. billing, replica"),
                 false,
                 &model.tags,
             ),
@@ -503,27 +505,27 @@ impl ConnectionFormView {
             aws_iam_region: text_input(
                 window,
                 cx,
-                "us-east-1 (blank = password auth)",
+                tr("us-east-1 (blank = password auth)"),
                 false,
                 &model.aws_iam_region,
             ),
             aws_iam_profile: text_input(
                 window,
                 cx,
-                "AWS profile (optional)",
+                tr("AWS profile (optional)"),
                 false,
                 &model.aws_iam_profile,
             ),
             socks5_host: text_input(
                 window,
                 cx,
-                "127.0.0.1 (blank = direct)",
+                tr("127.0.0.1 (blank = direct)"),
                 false,
                 &model.socks5_host,
             ),
             socks5_port: text_input(window, cx, "1080", false, &model.socks5_port),
         };
-        let search = text_input(window, cx, "Search engines…", false, "");
+        let search = text_input(window, cx, tr("Search engines…"), false, "");
         let search_sub = cx.subscribe_in(&search, window, |this, search, event, _, cx| {
             if matches!(event, InputEvent::Change) {
                 let query = search.read(cx).value().to_string();
@@ -612,10 +614,10 @@ impl ConnectionFormView {
             let is_secret = ef.kind.is_secret();
             let (placeholder, value) = if is_secret {
                 let is_stored = stored.has_field(ef.id) && !cleared.has_field(ef.id);
-                (if is_stored { UNCHANGED } else { ef.placeholder }, "")
+                (tr(if is_stored { UNCHANGED } else { ef.placeholder }), "")
             } else {
                 (
-                    ef.placeholder,
+                    tr(ef.placeholder),
                     self.model
                         .extra_fields
                         .get(ef.id)
@@ -646,10 +648,10 @@ impl ConnectionFormView {
                 let is_secret = cf.is_secret();
                 let (placeholder, value) = if is_secret {
                     let is_stored = stored.has_field(cf.id) && !cleared.has_field(cf.id);
-                    (if is_stored { UNCHANGED } else { cf.placeholder }, "")
+                    (tr(if is_stored { UNCHANGED } else { cf.placeholder }), "")
                 } else {
                     (
-                        cf.placeholder,
+                        tr(cf.placeholder),
                         self.model
                             .cloud_fields
                             .get(cf.id)
@@ -759,20 +761,18 @@ impl ConnectionFormView {
                 Ok(Ok((cfg, secrets))) => {
                     let run = runtime.spawn(async move { manager.test(cfg, secrets).await });
                     Ok(test_result(&run.await.unwrap_or_else(|e| {
-                        Err(manta_core::MantaError::Connection(format!(
-                            "test task failed: {e}"
-                        )))
+                        Err(manta_core::MantaError::Connection(trf!("test task failed: {err}", err = e)))
                     })))
                 }
                 Ok(Err(Ok(errors))) => Err(errors),
                 // Not the error itself: it could quote a stored value.
                 Ok(Err(Err(_))) => Ok(TestResult::Line(
                     ResultTone::Danger,
-                    "Could not read the stored secrets.".into(),
+                    tr("Could not read the stored secrets.").into(),
                 )),
                 Err(e) => Ok(TestResult::Line(
                     ResultTone::Danger,
-                    format!("test task failed: {e}"),
+                    trf!("test task failed: {err}", err = e),
                 )),
             };
             this.update(cx, |view, cx| {
@@ -820,7 +820,7 @@ impl ConnectionFormView {
                     Err(e) => {
                         view.test_result = Some(TestResult::Line(
                             ResultTone::Danger,
-                            format!("Could not trust the host key: {e}"),
+                            trf!("Could not trust the host key: {err}", err = e),
                         ));
                     }
                 }
@@ -968,7 +968,7 @@ impl ConnectionFormView {
     /// The Group dropdown, or the text input once "New group…" was picked.
     fn group_field(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         if self.new_group {
-            return self.field(p, "Group", &self.inputs.group, None);
+            return self.field(p, tr("Group"), &self.inputs.group, None);
         }
         let current = self.inputs.group.read(cx).value().trim().to_string();
         let mut names = self.groups.clone();
@@ -976,7 +976,7 @@ impl ConnectionFormView {
             names.push(current.clone());
         }
         let label = if current.is_empty() {
-            "None".to_string()
+            tr("None").to_string()
         } else {
             current.clone()
         };
@@ -985,7 +985,7 @@ impl ConnectionFormView {
             .flex()
             .flex_col()
             .gap_1()
-            .child(field_label("Group", p))
+            .child(field_label(tr("Group"), p))
             .child(
                 div().flex().child(
                     outline_button("form-group", label, None)
@@ -998,7 +998,7 @@ impl ConnectionFormView {
                                 }
                             };
                             m = m.item(
-                                MenuItem::new("None")
+                                MenuItem::new(tr("None"))
                                     .checked(current.is_empty())
                                     .on_click(pick(this.clone(), None)),
                             );
@@ -1010,13 +1010,13 @@ impl ConnectionFormView {
                                 );
                             }
                             let this = this.clone();
-                            m.item(MenuItem::new("New group…").on_click(
+                            m.item(MenuItem::new(tr("New group…")).on_click(
                                 move |_, window, cx| {
                                     this.update(cx, |f, cx| {
                                         f.new_group = true;
                                         f.inputs.group.update(cx, |state, cx| {
                                             state.set_value("", window, cx);
-                                            state.set_placeholder("New group name", window, cx);
+                                            state.set_placeholder(tr("New group name"), window, cx);
                                             state.focus(window, cx);
                                         });
                                         f.input_changed(cx);
@@ -1184,9 +1184,9 @@ impl ConnectionFormView {
                     Ok(Ok(event)) => cx.emit(event),
                     Ok(Err(SaveError::Invalid(errors))) => view.show_errors(errors),
                     Ok(Err(SaveError::Store(msg))) => {
-                        view.status = Some(format!("Could not save: {msg}"))
+                        view.status = Some(trf!("Could not save: {err}", err = msg))
                     }
-                    Err(e) => view.status = Some(format!("Could not save: {e}")),
+                    Err(e) => view.status = Some(trf!("Could not save: {err}", err = e)),
                 }
                 cx.notify();
             })
@@ -1220,7 +1220,7 @@ impl ConnectionFormView {
                             view.input_changed(cx);
                         }
                     }
-                    Ok(Err(e)) => view.status = Some(format!("File picker unavailable: {e}")),
+                    Ok(Err(e)) => view.status = Some(trf!("File picker unavailable: {err}", err = e)),
                     // Cancelled.
                     Ok(Ok(None)) | Err(_) => {}
                 }
@@ -1267,7 +1267,7 @@ impl ConnectionFormView {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Select key or credential file".into()),
+            prompt: Some(tr("Select key or credential file").into()),
         });
         let runtime = self.runtime.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -1276,7 +1276,7 @@ impl ConnectionFormView {
                 Ok(Ok(Some(paths))) => paths.into_iter().next(),
                 Ok(Err(e)) => {
                     this.update(cx, |view, cx| {
-                        view.status = Some(format!("File picker unavailable: {e}"));
+                        view.status = Some(trf!("File picker unavailable: {err}", err = e));
                         cx.notify();
                     })
                     .ok();
@@ -1294,7 +1294,7 @@ impl ConnectionFormView {
                     if meta.len() > MAX_SECRET_FILE_BYTES {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
-                            "Selected file exceeds the 1 MiB limit",
+                            tr("Selected file exceeds the 1 MiB limit"),
                         ));
                     }
                     let file = std::fs::File::open(&path)?;
@@ -1303,7 +1303,7 @@ impl ConnectionFormView {
                     if buf.len() as u64 > MAX_SECRET_FILE_BYTES {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
-                            "Selected file exceeds the 1 MiB limit",
+                            tr("Selected file exceeds the 1 MiB limit"),
                         ));
                     }
                     String::from_utf8(buf)
@@ -1322,8 +1322,8 @@ impl ConnectionFormView {
                             view.input_changed(cx);
                         }
                     }
-                    Ok(Err(e)) => view.status = Some(format!("Could not read file: {e}")),
-                    Err(e) => view.status = Some(format!("Could not read file: {e}")),
+                    Ok(Err(e)) => view.status = Some(trf!("Could not read file: {err}", err = e)),
+                    Err(e) => view.status = Some(trf!("Could not read file: {err}", err = e)),
                 }
                 cx.notify();
             })
@@ -1395,7 +1395,7 @@ impl ConnectionFormView {
                 Some((id, false)) => {
                     let resolved = tokio::task::spawn_blocking(move || store.resolve_secrets(&id))
                         .await
-                        .map_err(|e| MantaError::Auth(format!("secret lookup failed: {e}")))??;
+                        .map_err(|e| MantaError::Auth(trf!("secret lookup failed: {err}", err = e)))??;
                     resolved.client_secret
                 }
                 _ => None,
@@ -1460,7 +1460,7 @@ impl ConnectionFormView {
                         cx.notify();
                     }
                     Err(e) => {
-                        view.oauth_error = Some(format!("Browser sign-in failed: {e}"));
+                        view.oauth_error = Some(trf!("Browser sign-in failed: {err}", err = e));
                         cx.notify();
                     }
                 }
@@ -1582,7 +1582,7 @@ impl ConnectionFormView {
                         d.child(
                             ghost_button(
                                 SharedString::from(format!("pick-{clear_id}")),
-                                "Browse…",
+                                tr("Browse…"),
                                 Some(IconName::FolderOpen),
                             )
                             .on_click(on_pick),
@@ -1592,7 +1592,7 @@ impl ConnectionFormView {
                         d.child(
                             ghost_button(
                                 SharedString::from(format!("clear-{clear_id}")),
-                                "Clear",
+                                tr("Clear"),
                                 None,
                             )
                             .on_click(on_clear),
@@ -1684,7 +1684,7 @@ impl ConnectionFormView {
                             .border_1()
                             .border_color(gpui::transparent_black())
                             .focus_visible(|s| s.border_color(rgb(p.accent)))
-                            .child(label)
+                            .child(tr(label))
                             .on_click(set_value(v))
                     },
                 )))
@@ -1729,14 +1729,14 @@ impl ConnectionFormView {
                         d.child(
                             ghost_button(
                                 SharedString::from(format!("browse-{id}")),
-                                "Browse…",
+                                tr("Browse…"),
                                 Some(IconName::FolderOpen),
                             )
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 let target = target.clone();
                                 this.pick_path(
                                     false,
-                                    "Select file",
+                                    tr("Select file"),
                                     window,
                                     cx,
                                     move |_, path, window, cx| {
@@ -1793,7 +1793,7 @@ impl ConnectionFormView {
             .items_start()
             .gap_3()
             .child(
-                self.field(&p, "Name", &self.inputs.name, Some(Field::Name))
+                self.field(&p, tr("Name"), &self.inputs.name, Some(Field::Name))
                     .flex_1()
                     .min_w_0(),
             )
@@ -1802,7 +1802,7 @@ impl ConnectionFormView {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(field_label("Environment", &p))
+                    .child(field_label(tr("Environment"), &p))
                     .child(self.render_env_picker(cx)),
             )
     }
@@ -1827,7 +1827,7 @@ impl ConnectionFormView {
                             .min_w_0(),
                     )
                     .child(
-                        self.field(&p, "Tags", &self.inputs.tags, None)
+                        self.field(&p, tr("Tags"), &self.inputs.tags, None)
                             .flex_1()
                             .min_w_0(),
                     ),
@@ -1835,7 +1835,7 @@ impl ConnectionFormView {
             .child(
                 MantaSwitch::new("pin-favorite")
                     .checked(self.model.favorite)
-                    .label("Pin to Favorites")
+                    .label(tr("Pin to Favorites"))
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.model.favorite = *checked;
                         this.input_changed(cx);
@@ -1850,9 +1850,9 @@ impl ConnectionFormView {
             && (self.model.tunnel_mode == TunnelMode::Ssh
                 || self.model.ssh_profile_id.is_some());
         let file_label = if remote_file {
-            "Remote database file"
+            tr("Remote database file")
         } else {
-            "Database file"
+            tr("Database file")
         };
         tab_body()
             .child(self.render_name_row(cx))
@@ -1872,11 +1872,11 @@ impl ConnectionFormView {
                     )
                     .when(!remote_file, |d| {
                         d.child(
-                            ghost_button("browse-file", "Browse…", Some(IconName::FolderOpen))
+                            ghost_button("browse-file", tr("Browse…"), Some(IconName::FolderOpen))
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.pick_path(
                                         false,
-                                        "Select database file",
+                                        tr("Select database file"),
                                         window,
                                         cx,
                                         |view, path, window, cx| {
@@ -1901,11 +1901,11 @@ impl ConnectionFormView {
                         .border_color(with_alpha(p.accent, 0.30))
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.text))
-                        .child("Remote database over SSH: downloads a local working copy on connect and uploads writes atomically."),
+                        .child(tr("Remote database over SSH: downloads a local working copy on connect and uploads writes atomically.")),
                 )
             })
             .when(features.supports_file_encryption, |d| {
-                d.child(self.secret_field(&p, "SQLCipher key", Secret::SqlcipherKey, None, cx))
+                d.child(self.secret_field(&p, tr("SQLCipher key"), Secret::SqlcipherKey, None, cx))
             })
             .child(self.render_org_section(cx))
     }
@@ -1936,8 +1936,8 @@ impl ConnectionFormView {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(field_label("Connect by", &p))
-                    .child(segmented(&p).children([("Host", false), ("URL", true)].map(
+                    .child(field_label(tr("Connect by"), &p))
+                    .child(segmented(&p).children([(mark("Host"), false), ("URL", true)].map(
                         |(label, url)| {
                             segment(
                                 SharedString::from(format!("connect-by-{label}")),
@@ -1945,7 +1945,7 @@ impl ConnectionFormView {
                                 &p,
                             )
                             .type_role(TypeRole::Body)
-                            .child(label)
+                            .child(tr(label))
                             .on_click(cx.listener(
                                 move |this, _: &ClickEvent, window, cx| {
                                     this.set_connect_by_url(url, window, cx)
@@ -1988,7 +1988,7 @@ impl ConnectionFormView {
             )
             .child(self.field_with(
                 &p,
-                "Database",
+                tr("Database"),
                 &self.inputs.database,
                 Some(Field::Database),
                 by_url,
@@ -2014,12 +2014,12 @@ impl ConnectionFormView {
                     .flex()
                     .gap_2()
                     .child(
-                        self.field(&p, "Username", &self.inputs.username, None)
+                        self.field(&p, tr("Username"), &self.inputs.username, None)
                             .flex_1()
                             .min_w_0(),
                     )
                     .child(
-                        self.secret_field(&p, "Password", Secret::Password, None, cx)
+                        self.secret_field(&p, tr("Password"), Secret::Password, None, cx)
                             .flex_1()
                             .min_w_0(),
                     ),
@@ -2031,14 +2031,14 @@ impl ConnectionFormView {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(field_label("Credential Profile (overrides password)", &p))
+                        .child(field_label(tr("Credential Profile (overrides password)"), &p))
                         .child(
                             div()
                                 .flex()
                                 .flex_wrap()
                                 .gap_1()
                                 .child(
-                                    ghost_button("form-cred-none", "None", None)
+                                    ghost_button("form-cred-none", tr("None"), None)
                                         .selected(selected_cred.is_none())
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.model.credential_profile_id = None;
@@ -2070,7 +2070,7 @@ impl ConnectionFormView {
                     div()
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
-                        .child("Credential Profiles: none saved yet (manage in Hub → Tools → Profiles…)"),
+                        .child(tr("Credential Profiles: none saved yet (manage in Hub → Tools → Profiles…)")),
                 )
             })
             .when(self.model.engine.spec().features.supports_aws_iam, |d| {
@@ -2081,7 +2081,7 @@ impl ConnectionFormView {
                             .child(
                                 self.field(
                                     &p,
-                                    "AWS IAM Region (optional)",
+                                    tr("AWS IAM Region (optional)"),
                                     &self.inputs.aws_iam_region,
                                     None,
                                 )
@@ -2089,7 +2089,7 @@ impl ConnectionFormView {
                                 .min_w_0(),
                             )
                             .child(
-                                self.field(&p, "AWS Profile", &self.inputs.aws_iam_profile, None)
+                                self.field(&p, tr("AWS Profile"), &self.inputs.aws_iam_profile, None)
                                     .flex_1()
                                     .min_w_0(),
                             ),
@@ -2123,7 +2123,7 @@ impl ConnectionFormView {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(field_label("Authentication", &p))
+                    .child(field_label(tr("Authentication"), &p))
                     .child(
                         div()
                             .flex()
@@ -2133,7 +2133,7 @@ impl ConnectionFormView {
                                 let mode_id = mode.id;
                                 ghost_button(
                                     SharedString::from(format!("cloud-auth-{mode_id}")),
-                                    mode.label,
+                                    tr(mode.label),
                                     None,
                                 )
                                 .selected(mode_id == active_mode_id)
@@ -2144,7 +2144,7 @@ impl ConnectionFormView {
                                 ))
                             })),
                     )
-                    .when_some(active_mode.and_then(|m| m.description), |d, desc| {
+                    .when_some(active_mode.and_then(|m| m.description).map(tr), |d, desc| {
                         d.child(
                             div()
                                 .type_role(TypeRole::Secondary)
@@ -2220,7 +2220,7 @@ impl ConnectionFormView {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(field_label("Browser OAuth session", p))
+                    .child(field_label(tr("Browser OAuth session"), p))
                     .child(pill(status_label, None, pill_fg, rgb(pill_bg)).flex_none()),
             )
             .child(
@@ -2230,7 +2230,7 @@ impl ConnectionFormView {
                     .gap_2()
                     .when(!in_progress, |d| {
                         d.child(
-                            outline_button("oauth-sign-in", "Sign in with Browser", None)
+                            outline_button("oauth-sign-in", tr("Sign in with Browser"), None)
                                 .disabled(self.saving)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.start_oauth_flow(cx)
@@ -2238,7 +2238,7 @@ impl ConnectionFormView {
                         )
                         .when(signed_in, |d| {
                             d.child(
-                                ghost_button("oauth-sign-out", "Sign out", None)
+                                ghost_button("oauth-sign-out", tr("Sign out"), None)
                                     .disabled(self.saving)
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.sign_out_oauth(cx)
@@ -2248,7 +2248,7 @@ impl ConnectionFormView {
                     })
                     .when(in_progress, |d| {
                         d.child(
-                            ghost_button("oauth-cancel", "Cancel", None).on_click(cx.listener(
+                            ghost_button("oauth-cancel", tr("Cancel"), None).on_click(cx.listener(
                                 |this, _: &ClickEvent, _, cx| this.cancel_oauth_flow(cx),
                             )),
                         )
@@ -2275,9 +2275,9 @@ impl ConnectionFormView {
                 div().flex().child(
                     segmented(&p).children(
                         [
-                            ("Off", TunnelMode::Off),
+                            (mark("Off"), TunnelMode::Off),
                             ("SSH", TunnelMode::Ssh),
-                            ("Command", TunnelMode::Command),
+                            (mark("Command"), TunnelMode::Command),
                         ]
                         .map(|(label, m)| {
                             segment(
@@ -2286,7 +2286,7 @@ impl ConnectionFormView {
                                 &p,
                             )
                             .type_role(TypeRole::Body)
-                            .child(label)
+                            .child(tr(label))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.model.tunnel_mode = m;
                                 this.input_changed(cx);
@@ -2303,14 +2303,14 @@ impl ConnectionFormView {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(field_label("Reusable SSH Tunnel Profile", &p))
+                            .child(field_label(tr("Reusable SSH Tunnel Profile"), &p))
                             .child(
                                 div()
                                     .flex()
                                     .flex_wrap()
                                     .gap_1()
                                     .child(
-                                        ghost_button("form-ssh-prof-none", "None", None)
+                                        ghost_button("form-ssh-prof-none", tr("None"), None)
                                             .selected(selected_ssh.is_none())
                                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                                 this.model.ssh_profile_id = None;
@@ -2344,7 +2344,7 @@ impl ConnectionFormView {
                         div()
                             .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
-                            .child("SSH Tunnel Profiles: none saved yet (manage in Hub → Tools → Profiles…)"),
+                            .child(tr("SSH Tunnel Profiles: none saved yet (manage in Hub → Tools → Profiles…)")),
                     )
                 })
                 .when(selected_ssh.is_none(), |d| {
@@ -2355,7 +2355,7 @@ impl ConnectionFormView {
                             .child(
                                 self.field(
                                     &p,
-                                    "SOCKS5 Proxy Host (optional)",
+                                    tr("SOCKS5 Proxy Host (optional)"),
                                     &self.inputs.socks5_host,
                                     None,
                                 )
@@ -2363,7 +2363,7 @@ impl ConnectionFormView {
                                 .min_w_0(),
                             )
                             .child(
-                                self.field(&p, "SOCKS5 Port", &self.inputs.socks5_port, None)
+                                self.field(&p, tr("SOCKS5 Port"), &self.inputs.socks5_port, None)
                                     .w(px(96.)),
                             ),
                     )
@@ -2375,17 +2375,17 @@ impl ConnectionFormView {
                         .flex()
                         .gap_2()
                         .child(
-                            self.field(&p, "SSH host", &self.inputs.ssh_host, Some(Field::SshHost))
+                            self.field(&p, tr("SSH host"), &self.inputs.ssh_host, Some(Field::SshHost))
                                 .flex_1(),
                         )
                         .child(
-                            self.field(&p, "Port", &self.inputs.ssh_port, Some(Field::SshPort))
+                            self.field(&p, tr("Port"), &self.inputs.ssh_port, Some(Field::SshPort))
                                 .w(px(96.)),
                         ),
                 )
                 .child(self.field(
                     &p,
-                    "SSH username",
+                    tr("SSH username"),
                     &self.inputs.ssh_username,
                     Some(Field::SshUsername),
                 ))
@@ -2393,9 +2393,9 @@ impl ConnectionFormView {
                     div().flex().child(
                         segmented(&p).children(
                             [
-                                ("Password", SshAuth::Password),
-                                ("Private key", SshAuth::PrivateKey),
-                                ("SSH Agent", SshAuth::Agent),
+                                (mark("Password"), SshAuth::Password),
+                                (mark("Private key"), SshAuth::PrivateKey),
+                                (mark("SSH Agent"), SshAuth::Agent),
                             ]
                             .map(|(label, auth)| {
                                 segment(
@@ -2404,7 +2404,7 @@ impl ConnectionFormView {
                                     &p,
                                 )
                                 .type_role(TypeRole::Body)
-                                .child(label)
+                                .child(tr(label))
                                 .on_click(cx.listener(
                                     move |this, _: &ClickEvent, _, cx| {
                                         this.model.ssh_auth = auth;
@@ -2416,18 +2416,18 @@ impl ConnectionFormView {
                     ),
                 )
                 .when(ssh_auth == SshAuth::Password, |d| {
-                    d.child(self.secret_field(&p, "SSH password", Secret::SshPassword, None, cx))
+                    d.child(self.secret_field(&p, tr("SSH password"), Secret::SshPassword, None, cx))
                 })
                 .when(ssh_auth == SshAuth::PrivateKey, |d| {
                     d.child(self.field(
                         &p,
-                        "Private key path",
+                        tr("Private key path"),
                         &self.inputs.ssh_key_path,
                         Some(Field::SshKeyPath),
                     ))
                     .child(self.secret_field(
                         &p,
-                        "Key passphrase",
+                        tr("Key passphrase"),
                         Secret::SshPassphrase,
                         None,
                         cx,
@@ -2438,7 +2438,7 @@ impl ConnectionFormView {
                         div()
                             .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
-                            .child("Authenticates using keys loaded in your local ssh-agent."),
+                            .child(tr("Authenticates using keys loaded in your local ssh-agent.")),
                     )
                 })
                 .child(
@@ -2449,7 +2449,7 @@ impl ConnectionFormView {
                         .child(
                             MantaSwitch::new("ssh-jump-enabled")
                                 .checked(jump_enabled)
-                                .label("Connect via jump host (bastion)")
+                                .label(tr("Connect via jump host (bastion)"))
                                 .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                     this.model.jump_enabled = *checked;
                                     this.input_changed(cx);
@@ -2464,7 +2464,7 @@ impl ConnectionFormView {
                             .child(
                                 self.field(
                                     &p,
-                                    "Jump host",
+                                    tr("Jump host"),
                                     &self.inputs.jump_host,
                                     Some(Field::JumpHost),
                                 )
@@ -2473,7 +2473,7 @@ impl ConnectionFormView {
                             .child(
                                 self.field(
                                     &p,
-                                    "Port",
+                                    tr("Port"),
                                     &self.inputs.jump_port,
                                     Some(Field::JumpPort),
                                 )
@@ -2482,7 +2482,7 @@ impl ConnectionFormView {
                     )
                     .child(self.field(
                         &p,
-                        "Jump username",
+                        tr("Jump username"),
                         &self.inputs.jump_username,
                         Some(Field::JumpUsername),
                     ))
@@ -2490,9 +2490,9 @@ impl ConnectionFormView {
                         div().flex().child(
                             segmented(&p).children(
                                 [
-                                    ("Password", SshAuth::Password),
-                                    ("Private key", SshAuth::PrivateKey),
-                                    ("SSH Agent", SshAuth::Agent),
+                                    (mark("Password"), SshAuth::Password),
+                                    (mark("Private key"), SshAuth::PrivateKey),
+                                    (mark("SSH Agent"), SshAuth::Agent),
                                 ]
                                 .map(|(label, auth)| {
                                     segment(
@@ -2501,7 +2501,7 @@ impl ConnectionFormView {
                                         &p,
                                     )
                                     .type_role(TypeRole::Body)
-                                    .child(label)
+                                    .child(tr(label))
                                     .on_click(cx.listener(
                                         move |this, _: &ClickEvent, _, cx| {
                                             this.model.jump_auth = auth;
@@ -2515,7 +2515,7 @@ impl ConnectionFormView {
                     .when(jump_auth == SshAuth::Password, |d| {
                         d.child(self.secret_field(
                             &p,
-                            "Jump password",
+                            tr("Jump password"),
                             Secret::JumpSshPassword,
                             None,
                             cx,
@@ -2524,13 +2524,13 @@ impl ConnectionFormView {
                     .when(jump_auth == SshAuth::PrivateKey, |d| {
                         d.child(self.field(
                             &p,
-                            "Jump private key path",
+                            tr("Jump private key path"),
                             &self.inputs.jump_key_path,
                             Some(Field::JumpKeyPath),
                         ))
                         .child(self.secret_field(
                             &p,
-                            "Jump key passphrase",
+                            tr("Jump key passphrase"),
                             Secret::JumpSshPassphrase,
                             None,
                             cx,
@@ -2541,7 +2541,7 @@ impl ConnectionFormView {
                             div()
                                 .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
-                                .child("Uses keys loaded in your local ssh-agent for the jump host."),
+                                .child(tr("Uses keys loaded in your local ssh-agent for the jump host.")),
                         )
                     })
                 })
@@ -2549,7 +2549,7 @@ impl ConnectionFormView {
             .when(mode == TunnelMode::Command, |d| {
                 d.child(self.field(
                     &p,
-                    "Tunnel command",
+                    tr("Tunnel command"),
                     &self.inputs.tunnel_command,
                     Some(Field::TunnelCommand),
                 ))
@@ -2558,8 +2558,7 @@ impl ConnectionFormView {
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child(
-                            "Runs locally before connecting. Supports {local_port}, {remote_host}, \
-                             {remote_port} placeholders and MANTA_* env vars.",
+                            tr("Runs locally before connecting. Supports {local_port}, {remote_host}, {remote_port} placeholders and MANTA_* env vars."),
                         ),
                 )
                 .child(
@@ -2569,7 +2568,7 @@ impl ConnectionFormView {
                         .child(
                             self.field(
                                 &p,
-                                "Fixed local port (optional)",
+                                tr("Fixed local port (optional)"),
                                 &self.inputs.tunnel_local_port,
                                 Some(Field::TunnelLocalPort),
                             )
@@ -2578,7 +2577,7 @@ impl ConnectionFormView {
                         .child(
                             self.field(
                                 &p,
-                                "Ready timeout (s)",
+                                tr("Ready timeout (s)"),
                                 &self.inputs.tunnel_ready_timeout,
                                 Some(Field::TunnelReadyTimeout),
                             )
@@ -2595,23 +2594,23 @@ impl ConnectionFormView {
             .child(
                 MantaSwitch::new("tls-enabled")
                     .checked(enabled)
-                    .label("Encrypt with TLS")
+                    .label(tr("Encrypt with TLS"))
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.model.tls_enabled = *checked;
                         this.input_changed(cx);
                     })),
             )
             .when(enabled, |d| {
-                d.child(self.field(&p, "CA certificate", &self.inputs.tls_ca_cert, None))
+                d.child(self.field(&p, tr("CA certificate"), &self.inputs.tls_ca_cert, None))
                     .child(self.field(
                         &p,
-                        "Client certificate",
+                        tr("Client certificate"),
                         &self.inputs.tls_client_cert,
                         Some(Field::TlsClientCert),
                     ))
                     .child(self.secret_field(
                         &p,
-                        "Client key",
+                        tr("Client key"),
                         Secret::TlsClientKey,
                         Some(Field::TlsClientKey),
                         cx,
@@ -2619,7 +2618,7 @@ impl ConnectionFormView {
                     .child(
                         MantaSwitch::new("tls-accept-invalid")
                             .checked(self.model.tls_accept_invalid_certs)
-                            .label("Accept invalid server certificates (insecure)")
+                            .label(tr("Accept invalid server certificates (insecure)"))
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 this.model.tls_accept_invalid_certs = *checked;
                                 this.input_changed(cx);
@@ -2633,7 +2632,7 @@ impl ConnectionFormView {
         let has_repo = !self.inputs.repo_path.read(cx).value().trim().is_empty();
         let mode = self.model.access_mode;
         tab_body()
-            .child(field_label("Project repo path", &p))
+            .child(field_label(tr("Project repo path"), &p))
             .child(
                 div()
                     .flex()
@@ -2645,11 +2644,11 @@ impl ConnectionFormView {
                         ),
                     )
                     .child(
-                        ghost_button("pick-repo", "Choose…", Some(IconName::FolderOpen)).on_click(
+                        ghost_button("pick-repo", tr("Choose…"), Some(IconName::FolderOpen)).on_click(
                             cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.pick_path(
                                     true,
-                                    "Select project repository",
+                                    tr("Select project repository"),
                                     window,
                                     cx,
                                     |view, path, window, cx| {
@@ -2664,7 +2663,7 @@ impl ConnectionFormView {
                     )
                     .when(has_repo, |d| {
                         d.child(
-                            ghost_button("clear-repo", "Clear", None).on_click(cx.listener(
+                            ghost_button("clear-repo", tr("Clear"), None).on_click(cx.listener(
                                 |this, _: &ClickEvent, window, cx| {
                                     this.inputs
                                         .repo_path
@@ -2678,7 +2677,7 @@ impl ConnectionFormView {
             .child(
                 MantaSwitch::new("read-only")
                     .checked(mode == AccessMode::ReadOnly)
-                    .label("Read-only")
+                    .label(tr("Read-only"))
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.model.access_mode = if *checked {
                             AccessMode::ReadOnly
@@ -2691,7 +2690,7 @@ impl ConnectionFormView {
             .child(
                 MantaSwitch::new("auto-approve")
                     .checked(mode == AccessMode::AutoApprove)
-                    .label("Auto-approve AI writes")
+                    .label(tr("Auto-approve AI writes"))
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.model.access_mode = if *checked {
                             AccessMode::AutoApprove
@@ -2704,7 +2703,7 @@ impl ConnectionFormView {
             .child(
                 self.field(
                     &p,
-                    "Agent query timeout (seconds)",
+                    tr("Agent query timeout (seconds)"),
                     &self.inputs.agent_query_timeout,
                     Some(Field::AgentQueryTimeout),
                 )
@@ -2713,7 +2712,7 @@ impl ConnectionFormView {
                     div()
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
-                        .child("0 = no limit"),
+                        .child(tr("0 = no limit")),
                 ),
             )
             .when(self.model.shows_prod_warning(), |d| {
@@ -2732,8 +2731,7 @@ impl ConnectionFormView {
                         .type_role(TypeRole::Secondary)
                         .child(Icon::new(IconName::TriangleAlert).size_3().mt(px(2.)))
                         .child(div().flex_1().min_w_0().child(
-                            "Warning: this is a prod connection. AI agents will be able to \
-                             write to it without asking for approval.",
+                            tr("Warning: this is a prod connection. AI agents will be able to write to it without asking for approval."),
                         )),
                 )
             })
@@ -2755,7 +2753,7 @@ impl ConnectionFormView {
             return note.child(div().truncate().text_color(rgb(p.danger)).child(status));
         }
         if self.test.running() {
-            return note.child(div().text_color(rgb(p.muted)).child("Testing…"));
+            return note.child(div().text_color(rgb(p.muted)).child(tr("Testing…")));
         }
         match self.test_result.clone() {
             None => note,
@@ -2788,12 +2786,10 @@ impl ConnectionFormView {
                         .min_w_0()
                         .truncate()
                         .text_color(rgb(p.warning))
-                        .child(format!(
-                            "Unknown SSH host key {host}:{port} ({fingerprint})"
-                        )),
+                        .child(trf!("Unknown SSH host key {host}:{port} ({fingerprint})", host = host, port = port, fingerprint = fingerprint)),
                 )
                 .child(
-                    ghost_button("trust-host-key", "Trust & retry", None).on_click(cx.listener(
+                    ghost_button("trust-host-key", tr("Trust & retry"), None).on_click(cx.listener(
                         move |this, _: &ClickEvent, _, cx| {
                             this.trust_and_retry(host.clone(), port, public_key_openssh.clone(), cx)
                         },
@@ -2905,7 +2901,7 @@ impl ConnectionFormView {
             .min_w_0()
             .when_some(delete_id, |d, id| {
                 d.child(
-                    danger_button("delete-connection", "Delete", None)
+                    danger_button("delete-connection", tr("Delete"), None)
                         .size(ButtonSize::Dialog)
                         .disabled(edit_saving)
                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
@@ -2914,7 +2910,7 @@ impl ConnectionFormView {
                 )
             })
             .child(
-                ghost_button("test-connection", "Test connection", None)
+                ghost_button("test-connection", tr("Test connection"), None)
                     .size(ButtonSize::Dialog)
                     .loading(self.test.running())
                     .disabled(self.saving || self.url_blocks())
@@ -2927,7 +2923,7 @@ impl ConnectionFormView {
             .items_center()
             .gap_2()
             .child(
-                ghost_button("cancel-connection", "Cancel", None)
+                ghost_button("cancel-connection", tr("Cancel"), None)
                     .size(ButtonSize::Dialog)
                     .disabled(edit_saving)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
@@ -2952,14 +2948,14 @@ impl Render for ConnectionFormView {
         let (size, policy, allow_esc) = modal_spec(ModalKind::ConnectionForm, edit_saving, false);
         let picking = self.step == Step::Picker;
         let save_label = if self.editing.is_some() {
-            "Save changes"
+            tr("Save changes")
         } else {
-            "Save"
+            tr("Save")
         };
         let title = match (&self.editing, self.step) {
-            (Some(editing), _) => format!("Edit \"{}\"", editing.original.name),
-            (None, Step::Picker) => "New connection".to_string(),
-            (None, Step::Form) => format!("New {} connection", engine_label(self.model.engine)),
+            (Some(editing), _) => trf!("Edit \"{name}\"", name = editing.original.name),
+            (None, Step::Picker) => tr("New connection").to_string(),
+            (None, Step::Form) => trf!("New {engine} connection", engine = engine_label(self.model.engine)),
         };
         // Step 2's parts are only built when shown.
         let (tab_bar, body_inner, footer_left, footer_right) = if picking {
@@ -2992,7 +2988,7 @@ impl Render for ConnectionFormView {
             })
             .when(back, |d| {
                 d.child(
-                    icon_button("connection-back", IconName::ChevronLeft, "Back").on_click(
+                    icon_button("connection-back", IconName::ChevronLeft, tr("Back")).on_click(
                         cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.back_to_picker(window, cx)
                         }),
@@ -3104,9 +3100,9 @@ impl From<&ExtraFieldSpec> for DeclarativeFieldMeta {
     fn from(spec: &ExtraFieldSpec) -> Self {
         Self {
             id: spec.id,
-            label: spec.label,
-            placeholder: spec.placeholder,
-            help: spec.help,
+            label: tr(spec.label),
+            placeholder: tr(spec.placeholder),
+            help: spec.help.map(tr),
             kind: spec.kind,
             file_picker: false,
         }
@@ -3117,9 +3113,9 @@ impl From<&CloudFieldSpec> for DeclarativeFieldMeta {
     fn from(spec: &CloudFieldSpec) -> Self {
         Self {
             id: spec.id,
-            label: spec.label,
-            placeholder: spec.placeholder,
-            help: spec.help,
+            label: tr(spec.label),
+            placeholder: tr(spec.placeholder),
+            help: spec.help.map(tr),
             kind: spec.kind,
             file_picker: spec.file_picker,
         }

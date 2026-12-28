@@ -2,6 +2,7 @@
 //! slowest / most-failing / most-frequent queries from local `HistoryStore` runs, and compares
 //! the active time window against the immediately preceding window.
 
+use crate::i18n::tr;
 use std::collections::HashMap;
 
 use super::{Outcome, Run};
@@ -24,10 +25,10 @@ impl InsightsWindow {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Last24h => "24h vs prev 24h",
-            Self::Last7d => "7d vs prev 7d",
-            Self::Last30d => "30d vs prev 30d",
-            Self::AllTime => "All time",
+            Self::Last24h => tr("24h vs prev 24h"),
+            Self::Last7d => tr("7d vs prev 7d"),
+            Self::Last30d => tr("30d vs prev 30d"),
+            Self::AllTime => tr("All time"),
         }
     }
 
@@ -67,10 +68,10 @@ impl InsightsSort {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Slowest => "Slowest (P95)",
-            Self::TotalTime => "Total time",
-            Self::MostErrors => "Most errors",
-            Self::MostFrequent => "Most frequent",
+            Self::Slowest => tr("Slowest (P95)"),
+            Self::TotalTime => tr("Total time"),
+            Self::MostErrors => tr("Most errors"),
+            Self::MostFrequent => tr("Most frequent"),
         }
     }
 }

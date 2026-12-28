@@ -1,6 +1,7 @@
 //! Atomic JSON persistence for user custom and imported themes under
 //! `<config_dir>/manta/themes/`. Kept GPUI-free for direct unit testing.
 
+use crate::trf;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -203,7 +204,7 @@ pub fn delete_custom_theme(dir: &Path, id: &str) -> std::io::Result<()> {
 /// Serializes `theme` as pretty JSON suitable for export and round-trip re-import.
 pub fn export_theme_json(theme: &ThemeDefinition) -> Result<String, String> {
     serde_json::to_string_pretty(theme)
-        .map_err(|err| format!("Failed to serialize theme '{}': {err}", theme.name))
+        .map_err(|err| trf!("Failed to serialize theme '{theme}': {err}", theme = theme.name, err = err))
 }
 
 #[cfg(test)]

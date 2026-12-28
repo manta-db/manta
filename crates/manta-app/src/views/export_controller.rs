@@ -3,6 +3,7 @@
 //! Query tab) owns one [`ExportController<V>`], describes what it exports with an
 //! [`ExportSource`], and renders the strip, toast and dialog where it wants them.
 
+use manta_app::trf;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -206,7 +207,7 @@ impl<V: EventEmitter<HoistedModalChanged> + 'static> ExportController<V> {
                     Ok(Err(err)) => {
                         this.pending = None;
                         this.close_dialog(window, cx);
-                        let reason = format!("The save dialog could not open: {err}");
+                        let reason = trf!("The save dialog could not open: {err}", err = err);
                         this.set_state(
                             ExportState::Failed {
                                 rows: None,
@@ -284,7 +285,7 @@ impl<V: EventEmitter<HoistedModalChanged> + 'static> ExportController<V> {
                 Err(e) if e.is_cancelled() => return,
                 Err(e) => Err(ExportError::Failed {
                     rows: 0,
-                    reason: format!("background task failed: {e}"),
+                    reason: trf!("background task failed: {err}", err = e),
                 }),
             };
             host.update(cx, |host, cx| {

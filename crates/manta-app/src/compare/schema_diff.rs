@@ -1,5 +1,6 @@
 //! Dialect-aware schema diff model, structural Index/FK matching, and selection helpers.
 
+use crate::i18n::tr;
 use manta_core::connection::EngineKind;
 use manta_core::driver::{ColumnInfo, ForeignKeyInfo, IndexInfo, ObjectSchema};
 
@@ -20,10 +21,10 @@ impl DdlObjectKind {
     /// Human-readable display label for badges and detail headers.
     pub fn label(self) -> &'static str {
         match self {
-            Self::View => "View",
-            Self::Function => "Function",
-            Self::Procedure => "Procedure",
-            Self::Trigger => "Trigger",
+            Self::View => tr("View"),
+            Self::Function => tr("Function"),
+            Self::Procedure => tr("Procedure"),
+            Self::Trigger => tr("Trigger"),
         }
     }
 
@@ -366,9 +367,9 @@ pub fn diff_ddl_objects(
             let unsupported_reason = if status == DiffStatus::Identical {
                 None
             } else if cross_engine {
-                Some("Cross-engine DDL sync is read-only".to_string())
+                Some(tr("Cross-engine DDL sync is read-only").to_string())
             } else if src.ddl.is_none() {
-                Some("Object definition is hidden or unavailable on Source".to_string())
+                Some(tr("Object definition is hidden or unavailable on Source").to_string())
             } else {
                 None
             };
@@ -387,9 +388,9 @@ pub fn diff_ddl_objects(
             });
         } else {
             let unsupported_reason = if cross_engine {
-                Some("Cross-engine DDL sync is read-only".to_string())
+                Some(tr("Cross-engine DDL sync is read-only").to_string())
             } else if src.ddl.is_none() {
-                Some("Object definition is hidden or unavailable on Source".to_string())
+                Some(tr("Object definition is hidden or unavailable on Source").to_string())
             } else {
                 None
             };
@@ -413,7 +414,7 @@ pub fn diff_ddl_objects(
         if matched_targets[idx] {
             continue;
         }
-        let unsupported_reason = cross_engine.then(|| "Cross-engine DDL sync is read-only".into());
+        let unsupported_reason = cross_engine.then(|| tr("Cross-engine DDL sync is read-only").into());
         out.push(DdlObjectDiff {
             kind: tgt.kind,
             name: tgt.name.clone(),
@@ -700,7 +701,7 @@ pub fn diff_schemas(
         } else {
             let unsupported_reason = if src.columns.iter().any(|c| c.is_generated) {
                 Some(
-                    "Table contains generated column(s) whose expression is unavailable in schema metadata"
+                    tr("Table contains generated column(s) whose expression is unavailable in schema metadata")
                         .to_string(),
                 )
             } else {
@@ -846,10 +847,10 @@ fn diff_columns(
             }
         } else {
             let unsupported_reason = if src.is_generated {
-                Some("Generated column expression is unavailable in schema metadata".to_string())
+                Some(tr("Generated column expression is unavailable in schema metadata").to_string())
             } else if src.is_primary_key || src.is_auto_generated {
                 Some(
-                    "Adding a primary-key or auto-generated column to an existing table is not supported"
+                    tr("Adding a primary-key or auto-generated column to an existing table is not supported")
                         .to_string(),
                 )
             } else if !src.nullable
@@ -938,20 +939,20 @@ fn diff_column_pair(
 
     let target_dialect = ddl_dialect(target_engine).as_supported();
     let unsupported_reason = if src.is_generated || tgt.is_generated {
-        Some("Generated columns cannot be altered (generation expression unavailable)".to_string())
+        Some(tr("Generated columns cannot be altered (generation expression unavailable)").to_string())
     } else if target_dialect.is_none_or(|d| !d.schema_capabilities(false).can_alter_column_def) {
         Some(
             target_dialect
                 .and_then(|d| d.alter_column_def_unsupported_reason())
-                .unwrap_or("Target engine does not support ALTER COLUMN on existing tables")
+                .unwrap_or(tr("Target engine does not support ALTER COLUMN on existing tables"))
                 .to_string(),
         )
     } else if pk_changed {
-        Some("Primary key membership changes on existing tables require manual SQL migration".to_string())
+        Some(tr("Primary key membership changes on existing tables require manual SQL migration").to_string())
     } else if auto_changed {
-        Some("Auto-increment / identity changes on existing tables require manual SQL migration".to_string())
+        Some(tr("Auto-increment / identity changes on existing tables require manual SQL migration").to_string())
     } else if on_update_changed && !type_changed && !nullable_changed && !default_changed {
-        Some("Standalone MySQL ON UPDATE expression changes require manual SQL migration".to_string())
+        Some(tr("Standalone MySQL ON UPDATE expression changes require manual SQL migration").to_string())
     } else {
         None
     };
@@ -1043,7 +1044,7 @@ fn diff_indexes(
         let immutable = src.is_some_and(|i| is_immutable_index(source_engine, i))
             || tgt.is_some_and(|i| is_immutable_index(target_engine, i));
         let unsupported_reason = if immutable {
-            Some("Immutable or engine-managed index cannot be modified automatically".to_string())
+            Some(tr("Immutable or engine-managed index cannot be modified automatically").to_string())
         } else {
             None
         };
@@ -1263,7 +1264,7 @@ fn diff_foreign_keys(
                 target_dialect
                     .and_then(|d| d.alter_fk_unsupported_reason())
                     .unwrap_or(
-                        "Target engine does not support adding or dropping foreign keys on existing tables",
+                        tr("Target engine does not support adding or dropping foreign keys on existing tables"),
                     )
                     .to_string(),
             )

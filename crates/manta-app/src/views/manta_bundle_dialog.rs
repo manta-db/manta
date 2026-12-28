@@ -1,6 +1,8 @@
 //! Modal dialog for `.manta` connection export/import (plain Git-safe or AES-256-GCM
 //! encrypted) and Linked Connection Folder team sync.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _, checkbox_sized};
 use std::path::PathBuf;
@@ -110,17 +112,17 @@ impl MantaBundleDialog {
         let export_selected = vec![true; connections.len()];
         let export_passphrase = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Passphrase for AES-256-GCM encryption")
+                .placeholder(tr("Passphrase for AES-256-GCM encryption"))
                 .masked(true)
         });
         let export_passphrase_confirm = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Confirm passphrase")
+                .placeholder(tr("Confirm passphrase"))
                 .masked(true)
         });
         let import_passphrase = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Passphrase to decrypt .manta file")
+                .placeholder(tr("Passphrase to decrypt .manta file"))
                 .masked(true)
         });
         let linked_folders = current_ui_prefs(cx).linked_connection_folders;
@@ -167,12 +169,12 @@ impl MantaBundleDialog {
             .map(|(c, _)| c.clone())
             .collect();
         if selected.is_empty() {
-            self.status = Some((true, "Select at least one connection to export".into()));
+            self.status = Some((true, tr("Select at least one connection to export").into()));
             cx.notify();
             return;
         }
         if self.encrypt_export && !is_pro(cx) {
-            self.status = Some((true, "Encrypted export requires Manta Pro".into()));
+            self.status = Some((true, tr("Encrypted export requires Manta Pro").into()));
             cx.notify();
             return;
         }
@@ -180,13 +182,13 @@ impl MantaBundleDialog {
         let pass = self.export_passphrase.read(cx).value().to_string();
         if encrypt {
             if pass.trim().is_empty() {
-                self.status = Some((true, "Enter a passphrase to encrypt the export".into()));
+                self.status = Some((true, tr("Enter a passphrase to encrypt the export").into()));
                 cx.notify();
                 return;
             }
             let confirm = self.export_passphrase_confirm.read(cx).value().to_string();
             if pass != confirm {
-                self.status = Some((true, "Passphrases do not match".into()));
+                self.status = Some((true, tr("Passphrases do not match").into()));
                 cx.notify();
                 return;
             }
@@ -235,10 +237,7 @@ impl MantaBundleDialog {
                     Ok(p) => {
                         d.status = Some((
                             false,
-                            format!(
-                                "Exported {exported_count} connection(s) to {}",
-                                p.display()
-                            ),
+                            trf!("Exported {count} connection(s) to {path}", count = exported_count, path = p.display()),
                         ));
                     }
                     Err(err) => {
@@ -259,7 +258,7 @@ impl MantaBundleDialog {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Select a .manta connection bundle".into()),
+            prompt: Some(tr("Select a .manta connection bundle").into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else {
@@ -307,7 +306,7 @@ impl MantaBundleDialog {
                     cx.notify();
                 }
                 Err(err) => {
-                    d.status = Some((true, format!("Could not read file: {err}")));
+                    d.status = Some((true, trf!("Could not read file: {err}", err = err)));
                     cx.notify();
                 }
             });
@@ -324,7 +323,7 @@ impl MantaBundleDialog {
         };
         let pass = self.import_passphrase.read(cx).value().to_string();
         if pass.is_empty() {
-            self.status = Some((true, "Enter the passphrase to unlock this bundle".into()));
+            self.status = Some((true, tr("Enter the passphrase to unlock this bundle").into()));
             cx.notify();
             return;
         }
@@ -353,7 +352,7 @@ impl MantaBundleDialog {
                     Ok(preview) => {
                         let n = preview.len();
                         d.import_preview = Some(preview);
-                        d.status = Some((false, format!("Unlocked {n} connection(s) — review and import")));
+                        d.status = Some((false, trf!("Unlocked {count} connection(s) — review and import", count = n)));
                     }
                     Err(err) => {
                         d.status = Some((true, err));
@@ -370,7 +369,7 @@ impl MantaBundleDialog {
             return;
         }
         let Some(preview) = self.import_preview.clone() else {
-            self.status = Some((true, "Preview a .manta bundle first".into()));
+            self.status = Some((true, tr("Preview a .manta bundle first").into()));
             cx.notify();
             return;
         };
@@ -444,18 +443,18 @@ impl MantaBundleDialog {
                         }
                         let mut parts = Vec::new();
                         if added > 0 {
-                            parts.push(format!("{added} added"));
+                            parts.push(trf!("{count} added", count = added));
                         }
                         if !updated.is_empty() {
-                            parts.push(format!("{} overwritten", updated.len()));
+                            parts.push(trf!("{count} overwritten", count = updated.len()));
                         }
                         if skipped > 0 {
-                            parts.push(format!("{skipped} skipped"));
+                            parts.push(trf!("{count} skipped", count = skipped));
                         }
                         let summary = if parts.is_empty() {
-                            "No connections imported".into()
+                            tr("No connections imported").into()
                         } else {
-                            format!("Import complete: {}", parts.join(", "))
+                            trf!("Import complete: {summary}", summary = parts.join(", "))
                         };
                         d.status = Some((false, summary));
                         if added > 0 || !updated.is_empty() {
@@ -482,7 +481,7 @@ impl MantaBundleDialog {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Select a folder containing plain .manta files (e.g. Git repo)".into()),
+            prompt: Some(tr("Select a folder containing plain .manta files (e.g. Git repo)").into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else {
@@ -508,7 +507,7 @@ impl MantaBundleDialog {
         self.confirm_unlink = None;
         let saved = self.linked_folders.clone();
         save_ui_prefs(cx, move |p| p.linked_connection_folders = saved);
-        self.status = Some((false, format!("Unlinked {}", folder.display())));
+        self.status = Some((false, trf!("Unlinked {folder}", folder = folder.display())));
         cx.notify();
     }
 
@@ -534,14 +533,16 @@ impl MantaBundleDialog {
                         let warn = if d.sync_warnings.is_empty() {
                             String::new()
                         } else {
-                            format!(" ({} warning(s))", d.sync_warnings.len())
+                            format!(" ({})", trf!("{count} warning(s)", count = d.sync_warnings.len()))
                         };
                         d.status = Some((
                             false,
-                            format!(
-                                "Synced {} file(s): {} added, {} updated{warn}",
-                                rep.files_scanned, rep.added, rep.updated
-                            ),
+                            trf!(
+                                "Synced {count} file(s): {added} added, {updated} updated",
+                                count = rep.files_scanned,
+                                added = rep.added,
+                                updated = rep.updated
+                            ) + &warn,
                         ));
                         if rep.added > 0 || rep.updated > 0 {
                             cx.emit(MantaBundleEvent::ConnectionsChanged(Vec::new()));
@@ -589,12 +590,12 @@ impl Render for MantaBundleDialog {
                         this.confirm_unlink = None;
                         cx.notify();
                     }))
-                    .child(Tab::new().label("Export .manta"))
-                    .child(Tab::new().label("Import .manta"))
+                    .child(Tab::new().label(tr("Export .manta")))
+                    .child(Tab::new().label(tr("Import .manta")))
                     .child(Tab::new().label(if is_pro(cx) {
-                        "Linked Folders"
+                        tr("Linked Folders")
                     } else {
-                        "Linked Folders · Pro"
+                        tr("Linked Folders · Pro")
                     })),
             );
 
@@ -616,10 +617,7 @@ impl Render for MantaBundleDialog {
                                 div()
                                     .type_role(TypeRole::Body)
                                     .text_color(rgb(p.text))
-                                    .child(format!(
-                                        "Export {selected_count} of {} saved connection(s) as a portable .manta file.",
-                                        self.connections.len()
-                                    )),
+                                    .child(trf!("Export {selected_count} of {count} saved connection(s) as a portable .manta file.", selected_count = selected_count, count = self.connections.len())),
                             )
                             .when(!self.connections.is_empty(), |d| {
                                 d.child(
@@ -627,7 +625,7 @@ impl Render for MantaBundleDialog {
                                         .flex()
                                         .gap_1()
                                         .child(
-                                            ghost_button("bundle-exp-all", "Select All", None)
+                                            ghost_button("bundle-exp-all", tr("Select All"), None)
                                                 .disabled(busy)
                                                 .on_click(cx.listener(
                                                     |this, _: &ClickEvent, _, cx| {
@@ -637,7 +635,7 @@ impl Render for MantaBundleDialog {
                                                 )),
                                         )
                                         .child(
-                                            ghost_button("bundle-exp-none", "None", None)
+                                            ghost_button("bundle-exp-none", tr("None"), None)
                                                 .disabled(busy)
                                                 .on_click(cx.listener(
                                                     |this, _: &ClickEvent, _, cx| {
@@ -705,7 +703,7 @@ impl Render for MantaBundleDialog {
                             .gap_2()
                             .child(
                                 checkbox_sized(Checkbox::new("manta-bundle-encrypt"))
-                                    .label("Encrypt with AES-256-GCM (includes passwords & SSH keys)")
+                                    .label(tr("Encrypt with AES-256-GCM (includes passwords & SSH keys)"))
                                     .checked(self.encrypt_export && pro)
                                     .disabled(!pro)
                                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
@@ -723,7 +721,7 @@ impl Render for MantaBundleDialog {
                             div()
                                 .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
-                                .child("Plain .manta strips all local keyring references — safe to commit to Git."),
+                                .child(tr("Plain .manta strips all local keyring references — safe to commit to Git.")),
                         )
                     })
                     .when(self.encrypt_export && pro, |d| {
@@ -737,7 +735,7 @@ impl Render for MantaBundleDialog {
                         div().flex().child(
                             primary_button(
                                 "manta-bundle-export-btn",
-                                format!("Save .manta File ({selected_count})…"),
+                                trf!("Save .manta File ({selected_count})…", selected_count = selected_count),
                                 Some(IconName::Download),
                             )
                             .loading(self.busy_action == Some(BusyAction::Export))
@@ -774,7 +772,7 @@ impl Render for MantaBundleDialog {
                             .child(
                                 ghost_button(
                                     "manta-bundle-browse",
-                                    "Choose .manta File…",
+                                    tr("Choose .manta File…"),
                                     Some(IconName::Folder),
                                 )
                                 .disabled(busy)
@@ -804,7 +802,7 @@ impl Render for MantaBundleDialog {
                                     div()
                                         .type_role(TypeRole::Secondary)
                                         .text_color(rgb(p.warning))
-                                        .child("Encrypted AES-256-GCM bundle detected — enter passphrase to preview:"),
+                                        .child(tr("Encrypted AES-256-GCM bundle detected — enter passphrase to preview:")),
                                 )
                                 .child(
                                     Input::new(&self.import_passphrase)
@@ -814,7 +812,7 @@ impl Render for MantaBundleDialog {
                                     div().flex().child(
                                         primary_button(
                                             "manta-bundle-unlock-btn",
-                                            "Unlock & Preview",
+                                            tr("Unlock & Preview"),
                                             Some(IconName::Check),
                                         )
                                         .loading(self.busy_action == Some(BusyAction::Unlock))
@@ -828,7 +826,7 @@ impl Render for MantaBundleDialog {
                     })
                     .when_some(self.import_preview.as_ref(), |d, list| {
                         d.child(section_label(
-                            "Bundle preview",
+                            tr("Bundle preview"),
                             Some(list.len()),
                             cx,
                         ))
@@ -856,7 +854,7 @@ impl Render for MantaBundleDialog {
                                 )
                                 .when(entry.secrets.is_some(), |r| {
                                     r.child(pill(
-                                        "Secrets",
+                                        tr("Secrets"),
                                         None,
                                         p.accent,
                                         with_alpha(p.accent, 0.14),
@@ -864,7 +862,7 @@ impl Render for MantaBundleDialog {
                                 })
                                 .when(dup.is_some(), |r| {
                                     r.child(pill(
-                                        "Exists",
+                                        tr("Exists"),
                                         None,
                                         p.warning,
                                         with_alpha(p.warning, 0.14),
@@ -874,9 +872,7 @@ impl Render for MantaBundleDialog {
                         .when(dup_count > 0, |d| {
                             d.child(
                                 checkbox_sized(Checkbox::new("manta-bundle-overwrite"))
-                                    .label(format!(
-                                        "Overwrite {dup_count} matching connection(s) (unchecked skips duplicates)"
-                                    ))
+                                    .label(trf!("Overwrite {count} matching connection(s) (unchecked skips duplicates)", count = dup_count))
                                     .checked(self.overwrite_duplicates)
                                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                         this.overwrite_duplicates = *checked;
@@ -888,7 +884,7 @@ impl Render for MantaBundleDialog {
                             div().flex().child(
                                 primary_button(
                                     "manta-bundle-import-btn",
-                                    format!("Import {importable_count} Connection(s)"),
+                                    trf!("Import {count} Connection(s)", count = importable_count),
                                     Some(IconName::Import),
                                 )
                                 .loading(self.busy_action == Some(BusyAction::Import))
@@ -913,10 +909,7 @@ impl Render for MantaBundleDialog {
                                 div()
                                     .type_role(TypeRole::Secondary)
                                     .text_color(rgb(p.muted))
-                                    .child(format!(
-                                        "{} linked folder(s) saved. Sync resumes when Pro is active.",
-                                        self.linked_folders.len()
-                                    )),
+                                    .child(trf!("{count} linked folder(s) saved. Sync resumes when Pro is active.", count = self.linked_folders.len())),
                             )
                         })
                 })
@@ -924,13 +917,13 @@ impl Render for MantaBundleDialog {
                     div()
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
-                        .child("Link a Git or shared folder containing plain .manta files. Manta syncs team connections automatically while keeping your local passwords intact."),
+                        .child(tr("Link a Git or shared folder containing plain .manta files. Manta syncs team connections automatically while keeping your local passwords intact.")),
                 ))
                 .when(pro, |d| d.child(
                     div().flex().child(
                         primary_button(
                             "manta-link-folder-add",
-                            "Add Linked Folder…",
+                            tr("Add Linked Folder…"),
                             Some(IconName::Folder),
                         )
                         .loading(self.busy_action == Some(BusyAction::Sync))
@@ -941,7 +934,7 @@ impl Render for MantaBundleDialog {
                     ),
                 ))
                 .child(section_label(
-                    "Linked folders",
+                    tr("Linked folders"),
                     Some(self.linked_folders.len()),
                     cx,
                 ))
@@ -951,7 +944,7 @@ impl Render for MantaBundleDialog {
                             .py_3()
                             .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
-                            .child("No linked folders yet. Add a folder containing plain .manta files to sync with your team."),
+                            .child(tr("No linked folders yet. Add a folder containing plain .manta files to sync with your team.")),
                     )
                 })
                 .children(self.linked_folders.iter().enumerate().map(|(idx, folder)| {
@@ -993,7 +986,7 @@ impl Render for MantaBundleDialog {
                                     icon_button(
                                         SharedString::from(format!("sync-linked-folder-{idx}")),
                                         IconName::RefreshCw,
-                                        "Sync now",
+                                        tr("Sync now"),
                                     )
                                     .size(ButtonSize::IconSm)
                                     .disabled(busy)
@@ -1005,7 +998,7 @@ impl Render for MantaBundleDialog {
                                     icon_button(
                                         SharedString::from(format!("rm-linked-folder-{idx}")),
                                         IconName::Trash,
-                                        "Unlink folder",
+                                        tr("Unlink folder"),
                                     )
                                     .size(ButtonSize::IconSm)
                                     .disabled(busy)
@@ -1029,12 +1022,12 @@ impl Render for MantaBundleDialog {
                                             .flex_1()
                                             .type_role(TypeRole::Secondary)
                                             .text_color(rgb(p.warning))
-                                            .child("Stop syncing this folder? (Existing connections stay saved)"),
+                                            .child(tr("Stop syncing this folder? (Existing connections stay saved)")),
                                     )
                                     .child(
                                         ghost_button(
                                             SharedString::from(format!("cancel-unlink-{idx}")),
-                                            "Cancel",
+                                            tr("Cancel"),
                                             None,
                                         )
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1045,7 +1038,7 @@ impl Render for MantaBundleDialog {
                                     .child(
                                         danger_button(
                                             SharedString::from(format!("confirm-unlink-{idx}")),
-                                            "Unlink",
+                                            tr("Unlink"),
                                             None,
                                         )
                                         .on_click(cx.listener(
@@ -1104,7 +1097,7 @@ impl Render for MantaBundleDialog {
                 )
             });
 
-        let footer_right = ghost_button("manta-bundle-close", "Close", None)
+        let footer_right = ghost_button("manta-bundle-close", tr("Close"), None)
             .size(ButtonSize::Dialog)
             .disabled(busy)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1127,7 +1120,7 @@ impl Render for MantaBundleDialog {
                     }
                 });
             },
-            "Team Sync & .manta Bundles",
+            tr("Team Sync & .manta Bundles"),
             None,
             body,
             None,

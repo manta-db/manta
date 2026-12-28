@@ -105,6 +105,8 @@
 
 تتطلب الميزات التي تحمل علامة `Pro` ترخيص [Manta Pro](https://mantadb.dev/pricing). القائمة الكاملة: Data Rewind, Compare & Sync, Query Insights, Encrypted export, Linked Connection Folders. وكل ما عدا ذلك مجاني.
 
+يتوفر التطبيق بـ 14 لغة ويبدأ بلغة نظامك. لتغييرها، افتح **الإعدادات ← المظهر**.
+
 ### محركات قواعد البيانات المدعومة
 
 | الفئة | المحركات |

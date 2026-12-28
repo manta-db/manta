@@ -1,5 +1,7 @@
 //! Plan numbers as the diagram shows them, and the four text lines of a card.
 
+use crate::i18n::tr;
+use crate::trf;
 use super::PlanNode;
 
 /// Rows as an integer with thousands separators: `20,000`.
@@ -59,12 +61,12 @@ pub fn card_lines(node: &PlanNode) -> CardLines {
         numbers.push(format!("{}..{}", fmt_cost(a), fmt_cost(b)));
     }
     match (node.actual_rows, node.est_rows) {
-        _ if node.never_executed() => numbers.push("never executed".into()),
+        _ if node.never_executed() => numbers.push(tr("never executed").into()),
         (Some(rows), _) => numbers.push(match node.loops.filter(|l| *l > 1.) {
-            Some(loops) => format!("{} rows × {} loops", fmt_rows(rows), fmt_rows(loops)),
-            None => format!("{} rows", fmt_rows(rows)),
+            Some(loops) => trf!("{rows} rows × {loops} loops", rows = fmt_rows(rows), loops = fmt_rows(loops)),
+            None => trf!("{rows} rows", rows = fmt_rows(rows)),
         }),
-        (None, Some(est)) => numbers.push(format!("est. {} rows", fmt_rows(est))),
+        (None, Some(est)) => numbers.push(trf!("est. {rows} rows", rows = fmt_rows(est))),
         (None, None) => {}
     }
     CardLines {
@@ -82,14 +84,15 @@ pub fn card_lines(node: &PlanNode) -> CardLines {
             .filter(|_| !node.never_executed())
             .map(|w| match node.self_ms {
                 Some(_) => fmt_share(w),
-                None => format!("cost {}", fmt_share(w)),
+                None => trf!("cost {share}", share = fmt_share(w)),
             }),
         badge: node.misestimate.map(|m| {
-            format!(
-                "rows ×{:.0} {}",
-                m.factor.round(),
-                if m.under { "under" } else { "over" }
-            )
+            let factor = m.factor.round();
+            if m.under {
+                trf!("rows ×{factor} under", factor = factor)
+            } else {
+                trf!("rows ×{factor} over", factor = factor)
+            }
         }),
     }
 }

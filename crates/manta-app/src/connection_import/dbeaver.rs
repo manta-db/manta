@@ -1,6 +1,8 @@
 //! DBeaver importer (`data-sources.json` workspace or exported JSON, plus sibling
 //! `credentials-config.json` decrypted with DBeaver CE's default local AES-128-CBC key).
 
+use crate::i18n::tr;
+use crate::trf;
 use std::path::{Path, PathBuf};
 
 use aes::Aes128;
@@ -41,17 +43,14 @@ pub fn default_paths() -> Vec<PathBuf> {
 }
 
 pub fn parse_file(path: &Path) -> Result<ScanReport, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("cannot read file: {e}"))?;
+    let bytes = std::fs::read(path).map_err(|e| trf!("cannot read file: {err}", err = e))?;
     let cred_path = path.parent().map(|dir| dir.join("credentials-config.json"));
     let mut read_warning = None;
     let cred_bytes = match cred_path.filter(|p| p.is_file()) {
         Some(p) => match std::fs::read(&p) {
             Ok(data) => Some(data),
             Err(err) => {
-                read_warning = Some(format!(
-                    "Could not read {}: {err}; usernames and passwords will need to be entered manually.",
-                    p.display()
-                ));
+                read_warning = Some(trf!("Could not read {path}: {err}; usernames and passwords will need to be entered manually.", path = p.display(), err = err));
                 None
             }
         },
@@ -71,19 +70,19 @@ fn decode_credentials_json(raw: &[u8]) -> Result<Value, String> {
         return Ok(val);
     }
     if raw.len() <= 16 || !(raw.len() - 16).is_multiple_of(16) {
-        return Err("invalid encrypted credentials payload length".into());
+        return Err(tr("invalid encrypted credentials payload length").into());
     }
     let iv: [u8; 16] = raw[..16]
         .try_into()
-        .map_err(|_| "invalid IV length".to_string())?;
+        .map_err(|_| tr("invalid IV length").to_string())?;
     let mut buf = raw[16..].to_vec();
     let plain = cbc::Decryptor::<Aes128>::new(&DBEAVER_LOCAL_KEY.into(), &iv.into())
         .decrypt_padded_mut::<Pkcs7>(&mut buf)
-        .map_err(|_| "AES-128-CBC decryption failed".to_string())?;
+        .map_err(|_| tr("AES-128-CBC decryption failed").to_string())?;
     let val: Value =
-        serde_json::from_slice(plain).map_err(|e| format!("invalid decrypted JSON: {e}"))?;
+        serde_json::from_slice(plain).map_err(|e| trf!("invalid decrypted JSON: {err}", err = e))?;
     if !val.is_object() {
-        return Err("decrypted credentials JSON is not an object".into());
+        return Err(tr("decrypted credentials JSON is not an object").into());
     }
     Ok(val)
 }
@@ -112,11 +111,11 @@ pub fn parse_bytes_with_credentials(
     credentials_bytes: Option<&[u8]>,
 ) -> Result<ScanReport, String> {
     let root: Value =
-        serde_json::from_slice(bytes).map_err(|e| format!("invalid DBeaver JSON: {e}"))?;
+        serde_json::from_slice(bytes).map_err(|e| trf!("invalid DBeaver JSON: {err}", err = e))?;
     let conns = root
         .get("connections")
         .and_then(Value::as_object)
-        .ok_or_else(|| "DBeaver JSON missing 'connections' object".to_string())?;
+        .ok_or_else(|| tr("DBeaver JSON missing 'connections' object").to_string())?;
 
     let mut report = ScanReport::default();
     let creds_root = match credentials_bytes {
@@ -124,7 +123,7 @@ pub fn parse_bytes_with_credentials(
             Ok(v) => Some(v),
             Err(_) => {
                 report.warnings.push(
-                    "Could not decrypt DBeaver credentials-config.json (custom master password?); usernames and passwords will need to be entered manually.".into(),
+                    tr("Could not decrypt DBeaver credentials-config.json (custom master password?); usernames and passwords will need to be entered manually.").into(),
                 );
                 None
             }
@@ -161,10 +160,7 @@ pub fn parse_bytes_with_credentials(
             let label = if !driver.is_empty() { driver } else { provider };
             report.skipped.push(SkippedEntry {
                 name,
-                reason: format!(
-                    "Unsupported engine ({})",
-                    if label.is_empty() { "unknown" } else { label }
-                ),
+                reason: trf!("Unsupported engine ({engine})", engine = if label.is_empty() { tr("unknown") } else { label }),
             });
             continue;
         };
@@ -186,7 +182,7 @@ pub fn parse_bytes_with_credentials(
             if is_url_config && !url_str.is_empty() && url_path.is_none() {
                 report.skipped.push(SkippedEntry {
                     name,
-                    reason: "Could not parse connection URL".into(),
+                    reason: tr("Could not parse connection URL").into(),
                 });
                 continue;
             }
@@ -200,7 +196,7 @@ pub fn parse_bytes_with_credentials(
             if is_sqlite_memory(&raw_path) {
                 report.skipped.push(SkippedEntry {
                     name,
-                    reason: "SQLite connection has no file path".into(),
+                    reason: tr("SQLite connection has no file path").into(),
                 });
                 continue;
             }
@@ -228,7 +224,7 @@ pub fn parse_bytes_with_credentials(
             let Some(h) = url_host else {
                 report.skipped.push(SkippedEntry {
                     name,
-                    reason: "Could not parse connection URL".into(),
+                    reason: tr("Could not parse connection URL").into(),
                 });
                 continue;
             };
@@ -240,7 +236,7 @@ pub fn parse_bytes_with_credentials(
             else {
                 report.skipped.push(SkippedEntry {
                     name,
-                    reason: "Missing server host".into(),
+                    reason: tr("Missing server host").into(),
                 });
                 continue;
             };

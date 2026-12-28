@@ -1,5 +1,7 @@
 //! Downloading an asset, staging it beside the install, and swapping it in.
 
+use crate::i18n::{mark, tr};
+use crate::trf;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,7 +11,7 @@ use super::fetch::{command, curl_args, repo, system_tool};
 use super::install::InstallKind;
 use super::manifest::{Asset, sha256_hex};
 
-const DAMAGED: &str = "the download is damaged (checksum mismatch)";
+const DAMAGED: &str = mark("the download is damaged (checksum mismatch)");
 
 pub fn updates_dir() -> PathBuf {
     dirs::cache_dir()
@@ -58,13 +60,13 @@ pub fn download(url: &str, asset: &Asset, dest: &Path, received: &AtomicU64) -> 
             let _ = std::io::Read::read_to_string(&mut stderr, &mut err);
         }
         let _ = std::fs::remove_file(dest);
-        return Err(format!("download failed: {}", err.trim()));
+        return Err(trf!("download failed: {reason}", reason = err.trim()));
     }
     let bytes = std::fs::read(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
     received.store(bytes.len() as u64, Ordering::Relaxed);
     if bytes.len() as u64 != asset.size || sha256_hex(&bytes) != asset.sha256.to_ascii_lowercase() {
         let _ = std::fs::remove_file(dest);
-        return Err(DAMAGED.into());
+        return Err(tr(DAMAGED).into());
     }
     Ok(())
 }
@@ -130,7 +132,7 @@ pub(crate) fn stage_archive_with(
     remove(&receipt);
     let result = unpack(archive, &staging, &new, kind).and_then(|()| {
         if version_of(&exe_in(&new, kind)).as_deref() != Some(version) {
-            return Err(format!("the downloaded update is not v{version}"));
+            return Err(trf!("the downloaded update is not v{version}", version = version));
         }
         let json = serde_json::json!({ "version": version }).to_string();
         std::fs::write(&receipt, json).map_err(|e| format!("{}: {e}", receipt.display()))
@@ -159,7 +161,7 @@ fn unpack(archive: &Path, staging: &Path, new: &Path, kind: &InstallKind) -> Res
         return unpack_dmg(archive, staging, new);
     }
     if !(name.ends_with(".tar.gz") || name.ends_with(".zip")) {
-        return Err(format!("unsupported update file: {name}"));
+        return Err(trf!("unsupported update file: {name}", name = name));
     }
     run(command(system_tool("tar"))
         .arg("-xf")
@@ -172,7 +174,7 @@ fn unpack(archive: &Path, staging: &Path, new: &Path, kind: &InstallKind) -> Res
         .collect();
     match entries.as_slice() {
         [top] if top.path().is_dir() => std::fs::rename(top.path(), new).map_err(err),
-        _ => Err("unexpected layout in the update archive".into()),
+        _ => Err(tr("unexpected layout in the update archive").into()),
     }
 }
 

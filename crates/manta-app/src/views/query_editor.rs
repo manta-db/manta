@@ -13,6 +13,8 @@
 //! Explain (Ctrl+E) shows the plan of the selection (or the text) instead of rows; Explain
 //! Analyze (Ctrl+Shift+E, PostgreSQL and MySQL) really runs it, read-only, to measure it.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _, popover_frame};
 use std::cell::{Cell, RefCell};
@@ -736,7 +738,7 @@ impl QueryView {
             if self.param_inputs.contains_key(name) {
                 continue;
             }
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder("value"));
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("value")));
             let subscription =
                 cx.subscribe(&input, |this: &mut Self, _, event: &InputEvent, cx| {
                     if let InputEvent::PressEnter { .. } = event {
@@ -962,7 +964,7 @@ impl QueryView {
             let result = match job.await {
                 Ok(result) => result.map_err(|e| e.to_string()),
                 Err(e) if e.is_cancelled() => return,
-                Err(e) => Err(format!("background task failed: {e}")),
+                Err(e) => Err(trf!("background task failed: {err}", err = e)),
             };
             this.update(cx, |view, cx| {
                 view.peeks.finish(0, gen_id, result);
@@ -1126,7 +1128,7 @@ impl QueryView {
                     let result = match job.await {
                         Ok(result) => result.map_err(|e| e.to_string()),
                         Err(e) if e.is_cancelled() => return,
-                        Err(e) => Err(format!("background task failed: {e}")),
+                        Err(e) => Err(trf!("background task failed: {err}", err = e)),
                     };
                     this.update(cx, |view, cx| {
                         if view.generation != generation {
@@ -1201,7 +1203,7 @@ impl QueryView {
             let result = match job.await {
                 Ok(result) => result.map_err(|e| e.to_string()),
                 Err(e) if e.is_cancelled() => return,
-                Err(e) => Err(format!("background task failed: {e}")),
+                Err(e) => Err(trf!("background task failed: {err}", err = e)),
             };
             this.update(cx, |view, cx| {
                 if view.generation != generation {
@@ -1312,7 +1314,7 @@ impl QueryView {
         };
         let sql_trimmed = sql.trim();
         if sql_trimmed.is_empty() {
-            self.status = Some("Write or select SQL first to send to AI Agent".into());
+            self.status = Some(tr("Write or select SQL first to send to AI Agent").into());
             cx.notify();
             return;
         }
@@ -1328,7 +1330,7 @@ impl QueryView {
             self.key.database,
             self.connection_name,
         );
-        self.status = Some("Sent SQL prompt to AI Agent".into());
+        self.status = Some(tr("Sent SQL prompt to AI Agent").into());
         self.status_is_error = false;
         cx.emit(AskAgentSql { prompt });
         cx.notify();
@@ -1462,12 +1464,9 @@ impl QueryView {
             self.error = Some((
                 tab,
                 if !features.supports_explain {
-                    format!("Explain is not supported for {}.", engine_label(self.engine))
+                    trf!("Explain is not supported for {engine}.", engine = engine_label(self.engine))
                 } else {
-                    format!(
-                        "Explain Analyze is not supported for {}.",
-                        engine_label(self.engine)
-                    )
+                    trf!("Explain Analyze is not supported for {engine}.", engine = engine_label(self.engine))
                 },
             ));
             self.bottom.switch_tab(tab);
@@ -1504,7 +1503,7 @@ impl QueryView {
             let result = match job.await {
                 Ok(result) => result,
                 Err(e) if e.is_cancelled() => return,
-                Err(e) => Err(format!("background task failed: {e}")),
+                Err(e) => Err(trf!("background task failed: {err}", err = e)),
             };
             this.update(cx, |view, cx| {
                 if view.generation != generation {
@@ -1595,7 +1594,7 @@ impl QueryView {
         let tab = self.plan_tab;
         let panel = cx.new(|cx| PlanPanel::new(history, tab, cx));
         let copied = cx.subscribe(&panel, |this, _, _: &PlanCopied, cx| {
-            this.status = Some("Plan copied".into());
+            this.status = Some(tr("Plan copied").into());
             cx.notify();
         });
         self.plan = Some((panel, copied));
@@ -1686,7 +1685,7 @@ impl QueryView {
             self.generation += 1;
             // A cancelled run is in the history too (often the slow one to come back to).
             self.record(Outcome::Error("Cancelled".into()), None, cx);
-            self.status = Some("Cancelled".into());
+            self.status = Some(tr("Cancelled").into());
             cx.notify();
         }
     }
@@ -1710,7 +1709,7 @@ impl QueryView {
                 })
             });
             if let Some(name) = name {
-                self.status = Some(format!("Saved “{name}”"));
+                self.status = Some(trf!("Saved “{name}”", name = name));
                 cx.notify();
                 return;
             }
@@ -1727,7 +1726,7 @@ impl QueryView {
         match atomic_write_bytes(&path, sql.as_bytes()) {
             Ok(()) => {
                 self.error = None;
-                self.status = Some(format!("Saved to {name}"));
+                self.status = Some(trf!("Saved to {file}", file = name));
                 if self.file.as_ref() != Some(&path) {
                     self.file = Some(path.clone());
                     cx.emit(FileLinked(path));
@@ -1737,7 +1736,7 @@ impl QueryView {
                 self.last_error_is_query = false;
                 self.error = Some((
                     self.bottom.active_tab,
-                    format!("Could not save {name}: {err}"),
+                    trf!("Could not save {file}: {err}", file = name, err = err),
                 ))
             }
         }
@@ -1769,7 +1768,7 @@ impl QueryView {
                 Ok(Err(err)) => {
                     this.error = Some((
                         this.bottom.active_tab,
-                        format!("Could not open the save dialog: {err}"),
+                        trf!("Could not open the save dialog: {err}", err = err),
                     ));
                     cx.notify();
                 }
@@ -1787,7 +1786,7 @@ impl QueryView {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Open SQL file".into()),
+            prompt: Some(tr("Open SQL file").into()),
         });
         let bg = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -1797,7 +1796,7 @@ impl QueryView {
                     this.update(cx, |this, cx| {
                         this.error = Some((
                             this.bottom.active_tab,
-                            format!("Could not open the file picker: {err}"),
+                            trf!("Could not open the file picker: {err}", err = err),
                         ));
                         cx.notify();
                     })
@@ -1843,7 +1842,7 @@ impl QueryView {
 
     fn start_naming(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.naming.is_none() {
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Name this query"));
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Name this query")));
             let subscription = cx.subscribe_in(
                 &input,
                 window,
@@ -1878,7 +1877,7 @@ impl QueryView {
         match saved {
             Ok(id) => {
                 self.saved = Some(id.clone());
-                self.status = Some(format!("Saved “{name}”"));
+                self.status = Some(trf!("Saved “{name}”", name = name));
                 self.close_naming(window, cx);
                 cx.emit(LinkedSaved { id, name });
             }
@@ -1931,7 +1930,7 @@ impl QueryView {
                             file: None,
                         }),
                         DrawerEvent::Copied => {
-                            this.status = Some("Query copied".into());
+                            this.status = Some(tr("Query copied").into());
                             cx.notify();
                         }
                     },
@@ -2054,7 +2053,7 @@ impl QueryView {
                 .border_color(rgb(p.border))
                 .type_role(TypeRole::Body)
                 .font_weight(FontWeight::MEDIUM)
-                .child(div().text_color(rgb(p.muted)).child("Parameters"))
+                .child(div().text_color(rgb(p.muted)).child(tr("Parameters")))
                 .children(self.params.iter().filter_map(|name| {
                     let (input, _) = self.param_inputs.get(name)?;
                     Some(
@@ -2081,19 +2080,17 @@ impl QueryView {
         // The menus' actions go to the editor, inside this tab's key context.
         let run_menu_target = self.editor.focus_handle(cx);
         let run_button: AnyElement = if self.running.is_some() {
-            ghost_button("query-cancel", "Cancel", Some(IconName::Square))
+            ghost_button("query-cancel", tr("Cancel"), Some(IconName::Square))
                 .flex_none()
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx)))
                 .into_any_element()
         } else {
             MantaButton::new("query-run")
-                .label("Run")
+                .label(tr("Run"))
                 .icon(Icon::new(IconName::Play))
                 .primary()
                 .size(ButtonSize::Regular)
-                .tooltip(format!(
-                    "Run selection or statement at cursor ({RUN_SHORTCUT})"
-                ))
+                .tooltip(trf!("Run selection or statement at cursor ({shortcut})", shortcut = RUN_SHORTCUT))
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.reclaim_focus(window, cx);
                     this.run(cx)
@@ -2101,10 +2098,10 @@ impl QueryView {
                 .split(move |menu, _, _| {
                     menu.action_context(run_menu_target.clone())
                         .menu(
-                            format!("Run statement ({RUN_SHORTCUT})"),
+                            trf!("Run statement ({shortcut})", shortcut = RUN_SHORTCUT),
                             Box::new(RunQuery),
                         )
-                        .menu(format!("Run all ({RUN_ALL_SHORTCUT})"), Box::new(RunAllQueries))
+                        .menu(trf!("Run all ({shortcut})", shortcut = RUN_ALL_SHORTCUT), Box::new(RunAllQueries))
                 })
                 .into_any_element()
         };
@@ -2113,11 +2110,11 @@ impl QueryView {
         let can_explain = features.supports_explain;
         let can_analyze = features.supports_explain_analyze;
         let explain = MantaButton::new("query-explain-main")
-            .label("Explain")
+            .label(tr("Explain"))
             .icon(Icon::new(IconName::ListTree))
             .ghost()
             .size(ButtonSize::Regular)
-            .tooltip("Show the plan (Explain ▾ for Explain Analyze)")
+            .tooltip(tr("Show the plan (Explain ▾ for Explain Analyze)"))
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.reclaim_focus(window, cx);
                 this.explain(false, cx)
@@ -2126,29 +2123,29 @@ impl QueryView {
             // Open to the right, under the button, not over the database column.
             .split(move |menu, _, _| {
                 menu.action_context(menu_target.clone())
-                    .menu("Explain", Box::new(ExplainQuery))
+                    .menu(tr("Explain"), Box::new(ExplainQuery))
                     .menu_with_disabled(
-                        "Explain Analyze",
+                        tr("Explain Analyze"),
                         Box::new(ExplainAnalyzeQuery),
                         !can_analyze,
                     )
                     .separator()
-                    .label("Analyze runs the query (read-only) to measure it")
+                    .label(tr("Analyze runs the query (read-only) to measure it"))
             });
-        let format_btn = ghost_button("query-format", "Format", Some(IconName::BroomSparkles))
+        let format_btn = ghost_button("query-format", tr("Format"), Some(IconName::BroomSparkles))
             .flex_none()
-            .tooltip(format!("Format SQL ({FORMAT_SHORTCUT})"))
+            .tooltip(trf!("Format SQL ({shortcut})", shortcut = FORMAT_SHORTCUT))
             .disabled(self.running.is_some())
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.format_editor(window, cx)
             }));
         let save_target = self.editor.focus_handle(cx);
         let save_tooltip = match &self.file {
-            Some(path) => format!("Save to {} ({SAVE_SHORTCUT})", file_label(path)),
-            None => format!("Save query ({SAVE_SHORTCUT})"),
+            Some(path) => trf!("Save to {file} ({shortcut})", file = file_label(path), shortcut = SAVE_SHORTCUT),
+            None => trf!("Save query ({shortcut})", shortcut = SAVE_SHORTCUT),
         };
         let save = MantaButton::new("query-save")
-            .label("Save")
+            .label(tr("Save"))
             .icon(Icon::new(IconName::Save))
             .ghost()
             .size(ButtonSize::Regular)
@@ -2156,23 +2153,23 @@ impl QueryView {
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.save(window, cx)))
             .split(move |menu, _, _| {
                 menu.action_context(save_target.clone())
-                    .menu("Save to File…", Box::new(SaveQueryToFile))
-                    .menu("Open SQL File…", Box::new(OpenSqlFile))
+                    .menu(tr("Save to File…"), Box::new(SaveQueryToFile))
+                    .menu(tr("Open SQL File…"), Box::new(OpenSqlFile))
             });
         let readable = self.export_sql().is_some() && !self.result_is_explain;
         let can_export = self.can_export();
-        let export = ghost_button("query-export", "Export", Some(IconName::Download))
+        let export = ghost_button("query-export", tr("Export"), Some(IconName::Download))
             .flex_none()
             .disabled(!can_export)
             .when(!readable && self.running.is_none(), |b| {
-                b.tooltip("Only read results can be exported")
+                b.tooltip(tr("Only read results can be exported"))
             })
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_export(window, cx)));
         let columns_popover = render_columns_popover_button(self, "query", 800.0, cx);
         let inspector_toggle = icon_button(
             "query-toggle-inspector",
             IconName::PanelRight,
-            "Toggle Inspector (Space)",
+            tr("Toggle Inspector (Space)"),
         )
         .flex_none()
         .selected(self.grid.inspector_open)
@@ -2215,13 +2212,13 @@ impl QueryView {
         let inspector_open = self.grid.inspector_open;
         let vim_on = self.vim_enabled;
         let weak_more = cx.entity().downgrade();
-        let more_menu = icon_button("query-more-actions", IconName::Ellipsis, "More actions")
+        let more_menu = icon_button("query-more-actions", IconName::Ellipsis, tr("More actions"))
             .flex_none()
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, window, cx| {
                 if overflow_run {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        MenuItem::new(if is_running { "Cancel" } else { "Run" })
+                        MenuItem::new(if is_running { tr("Cancel") } else { tr("Run") })
                             .icon(if is_running { IconName::Square } else { IconName::Play })
                             .on_click(move |_, window, cx| {
                                 w.update(cx, |this, cx| {
@@ -2238,10 +2235,10 @@ impl QueryView {
                 }
                 if overflow_explain {
                     let w_sub = weak_more.clone();
-                    menu = menu.submenu("Explain", window, cx, move |sub, _, _| {
+                    menu = menu.submenu(tr("Explain"), window, cx, move |sub, _, _| {
                         let w_plain = w_sub.clone();
                         let w_analyze = w_sub.clone();
-                        sub.item(MenuItem::new("Explain").on_click(move |_, window, cx| {
+                        sub.item(MenuItem::new(tr("Explain")).on_click(move |_, window, cx| {
                             w_plain
                                 .update(cx, |this, cx| {
                                     this.reclaim_focus(window, cx);
@@ -2250,7 +2247,7 @@ impl QueryView {
                                 .ok();
                         }))
                         .item(
-                            MenuItem::new("Explain Analyze")
+                            MenuItem::new(tr("Explain Analyze"))
                                 .disabled(!can_analyze)
                                 .on_click(move |_, window, cx| {
                                     w_analyze
@@ -2272,7 +2269,7 @@ impl QueryView {
                 if overflow_format {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        MenuItem::new("Format SQL")
+                        MenuItem::new(tr("Format SQL"))
                             .icon(IconName::BroomSparkles)
                             .disabled(is_running)
                             .on_click(move |_, window, cx| {
@@ -2287,20 +2284,20 @@ impl QueryView {
                     let w_open_file = weak_more.clone();
                     menu = menu
                         .item(
-                            MenuItem::new("Save")
+                            MenuItem::new(tr("Save"))
                                 .icon(IconName::Save)
                                 .on_click(move |_, window, cx| {
                                     w_save.update(cx, |this, cx| this.save(window, cx)).ok();
                                 }),
                         )
-                        .item(MenuItem::new("Save to File…").on_click(
+                        .item(MenuItem::new(tr("Save to File…")).on_click(
                             move |_, window, cx| {
                                 w_save_file
                                     .update(cx, |this, cx| this.save_to_file(window, cx))
                                     .ok();
                             },
                         ))
-                        .item(MenuItem::new("Open SQL File…").on_click(
+                        .item(MenuItem::new(tr("Open SQL File…")).on_click(
                             move |_, window, cx| {
                                 w_open_file
                                     .update(cx, |this, cx| this.open_file(window, cx))
@@ -2311,7 +2308,7 @@ impl QueryView {
                 if overflow_export {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        MenuItem::new("Export…")
+                        MenuItem::new(tr("Export…"))
                             .icon(IconName::Download)
                             .disabled(!can_export)
                             .on_click(move |_, window, cx| {
@@ -2322,7 +2319,7 @@ impl QueryView {
                 if overflow_inspector {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        MenuItem::new("Inspector")
+                        MenuItem::new(tr("Inspector"))
                             .icon(IconName::PanelRight)
                             .checked(inspector_open)
                             .on_click(move |_, window, cx| {
@@ -2339,7 +2336,7 @@ impl QueryView {
                 let w_density = weak_more.clone();
                 let w_vim = weak_more.clone();
                 menu.item(
-                    MenuItem::new("Vim Mode")
+                    MenuItem::new(tr("Vim Mode"))
                         .checked(vim_on)
                         .on_click(move |_, window, cx| {
                             w_vim
@@ -2348,7 +2345,7 @@ impl QueryView {
                         }),
                 )
                 .item(
-                    MenuItem::new("Compact Rows")
+                    MenuItem::new(tr("Compact Rows"))
                         .checked(density == GridDensity::Compact)
                         .on_click(move |_, _, cx| {
                             w_density
@@ -2362,7 +2359,7 @@ impl QueryView {
         let ai_menu = ghost_button("query-ai-menu", "AI", Some(IconName::Bot))
             .flex_none()
             .dropdown_caret(true)
-            .tooltip("Ask AI Agent to explain, optimize, or fix SQL")
+            .tooltip(tr("Ask AI Agent to explain, optimize, or fix SQL"))
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
                 ai_prompt_items(menu, &weak_ai, has_error)
             });
@@ -2377,7 +2374,7 @@ impl QueryView {
             ghost_button("query-vim-toggle", vim_label, None)
                 .flex_none()
                 .selected(true)
-                .tooltip("Vim keybindings active (click or use … menu to disable)")
+                .tooltip(tr("Vim keybindings active (click or use … menu to disable)"))
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.toggle_vim_mode(window, cx);
                 }))
@@ -2418,10 +2415,10 @@ impl QueryView {
                     cx.listener(|this, _: &CloseOverlay, window, cx| this.close_naming(window, cx)),
                 )
                 .child(div().w(px(200.)).child(Input::new(input).manta_input(InputSize::Regular)))
-                .child(primary_button("query-save-confirm", "Save", None).on_click(
+                .child(primary_button("query-save-confirm", tr("Save"), None).on_click(
                     cx.listener(|this, _: &ClickEvent, window, cx| this.confirm_name(window, cx)),
                 ))
-                .child(ghost_button("query-save-cancel", "Cancel", None).on_click(
+                .child(ghost_button("query-save-cancel", tr("Cancel"), None).on_click(
                     cx.listener(|this, _: &ClickEvent, window, cx| this.close_naming(window, cx)),
                 ))
                 .when_some(self.name_error.clone(), |d, err| {
@@ -2511,10 +2508,10 @@ impl QueryView {
                                     div()
                                         .type_role(TypeRole::Micro)
                                         .text_color(rgb(p.muted))
-                                        .child(format!("{} documents (JSON)", flat.raw_docs.len())),
+                                        .child(trf!("{count} documents (JSON)", count = flat.raw_docs.len())),
                                 )
                                 .child(
-                                    ghost_button("query-doc-json-copy", "Copy JSON", Some(IconName::Copy))
+                                    ghost_button("query-doc-json-copy", tr("Copy JSON"), Some(IconName::Copy))
                                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 copy_text.clone(),
@@ -2570,9 +2567,9 @@ impl QueryView {
             self.status.as_deref(),
         );
         let (max_icon, max_tip) = if self.bottom.results_maximized {
-            (IconName::Minimize2, "Restore editor and results split")
+            (IconName::Minimize2, tr("Restore editor and results split"))
         } else {
-            (IconName::Maximize2, "Maximize results pane")
+            (IconName::Maximize2, tr("Maximize results pane"))
         };
         let chart_has_data = self
             .chart
@@ -2597,7 +2594,7 @@ impl QueryView {
             .child(
                 section_tab_item(
                     "query-tab-results",
-                    "Results",
+                    tr("Results"),
                     row_count,
                     false,
                     active == QueryBottomTab::Results,
@@ -2619,7 +2616,7 @@ impl QueryView {
             .child(
                 section_tab_item(
                     "query-tab-charts",
-                    "Charts",
+                    tr("Charts"),
                     None,
                     chart_has_data,
                     active == QueryBottomTab::Charts,
@@ -2633,7 +2630,7 @@ impl QueryView {
             .child(
                 section_tab_item(
                     "query-tab-map",
-                    "Map",
+                    tr("Map"),
                     None,
                     map_has_data,
                     active == QueryBottomTab::Map,
@@ -2648,7 +2645,7 @@ impl QueryView {
                 d.child(
                     section_tab_item(
                         "query-tab-explain",
-                        "Explain",
+                        tr("Explain"),
                         None,
                         self.plan.is_some(),
                         active == QueryBottomTab::Explain,
@@ -2663,7 +2660,7 @@ impl QueryView {
             .child(
                 section_tab_item(
                     "query-tab-history",
-                    "History",
+                    tr("History"),
                     None,
                     false,
                     active == QueryBottomTab::History,
@@ -2680,8 +2677,8 @@ impl QueryView {
                         segmented_switch(
                             &p,
                             [
-                                (DocumentViewMode::Table, "Table"),
-                                (DocumentViewMode::Tree, "Tree"),
+                                (DocumentViewMode::Table, tr("Table")),
+                                (DocumentViewMode::Tree, tr("Tree")),
                                 (DocumentViewMode::Json, "JSON"),
                             ]
                             .into_iter()
@@ -2774,7 +2771,7 @@ impl QueryView {
             });
 
         let summary_active = active == ScriptResultTab::Summary;
-        let summary_label = format!("Summary ({} stmts)", self.script_outcomes.len());
+        let summary_label = trf!("Summary ({count} stmts)", count = self.script_outcomes.len());
         let summary_pill = div()
             .id("query-script-res-summary")
             .flex_none()
@@ -2849,19 +2846,22 @@ impl QueryView {
                     .type_role(TypeRole::GroupLabel)
                     .text_color(rgb(p.muted))
                     .child(div().w(ui_rem(36.)).child("#"))
-                    .child(div().flex_1().min_w_0().child("Statement"))
-                    .child(div().w(ui_rem(130.)).child("Outcome"))
-                    .child(div().w(ui_rem(72.)).text_right().child("Time")),
+                    .child(div().flex_1().min_w_0().child(tr("Statement")))
+                    .child(div().w(ui_rem(130.)).child(tr("Outcome")))
+                    .child(div().w(ui_rem(72.)).text_right().child(tr("Duration"))),
             )
             .children(self.script_outcomes.iter().enumerate().map(|(idx, entry)| {
                 let has_rows = entry.outcome.result.is_some();
                 let outcome_text = if let Some(r) = &entry.outcome.result {
-                    let word = if r.rows.len() == 1 { "row" } else { "rows" };
-                    format!("{} {word}", r.rows.len())
+                    match r.rows.len() {
+                        1 => tr("1 row").to_string(),
+                        n => trf!("{n} rows", n = n),
+                    }
                 } else {
-                    let n = entry.outcome.rows_affected;
-                    let word = if n == 1 { "row" } else { "rows" };
-                    format!("{n} {word} affected")
+                    match entry.outcome.rows_affected {
+                        1 => tr("1 row affected").to_string(),
+                        n => trf!("{n} rows affected", n = n),
+                    }
                 };
                 let row_bg = if idx % 2 == 1 { p.zebra } else { p.bg };
                 div()
@@ -2927,7 +2927,7 @@ impl QueryView {
                         ScriptResultTab::Summary => self.render_script_summary(&p, cx),
                         ScriptResultTab::ResultSet(_) => match &self.bottom.result {
                             Some(result) if result.columns.is_empty() => {
-                                empty_state(&p, "No columns").into_any_element()
+                                empty_state(&p, tr("No columns")).into_any_element()
                             }
                             Some(_) => self.render_result_body(window, cx),
                             None => self.render_script_summary(&p, cx),
@@ -2946,7 +2946,7 @@ impl QueryView {
                 } else {
                     match &self.bottom.result {
                         Some(result) if result.columns.is_empty() => {
-                            empty_state(&p, "No columns").into_any_element()
+                            empty_state(&p, tr("No columns")).into_any_element()
                         }
                         Some(_) => self.render_result_body(window, cx),
                         None => div().into_any_element(),
@@ -2955,13 +2955,13 @@ impl QueryView {
             }
             QueryBottomTab::Charts => match &self.chart {
                 Some((panel, _)) if !self.result_is_explain => panel.clone().into_any_element(),
-                _ => empty_state(&p, "Run a query to visualize results as charts").into_any_element(),
+                _ => empty_state(&p, tr("Run a query to visualize results as charts")).into_any_element(),
             },
             QueryBottomTab::Map => match &self.map_panel {
                 Some(panel) if !self.result_is_explain => panel.clone().into_any_element(),
                 _ => empty_state(
                     &p,
-                    "Run a query with WKT, GeoJSON, or lat/lng columns to visualize on the map",
+                    tr("Run a query with WKT, GeoJSON, or lat/lng columns to visualize on the map"),
                 )
                 .into_any_element(),
             },
@@ -2972,7 +2972,7 @@ impl QueryView {
                     .as_ref()
                     .is_some_and(|(tab, _)| *tab == QueryBottomTab::Explain) =>
                 {
-                    empty_state(&p, "Run Explain to inspect the query plan").into_any_element()
+                    empty_state(&p, tr("Run Explain to inspect the query plan")).into_any_element()
                 }
                 None => div().into_any_element(),
             },
@@ -3011,7 +3011,8 @@ impl ResultGridHost for QueryView {
     }
 
     fn on_grid_status(&mut self, msg: String, cx: &mut Context<Self>) {
-        if msg == "Copied" {
+        let copied = msg == "Copied" || msg == tr("Copied");
+        if copied {
             self.copied_seq = self.copied_seq.wrapping_add(1);
             let seq = self.copied_seq;
             self.copied_feedback = true;
@@ -3028,7 +3029,7 @@ impl ResultGridHost for QueryView {
             .detach();
         }
         if !self.shows_results_footer() {
-            self.status = Some(msg);
+            self.status = Some(if copied { tr("Copied").to_string() } else { msg });
         }
         cx.notify();
     }
@@ -3268,22 +3269,22 @@ impl Render for QueryView {
                 } else {
                     self.grid.effective_grid_viewport_px(window)
                 };
-                let copied = self.copied_feedback.then_some("Copied");
+                let copied = self.copied_feedback.then_some(tr("Copied"));
                 let limit_pref = current_ui_prefs(cx).query_row_limit;
                 let weak_lim = cx.entity().downgrade();
                 let limit_picker = ghost_button(
                     "query-row-limit-picker",
-                    format!("Limit: {}", limit_pref.label()),
+                    trf!("Limit: {limit}", limit = limit_pref.label()),
                     None,
                 )
                 .flex_none()
                 .dropdown_caret(true)
-                .tooltip("Maximum rows fetched per query")
+                .tooltip(tr("Maximum rows fetched per query"))
                 .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut m, _, _| {
                     for preset in manta_app::ui::prefs::QueryRowLimit::ALL {
                         let w = weak_lim.clone();
                         m = m.item(
-                            MenuItem::new(format!("{} rows", preset.label()))
+                            MenuItem::new(trf!("{n} rows", n = preset.label()))
                                 .checked(preset == limit_pref)
                                 .on_click(move |_, _, cx| {
                                     save_ui_prefs(cx, move |p| p.query_row_limit = preset);
@@ -3424,7 +3425,7 @@ fn ai_prompt_items(menu: Menu, weak_ai: &WeakEntity<QueryView>, has_error: bool)
     let w_opt = weak_ai.clone();
     let w_fix = weak_ai.clone();
     menu.item(
-        MenuItem::new("Explain SQL")
+        MenuItem::new(tr("Explain SQL"))
             .icon(IconName::Bot)
             .on_click(move |_, _, cx| {
                 w_exp
@@ -3435,7 +3436,7 @@ fn ai_prompt_items(menu: Menu, weak_ai: &WeakEntity<QueryView>, has_error: bool)
             }),
     )
     .item(
-        MenuItem::new("Optimize SQL")
+        MenuItem::new(tr("Optimize SQL"))
             .icon(IconName::BroomSparkles)
             .on_click(move |_, _, cx| {
                 w_opt
@@ -3449,7 +3450,7 @@ fn ai_prompt_items(menu: Menu, weak_ai: &WeakEntity<QueryView>, has_error: bool)
             }),
     )
     .item(
-        MenuItem::new("Fix Error")
+        MenuItem::new(tr("Fix Error"))
             .icon(IconName::TriangleAlert)
             .disabled(!has_error)
             .on_click(move |_, _, cx| {
@@ -3496,9 +3497,12 @@ fn script_result_pill_label(entry: &ScriptResultEntry) -> String {
         .result
         .as_ref()
         .map_or(0, |r| r.rows.len());
-    let row_word = if rows == 1 { "row" } else { "rows" };
+    let rows = match rows {
+        1 => tr("1 row").to_string(),
+        n => trf!("{n} rows", n = n),
+    };
     format!(
-        "#{} {} ({rows} {row_word} · {} ms)",
+        "#{} {} ({rows} · {} ms)",
         entry.outcome.index, preview, entry.outcome.execution_time_ms
     )
 }
@@ -3508,9 +3512,8 @@ fn shows_results_footer(active_tab: QueryBottomTab, has_result: bool) -> bool {
 }
 
 fn is_run_summary_status(status: &str) -> bool {
-    status.bytes().next().is_some_and(|b| b.is_ascii_digit())
-        && status.contains(" · ")
-        && status.contains(" ms")
+    // Only the separator and the numbers are the same in every language.
+    status.contains(" · ") && status.bytes().any(|b| b.is_ascii_digit())
 }
 
 fn bottom_sub_strip_status(
@@ -3519,7 +3522,7 @@ fn bottom_sub_strip_status(
     status: Option<&str>,
 ) -> Option<String> {
     if running {
-        Some("Running…".to_string())
+        Some(tr("Running…").to_string())
     } else if show_results_footer {
         status
             .filter(|s| !is_run_summary_status(s))

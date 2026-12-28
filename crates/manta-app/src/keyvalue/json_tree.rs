@@ -1,6 +1,8 @@
 //! The parts of a JSON document, for a tree that is edited in place. An edit replaces only the
 //! text of its part: `serde_json::Value` would also change numbers elsewhere in the document.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
@@ -129,12 +131,12 @@ impl JsonTree {
         let node = &self.nodes[ix];
         let mut new = String::new();
         if node.kind == JsonKind::Object {
-            let key = key.ok_or("A field needs a name.")?;
+            let key = key.ok_or(tr("A field needs a name."))?;
             if self
                 .children(ix)
                 .any(|child| self.nodes[child].label == key)
             {
-                return Err("This name is already there.".into());
+                return Err(tr("This name is already there.").into());
             }
             new = serde_json::Value::from(key).to_string() + ":";
         }
@@ -267,7 +269,7 @@ impl JsonTree {
 fn check(text: &str) -> Result<(), String> {
     serde_json::from_str::<IgnoredAny>(text)
         .map(drop)
-        .map_err(|e| format!("This is not valid JSON: {e}."))
+        .map_err(|e| trf!("This is not valid JSON: {err}.", err = e))
 }
 
 #[cfg(test)]

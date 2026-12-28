@@ -1,5 +1,7 @@
 //! Shared body for inline row-detail FK peeks and the Ctrl/Cmd+Enter peek popover.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use manta_app::ui::button::MantaButton;
 use gpui_kit::component::Selectable;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -24,13 +26,13 @@ pub fn peek_body(
             div()
                 .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
-                .child("Loading…"),
+                .child(tr("Loading…")),
         ),
         PeekState::Missing => body.child(
             div()
                 .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
-                .child(format!("No matching row in {table}")),
+                .child(trf!("No matching row in {table}", table = table)),
         ),
         PeekState::Failed(err) => body.child(
             div()
@@ -107,7 +109,7 @@ pub fn peek_popover_card(
                 .justify_between()
                 .child(
                     MantaButton::new("fk-peek-open-tab")
-                        .label("Open in new tab")
+                        .label(tr("Open in new tab"))
                         .ghost()
                         .on_click(on_open_tab),
                 )

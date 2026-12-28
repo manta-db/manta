@@ -2,6 +2,8 @@
 //! runs of this database under day headers (newest first, loaded a page at a time); on the
 //! right the selected run's whole SQL, its details and Load.
 
+use manta_app::i18n::tr;
+use manta_app::trf;
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use chrono::Local;
@@ -124,7 +126,7 @@ impl HistoryDrawer {
                 .soft_wrap(true)
                 .line_number(false)
         });
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search history"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Search history")));
         let list = ListState::new(0, ListAlignment::Top, px(200.));
         let this = cx.entity().downgrade();
         list.set_scroll_handler(move |event, _, cx| {
@@ -547,7 +549,7 @@ impl HistoryDrawer {
                                     .min_w_0()
                                     .truncate()
                                     .when(failed, |d| d.text_color(rgb(p.danger)))
-                                    .child(outcome_text(&run.outcome)),
+                                    .child(own_error(outcome_text(&run.outcome))),
                             )
                             .when_some(source_tag(run.source), |d, tag| {
                                 d.child(
@@ -771,7 +773,7 @@ impl HistoryDrawer {
                 div()
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
-                    .child("Local history only"),
+                    .child(tr("Local history only")),
             );
 
         let cur = &self.insights.current;
@@ -841,42 +843,42 @@ impl HistoryDrawer {
             .border_b_1()
             .border_color(rgb(p.border))
             .child(stat_card(
-                "RUNS",
-                format!("{} ({} unique)", cur.total_runs, cur.unique_queries),
+                tr("RUNS"),
+                trf!("{total} ({unique} unique)", total = cur.total_runs, unique = cur.unique_queries),
                 prev.and_then(|pr| fmt_period_delta_pct(pr.total_runs as f64, cur.total_runs as f64)),
                 false,
             ))
             .child(stat_card(
-                "ERROR RATE",
+                tr("ERROR RATE"),
                 format!("{:.1}% ({})", cur.error_rate_pct(), cur.error_runs),
                 prev.and_then(|pr| fmt_period_delta_pct(pr.error_rate_pct(), cur.error_rate_pct())),
                 true,
             ))
             .child(stat_card(
-                "AVG DURATION",
+                tr("AVG DURATION"),
                 fmt_duration(cur.avg_ms.round() as u64),
                 prev.and_then(|pr| fmt_period_delta_pct(pr.avg_ms, cur.avg_ms)),
                 true,
             ))
             .child(stat_card(
-                "P95 DURATION",
+                tr("P95 DURATION"),
                 fmt_duration(cur.p95_ms),
                 prev.and_then(|pr| fmt_period_delta_pct(pr.p95_ms as f64, cur.p95_ms as f64)),
                 true,
             ));
 
         let body: AnyElement = if !self.insights_loaded {
-            empty_state(&p, "Loading query insights…").into_any_element()
+            empty_state(&p, tr("Loading query insights…")).into_any_element()
         } else if let Some(err) = self.insights_error.clone() {
             manta_app::ui::components::error_state(
-                format!("Could not compute query insights: {err}"),
+                trf!("Could not compute query insights: {err}", err = err),
                 "insights-retry",
                 cx.listener(|this, _: &ClickEvent, _, cx| this.reload_insights(cx)),
                 cx,
             )
             .into_any_element()
         } else if self.insights.groups.is_empty() {
-            empty_state(&p, "No recorded runs in this period").into_any_element()
+            empty_state(&p, tr("No recorded runs in this period")).into_any_element()
         } else {
             div()
                 .id("insights-list")
@@ -934,7 +936,7 @@ impl HistoryDrawer {
                                         }),
                                 )
                                 .child(
-                                    ghost_button(("insight-load", i), "Load", None)
+                                    ghost_button(("insight-load", i), tr("Load"), None)
                                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                                             cx.stop_propagation();
                                             cx.emit(DrawerEvent::Load(sample_for_load.clone()));
@@ -944,7 +946,7 @@ impl HistoryDrawer {
                                     icon_button(
                                         ("insight-copy", i),
                                         IconName::Copy,
-                                        "Copy latest SQL",
+                                        tr("Copy latest SQL"),
                                     )
                                     .size(ButtonSize::IconSm)
                                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
@@ -965,10 +967,10 @@ impl HistoryDrawer {
                                 .gap_y_0p5()
                                 .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
-                                .child(format!("{} runs", g.run_count))
-                                .child(format!("avg {}", fmt_duration(g.avg_ms.round() as u64)))
-                                .child(format!("p95 {}", fmt_duration(g.p95_ms)))
-                                .child(format!("total {}", fmt_duration(g.total_ms)))
+                                .child(trf!("{count} runs", count = g.run_count))
+                                .child(trf!("avg {duration}", duration = fmt_duration(g.avg_ms.round() as u64)))
+                                .child(trf!("p95 {duration}", duration = fmt_duration(g.p95_ms)))
+                                .child(trf!("total {duration}", duration = fmt_duration(g.total_ms)))
                                 .when(g.error_count > 0, |d| {
                                     d.child(
                                         div()
@@ -976,19 +978,15 @@ impl HistoryDrawer {
                                             .corner_sm()
                                             .text_color(rgb(p.danger))
                                             .bg(rgb(composite(p.danger, 0.14, p.panel)))
-                                            .child(format!(
-                                                "{} errors ({:.0}%)",
-                                                g.error_count,
-                                                g.error_rate_pct()
-                                            )),
+                                            .child(trf!("{count} errors ({percent}%)", count = g.error_count, percent = format!("{:.0}", g.error_rate_pct()))),
                                     )
                                 })
                                 .when_some(delta, |d, pct| {
                                     let color = if pct > 0 { p.danger } else { p.success };
                                     let label = if pct > 0 {
-                                        format!("+{pct}% vs prev")
+                                        trf!("+{percent}% vs prev", percent = pct)
                                     } else {
-                                        format!("{pct}% vs prev")
+                                        trf!("{percent}% vs prev", percent = pct)
                                     };
                                     d.child(
                                         div()
@@ -1001,19 +999,16 @@ impl HistoryDrawer {
                                     )
                                 }),
                         )
-                        .when_some(g.last_error.as_ref(), |d, err| {
+                        .when_some(g.last_error.clone().map(own_error), |d, err| {
                             d.child(
                                 div()
                                     .when(!expanded, |d| d.truncate())
                                     .type_role(TypeRole::Secondary)
                                     .text_color(rgb(p.danger))
                                     .child(if expanded {
-                                        format!("Last error: {err}")
+                                        trf!("Last error: {err}", err = err)
                                     } else {
-                                        format!(
-                                            "Last error: {}",
-                                            err.lines().next().unwrap_or(err)
-                                        )
+                                        trf!("Last error: {err}", err = err.lines().next().unwrap_or(&err))
                                     }),
                             )
                         })
@@ -1039,16 +1034,16 @@ impl HistoryDrawer {
         }
         if self.listing.runs().is_empty() {
             if let Some(error) = &self.load_error {
-                return empty_state(&p, format!("Cannot read the history: {error}"))
+                return empty_state(&p, trf!("Cannot read the history: {err}", err = error))
                     .into_any_element();
             }
             let default = self.choices == FilterChoices::default();
             return empty_state(
                 &p,
                 if default {
-                    "Runs from this database show up here"
+                    tr("Runs from this database show up here")
                 } else {
-                    "No run matches"
+                    tr("No run matches")
                 },
             )
             .into_any_element();
@@ -1069,7 +1064,7 @@ impl HistoryDrawer {
                 let list = self.list_focus.clone();
                 window.defer(cx, move |window, cx| list.focus(window, cx));
             }
-            return empty_state(&p, "Select a run to see it whole").into_any_element();
+            return empty_state(&p, tr("Select a run to see it whole")).into_any_element();
         };
         if self.shown != Some(run.id) {
             self.shown = Some(run.id);
@@ -1082,10 +1077,10 @@ impl HistoryDrawer {
             run.database.clone()
         } else {
             let connection = self.history.read(cx).connection_name(&run);
-            format!("from {connection} · {}", run.database)
+            trf!("from {connection} · {database}", connection = connection, database = run.database)
         };
         let (result, failed) = match &run.outcome {
-            Outcome::Error(message) => (message.clone(), true),
+            Outcome::Error(message) => (own_error(message.clone()), true),
             outcome => (outcome_text(outcome), false),
         };
         let row = |label: &'static str, value: Div| {
@@ -1134,11 +1129,11 @@ impl HistoryDrawer {
                     .flex()
                     .flex_col()
                     .gap_0p5()
-                    .child(row("Database", div().child(database)))
-                    .child(row("Ran", div().child(full_time(run.at_ms, &Local))))
-                    .child(row("Duration", div().child(fmt_duration(run.duration_ms))))
+                    .child(row(tr("Database"), div().child(database)))
+                    .child(row(tr("Ran"), div().child(full_time(run.at_ms, &Local))))
+                    .child(row(tr("Duration"), div().child(fmt_duration(run.duration_ms))))
                     .child(row(
-                        "Result",
+                        tr("Result"),
                         div()
                             .when(failed, |d| d.text_color(rgb(p.danger)))
                             .child(result),
@@ -1150,17 +1145,17 @@ impl HistoryDrawer {
                     .flex()
                     .flex_wrap()
                     .gap_1p5()
-                    .child(primary_button("history-load", "Load ↵", None).on_click(
+                    .child(primary_button("history-load", tr("Load ↵"), None).on_click(
                         cx.listener(|this, _: &ClickEvent, _, cx| this.load_selected(cx)),
                     ))
                     .child(
                         ghost_button(
                             "history-run-new",
-                            "Run in new tab",
+                            tr("Run in new tab"),
                             Some(IconName::SquarePlus),
                         )
                         .disabled(elsewhere)
-                        .when(elsewhere, |b| b.tooltip("From another database"))
+                        .when(elsewhere, |b| b.tooltip(tr("From another database")))
                         .on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.open_selected(false, cx)
@@ -1168,20 +1163,20 @@ impl HistoryDrawer {
                         ),
                     )
                     .child(
-                        ghost_button("history-copy", "Copy", Some(IconName::Copy)).on_click(
+                        ghost_button("history-copy", tr("Copy"), Some(IconName::Copy)).on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| this.copy_selected(cx)),
                         ),
                     )
                     .child(
-                        ghost_button("history-save", "Save…", Some(IconName::Save))
+                        ghost_button("history-save", tr("Save…"), Some(IconName::Save))
                             .disabled(elsewhere)
-                            .when(elsewhere, |b| b.tooltip("From another database"))
+                            .when(elsewhere, |b| b.tooltip(tr("From another database")))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.open_selected(true, cx)
                             })),
                     )
                     .child(
-                        ghost_button("history-delete", "Delete", Some(IconName::Trash)).on_click(
+                        ghost_button("history-delete", tr("Delete"), Some(IconName::Trash)).on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| this.delete_selected(cx)),
                         ),
                     ),
@@ -1198,14 +1193,14 @@ impl Render for HistoryDrawer {
             &p,
             [
                 MantaButton::new("history-mode-runs")
-                    .label("Runs")
+                    .label(tr("Runs"))
                     .ghost()
                     .selected(self.tab == HistoryTab::Runs)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.set_tab(HistoryTab::Runs, cx)
                     })),
                 MantaButton::new("history-mode-insights")
-                    .label(if is_pro(cx) { "Insights" } else { "Insights · Pro" })
+                    .label(if is_pro(cx) { tr("Insights") } else { tr("Insights · Pro") })
                     .ghost()
                     .selected(self.tab == HistoryTab::Insights)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1228,7 +1223,7 @@ impl Render for HistoryDrawer {
             .py_1()
             .border_b_1()
             .border_color(rgb(p.border))
-            .child(section_label("History", header_count, cx))
+            .child(section_label(tr("History"), header_count, cx))
             .child(mode_switch)
             .child(div().flex_1());
         let header = if on_runs && self.confirm_clear {
@@ -1238,10 +1233,10 @@ impl Render for HistoryDrawer {
                         .type_role(TypeRole::Secondary)
                         .child(clear_prompt(self.count)),
                 )
-                .child(primary_button("history-clear-yes", "Yes", None).on_click(
+                .child(primary_button("history-clear-yes", tr("Yes"), None).on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| this.finish_clear(true, cx)),
                 ))
-                .child(ghost_button("history-clear-no", "No", None).on_click(
+                .child(ghost_button("history-clear-no", tr("No"), None).on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| this.finish_clear(false, cx)),
                 ))
         } else {
@@ -1255,9 +1250,9 @@ impl Render for HistoryDrawer {
                             IconName::Pause
                         },
                         if paused {
-                            "Resume recording"
+                            tr("Resume recording")
                         } else {
-                            "Pause recording"
+                            tr("Pause recording")
                         },
                     )
                     .on_click(cx.listener(
@@ -1269,7 +1264,7 @@ impl Render for HistoryDrawer {
                 )
                 .when(on_runs, |d| {
                     d.child(
-                        icon_button("history-clear", IconName::Trash, "Delete the runs shown")
+                        icon_button("history-clear", IconName::Trash, tr("Delete the runs shown"))
                             .disabled(self.count == 0)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.confirm_clear = true;
@@ -1278,7 +1273,7 @@ impl Render for HistoryDrawer {
                     )
                 })
                 .child(
-                    icon_button("history-close", IconName::Close, "Close (Esc)").on_click(
+                    icon_button("history-close", IconName::Close, tr("Close (Esc)")).on_click(
                         cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(DrawerEvent::Close)),
                     ),
                 )
@@ -1292,7 +1287,7 @@ impl Render for HistoryDrawer {
                 .text_color(rgb(p.muted))
                 .border_b_1()
                 .border_color(rgb(p.border))
-                .child("Paused — runs are not recorded")
+                .child(tr("Paused — runs are not recorded"))
         });
         let list = div()
             .key_context(HISTORY_LIST)
@@ -1376,5 +1371,15 @@ impl Render for HistoryDrawer {
                     self.render_insights(cx)
                 }
             })
+    }
+}
+
+/// An error that Manta saved itself is English in the history.
+fn own_error(text: String) -> String {
+    match text.as_str() {
+        "Cancelled" => tr("Cancelled").to_string(),
+        "The delete did not finish." => tr("The delete did not finish.").to_string(),
+        "The result is unknown." => tr("The result is unknown.").to_string(),
+        _ => text,
     }
 }

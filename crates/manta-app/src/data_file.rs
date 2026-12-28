@@ -2,6 +2,8 @@
 //! without any database connection, filter rows, find & replace text, remove exact duplicate rows,
 //! inspect per-column statistics, and save back to the original format (XLSX opens read-only).
 
+use crate::i18n::tr;
+use crate::trf;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::BufWriter;
@@ -76,7 +78,7 @@ impl DataFileDoc {
     pub fn open(path: &Path) -> Result<Self, String> {
         let probe = probe_file(path, false)?;
         let ImportFileKind::Data(format) = probe.kind else {
-            return Err("SQL files cannot be opened in Data Files mode — open them in a Query tab instead.".into());
+            return Err(tr("SQL files cannot be opened in Data Files mode — open them in a Query tab instead.").into());
         };
         let delimiter = if format == DataFormat::Tsv {
             Delimiter::Tab
@@ -196,7 +198,7 @@ impl DataFileDoc {
         col: Option<usize>,
     ) -> Result<usize, String> {
         if self.read_only {
-            return Err("Excel files are read-only in Data Files mode.".into());
+            return Err(tr("Excel files are read-only in Data Files mode.").into());
         }
         if find.is_empty() {
             return Ok(0);
@@ -230,7 +232,7 @@ impl DataFileDoc {
     /// Returns how many duplicate rows were removed.
     pub fn deduplicate_rows(&mut self) -> Result<usize, String> {
         if self.read_only {
-            return Err("Excel files are read-only in Data Files mode.".into());
+            return Err(tr("Excel files are read-only in Data Files mode.").into());
         }
         let before = self.result.rows.len();
         let mut seen: HashSet<Vec<String>> = HashSet::with_capacity(before);
@@ -314,12 +316,10 @@ impl DataFileDoc {
     /// Atomically saves the document back to its original path and format.
     pub fn save(&mut self) -> Result<(), String> {
         if self.read_only {
-            return Err("Excel files are read-only and cannot be saved in place.".into());
+            return Err(tr("Excel files are read-only and cannot be saved in place.").into());
         }
         if self.result.truncated {
-            return Err(format!(
-                "File exceeded the {MAX_DATA_FILE_ROWS}-row editor cap; saving in place is blocked to prevent data loss."
-            ));
+            return Err(trf!("File exceeded the {max}-row editor cap; saving in place is blocked to prevent data loss.", max = MAX_DATA_FILE_ROWS));
         }
         let target = self.path.clone();
         Self::save_rows_to_path(&target, self.format, self.delimiter, &self.result)?;
@@ -382,7 +382,7 @@ impl DataFileDoc {
                         .map_err(|e| e.to_string())?;
                 }
                 DataFormat::Xlsx => {
-                    return Err("Excel files are read-only; save as CSV, TSV, or JSON instead.".into());
+                    return Err(tr("Excel files are read-only; save as CSV, TSV, or JSON instead.").into());
                 }
             }
             let file = w.into_inner().map_err(|e| e.to_string())?;

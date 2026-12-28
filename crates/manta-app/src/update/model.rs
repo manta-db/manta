@@ -1,5 +1,6 @@
 //! Pure update state: what the card, the status-bar chip and Settings show.
 
+use crate::trf;
 use std::path::PathBuf;
 
 use super::apply::Prepared;
@@ -149,11 +150,11 @@ impl UpdateModel {
             return None;
         }
         match &self.phase {
-            Phase::Downloading { .. } => Some(format!("Downloading {}%", self.percent()?)),
+            Phase::Downloading { .. } => Some(trf!("Downloading {percent}%", percent = self.percent()?)),
             Phase::Available(m)
             | Phase::Ready { m, .. }
             | Phase::Manual { m, .. }
-            | Phase::Blocked { m, .. } => Some(format!("Update {}", m.version)),
+            | Phase::Blocked { m, .. } => Some(trf!("Update {version}", version = m.version)),
             _ => None,
         }
     }

@@ -2,6 +2,8 @@
 //! The CLI runs hidden against the account's folder and waits for the browser to call it back
 //! on localhost; the sign-in link is captured so Manta can open it and offer to copy it.
 
+use crate::i18n::{mark, tr};
+use crate::trf;
 use manta_core::agent::BuiltInAgent;
 use manta_core::agent_account::isolation_env_label;
 use std::io::Read as _;
@@ -14,7 +16,7 @@ use std::time::{Duration, Instant};
 /// File name of the script set as `BROWSER`; it writes the link to `<helper>.link` instead of
 /// opening a browser.
 pub const BROWSER_HELPER: &str = ".manta-sign-in-browser";
-pub const LOGIN_CANCELLED: &str = "Sign-in was cancelled.";
+pub const LOGIN_CANCELLED: &str = mark("Sign-in was cancelled.");
 /// Time to finish signing in in the browser.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(600);
 const POLL: Duration = Duration::from_millis(250);
@@ -160,18 +162,18 @@ impl LoginRun {
                 }
                 match child.try_wait() {
                     Ok(Some(status)) if status.success() => break Ok(()),
-                    Ok(Some(status)) => break Err(format!("Sign-in did not finish ({status}).")),
+                    Ok(Some(status)) => break Err(trf!("Sign-in did not finish ({status}).", status = status)),
                     Ok(None) => {}
-                    Err(err) => break Err(format!("Sign-in failed: {err}")),
+                    Err(err) => break Err(trf!("Sign-in failed: {err}", err = err)),
                 }
                 let timed_out = started.elapsed() > LOGIN_TIMEOUT;
                 if watch.cancelled.load(Ordering::SeqCst) || timed_out {
                     let _ = child.kill();
                     let _ = child.wait();
                     break Err(if timed_out {
-                        "Sign-in timed out.".to_string()
+                        tr("Sign-in timed out.").to_string()
                     } else {
-                        LOGIN_CANCELLED.to_string()
+                        tr(LOGIN_CANCELLED).to_string()
                     });
                 }
                 std::thread::sleep(POLL);

@@ -4,6 +4,8 @@
 //! Security invariant: `DuckDbDriver::connect` always keeps `enable_external_access(false)`
 //! and `enable_autoload_extension(false)` disabled. Never weaken those flags here.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -41,7 +43,7 @@ fn is_duckdb_memory_path(path: &Path) -> bool {
 fn validate_duckdb_target(cfg: &ConnectionConfig) -> Result<PathBuf, BackupError> {
     let Some(path) = cfg.file_path.as_ref() else {
         return Err(BackupError::InvalidOptions(
-            "DuckDB connection has no database file path".into(),
+            tr("DuckDB connection has no database file path").into(),
         ));
     };
     if is_duckdb_memory_path(path) {
@@ -125,40 +127,38 @@ async fn checkpoint_pending_wal(
     let driver = DuckDbDriver::connect(cfg, &ResolvedSecrets::default())
         .await
         .map_err(|e| {
-            BackupError::Io(format!(
-                "cannot open DuckDB file to checkpoint pending WAL: {e}"
-            ))
+            BackupError::Io(trf!("cannot open DuckDB file to checkpoint pending WAL: {err}", err = e))
         })?;
     let ckpt_res = driver.execute_write("main", "CHECKPOINT").await;
     let close_res = driver.close().await;
-    ckpt_res.map_err(|e| BackupError::Io(format!("DuckDB WAL checkpoint failed: {e}")))?;
+    ckpt_res.map_err(|e| BackupError::Io(trf!("DuckDB WAL checkpoint failed: {err}", err = e)))?;
     close_res.map_err(|e| {
-        BackupError::Io(format!("cannot close DuckDB after WAL checkpoint: {e}"))
+        BackupError::Io(trf!("cannot close DuckDB after WAL checkpoint: {err}", err = e))
     })?;
     Ok(())
 }
 
 fn has_duckdb_magic_file(path: &Path) -> Result<bool, BackupError> {
     let mut f =
-        File::open(path).map_err(|e| BackupError::Io(format!("cannot open DuckDB file: {e}")))?;
+        File::open(path).map_err(|e| BackupError::Io(trf!("cannot open DuckDB file: {err}", err = e)))?;
     let mut header = [0u8; 32];
     let n = f
         .read(&mut header)
-        .map_err(|e| BackupError::Io(format!("cannot read DuckDB header: {e}")))?;
+        .map_err(|e| BackupError::Io(trf!("cannot read DuckDB header: {err}", err = e)))?;
     Ok(is_duckdb_magic(&header[..n]))
 }
 
 fn validate_duckdb_backup_input(path: &Path) -> Result<(), BackupError> {
     let meta = std::fs::metadata(path)
-        .map_err(|e| BackupError::Io(format!("cannot read backup file: {e}")))?;
+        .map_err(|e| BackupError::Io(trf!("cannot read backup file: {err}", err = e)))?;
     if !meta.is_file() {
         return Err(BackupError::UnsupportedFormat(
-            "Selected backup path is not a regular file".into(),
+            tr("Selected backup path is not a regular file").into(),
         ));
     }
     if !has_duckdb_magic_file(path)? {
         return Err(BackupError::UnsupportedFormat(
-            "File does not have a valid DuckDB database header (missing DUCK magic)".into(),
+            tr("File does not have a valid DuckDB database header (missing DUCK magic)").into(),
         ));
     }
     Ok(())
@@ -185,7 +185,7 @@ fn create_pre_restore_snapshot(db_path: &Path, progress: &BackupProgress) -> Opt
     }
 
     progress.push_log(
-        &format!("Saved pre-restore snapshot: {}", bak_path.display()),
+        &trf!("Saved pre-restore snapshot: {path}", path = bak_path.display()),
         &[],
     );
     Some(bak_path)
@@ -241,27 +241,21 @@ pub async fn run_duckdb_backup(
         return Err(BackupError::Cancelled);
     }
     if opts.format != BackupFormat::DuckDbFile {
-        return Err(BackupError::UnsupportedFormat(format!(
-            "{} format is not supported for DuckDB",
-            opts.format.label()
-        )));
+        return Err(BackupError::UnsupportedFormat(trf!("{format} format is not supported for DuckDB", format = opts.format.label())));
     }
 
     let db_path = validate_duckdb_target(cfg)?;
     if !db_path.is_file() {
-        return Err(BackupError::Io(format!(
-            "DuckDB database file not found: {}",
-            db_path.display()
-        )));
+        return Err(BackupError::Io(trf!("DuckDB database file not found: {path}", path = db_path.display())));
     }
 
     // Flush WAL via the active cached driver if connected, then drop our `Arc` before entering
     // maintenance so `begin_maintenance` can close the driver cleanly without waiting on us.
     if manager.is_connected(&cfg.id) {
-        progress.push_log("Checkpointing active DuckDB connection…", &[]);
+        progress.push_log(tr("Checkpointing active DuckDB connection…"), &[]);
         if let Ok(driver) = manager.driver(&cfg.id).await {
             if let Err(err) = driver.execute_write("main", "CHECKPOINT").await {
-                progress.push_log(&format!("Pre-close checkpoint skipped: {err}"), &[]);
+                progress.push_log(&trf!("Pre-close checkpoint skipped: {err}", err = err), &[]);
             }
             drop(driver);
         }
@@ -286,7 +280,7 @@ pub async fn run_duckdb_backup(
         cfg,
         &db_path,
         progress,
-        "Replaying pending DuckDB WAL before backup…",
+        tr("Replaying pending DuckDB WAL before backup…"),
     )
     .await?;
 
@@ -302,15 +296,15 @@ pub async fn run_duckdb_backup(
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)
-                .map_err(|e| BackupError::Io(format!("cannot create output directory: {e}")))?;
+                .map_err(|e| BackupError::Io(trf!("cannot create output directory: {err}", err = e)))?;
         }
 
-        progress.push_log("Copying DuckDB database file…", &[]);
+        progress.push_log(tr("Copying DuckDB database file…"), &[]);
         let mut tmp_guard = TempFileGuard::new(sibling_temp_path(&out, "backup"));
         let bytes_written = copy_file_with_cancel(&db_path, tmp_guard.path(), &progress, &cancel)?;
         verify_staged_duckdb_magic(
             tmp_guard.path(),
-            "Backup verification failed: output file does not have a valid DuckDB header (missing DUCK magic)",
+            tr("Backup verification failed: output file does not have a valid DuckDB header (missing DUCK magic)"),
         )?;
 
         if cancel.load(Ordering::Relaxed) {
@@ -318,11 +312,11 @@ pub async fn run_duckdb_backup(
         }
 
         std::fs::rename(tmp_guard.path(), &out).map_err(|e| {
-            BackupError::Io(format!("cannot finalize DuckDB backup file: {e}"))
+            BackupError::Io(trf!("cannot finalize DuckDB backup file: {err}", err = e))
         })?;
         tmp_guard.disarm();
 
-        progress.push_log("DuckDB file backup completed.", &[]);
+        progress.push_log(tr("DuckDB file backup completed."), &[]);
         Ok(BackupSummary {
             output_path: out,
             bytes_written,
@@ -332,7 +326,7 @@ pub async fn run_duckdb_backup(
         })
     })
     .await
-    .map_err(|e| BackupError::Io(format!("DuckDB backup task failed: {e}")))?
+    .map_err(|e| BackupError::Io(trf!("DuckDB backup task failed: {err}", err = e)))?
 }
 
 /// Runs a native single-file DuckDB restore (validates `DUCK` magic before touching the live DB,
@@ -354,10 +348,7 @@ pub async fn run_duckdb_restore(
         return Err(BackupError::Cancelled);
     }
     if format != RestoreFormat::DuckDbFile {
-        return Err(BackupError::UnsupportedFormat(format!(
-            "{} cannot be restored into DuckDB",
-            format.label()
-        )));
+        return Err(BackupError::UnsupportedFormat(trf!("{format} cannot be restored into DuckDB", format = format.label())));
     }
 
     let db_path = validate_duckdb_target(cfg)?;
@@ -386,21 +377,21 @@ pub async fn run_duckdb_restore(
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)
-                .map_err(|e| BackupError::Io(format!("cannot create database directory: {e}")))?;
+                .map_err(|e| BackupError::Io(trf!("cannot create database directory: {err}", err = e)))?;
         }
 
-        progress_stage.push_log("Staging DuckDB backup file…", &[]);
+        progress_stage.push_log(tr("Staging DuckDB backup file…"), &[]);
         let tmp_guard = TempFileGuard::new(sibling_temp_path(&db_for_stage, "restore"));
         let bytes_read =
             copy_file_with_cancel(&input, tmp_guard.path(), &progress_stage, &cancel_stage)?;
         verify_staged_duckdb_magic(
             tmp_guard.path(),
-            "Staged backup file does not have a valid DuckDB database header",
+            tr("Staged backup file does not have a valid DuckDB database header"),
         )?;
         Ok((tmp_guard, bytes_read))
     })
     .await
-    .map_err(|e| BackupError::Io(format!("DuckDB restore staging task failed: {e}")))??;
+    .map_err(|e| BackupError::Io(trf!("DuckDB restore staging task failed: {err}", err = e)))??;
 
     if cancel.load(Ordering::Relaxed) {
         return Err(BackupError::Cancelled);
@@ -413,14 +404,12 @@ pub async fn run_duckdb_restore(
         cfg,
         &db_path,
         progress,
-        "Replaying pending DuckDB WAL before pre-restore snapshot…",
+        tr("Replaying pending DuckDB WAL before pre-restore snapshot…"),
     )
     .await
     {
         progress.push_log(
-            &format!(
-                "Pre-restore DuckDB WAL checkpoint failed ({err}); preserving raw .wal alongside snapshot"
-            ),
+            &trf!("Pre-restore DuckDB WAL checkpoint failed ({err}); preserving raw .wal alongside snapshot", err = err),
             &[],
         );
     }
@@ -441,14 +430,12 @@ pub async fn run_duckdb_restore(
         if let Err(err) = std::fs::rename(tmp_guard.path(), &db_path) {
             drop(tmp_guard);
             sidecars.rollback();
-            return Err(BackupError::Io(format!(
-                "cannot replace DuckDB database file: {err}"
-            )));
+            return Err(BackupError::Io(trf!("cannot replace DuckDB database file: {err}", err = err)));
         }
         tmp_guard.disarm();
         sidecars.discard();
 
-        progress_final.push_log("DuckDB database file restored.", &[]);
+        progress_final.push_log(tr("DuckDB database file restored."), &[]);
         Ok(RestoreSummary {
             input_path: input_final,
             bytes_read,
@@ -458,7 +445,7 @@ pub async fn run_duckdb_restore(
         })
     })
     .await
-    .map_err(|e| BackupError::Io(format!("DuckDB restore task failed: {e}")))?
+    .map_err(|e| BackupError::Io(trf!("DuckDB restore task failed: {err}", err = e)))?
 }
 
 #[cfg(test)]

@@ -1,5 +1,7 @@
 //! The loaded pages of one key, the edits on top of them, and the rows that show both.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,17 +49,21 @@ impl ValueMeta {
 
 /// See [`ValueMeta::length`].
 pub fn length(kv_type: &KvType, total_len: u64) -> String {
-    let (one, many) = match kv_type {
-        KvType::String | KvType::Json if total_len >= 1024 => return format_bytes(total_len),
-        KvType::String | KvType::Json => ("byte", "bytes"),
-        KvType::Hash => ("field", "fields"),
-        KvType::List => ("item", "items"),
-        KvType::Set | KvType::ZSet => ("member", "members"),
-        KvType::Stream => ("entry", "entries"),
-        KvType::Other(_) => return String::new(),
-    };
-    let unit = if total_len == 1 { one } else { many };
-    format!("{} {unit}", thousands(total_len))
+    let count = thousands(total_len);
+    match (kv_type, total_len) {
+        (KvType::String | KvType::Json, 1024..) => format_bytes(total_len),
+        (KvType::String | KvType::Json, 1) => tr("1 byte").into(),
+        (KvType::String | KvType::Json, _) => trf!("{count} bytes", count = count),
+        (KvType::Hash, 1) => tr("1 field").into(),
+        (KvType::Hash, _) => trf!("{count} fields", count = count),
+        (KvType::List, 1) => tr("1 item").into(),
+        (KvType::List, _) => trf!("{count} items", count = count),
+        (KvType::Set | KvType::ZSet, 1) => tr("1 member").into(),
+        (KvType::Set | KvType::ZSet, _) => trf!("{count} members", count = count),
+        (KvType::Stream, 1) => tr("1 entry").into(),
+        (KvType::Stream, _) => trf!("{count} entries", count = count),
+        (KvType::Other(_), _) => String::new(),
+    }
 }
 
 /// What a filter looks at.
@@ -322,7 +328,7 @@ impl KeyValue {
 
     fn push(&mut self, page: KvValuePage, now: Instant) {
         if self.staged.is_some() && self.kv_type() != Some(&page.kv_type) {
-            self.error = Some("The key now has another type. Refresh it.".into());
+            self.error = Some(tr("The key now has another type. Refresh it.").into());
             return;
         }
         if std::mem::take(&mut self.restart) {
@@ -629,24 +635,28 @@ impl KeyValue {
         let deletes = |op: &KvOp| matches!(op, KvOp::ListDel { .. });
         let again = match (self.ops().iter().any(adds), self.ops().iter().any(deletes)) {
             (false, false) if !earlier => return error,
-            (false, false) => "",
+            (false, false) => None,
             (true, false) if self.kv_type() == Some(&KvType::Stream) => {
-                " If it was saved, saving again adds the new entries a second time."
+                Some(tr("If it was saved, saving again adds the new entries a second time."))
             }
-            (true, false) => " If it was saved, saving again adds the new items a second time.",
-            (false, true) => {
-                " If it was saved, saving again can delete other items with the same value."
+            (true, false) => {
+                Some(tr("If it was saved, saving again adds the new items a second time."))
             }
-            (true, true) => {
-                " If it was saved, saving again adds the new items a second time and can delete \
-                 other items with the same value."
-            }
+            (false, true) => Some(tr(
+                "If it was saved, saving again can delete other items with the same value.",
+            )),
+            (true, true) => Some(tr(
+                "If it was saved, saving again adds the new items a second time and can delete \
+                 other items with the same value.",
+            )),
         };
-        let earlier = match earlier {
-            true => " An earlier save of these edits may have worked.",
-            false => "",
-        };
-        format!("{}.{earlier}{again}", error.trim_end_matches('.'))
+        let earlier = earlier.then(|| tr("An earlier save of these edits may have worked."));
+        let mut text = format!("{}.", error.trim_end_matches('.'));
+        for sentence in earlier.into_iter().chain(again) {
+            text.push(' ');
+            text += sentence;
+        }
+        text
     }
 
     /// Whether the connection settings changed since [`Self::reload`].
@@ -667,21 +677,21 @@ impl KeyValue {
             return Some(SaveBlock::Saving.message());
         }
         if self.detached {
-            return Some("The connection settings have changed. Refresh the value.");
+            return Some(tr("The connection settings have changed. Refresh the value."));
         }
         let Some(meta) = self.meta.as_ref().filter(|_| !self.restart) else {
-            return Some("The value is not loaded.");
+            return Some(tr("The value is not loaded."));
         };
         match meta.kv_type {
-            KvType::Other(_) => Some("Values of this type cannot be edited."),
+            KvType::Other(_) => Some(tr("Values of this type cannot be edited.")),
             KvType::String if meta.total_len > MAX_EDIT_BYTES as u64 => {
-                Some("Values above 10 MiB cannot be edited.")
+                Some(tr("Values above 10 MiB cannot be edited."))
             }
             KvType::String if self.next_cursor.is_some() => {
-                Some("Load the whole value to edit it.")
+                Some(tr("Load the whole value to edit it."))
             }
             KvType::String if !self.fully_loaded() => {
-                Some("The value changed while it was loading. Refresh it.")
+                Some(tr("The value changed while it was loading. Refresh it."))
             }
             _ => None,
         }
@@ -695,17 +705,17 @@ impl KeyValue {
         input: &str,
     ) -> Result<(), String> {
         self.check_editable(access)?;
-        let current = self.whole().ok_or("This value is edited item by item.")?;
+        let current = self.whole().ok_or(tr("This value is edited item by item."))?;
         let new = edited_bytes(format, input, Some(&self.text), Some(&current))?;
         if new == *current {
             return Ok(());
         }
         let op = if self.kv_type() == Some(&KvType::Json) {
             let text = |value: &KvBytes| value.as_utf8().map(String::from);
-            let new = text(&new).ok_or("A JSON document must be UTF-8 text.")?;
+            let new = text(&new).ok_or(tr("A JSON document must be UTF-8 text."))?;
             // As `kv_apply` checks it, which is stricter than the check of the format.
             serde_json::from_str::<serde_json::Value>(&new)
-                .map_err(|e| format!("This is not valid JSON: {e}."))?;
+                .map_err(|e| trf!("This is not valid JSON: {err}.", err = e))?;
             KvOp::SetJson {
                 old: text(&self.text),
                 new,
@@ -730,7 +740,7 @@ impl KeyValue {
     ) -> Result<(), String> {
         let old = KvBytes(tree.source(ix).into());
         let new = edited_bytes(format, input, Some(&old), None)?;
-        let new = new.as_utf8().ok_or("A JSON document must be UTF-8 text.")?;
+        let new = new.as_utf8().ok_or(tr("A JSON document must be UTF-8 text."))?;
         self.edit_whole(access, TextFormat::Text, &tree.replace(ix, new)?)
     }
 
@@ -764,7 +774,7 @@ impl KeyValue {
                 old,
                 new,
             },
-            _ => return Err("This cannot be changed, only deleted.".into()),
+            _ => return Err(tr("This cannot be changed, only deleted.").into()),
         };
         self.stage(op)
     }
@@ -780,7 +790,7 @@ impl KeyValue {
         check_score(score)?;
         let (loaded, current) = self.find(element)?;
         let (KvElement::Member(member), RowValue::Score(now)) = (element, current) else {
-            return Err("This has no score.".into());
+            return Err(tr("This has no score.").into());
         };
         if now == score && !self.is_deleted(element) {
             return Ok(());
@@ -820,7 +830,7 @@ impl KeyValue {
                 member: member.clone(),
             },
             (KvElement::EntryId(id), _) => KvOp::StreamDel { id: id.clone() },
-            _ => return Err("This cannot be deleted.".into()),
+            _ => return Err(tr("This cannot be deleted.").into()),
         };
         self.stage(op)
     }
@@ -839,10 +849,10 @@ impl KeyValue {
         let no_field = new.name.is_empty() && value.0.is_empty();
         let is_stream = self.kv_type() == Some(&KvType::Stream);
         if value.0.is_empty() && !pressed_add && !(is_stream && no_field) {
-            return Err("The value is empty. Press Add if it is meant to be.".into());
+            return Err(tr("The value is empty. Press Add if it is meant to be.").into());
         }
         match self.kv_type() {
-            Some(KvType::Hash) if new.name.is_empty() => Err("A field needs a name.".into()),
+            Some(KvType::Hash) if new.name.is_empty() => Err(tr("A field needs a name.").into()),
             Some(KvType::Hash) => self.add_field(access, name, value),
             Some(KvType::List) => self.push_item(access, value, new.front),
             Some(KvType::Set) => self.add_member(access, value),
@@ -851,14 +861,14 @@ impl KeyValue {
                 let mut fields = new.fields;
                 if !no_field {
                     if new.name.is_empty() {
-                        return Err("A field needs a name.".into());
+                        return Err(tr("A field needs a name.").into());
                     }
                     fields.push((name, value));
                 }
                 self.add_entry(access, new.id.trim(), fields)
             }
             Some(KvType::String | KvType::Json | KvType::Other(_)) | None => {
-                Err("Nothing can be added to this value.".into())
+                Err(tr("Nothing can be added to this value.").into())
             }
         }
     }
@@ -922,7 +932,7 @@ impl KeyValue {
     ) -> Result<(), String> {
         self.check_type(access, KvType::Stream)?;
         if fields.is_empty() {
-            return Err("An entry needs at least one field.".into());
+            return Err(tr("An entry needs at least one field.").into());
         }
         let id = Some(id).filter(|id| !matches!(*id, "" | "*"));
         if let Some(id) = id {
@@ -943,12 +953,12 @@ impl KeyValue {
             && self.items[*at].value() != new
         {
             return Err(
-                "Another client has changed this value. Undo or discard your edits to \
-                        see it."
+                tr("Another client has changed this value. Undo or discard your edits to \
+                        see it.")
                     .into(),
             );
         }
-        let staged = self.staged.as_mut().ok_or("The value is not loaded.")?;
+        let staged = self.staged.as_mut().ok_or(tr("The value is not loaded."))?;
         staged.stage(op);
         self.build_rows();
         Ok(())
@@ -962,7 +972,7 @@ impl KeyValue {
     fn check_type(&self, access: AccessMode, kv_type: KvType) -> Result<(), String> {
         self.check_editable(access)?;
         if self.kv_type() != Some(&kv_type) {
-            return Err("The key has another type.".into());
+            return Err(tr("The key has another type.").into());
         }
         Ok(())
     }
@@ -974,7 +984,7 @@ impl KeyValue {
             None => self.index.contains_key(element),
         };
         if exists {
-            return Err("This name is already there.".into());
+            return Err(tr("This name is already there.").into());
         }
         Ok(())
     }
@@ -994,12 +1004,12 @@ impl KeyValue {
         });
         let Some(last) = added.unwrap_or(newest) else {
             return match added {
-                Some(_) => Err("Add this entry before those with an automatic ID.".into()),
+                Some(_) => Err(tr("Add this entry before those with an automatic ID.").into()),
                 None => Ok(()),
             };
         };
         if entry_id(last).is_some_and(|last| new <= last) {
-            return Err(format!("The ID must be larger than {last}."));
+            return Err(trf!("The ID must be larger than {last}.", last = last));
         }
         Ok(())
     }
@@ -1011,7 +1021,7 @@ impl KeyValue {
         let item = self.index.get(element).map(|at| self.items[*at].value());
         // An edited row that the filter hides is shown, a deleted one is not.
         let loaded = item.or(op.filter(|_| new.is_some()).and_then(old_value));
-        let current = new.or(loaded).ok_or("This is not loaded.")?;
+        let current = new.or(loaded).ok_or(tr("This is not loaded."))?;
         Ok((loaded, current))
     }
 
@@ -1137,7 +1147,7 @@ pub(super) fn check_score(text: &str) -> Result<(), String> {
         }
     });
     fits.then_some(())
-        .ok_or("A score must be a number, inf or -inf.".into())
+        .ok_or(tr("A score must be a number, inf or -inf.").into())
 }
 
 /// Reads an ID like the driver: `ms-seq`, or `ms` for `ms-0`.
@@ -1154,7 +1164,7 @@ fn entry_id(id: &str) -> Option<(u64, u64)> {
 pub(super) fn new_entry_id(id: &str) -> Result<(u64, u64), &'static str> {
     entry_id(id)
         .filter(|new| *new > (0, 0))
-        .ok_or("An ID has the form 1700000000000-0 and is larger than 0-0.")
+        .ok_or(tr("An ID has the form 1700000000000-0 and is larger than 0-0."))
 }
 
 /// What the user sees before a save.
@@ -1201,7 +1211,7 @@ fn preview_line(command: &[KvBytes]) -> String {
         if let Some((at, _)) = line.char_indices().nth(MAX_LINE_CHARS) {
             line.truncate(at);
             let size: usize = command.iter().map(|arg| arg.0.len()).sum();
-            line += &format!("… ({} bytes in all)", thousands(size as u64));
+            line += &trf!("… ({count} bytes in all)", count = thousands(size as u64));
             break;
         }
     }
@@ -1211,17 +1221,20 @@ fn preview_line(command: &[KvBytes]) -> String {
 /// The lines of [`KvKeyChange::preview_lines`], each cut to a length that the dialog can show.
 pub fn preview(change: &KvKeyChange) -> Preview {
     let commands = change.commands(&KvBytes(LIST_DELETE_MARKER.into()));
-    let mut note = "Before it saves, Manta checks that the key and every edited or deleted item \
-                    are still as loaded. If not, it saves nothing."
-        .to_string();
+    let mut note = tr(
+        "Before it saves, Manta checks that the key and every edited or deleted item are still as \
+         loaded. If not, it saves nothing.",
+    )
+    .to_string();
     if change
         .ops
         .iter()
         .any(|op| matches!(op, KvOp::ListDel { .. }))
     {
-        note += &format!(
-            " Deleted list items are first replaced by a random marker, shown here as \
-             {LIST_DELETE_MARKER}, and then removed."
+        note.push(' ');
+        note += &trf!(
+            "Deleted list items are first replaced by a random marker, shown here as {marker}, and then removed.",
+            marker = LIST_DELETE_MARKER,
         );
     }
     Preview {

@@ -1,5 +1,6 @@
 //! The rows of the value editor: the elements of a collection, and the tree of a JSON document.
 
+use manta_app::i18n::tr;
 use std::ops::Range;
 use std::time::Instant;
 
@@ -146,11 +147,11 @@ impl KeyValueEditor {
     ) -> Div {
         let m = metrics(cx);
         let titles = match kv_type {
-            KvType::Hash => ("Field", Some("Value")),
-            KvType::List => ("Index", Some("Value")),
-            KvType::ZSet => ("Member", Some("Score")),
-            KvType::Stream => ("ID", Some("Fields")),
-            KvType::Set | KvType::String | KvType::Json | KvType::Other(_) => ("Member", None),
+            KvType::Hash => (tr("Field"), Some(tr("Value"))),
+            KvType::List => (tr("Index"), Some(tr("Value"))),
+            KvType::ZSet => (tr("Member"), Some(tr("Score"))),
+            KvType::Stream => ("ID", Some(tr("Fields"))),
+            KvType::Set | KvType::String | KvType::Json | KvType::Other(_) => (tr("Member"), None),
         };
         let ttl = self.field_ttl && *kv_type == KvType::Hash;
         let cells = lanes(kv_type, m, p).map(|lane| lane.text_color(rgb(p.muted)));
@@ -205,7 +206,7 @@ impl KeyValueEditor {
             Some(KvElement::Field(name) | KvElement::Member(name)) => cell_text(name),
             Some(KvElement::Index(index)) => index.to_string(),
             Some(KvElement::EntryId(id)) => id.clone(),
-            Some(KvElement::Whole) | None => "new".into(),
+            Some(KvElement::Whole) | None => tr("new").into(),
         };
         let value = match row.value {
             RowValue::Nothing => None,
@@ -250,7 +251,7 @@ impl KeyValueEditor {
             .children(time_left.map(|left| ttl_lane(m, p).text_color(rgb(p.muted)).child(left)))
             .child(quiet_actions().w(ui_rem(ACTION_WIDTH)).h_full().children(
                 element.filter(|_| can_delete).map(|element| {
-                    icon_button(("kv-row-delete", ix), IconName::Trash, "Delete")
+                    icon_button(("kv-row-delete", ix), IconName::Trash, tr("Delete"))
                         .size(ButtonSize::IconSm)
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             cx.stop_propagation();
@@ -319,13 +320,13 @@ impl KeyValueEditor {
             }
         };
         let label = match ix {
-            0 => "Document".into(),
+            0 => tr("Document").into(),
             _ => cell_text(&KvBytes(node.label.clone().into())),
         };
         let chevron = node.is_container().then(|| {
             let (icon, tip) = match self.closed.contains(&id) {
-                true => (IconName::ChevronRight, "Open"),
-                false => (IconName::ChevronDown, "Close"),
+                true => (IconName::ChevronRight, tr("Open")),
+                false => (IconName::ChevronDown, tr("Close")),
             };
             icon_button(("kv-node-toggle", row), icon, tip)
                 .size(ButtonSize::IconSm)
@@ -370,7 +371,7 @@ impl KeyValueEditor {
                 quiet_actions()
                     .when(editable && node.is_container(), |d| {
                         d.child(
-                            icon_button(("kv-node-add", row), IconName::Plus, "Add a value")
+                            icon_button(("kv-node-add", row), IconName::Plus, tr("Add a value"))
                                 .size(ButtonSize::IconSm)
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     cx.stop_propagation();
@@ -380,7 +381,7 @@ impl KeyValueEditor {
                     })
                     .when(editable && ix > 0, |d| {
                         d.child(
-                            icon_button(("kv-node-delete", row), IconName::Trash, "Delete")
+                            icon_button(("kv-node-delete", row), IconName::Trash, tr("Delete"))
                                 .size(ButtonSize::IconSm)
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     cx.stop_propagation();
