@@ -1186,6 +1186,16 @@ async fn live_delete_goes_on_after_a_refused_key() {
     run(&admin, &format!("DEL {b}")).await;
 }
 
+#[tokio::test]
+#[ignore = "needs a live Redis"]
+async fn live_the_operations_that_the_server_lacks_are_known() {
+    let drv = connect().await;
+    let found = drv.kv_capabilities().await.unwrap();
+    let doctor = drv.execute_read(DB, "MEMORY DOCTOR", None).await;
+    assert_eq!(found.memory_doctor, doctor.is_ok(), "{doctor:?}");
+    assert_eq!(found.rewrite_aof, knows(&drv, "BGREWRITEAOF").await);
+}
+
 /// KeyDB answers 0 to `UNLINK` and keeps the key while another client scans. With
 /// `lazyfree-lazy-user-del yes`, `DEL` does it too.
 #[tokio::test]

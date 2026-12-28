@@ -420,6 +420,10 @@ pub struct KvCapabilities {
     pub memory_usage: bool,
     /// Whether `UNLINK` is safe. KeyDB 6.3.4 answers 0 and keeps the key while another client scans.
     pub unlink: bool,
+    /// `false` only if the server says that it has no `MEMORY DOCTOR`.
+    pub memory_doctor: bool,
+    /// `false` only if the server says that it has no `BGREWRITEAOF`.
+    pub rewrite_aof: bool,
 }
 
 impl KvCapabilities {
@@ -496,7 +500,7 @@ impl KvKeyChange {
         self.render(marker, "UNLINK", KvBytes::clone, KvBytes::clone)
     }
 
-    /// The commands as shown before a commit.
+    /// The commands as shown before a commit. A deleted key gets `UNLINK`, see [`Self::commands`].
     pub fn preview_lines(&self) -> Vec<String> {
         self.lines("UNLINK", KvBytes::to_token)
     }
@@ -879,6 +883,8 @@ mod tests {
             json: false,
             memory_usage: true,
             unlink: false,
+            memory_doctor: true,
+            rewrite_aof: true,
         };
         let change = change("k", vec![KvOp::DeleteKey]);
         assert_eq!(change.summary_lines(server.delete_command()), ["DEL k"]);

@@ -30,7 +30,7 @@ use manta_app::server_dashboard::{
     check_grant_access, check_maintenance_access, check_session_action, connected_user_query,
     cut_sessions, default_sub_tab, fallback_roles_query, filter_sessions, format_duration,
     format_maintenance_output, format_uptime, grant_note, grant_warning, grants_change_roles,
-    metrics_query, metrics_row_limit, missing_role_text, optional_status_query,
+    metrics_query, metrics_row_limit, missing_role_text, ops_of_server, optional_status_query,
     parse_connected_user, parse_metrics,
     parse_role_grants, parse_roles, parse_sessions, preview_sql, prune_privileges_for_scope,
     role_check_query, role_exists, role_grants_query, roles_query, session_action_problem,
@@ -108,6 +108,8 @@ pub struct ServerDashboardView {
 
     // Maintenance state.
     tables: Vec<String>,
+    ops: Vec<MaintenanceOp>,
+    ops_task: Task<()>,
     selected_op: Option<MaintenanceOp>,
     scope_table: Option<String>,
     confirm_maintenance: bool,
@@ -235,6 +237,8 @@ impl ServerDashboardView {
             action_task: Task::ready(()),
             refresh_timer: Task::ready(()),
             tables: initial_tables,
+            ops: available_ops(engine).to_vec(),
+            ops_task: Task::ready(()),
             selected_op,
             scope_table: initial_scope_table,
             confirm_maintenance: false,
@@ -515,11 +519,37 @@ impl ServerDashboardView {
         });
     }
 
+    /// Hides the operations that the server does not have.
+    fn load_ops(&mut self, cx: &mut Context<Self>) {
+        let (manager, conn) = (self.manager.clone(), self.key.connection_id.clone());
+        let job = self.runtime.spawn(async move {
+            let driver = manager.driver(&conn).await.ok()?;
+            driver.kv_capabilities().await.ok()
+        });
+        self.ops_task = cx.spawn(async move |this, cx| {
+            if let Ok(Some(server)) = job.await {
+                this.update(cx, |view, cx| {
+                    view.ops = ops_of_server(view.engine, &server);
+                    if view.selected_op.is_some_and(|op| !view.ops.contains(&op))
+                        && let Some(&first) = view.ops.first()
+                    {
+                        view.select_maintenance_op(first, cx);
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
+        });
+    }
+
     /// Refreshes active sessions and summary metrics off the UI thread.
     pub fn refresh_sessions(&mut self, cx: &mut Context<Self>) {
         let Some(sess_sql) = sessions_query(self.engine) else {
             return;
         };
+        if self.is_key_value() {
+            self.load_ops(cx);
+        }
         let metrics_sql = metrics_query(self.engine);
         let status_sql = optional_status_query(self.engine);
         let engine = self.engine;
@@ -1689,7 +1719,6 @@ impl ServerDashboardView {
     }
 
     fn render_maintenance(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let ops = available_ops(self.engine);
         let Some(op) = self.selected_op else {
             return div()
                 .flex()
@@ -1706,7 +1735,7 @@ impl ServerDashboardView {
         let access_err = check_maintenance_access(self.access_mode, op).err();
 
         let mut op_pills = div().flex().flex_wrap().gap_2();
-        for &candidate in ops {
+        for &candidate in &self.ops {
             let active = candidate == op;
             op_pills = op_pills.child(sub_tab_button(
                 SharedString::from(format!("sd-op-{}", candidate.label())),

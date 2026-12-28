@@ -1080,6 +1080,8 @@ mod tests {
                     json: true,
                     memory_usage: true,
                     unlink: true,
+                    memory_doctor: true,
+                    rewrite_aof: true,
                 })
             })
         }

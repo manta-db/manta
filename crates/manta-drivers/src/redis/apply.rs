@@ -1527,8 +1527,8 @@ mod tests {
     async fn a_delete_uses_unlink_only_where_that_is_safe() {
         let known = "*1\r\n$1\r\nx\r\n";
         let probe = format!("COMMAND INFO {}", PROBED_COMMANDS.join(" "));
-        let keydb = format!("*6\r\n{}{known}", "*-1\r\n".repeat(5));
-        let other = format!("*6\r\n{}*-1\r\n", known.repeat(5));
+        let keydb = format!("*7\r\n{}{known}{known}", "*-1\r\n".repeat(5));
+        let other = format!("*7\r\n{}*-1\r\n{known}", known.repeat(5));
         for (reply, sent, not_sent) in [
             (keydb.as_str(), "DEL", "UNLINK"),
             ("-NOPERM no\r\n", "DEL", "UNLINK"),
@@ -1628,8 +1628,7 @@ mod tests {
         };
         let page = drv.kv_read("db0", request).await.unwrap();
         assert_eq!((page.kv_type, page.memory_bytes), (KvType::Other("unknown".into()), None));
-        let sent = mock.commands();
-        assert!(!sent.iter().any(|c| ["DUMP", "MEMORY"].contains(&c[0].as_str())), "{sent:?}");
+        assert_eq!((mock.times("DUMP nested"), mock.times("MEMORY USAGE nested")), (0, 0));
     }
 
     #[tokio::test]

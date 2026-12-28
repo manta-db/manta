@@ -15,31 +15,23 @@ use super::{
 
 pub struct RedisDashboard {
     label: &'static str,
-    ops: &'static [MaintenanceOp],
 }
 
-pub static REDIS_DASHBOARD: RedisDashboard = RedisDashboard { label: "Redis", ops: REDIS_OPS };
-pub static VALKEY_DASHBOARD: RedisDashboard = RedisDashboard { label: "Valkey", ops: REDIS_OPS };
-pub static KEYDB_DASHBOARD: RedisDashboard = RedisDashboard { label: "KeyDB", ops: REDIS_OPS };
-pub static DRAGONFLY_DASHBOARD: RedisDashboard =
-    RedisDashboard { label: "Dragonfly", ops: DRAGONFLY_OPS };
+pub static REDIS_DASHBOARD: RedisDashboard = RedisDashboard { label: "Redis" };
+pub static VALKEY_DASHBOARD: RedisDashboard = RedisDashboard { label: "Valkey" };
+pub static KEYDB_DASHBOARD: RedisDashboard = RedisDashboard { label: "KeyDB" };
+pub static DRAGONFLY_DASHBOARD: RedisDashboard = RedisDashboard { label: "Dragonfly" };
 
 /// The name that Manta gives its connections (`Connector::handshake`).
 const OWN_CLIENT_NAME: &str = "manta";
 
+/// [`super::ops_of_server`] leaves out those that the server does not have.
 const REDIS_OPS: &[MaintenanceOp] = &[
     MaintenanceOp::RedisSlowLog,
     MaintenanceOp::RedisMemoryDoctor,
     MaintenanceOp::RedisSlowLogReset,
     MaintenanceOp::RedisBgSave,
     MaintenanceOp::RedisRewriteAof,
-];
-
-/// Dragonfly has no `MEMORY DOCTOR` and no AOF.
-const DRAGONFLY_OPS: &[MaintenanceOp] = &[
-    MaintenanceOp::RedisSlowLog,
-    MaintenanceOp::RedisSlowLogReset,
-    MaintenanceOp::RedisBgSave,
 ];
 
 const REDIS_PRIVILEGES: &[Privilege] = &[
@@ -466,7 +458,7 @@ impl DashboardDialect for RedisDashboard {
     }
 
     fn available_ops(&self) -> &'static [MaintenanceOp] {
-        self.ops
+        REDIS_OPS
     }
 
     fn maintenance_scope_kind(&self, _op: MaintenanceOp) -> OpScopeKind {
@@ -660,13 +652,14 @@ mod tests {
     use manta_core::classifier::{QueryClassifier, StatementKind};
     use manta_core::connection::{AccessMode, EngineKind};
     use manta_core::driver::ColumnInfo;
+    use manta_core::keyvalue::{KvCapabilities, KvTopology};
     use serde_json::json;
 
     use super::*;
     use crate::server_dashboard::{
         background_reply, build_grant_sql, build_maintenance_sql, build_session_action_sql,
         check_grant_access, check_maintenance_access, check_session_action, connected_user_query,
-        grant_warning, grants_change_roles, metrics_row_limit, missing_role_text,
+        grant_warning, grants_change_roles, metrics_row_limit, missing_role_text, ops_of_server,
         parse_connected_user, role_check_query, role_exists, session_action_problem, users_error,
     };
 
@@ -805,7 +798,7 @@ Replication connected_slaves 2";
     }
 
     #[test]
-    fn related_servers_show_their_own_name_and_operations() {
+    fn related_servers_show_their_own_name() {
         let lines = "Server redis_version 7.4.0\nServer dragonfly_version df-v2.2.1\nClients max_clients 64000";
         let found = DRAGONFLY_DASHBOARD.parse_metrics(&[], Some(&info(lines)), None);
         assert_eq!(found.server_version.as_deref(), Some("Dragonfly 2.2.1"));
@@ -817,9 +810,32 @@ Replication connected_slaves 2";
             let found = dashboard.parse_metrics(&[], Some(&info(lines)), None);
             assert_eq!(found.server_version.as_deref(), Some("Valkey 8.1.13"));
         }
-        assert_eq!(VALKEY_DASHBOARD.available_ops(), REDIS_OPS);
-        for missing in [MaintenanceOp::RedisMemoryDoctor, MaintenanceOp::RedisRewriteAof] {
-            assert!(!DRAGONFLY_DASHBOARD.available_ops().contains(&missing));
+    }
+
+    #[test]
+    fn operations_follow_the_server_and_not_the_engine() {
+        let mut server = KvCapabilities {
+            topology: KvTopology::Standalone,
+            server_name: "Dragonfly".into(),
+            server_version: "2.2.1".into(),
+            acl: true,
+            hash_field_ttl: true,
+            json: true,
+            memory_usage: true,
+            unlink: true,
+            memory_doctor: false,
+            rewrite_aof: false,
+        };
+        for engine in [EngineKind::Redis, EngineKind::Dragonfly] {
+            (server.memory_doctor, server.rewrite_aof) = (false, false);
+            let few = [
+                MaintenanceOp::RedisSlowLog,
+                MaintenanceOp::RedisSlowLogReset,
+                MaintenanceOp::RedisBgSave,
+            ];
+            assert_eq!(ops_of_server(engine, &server), few);
+            (server.memory_doctor, server.rewrite_aof) = (true, true);
+            assert_eq!(ops_of_server(engine, &server), REDIS_OPS);
         }
     }
 

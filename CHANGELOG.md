@@ -20,7 +20,7 @@ A full workspace for Redis: browse and edit keys of every common type, without o
 - **Backup and restore for Redis** with no extra tools. One file holds every key of a database with its expiry, and it is checked before a restore changes anything.
 - **redis-cli in a terminal**, or valkey-cli, signed in and through your SSH tunnel. It is not offered on read-only connections. TLS connections that check certificates need redis-cli 8.12 or later, because older versions do not check the server's name.
 - Agents can run more Redis reads, such as XREAD, GEOSEARCH and JSON.GET. Passwords and password hashes in the replies to CONFIG GET and ACL commands are hidden, for agents and in query results.
-- **Valkey, KeyDB and Dragonfly.** Each is an engine of its own now, with everything that Redis has: keys, editing, dashboard, backup and restore, and the CLI. Valkey also has Sentinel and Cluster, and KeyDB has Sentinel. A Redis connection to one of these servers keeps working as it is. You can paste a `redis://` URL into their forms.
+- **Valkey, KeyDB and Dragonfly.** Each is an engine of its own now, with keys, editing, dashboard, backup and restore, and the CLI. Dragonfly has no memory doctor, AOF rewrite, time of the last save or key encoding, so Manta does not show them there. Valkey also has Sentinel and Cluster, and KeyDB has Sentinel. A Redis connection to one of these servers keeps working as it is. You can paste a `redis://` URL into their forms.
 
 ### Changed
 - An older Manta cannot open its list of connections after you add a Valkey, KeyDB or Dragonfly connection, until you update it. It does not change the list.

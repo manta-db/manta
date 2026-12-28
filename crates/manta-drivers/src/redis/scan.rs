@@ -1260,7 +1260,8 @@ mod tests {
         drv.kv_read("db0", read("doc")).await.unwrap();
         drv.kv_scan("db0", scan("*")).await.unwrap();
         for command in mock.commands() {
-            assert!(!["HPTTL", "MEMORY"].contains(&command[0].as_str()), "{command:?}");
+            let measured = command[0] == "MEMORY" && command[1] == "USAGE";
+            assert!(!measured && command[0] != "HPTTL", "{command:?}");
         }
     }
 

@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use crate::grid::split_object_ref;
 use manta_core::connection::{AccessMode, EngineKind};
 use manta_core::driver::{QueryResult, Value};
+use manta_core::keyvalue::KvCapabilities;
 use manta_drivers::sql_util::{quote_ident, quote_qualified};
 
 /// Sub-tab inside a Server Dashboard workspace tab.
@@ -435,6 +436,17 @@ pub fn available_ops(engine: EngineKind) -> &'static [MaintenanceOp] {
     dashboard_dialect(engine)
         .as_supported()
         .map_or(&[], |d| d.available_ops())
+}
+
+/// The operations of `engine` that `server` has.
+pub fn ops_of_server(engine: EngineKind, server: &KvCapabilities) -> Vec<MaintenanceOp> {
+    let mut ops = available_ops(engine).to_vec();
+    ops.retain(|op| match op {
+        MaintenanceOp::RedisMemoryDoctor => server.memory_doctor,
+        MaintenanceOp::RedisRewriteAof => server.rewrite_aof,
+        _ => true,
+    });
+    ops
 }
 
 /// Concrete target for a maintenance operation.

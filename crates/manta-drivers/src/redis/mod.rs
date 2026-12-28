@@ -48,11 +48,12 @@ mod scan;
 use cluster::Pool;
 use connect::{Connector, hide_password, redis_error};
 use reply::info_rows;
-use scan::{MAX_RESTARTS, VALUE_BATCH, cluster_changed};
+use scan::{MAX_RESTARTS, VALUE_BATCH, cluster_changed, parse};
 
 const SCAN_LIMIT: usize = 2_000;
 /// What `kv_capabilities` asks for. Only KeyDB knows the last one.
-const PROBED_COMMANDS: [&str; 6] = ["ACL", "HPTTL", "JSON.GET", "MEMORY", "HTTL", "KEYDB.CRON"];
+const PROBED_COMMANDS: [&str; 7] =
+    ["ACL", "HPTTL", "JSON.GET", "MEMORY", "HTTL", "KEYDB.CRON", "BGREWRITEAOF"];
 const SCHEMA_KEYS: usize = 5_000;
 const COLLECTION_ITEM_CAP: usize = 200;
 
@@ -425,6 +426,7 @@ impl DriverAdapter for RedisDriver {
             let mut pipe = ::redis::pipe();
             pipe.cmd("INFO").arg("server");
             pipe.cmd("COMMAND").arg("INFO").arg(&PROBED_COMMANDS);
+            pipe.cmd("MEMORY").arg("HELP");
             let replies = self.pool.read_pipe(self.default_db, pipe.ignore_errors()).await?;
             // A server may refuse either command for good. Then the version or the features stay
             // unknown. Any other error can pass, so it must not be cached.
@@ -432,7 +434,7 @@ impl DriverAdapter for RedisDriver {
                 let unknown = |d: &str| d.to_lowercase().starts_with("unknown ");
                 e.code() == "NOPERM" || e.details().is_some_and(unknown)
             };
-            for reply in &replies {
+            for reply in replies.iter().take(2) {
                 if let Reply::ServerError(e) = reply
                     && !refused(e)
                 {
@@ -463,6 +465,12 @@ impl DriverAdapter for RedisDriver {
                 json: known(2),
                 memory_usage: known(3),
                 unlink: commands.len() == PROBED_COMMANDS.len() && !known(5),
+                // Not from `COMMAND INFO`: Redis 6.2 and KeyDB do not know `MEMORY|DOCTOR` there.
+                memory_doctor: match replies.get(2).cloned().map(parse::<Vec<String>>) {
+                    Some(Ok(help)) => help.iter().any(|line| line.starts_with("DOCTOR")),
+                    _ => true,
+                },
+                rewrite_aof: commands.len() != PROBED_COMMANDS.len() || known(6),
             })
         };
         self.capabilities.get_or_try_init(probe).await.cloned()
@@ -1210,6 +1218,8 @@ mod tests {
                     json: false,
                     memory_usage: true,
                     unlink: true,
+                    memory_doctor: true,
+                    rewrite_aof: true,
                 }
             );
         }
@@ -1255,9 +1265,29 @@ mod tests {
         assert_eq!(mock.commands().len(), 0);
     }
 
+    const PROBE: &str = "COMMAND INFO ACL HPTTL JSON.GET MEMORY HTTL KEYDB.CRON BGREWRITEAOF";
+
+    /// As Dragonfly answers, on a connection of the engine Redis.
+    #[tokio::test]
+    async fn a_missing_operation_is_known_from_the_server_and_a_refusal_hides_none() {
+        let nil = "*-1\r\n";
+        let without_aof = format!("*7\r\n{}", nil.repeat(7));
+        for (commands, help, expected) in [
+            (without_aof.trim_end(), "*2\r\n+MEMORY <subcommand>\r\n+USAGE <key>", (false, false)),
+            ("-NOPERM no", "-NOPERM no", (true, true)),
+            ("-ERR unknown command 'COMMAND'", "-ERR this service has no help", (true, true)),
+        ] {
+            let (drv, mock, _server) = connect_mock().await;
+            mock.answer_once(PROBE, commands);
+            mock.answer_once("MEMORY HELP", help);
+            let found = drv.kv_capabilities().await.unwrap();
+            assert_eq!((found.memory_doctor, found.rewrite_aof), expected, "{commands}");
+        }
+    }
+
     #[tokio::test]
     async fn capabilities_are_probed_again_after_a_busy_server() {
-        for command in ["INFO server", "COMMAND INFO ACL HPTTL JSON.GET MEMORY HTTL KEYDB.CRON"] {
+        for command in ["INFO server", PROBE] {
             let (drv, mock, _server) = connect_mock().await;
             mock.answer_once(command, "-BUSY Redis is busy running a script.");
             let err = drv.kv_capabilities().await.unwrap_err();
@@ -1276,7 +1306,7 @@ mod tests {
         ] {
             let (drv, mock, _server) = connect_mock().await;
             mock.answer_once("INFO server", refusal);
-            mock.answer_once("COMMAND INFO ACL HPTTL JSON.GET MEMORY HTTL KEYDB.CRON", refusal);
+            mock.answer_once(PROBE, refusal);
             for _ in 0..2 {
                 let found = drv.kv_capabilities().await.unwrap();
                 assert_eq!((found.server_version.as_str(), found.acl), ("", false), "{refusal}");
