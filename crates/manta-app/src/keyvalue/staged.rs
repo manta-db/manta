@@ -373,7 +373,10 @@ impl StagedKey {
             self.loaded.clone_from(&old);
         }
         let replaces_loaded = old.is_some() && old == self.loaded;
-        let mut call = Call { op: op.clone(), replaces_loaded };
+        let mut call = Call {
+            op: op.clone(),
+            replaces_loaded,
+        };
         if let Some(old) = old {
             if !replaces_loaded {
                 put_old(&mut call.op, old.clone());
@@ -1357,7 +1360,10 @@ mod tests {
         for edited in [&local, &staging] {
             assert_eq!(refusal(edited, Some(&prod), false), None, "a save");
             let delete = refusal(edited, Some(&prod), true);
-            assert!(delete.is_some_and(|why| why.contains("start again")), "{delete:?}");
+            assert!(
+                delete.is_some_and(|why| why.contains("start again")),
+                "{delete:?}"
+            );
         }
         for (edited, now) in [(&prod, &prod), (&prod, &local), (&local, &staging)] {
             assert_eq!(refusal(edited, Some(now), true), None);
