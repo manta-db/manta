@@ -146,6 +146,7 @@ impl DashboardDialect for SnowflakeDashboard {
                     query,
                     is_self,
                     is_active,
+                    node: None,
                 })
             })
             .collect()

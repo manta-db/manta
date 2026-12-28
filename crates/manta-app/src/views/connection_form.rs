@@ -24,7 +24,7 @@ use manta_app::connection_dialog::{
     FormTab, Picker, ResultTone, TabMarker, TestResult, TestState, first_error_tab_for_engine,
     tab_marker, tabs_for_engine, test_result,
 };
-use manta_app::connection_url::{connection_url, parse_for_engine};
+use manta_app::connection_url::{REDIS_URL_FIELDS, connection_url, parse_for_engine};
 use manta_app::form::{
     CloudOAuthLaunch, ConnectionForm, Field, FieldError, OAuthUiStatus, SshAuth, StoredSecrets,
     TunnelMode, default_port, engine_label, format_oauth_status_pill,
@@ -606,6 +606,7 @@ impl ConnectionFormView {
         let stored = self.editing.as_ref().map(|e| e.stored).unwrap_or_default();
         let cleared = self.editing.as_ref().map(|e| e.cleared).unwrap_or_default();
         let spec = self.model.engine.spec();
+        self.show_port_placeholder(&self.model.clone(), window, cx);
 
         for ef in spec.server_extra_fields {
             let is_secret = ef.kind.is_secret();
@@ -897,8 +898,16 @@ impl ConnectionFormView {
         self.connect_by_url && self.url_error.is_some()
     }
 
+    fn show_port_placeholder(&self, form: &ConnectionForm, window: &mut Window, cx: &mut App) {
+        let placeholder = form.port_placeholder();
+        self.inputs
+            .port
+            .update(cx, |state, cx| state.set_placeholder(placeholder, window, cx));
+    }
+
     /// Writes the text fields a URL can fill from `form` into their inputs.
     fn load_inputs(&mut self, form: &ConnectionForm, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_port_placeholder(form, window, cx);
         let i = &self.inputs;
         for (input, value) in [
             (&i.host, &form.host),
@@ -914,6 +923,15 @@ impl ConnectionFormView {
             (&i.ssh_passphrase, &form.ssh_passphrase),
         ] {
             if input.read(cx).value().as_ref() != value.as_str() {
+                let value = value.clone();
+                input.update(cx, |state, cx| state.set_value(value, window, cx));
+            }
+        }
+        for id in REDIS_URL_FIELDS {
+            if let (Some(input), Some(value)) =
+                (self.extra_inputs.get(id), form.extra_fields.get(id))
+                && input.read(cx).value().as_ref() != value.as_str()
+            {
                 let value = value.clone();
                 input.update(cx, |state, cx| state.set_value(value, window, cx));
             }
@@ -1642,22 +1660,70 @@ impl ConnectionFormView {
         }
 
         let input_for_browse = input.clone();
+        let value = input.read(cx).value().to_string();
+        let set_value = |value: &'static str| {
+            let input = input.clone();
+            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                let mut form = this.collect(cx);
+                form.choose(id, value);
+                this.load_inputs(&form, window, cx);
+                input.update(cx, |state, cx| state.set_value(value, window, cx));
+                this.input_changed(cx);
+            })
+        };
+        let control = match kind {
+            CloudFieldKind::Select(values) => {
+                let offered = self.model.offered_values(id, values);
+                // An unoffered value selects nothing.
+                let selected = |i: usize, v: &str| v == value || (value.is_empty() && i == 0);
+                div().flex().child(segmented(p).children(offered.into_iter().enumerate().map(
+                    |(i, (v, label))| {
+                        segment(SharedString::from(format!("{id}-{v}")), selected(i, v), p)
+                            .type_role(TypeRole::Body)
+                            .tab_index(0)
+                            .border_1()
+                            .border_color(gpui::transparent_black())
+                            .focus_visible(|s| s.border_color(rgb(p.accent)))
+                            .child(label)
+                            .on_click(set_value(v))
+                    },
+                )))
+            }
+            CloudFieldKind::Toggle => {
+                div().child(
+                    MantaSwitch::new(id)
+                        .checked(value == "true")
+                        .label(label)
+                        .on_click(cx.listener({
+                            let input = input.clone();
+                            move |this, checked: &bool, window, cx| {
+                                let value = if *checked { "true" } else { "false" };
+                                input.update(cx, |state, cx| state.set_value(value, window, cx));
+                                this.input_changed(cx);
+                            }
+                        })),
+                )
+            }
+            CloudFieldKind::Text
+            | CloudFieldKind::Secret
+            | CloudFieldKind::MultilineSecret
+            | CloudFieldKind::FilePath
+            | CloudFieldKind::Port
+            | CloudFieldKind::Integer => {
+                div().flex_1().min_w_0().child(Input::new(input).manta_input(InputSize::Regular))
+            }
+        };
         div()
             .flex()
             .flex_col()
             .gap_1()
-            .child(field_label(label, p))
+            .when(kind != CloudFieldKind::Toggle, |d| d.child(field_label(label, p)))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(input).manta_input(InputSize::Regular)),
-                    )
+                    .child(control)
                     .when(file_picker, |d| {
                         let target = input_for_browse.clone();
                         d.child(
@@ -1847,11 +1913,24 @@ impl ConnectionFormView {
     fn render_server_section(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let by_url = self.connect_by_url;
-        let preview = (!by_url)
-            .then(|| connection_url(&self.collect(cx)))
-            .flatten();
+        let form = self.collect(cx);
+        let extra_fields = self.model.engine.spec().server_extra_fields.iter();
+        let (shown, hidden): (Vec<_>, Vec<_>) =
+            extra_fields.partition(|field| form.shows_extra_field(field));
+        let notice = |color: u32, text: String| {
+            div().type_role(TypeRole::Secondary).text_color(rgb(color)).child(text)
+        };
+        let preview = (!by_url).then(|| connection_url(&form)).flatten();
+        let (host, port) = form.address_labels();
         tab_body()
             .child(self.render_name_row(cx))
+            .children(form.topology_notice().map(|text| notice(p.warning, text)))
+            .children(
+                hidden
+                    .iter()
+                    .filter_map(|field: &&ExtraFieldSpec| self.error(Field::ExtraField(field.id)))
+                    .map(|error| notice(p.danger, error)),
+            )
             .child(
                 div()
                     .flex()
@@ -1898,16 +1977,22 @@ impl ConnectionFormView {
                     .flex()
                     .gap_2()
                     .child(
-                        self.field_with(&p, "Host", &self.inputs.host, Some(Field::Host), by_url)
+                        self.field_with(&p, host, &self.inputs.host, Some(Field::Host), by_url)
                             .flex_1()
                             .min_w_0(),
                     )
                     .child(
-                        self.field_with(&p, "Port", &self.inputs.port, Some(Field::Port), by_url)
+                        self.field_with(&p, port, &self.inputs.port, Some(Field::Port), by_url)
                             .w(px(96.)),
                     ),
             )
-            .child(self.field_with(&p, "Database", &self.inputs.database, None, by_url))
+            .child(self.field_with(
+                &p,
+                "Database",
+                &self.inputs.database,
+                Some(Field::Database),
+                by_url,
+            ))
             .when_some(preview, |d, url| {
                 d.child(
                     div()
@@ -2011,7 +2096,7 @@ impl ConnectionFormView {
                     )
                 },
             )
-            .children(self.model.engine.spec().server_extra_fields.iter().filter_map(|ef| {
+            .children(shown.into_iter().filter_map(|ef| {
                 let input = self.extra_inputs.get(ef.id)?;
                 Some(self.render_declarative_field(
                     &p,

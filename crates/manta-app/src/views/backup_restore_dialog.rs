@@ -1,4 +1,5 @@
-//! Unified Backup & Restore modal dialog for PostgreSQL, MySQL, MariaDB, SQLite, and DuckDB.
+//! Unified Backup & Restore modal dialog for PostgreSQL, MySQL, MariaDB, SQLite, DuckDB,
+//! MongoDB, Redis, Valkey, KeyDB and Dragonfly.
 //! Reuses each connection's saved SSH tunnel, TLS configuration, and keyring credentials.
 
 use manta_app::ui::chrome::CornerExt as _;
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
 use manta_app::ui::button::{ButtonSize, MantaButton};
+use chrono::Utc;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use manta_app::ui::switch::MantaSwitch;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -21,11 +23,12 @@ use gpui_kit::*;
 use manta_app::backup::run::{BackupContext, run_backup, run_restore};
 use manta_app::backup::tools::{ToolInfo, ToolKind, detect_tool};
 use manta_app::backup::{
-    BackupFormat, BackupOptions, BackupProgress, BackupSummary, RestoreFileProbe, RestoreFormat,
-    RestoreOptions, RestoreSummary, backup_dialect, default_backup_filename, format_bytes,
-    probe_restore_file, rewrite_extension,
+    BackupError, BackupFormat, BackupOptions, BackupProgress, BackupStrategy, BackupSummary,
+    RestoreFileProbe, RestoreFormat, RestoreOptions, RestoreSummary, backup_dialect,
+    default_backup_filename, format_bytes, probe_restore_file, rewrite_extension,
 };
-use manta_app::grid::object_ref;
+use manta_app::grid::{object_ref, thousands};
+use manta_app::keyvalue::backup::{FileInfo, check_file, file_notice, server_time};
 use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec};
 use manta_app::ui::components::{
     ACCESS_PILL_ALPHA, composite, danger_button, engine_badge, env_dot, ghost_button, pill,
@@ -34,7 +37,7 @@ use manta_app::ui::components::{
 use manta_app::ui::theme_runtime::{
     current_ui_prefs, mono_font, mono_font_size, palette, save_ui_prefs, with_alpha,
 };
-use manta_app::ui::tokens::TypeRole;
+use manta_app::ui::tokens::{Palette, TypeRole};
 use manta_core::connection::{AccessMode, ConnectionConfig, EnvTag, WorktreeKey};
 use manta_core::driver::{DataModel, DriverProvider as _};
 use manta_core::engine_spec::ConnectionFormKind;
@@ -42,8 +45,12 @@ use manta_drivers::manager::ConnectionManager;
 use manta_drivers::ssh::SshTunnelManager;
 use manta_drivers::store::ConnectionStore;
 use tokio::runtime::Handle;
+use tokio::task::AbortHandle;
+
+use crate::views::keyvalue_delete::fact_row;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
+const CANCELLED: &str = "Operation cancelled. No partial backup file was kept.";
 
 /// Which tab the Backup & Restore modal opens on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +62,8 @@ pub enum BackupRestoreTab {
 /// Events emitted by [`BackupRestoreDialog`] to the shell.
 pub enum BackupRestoreEvent {
     BackupFinished,
-    RestoreFinished { worktree: WorktreeKey },
+    /// Of a key-value database also when the restore failed or was cancelled.
+    RestoreFinished { worktree: WorktreeKey, connection: Box<ConnectionConfig> },
     Closed,
 }
 
@@ -80,7 +88,7 @@ enum RunOutcome {
     BackupDone(BackupSummary),
     RestoreDone(RestoreSummary),
     Failed(String),
-    Cancelled,
+    Cancelled(String),
 }
 
 enum ToolStatus {
@@ -106,6 +114,13 @@ pub struct BackupRestoreDialog {
     restore_opts: RestoreOptions,
     input_file: Entity<InputState>,
     restore_probe: Option<Result<RestoreFileProbe, String>>,
+    /// Of a key-value backup, once the whole file is checked.
+    kv_file: Option<FileInfo>,
+    kv_check: Option<AbortHandle>,
+    /// The engine of the connection until the server has told its name.
+    server_name: String,
+    /// Of a key-value database, if it is known.
+    server_version: String,
     prod_confirm: Entity<InputState>,
     /// Tool detection & optional custom path.
     show_custom_tool: bool,
@@ -130,6 +145,7 @@ impl Drop for BackupRestoreDialog {
     fn drop(&mut self) {
         // Never leave a background pg_dump/mysqldump/psql/mysql process orphaned if the window closes.
         self.cancel.store(true, Ordering::Relaxed);
+        self.stop_kv_check();
     }
 }
 
@@ -158,13 +174,14 @@ impl BackupRestoreDialog {
 
         let output_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("/path/to/backup.sql.gz")
+                .placeholder(format!("/path/to/backup.{}", backup_opts.format.extension()))
                 .default_value(default_file_str)
         });
         let input_file = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(
-                "/path/to/backup-file (.sql, .sql.gz, .dump, .db, .duckdb, .archive, .archive.gz)",
-            )
+            let formats = BackupFormat::formats_for(conn.engine).iter();
+            let extensions: Vec<_> = formats.map(|f| format!(".{}", f.extension())).collect();
+            InputState::new(window, cx)
+                .placeholder(format!("/path/to/backup-file ({})", extensions.join(", ")))
         });
         let prod_confirm = cx.new(|cx| {
             InputState::new(window, cx).placeholder(format!("Type {} to confirm", worktree.database))
@@ -195,6 +212,7 @@ impl BackupRestoreDialog {
             }
         });
 
+        let server_name = conn.engine.spec().label.into();
         let mut dialog = Self {
             worktree,
             conn,
@@ -209,6 +227,10 @@ impl BackupRestoreDialog {
             restore_opts: RestoreOptions::default(),
             input_file,
             restore_probe: None,
+            kv_file: None,
+            kv_check: None,
+            server_name,
+            server_version: String::new(),
             prod_confirm,
             show_custom_tool: false,
             custom_tool_input,
@@ -228,7 +250,76 @@ impl BackupRestoreDialog {
         };
         dialog.last_tool_kind = dialog.required_tool_kind();
         dialog.refresh_tool_detection(cx);
+        dialog.load_server_version(cx);
         dialog
+    }
+
+    fn is_key_value(&self) -> bool {
+        let dialect = backup_dialect(self.conn.engine).as_supported();
+        dialect.is_some_and(|d| d.strategy() == BackupStrategy::BuiltInKeyValue)
+    }
+
+    fn load_server_version(&self, cx: &mut Context<Self>) {
+        if !self.is_key_value() {
+            return;
+        }
+        let (manager, id) = (self.services.manager.clone(), self.conn.id.clone());
+        let job = self
+            .services
+            .runtime
+            .spawn(async move { manager.driver(&id).await?.kv_capabilities().await });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(capabilities)) = job.await {
+                this.update(cx, |dialog, cx| {
+                    dialog.server_name = capabilities.server_name;
+                    dialog.server_version = capabilities.server_version;
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn stop_kv_check(&mut self) {
+        if let Some(check) = self.kv_check.take() {
+            check.abort();
+        }
+    }
+
+    /// Reads the whole key-value backup at `path`. A restore starts only after that.
+    fn check_kv_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let probe_gen = self.probe_gen;
+        let (manager, worktree) = (self.services.manager.clone(), self.worktree.clone());
+        let job = self.services.runtime.spawn(async move {
+            let now = match manager.driver(&worktree.connection_id).await {
+                Ok(driver) => server_time(&*driver, &worktree.database).await.ok(),
+                Err(_) => None,
+            };
+            let now = now.unwrap_or_else(|| Utc::now().timestamp_millis().cast_unsigned());
+            check_file(&path, now, &BackupProgress::new(), &AtomicBool::new(false)).await
+        });
+        self.kv_check = Some(job.abort_handle());
+        cx.spawn(async move |this, cx| {
+            let checked = match job.await {
+                Ok(checked) => checked.map_err(|e| e.to_string()),
+                // Another file was chosen, or the dialog is closed.
+                Err(e) if e.is_cancelled() => return,
+                Err(e) => Err(format!("The file could not be checked: {e}")),
+            };
+            this.update(cx, |dialog, cx| {
+                if dialog.probe_gen != probe_gen {
+                    return;
+                }
+                match checked {
+                    Ok(file) => dialog.kv_file = Some(file.info),
+                    Err(why) => dialog.restore_probe = Some(Err(why)),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn focus_initial(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -507,6 +598,8 @@ impl BackupRestoreDialog {
         let raw = self.input_file.read(cx).value().trim().to_string();
         self.probe_gen += 1;
         let current_gen = self.probe_gen;
+        self.stop_kv_check();
+        self.kv_file = None;
         if raw.is_empty() {
             self.restore_probe = None;
             self.restore_opts.source_database = None;
@@ -537,6 +630,11 @@ impl BackupRestoreDialog {
                         .then(|| dialog.worktree.database.clone()),
                     _ => None,
                 };
+                if let Ok(file) = &probe
+                    && file.format == RestoreFormat::KeyValueDump
+                {
+                    dialog.check_kv_file(file.path.clone(), cx);
+                }
                 dialog.restore_probe = Some(probe);
                 dialog.status_error = None;
                 dialog.sync_custom_tool_for_kind(window, cx);
@@ -688,6 +786,7 @@ impl BackupRestoreDialog {
             data_dir: self.services.data_dir.clone(),
             progress: self.progress.clone(),
             cancel: self.cancel.clone(),
+            connection: self.conn.clone(),
         };
         let job = self
             .services
@@ -704,8 +803,11 @@ impl BackupRestoreDialog {
                         dialog.outcome = Some(RunOutcome::BackupDone(summary));
                         cx.emit(BackupRestoreEvent::BackupFinished);
                     }
-                    Ok(Err(manta_app::backup::BackupError::Cancelled)) => {
-                        dialog.outcome = Some(RunOutcome::Cancelled);
+                    Ok(Err(BackupError::Cancelled)) => {
+                        dialog.outcome = Some(RunOutcome::Cancelled(CANCELLED.into()));
+                    }
+                    Ok(Err(BackupError::Incomplete { cancelled: true, message })) => {
+                        dialog.outcome = Some(RunOutcome::Cancelled(message));
                     }
                     Ok(Err(err)) => {
                         dialog.outcome = Some(RunOutcome::Failed(err.to_string()));
@@ -730,6 +832,9 @@ impl BackupRestoreDialog {
             cx.notify();
             return;
         };
+        if probe.format == RestoreFormat::KeyValueDump && self.kv_file.is_none() {
+            return;
+        }
         if probe.source_databases.len() > 1 && self.restore_opts.source_database.is_none() {
             self.status_error =
                 Some("Select a source database from the archive before restoring.".into());
@@ -769,6 +874,7 @@ impl BackupRestoreDialog {
             data_dir: self.services.data_dir.clone(),
             progress: self.progress.clone(),
             cancel: self.cancel.clone(),
+            connection: self.conn.clone(),
         };
         let job = self
             .services
@@ -783,18 +889,30 @@ impl BackupRestoreDialog {
                 match res {
                     Ok(Ok(summary)) => {
                         dialog.outcome = Some(RunOutcome::RestoreDone(summary));
-                        cx.emit(BackupRestoreEvent::RestoreFinished { worktree });
                     }
-                    Ok(Err(manta_app::backup::BackupError::Cancelled)) => {
-                        dialog.outcome = Some(RunOutcome::Cancelled);
+                    Ok(Err(BackupError::Cancelled)) => {
+                        dialog.outcome = Some(RunOutcome::Cancelled(CANCELLED.into()));
+                    }
+                    Ok(Err(BackupError::Incomplete { cancelled: true, message })) => {
+                        dialog.outcome = Some(RunOutcome::Cancelled(message));
                     }
                     Ok(Err(err)) => {
                         dialog.outcome = Some(RunOutcome::Failed(err.to_string()));
                     }
                     Err(err) => {
-                        dialog.outcome =
-                            Some(RunOutcome::Failed(format!("Restore task failed: {err}")));
+                        let unknown = match dialog.is_key_value() {
+                            true => ". It may have deleted or restored keys before.",
+                            false => "",
+                        };
+                        let text = format!("Restore task failed: {err}{unknown}");
+                        dialog.outcome = Some(RunOutcome::Failed(text));
                     }
+                }
+                // A restore of keys that did not finish leaves what it has written.
+                let done = matches!(dialog.outcome, Some(RunOutcome::RestoreDone(_)));
+                if done || dialog.is_key_value() {
+                    let connection = Box::new(dialog.conn.clone());
+                    cx.emit(BackupRestoreEvent::RestoreFinished { worktree, connection });
                 }
                 cx.notify();
             })
@@ -847,6 +965,9 @@ impl BackupRestoreDialog {
             return false;
         };
         if probe.source_databases.len() > 1 && self.restore_opts.source_database.is_none() {
+            return false;
+        }
+        if probe.format == RestoreFormat::KeyValueDump && self.kv_file.is_none() {
             return false;
         }
         if self.conn.env_tag == EnvTag::Prod
@@ -1010,6 +1131,8 @@ impl Render for BackupRestoreDialog {
         // Main body: running progress view OR tab form
         let body_content: AnyElement = if self.running {
             let bytes = format_bytes(self.progress.bytes());
+            let keys = self.progress.keys_text();
+            let keys = keys.map(|keys| format!("{keys} · ")).unwrap_or_default();
             let secs = self
                 .started_at
                 .map(|t| t.elapsed().as_secs_f32())
@@ -1043,7 +1166,7 @@ impl Render for BackupRestoreDialog {
                                 .type_role(TypeRole::Secondary)
                                 .font_family(mono_font(cx))
                                 .text_color(rgb(p.muted))
-                                .child(format!("{bytes} processed · {secs:.1} s elapsed")),
+                                .child(format!("{keys}{bytes} processed · {secs:.1} s elapsed")),
                         ),
                 )
                 .child(
@@ -1168,6 +1291,14 @@ impl Render for BackupRestoreDialog {
                                         ),
                                 ),
                         )
+                        .when_some(dialect.and_then(|d| d.backup_note()), |d, note| {
+                            d.child(
+                                div()
+                                    .type_role(TypeRole::Secondary)
+                                    .text_color(rgb(p.muted))
+                                    .child(note),
+                            )
+                        })
                         // SQL / archive options (hidden for single-file binary database snapshots)
                         .when(!is_single_file_snapshot, |d| {
                             d.when(show_sql_opts, |d| {
@@ -1432,6 +1563,13 @@ impl Render for BackupRestoreDialog {
                         None => dialect
                             .is_none_or(|d| d.supports_restore_stop_on_error(RestoreFormat::SqlPlain)),
                     };
+                    let clean_note = dialect
+                        .filter(|_| clean_label.is_some() && self.restore_opts.clean_before_restore)
+                        .and_then(|d| d.restore_clean_note());
+                    // After the delete there is nothing to replace.
+                    let show_replace = probe_fmt.is_some()
+                        && !self.restore_opts.clean_before_restore
+                        && dialect.is_some_and(|d| d.supports_restore_replace());
                     let show_single = probe_fmt.is_some_and(|f| {
                         dialect.is_some_and(|d| d.supports_restore_single_transaction(f))
                     });
@@ -1528,6 +1666,9 @@ impl Render for BackupRestoreDialog {
                                                     format_bytes(probe.file_size)
                                                 )),
                                         )
+                                        .when(probe.format == RestoreFormat::KeyValueDump, |d| {
+                                            d.child(self.render_kv_file(&p))
+                                        })
                                         .when(multi_db, |d| {
                                             d.child(
                                                 div()
@@ -1645,6 +1786,29 @@ impl Render for BackupRestoreDialog {
                                                 })),
                                         )
                                     })
+                                    .when_some(clean_note, |d, note| {
+                                        d.child(
+                                            div()
+                                                .type_role(TypeRole::Secondary)
+                                                .text_color(rgb(p.warning))
+                                                .child(note),
+                                        )
+                                    })
+                                    .when(show_replace, |d| {
+                                        d.child(
+                                            MantaSwitch::new("rs-replace")
+                                                .checked(self.restore_opts.replace_existing)
+                                                .disabled(read_only)
+                                                .label(
+                                                    "Replace keys that already exist (otherwise \
+                                                     they are skipped)",
+                                                )
+                                                .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                                    this.restore_opts.replace_existing = *v;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
                                     .when(show_stop, |d| {
                                         d.child(
                                             MantaSwitch::new("rs-stop")
@@ -1734,7 +1898,8 @@ impl Render for BackupRestoreDialog {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(p.success))
                         .child(format!(
-                            "Backup complete · {} in {:.1} s",
+                            "Backup complete · {}{} in {:.1} s",
+                            sum.keys.map_or(String::new(), |k| format!("{} keys · ", thousands(k))),
                             format_bytes(sum.bytes_written),
                             sum.elapsed_ms as f32 / 1000.0
                         )),
@@ -1746,7 +1911,15 @@ impl Render for BackupRestoreDialog {
                         .text_color(rgb(p.muted))
                         .truncate()
                         .child(sum.output_path.display().to_string()),
-                ),
+                )
+                .when_some(sum.notice.clone(), |d, notice| {
+                    d.child(
+                        div()
+                            .type_role(TypeRole::Secondary)
+                            .text_color(rgb(p.warning))
+                            .child(notice),
+                    )
+                }),
             RunOutcome::RestoreDone(sum) => div()
                 .p_2p5()
                 .corner_md()
@@ -1767,6 +1940,14 @@ impl Render for BackupRestoreDialog {
                             sum.elapsed_ms as f32 / 1000.0
                         )),
                 )
+                .when_some(sum.keys.clone(), |d, keys| {
+                    d.child(
+                        div()
+                            .type_role(TypeRole::Secondary)
+                            .text_color(rgb(p.text))
+                            .child(keys),
+                    )
+                })
                 .when_some(sum.pre_restore_backup.as_ref(), |d, bak| {
                     d.child(
                         div()
@@ -1777,7 +1958,7 @@ impl Render for BackupRestoreDialog {
                             .child(format!("Safety snapshot: {}", bak.display())),
                     )
                 }),
-            RunOutcome::Cancelled => div()
+            RunOutcome::Cancelled(text) => div()
                 .p_2p5()
                 .corner_md()
                 .border_1()
@@ -1785,7 +1966,7 @@ impl Render for BackupRestoreDialog {
                 .bg(rgb(composite(p.warning, ACCESS_PILL_ALPHA, p.panel)))
                 .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.warning))
-                .child("Operation cancelled. No partial backup file was kept."),
+                .child(text.clone()),
             RunOutcome::Failed(err) => div()
                 .p_2p5()
                 .corner_md()
@@ -1997,6 +2178,33 @@ impl Render for BackupRestoreDialog {
         )
         .track_focus(&self.focus)
         .focus_trap("backup-restore-dialog", &self.focus)
+    }
+}
+
+impl BackupRestoreDialog {
+    /// Where the keys of the chosen file come from, and how many there are.
+    fn render_kv_file(&self, p: &Palette) -> Div {
+        let facts = div().mt_1().flex().flex_col().gap_1().type_role(TypeRole::Secondary);
+        let Some(FileInfo { header, keys, expired, too_large }) = &self.kv_file else {
+            return facts.text_color(rgb(p.muted)).child("Checking the file…");
+        };
+        let keys = match expired {
+            0 => thousands(*keys),
+            _ => format!("{} ({} expired)", thousands(*keys), thousands(*expired)),
+        };
+        let notices = [file_notice(header, &self.server_name, &self.server_version), too_large.notice()];
+        let target = &self.worktree.database;
+        let database = match header.database == *target {
+            true => target.clone(),
+            false => format!("{} (restored into {target})", header.database),
+        };
+        facts
+            .child(fact_row("Made on", format!("{} {}", header.engine, header.server_version), p))
+            .child(fact_row("Database", database, p))
+            .child(fact_row("Keys", keys, p))
+            .children(notices.into_iter().flatten().map(|notice| {
+                div().text_color(rgb(p.warning)).child(notice)
+            }))
     }
 }
 

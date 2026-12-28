@@ -3,8 +3,10 @@
 
 use std::fmt;
 
-use manta_core::connection::{ConnectionConfig, EngineKind};
+use manta_core::connection::{ConnectionConfig, EngineKind, EngineOptions};
+use manta_core::driver::DataModel;
 use manta_core::engine_spec::{ConnectionFormKind, DdlSyncGroup, EngineOptionsKind};
+use manta_core::keyvalue::KvTopology;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
 use crate::form::{
@@ -18,6 +20,13 @@ const PATH_KEEP: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'_')
     .remove(b'~');
+
+/// What a list of nodes keeps unescaped in a URL query.
+const NODES_KEEP: &AsciiSet = &PATH_KEEP.remove(b':').remove(b',').remove(b'[').remove(b']');
+
+/// The extra form fields that every Redis URL sets, also when it does not name them.
+pub const REDIS_URL_FIELDS: [&str; 4] =
+    ["topology", "extra_nodes", "sentinel_master", "sentinel_uses_auth"];
 
 /// SSH tunnel parts parsed from a `+ssh` or SSH-parameterized URL.
 /// Deliberately not `Debug`: it can hold SSH secrets.
@@ -55,6 +64,8 @@ pub struct UrlFill {
     pub mongo_replica_set: Option<String>,
     /// MongoDB `readPreference` query option.
     pub mongo_read_preference: Option<String>,
+    /// [`EngineOptions::Redis`] when the URL asks for Cluster or Sentinel.
+    pub redis_options: Option<EngineOptions>,
 }
 
 /// Why a URL was not used. Its text never includes the URL (it may hold a password).
@@ -66,6 +77,8 @@ pub enum UrlError {
     BadPort,
     /// A URL for another engine than the form's.
     WrongEngine(EngineKind),
+    /// Settings that cannot work, and why.
+    Invalid(String),
 }
 
 impl fmt::Display for UrlError {
@@ -77,7 +90,7 @@ impl fmt::Display for UrlError {
             Self::Unsupported(scheme) => write!(
                 f,
                 "“{scheme}” URLs are not supported — PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, \
-                 ClickHouse, MSSQL, Redis and MongoDB URLs are supported"
+                 ClickHouse, MSSQL, Redis, Valkey, KeyDB, Dragonfly and MongoDB URLs are supported"
             ),
             Self::MissingPath => f.write_str("The SQLite URL has no file path"),
             Self::BadPort => f.write_str("Port must be 1-65535"),
@@ -87,6 +100,7 @@ impl fmt::Display for UrlError {
                 engine_label(*engine),
                 url_scheme(*engine).unwrap_or("?")
             ),
+            Self::Invalid(why) => f.write_str(why),
         }
     }
 }
@@ -116,6 +130,23 @@ fn engine_for_scheme(base_scheme: &str) -> Option<EngineKind> {
 }
 
 pub fn parse_connection_url(text: &str) -> Result<UrlFill, UrlError> {
+    let fill = parse_url(text)?;
+    check_topology(&fill)?;
+    Ok(fill)
+}
+
+fn check_topology(fill: &UrlFill) -> Result<(), UrlError> {
+    if fill.redis_options.is_some() {
+        let mut form = ConnectionForm::new(fill.engine);
+        form.apply_url(fill);
+        if let Some((_, why)) = form.topology_problems(fill.engine.spec()).into_iter().next() {
+            return Err(UrlError::Invalid(why));
+        }
+    }
+    Ok(())
+}
+
+fn parse_url(text: &str) -> Result<UrlFill, UrlError> {
     let text = text.trim();
     // A JDBC URL is the plain URL behind a `jdbc:` prefix.
     let text = match text.get(..5) {
@@ -156,6 +187,7 @@ pub fn parse_connection_url(text: &str) -> Result<UrlFill, UrlError> {
         return Err(UrlError::NotAUrl);
     }
     let is_mongo_opts = engine.spec().options_kind == EngineOptionsKind::MongoDb;
+    let is_redis_opts = engine.spec().options_kind == EngineOptionsKind::Redis;
     let mongo_use_srv = is_mongo_opts && base_scheme == "mongodb+srv";
     let mut mongo_additional_hosts = Vec::new();
     let parse_target = if is_mongo_opts {
@@ -226,6 +258,9 @@ pub fn parse_connection_url(text: &str) -> Result<UrlFill, UrlError> {
             | "databricks"
             | "athena"
             | "rediss"
+            | "valkeys"
+            | "keydbs"
+            | "dragonflys"
             | "mongodb+srv"
     );
     let mut ssh = UrlSshFill::default();
@@ -233,6 +268,9 @@ pub fn parse_connection_url(text: &str) -> Result<UrlFill, UrlError> {
     let mut mongo_auth_source = None;
     let mut mongo_replica_set = None;
     let mut mongo_read_preference = None;
+    let mut redis_topology = KvTopology::Standalone;
+    let mut redis_nodes = Vec::new();
+    let mut redis_master = None;
 
     for (key, value) in url.query_pairs() {
         let k = key.to_ascii_lowercase();
@@ -258,6 +296,15 @@ pub fn parse_connection_url(text: &str) -> Result<UrlFill, UrlError> {
             "readpreference" if is_mongo_opts => {
                 mongo_read_preference = non_empty(v_trimmed.to_string());
             }
+            "topology" if is_redis_opts => {
+                redis_topology = KvTopology::from_id(&v_lower).ok_or_else(|| {
+                    UrlError::Invalid(format!(
+                        "Unknown topology “{v_trimmed}”. Use standalone, cluster or sentinel"
+                    ))
+                })?;
+            }
+            "nodes" if is_redis_opts => redis_nodes = parse_additional_hosts(Some(v_trimmed)),
+            "master" if is_redis_opts => redis_master = non_empty(v_trimmed.to_string()),
             "user" | "username" if username.is_none() => {
                 username = non_empty(value.into_owned());
             }
@@ -312,6 +359,19 @@ pub fn parse_connection_url(text: &str) -> Result<UrlFill, UrlError> {
         }
     }
 
+    let (port, redis_options) = match redis_topology {
+        KvTopology::Standalone => (port, None),
+        topology @ (KvTopology::Cluster | KvTopology::Sentinel) => (
+            port.or(Some(topology.default_port())),
+            Some(EngineOptions::Redis {
+                topology,
+                extra_nodes: redis_nodes,
+                sentinel_master: redis_master.filter(|_| topology == KvTopology::Sentinel),
+                sentinel_uses_auth: false,
+                key_separator: None,
+            }),
+        ),
+    };
     Ok(UrlFill {
         engine,
         host,
@@ -327,6 +387,7 @@ pub fn parse_connection_url(text: &str) -> Result<UrlFill, UrlError> {
         mongo_auth_source,
         mongo_replica_set,
         mongo_read_preference,
+        redis_options,
     })
 }
 
@@ -423,8 +484,11 @@ pub fn connection_url(form: &ConnectionForm) -> Option<String> {
     let is_mongo_opts = form.engine.spec().options_kind == EngineOptionsKind::MongoDb;
     let mongo_srv = is_mongo_opts
         && parse_bool_extra(form.extra_fields.get("use_srv").map(String::as_str)).unwrap_or(false);
+    let is_redis_opts = form.engine.spec().options_kind == EngineOptionsKind::Redis;
     let scheme = if mongo_srv {
         "mongodb+srv"
+    } else if is_redis_opts && form.tls_enabled {
+        form.engine.spec().url_schemes.last()?
     } else {
         url_scheme(form.engine)?
     };
@@ -506,6 +570,23 @@ pub fn connection_url(form: &ConnectionForm) -> Option<String> {
             }
         }
     }
+    if is_redis_opts && form.kv_topology() != KvTopology::Standalone {
+        let topology = form.kv_topology();
+        let field = |id: &str| form.extra_fields.get(id).map(String::as_str);
+        url.push_str("?topology=");
+        url.push_str(topology.id());
+        let master = field("sentinel_master").unwrap_or_default().trim();
+        if topology == KvTopology::Sentinel && !master.is_empty() {
+            url.push_str("&master=");
+            url.extend(utf8_percent_encode(master, PATH_KEEP));
+        }
+        let mut nodes = parse_additional_hosts(field("extra_nodes"));
+        nodes.retain(|node| !node.contains('@')); // It can hold a password.
+        if !nodes.is_empty() {
+            url.push_str("&nodes=");
+            url.extend(utf8_percent_encode(&nodes.join(","), NODES_KEEP));
+        }
+    }
     Some(url)
 }
 
@@ -522,18 +603,21 @@ pub fn copy_text(cfg: &ConnectionConfig) -> Option<String> {
 }
 
 /// Parses `text` as a URL for the form's `engine`. MySQL and MariaDB accept each other's
-/// scheme; the fill then carries `engine`.
+/// scheme, and so do the key-value engines; the fill then carries `engine`.
 pub fn parse_for_engine(text: &str, engine: EngineKind) -> Result<UrlFill, UrlError> {
-    let mut fill = parse_connection_url(text)?;
+    let mut fill = parse_url(text)?;
     let is_mysql_family = |e: EngineKind| {
         e.spec()
             .sql
             .is_some_and(|s| s.ddl_sync_group == Some(DdlSyncGroup::MySql))
     };
-    if fill.engine != engine && !(is_mysql_family(fill.engine) && is_mysql_family(engine)) {
+    let is_key_value = |e: EngineKind| e.spec().data_model == DataModel::KeyValue;
+    let related = |family: &dyn Fn(EngineKind) -> bool| family(fill.engine) && family(engine);
+    if fill.engine != engine && !related(&is_mysql_family) && !related(&is_key_value) {
         return Err(UrlError::WrongEngine(engine));
     }
     fill.engine = engine;
+    check_topology(&fill)?;
     Ok(fill)
 }
 
@@ -558,6 +642,7 @@ fn parse_file_url(engine: EngineKind, rest: &str) -> Result<UrlFill, UrlError> {
         mongo_auth_source: None,
         mongo_replica_set: None,
         mongo_read_preference: None,
+        redis_options: None,
     })
 }
 
@@ -566,6 +651,11 @@ impl ConnectionForm {
     /// gave and keeps everything else typed (name, password the URL lacks, SSH, safety).
     /// TLS and SSH tunnel are only ever switched on.
     pub fn apply_url(&mut self, fill: &UrlFill) {
+        let key_separator = self.extra_fields.get("key_separator").cloned();
+        // Not in a URL, so another Sentinel URL keeps what the form says about Sentinel.
+        let sentinel_uses_auth = (self.kv_topology() == KvTopology::Sentinel)
+            .then(|| self.extra_fields.get("sentinel_uses_auth").cloned())
+            .flatten();
         self.switch_engine(fill.engine);
         let set = |field: &mut String, value: &Option<String>| {
             if let Some(v) = value {
@@ -604,6 +694,22 @@ impl ConnectionForm {
                 }
             }
         }
+        if fill.engine.spec().options_kind == EngineOptionsKind::Redis {
+            let mut values =
+                [KvTopology::Standalone.id().into(), "".into(), "".into(), "false".into()];
+            if let Some(EngineOptions::Redis { topology, extra_nodes, sentinel_master, .. }) =
+                &fill.redis_options
+            {
+                values[0] = topology.id().into();
+                values[1] = extra_nodes.join(", ");
+                values[2] = sentinel_master.clone().unwrap_or_default();
+                if let (KvTopology::Sentinel, Some(auth)) = (topology, sentinel_uses_auth) {
+                    values[3] = auth;
+                }
+            }
+            self.extra_fields.extend(REDIS_URL_FIELDS.map(String::from).into_iter().zip(values));
+            self.extra_fields.extend(key_separator.map(|text| ("key_separator".into(), text)));
+        }
         if fill.tls {
             self.tls_enabled = true;
         }
@@ -629,6 +735,8 @@ impl ConnectionForm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use manta_core::connection::EngineOptions;
+    use manta_core::keyvalue::KvTopology;
 
     #[test]
     fn unsupported_url_error_mentions_all_engines() {
@@ -642,6 +750,9 @@ mod tests {
             "ClickHouse",
             "MSSQL",
             "Redis",
+            "Valkey",
+            "KeyDB",
+            "Dragonfly",
             "MongoDB",
         ] {
             assert!(msg.contains(needle), "missing {needle} in: {msg}");
@@ -786,5 +897,168 @@ mod tests {
 
         assert!(parse_connection_url("mongodb://h1:27017,a:b:c/app").is_err());
         assert!(parse_connection_url("mongodb://h1:27017,h2 bad:27017/app").is_err());
+    }
+
+    /// The form that `text` fills, and the URL that it gives back.
+    fn paste_redis(form: &mut ConnectionForm, text: &str) -> String {
+        let fill = parse_for_engine(text, EngineKind::Redis).unwrap_or_else(|e| panic!("{e}"));
+        form.apply_url(&fill);
+        connection_url(form).unwrap()
+    }
+
+    fn redis_options(form: &ConnectionForm) -> Option<EngineOptions> {
+        let mut form = form.clone();
+        form.name = "cache".into();
+        form.to_config_and_secrets().expect("a valid form").0.engine_options
+    }
+
+    #[test]
+    fn cluster_url_round_trip() {
+        let mut form = ConnectionForm::new(EngineKind::Redis);
+        let url = paste_redis(
+            &mut form,
+            "rediss://u:p@h1:6379/0?topology=cluster&nodes=h2:6379,h3:6380",
+        );
+        assert_eq!(url, "rediss://h1:6379/0?topology=cluster&nodes=h2:6379,h3:6380");
+        assert_eq!((form.username.as_str(), form.password.as_str()), ("u", "p"));
+        let options = redis_options(&form);
+        assert_eq!(
+            options,
+            Some(EngineOptions::Redis {
+                topology: KvTopology::Cluster,
+                extra_nodes: vec!["h2:6379".into(), "h3:6380".into()],
+                sentinel_master: None,
+                sentinel_uses_auth: false,
+                key_separator: None,
+            })
+        );
+        let mut again = ConnectionForm::new(EngineKind::Redis);
+        assert_eq!(paste_redis(&mut again, &url), url);
+        assert_eq!(redis_options(&again), options);
+        assert!(again.tls_enabled);
+
+        let ipv6 = "redis://[::1]:7000/0?topology=cluster&nodes=[::2]:7001,h3";
+        assert_eq!(paste_redis(&mut ConnectionForm::new(EngineKind::Redis), ipv6), ipv6);
+        form.name = "cache".into();
+        let saved = form.to_config_and_secrets().unwrap().0;
+        assert_eq!(copy_text(&saved).as_deref(), Some(&*url));
+    }
+
+    #[test]
+    fn redis_url_pasted_into_a_valkey_form_keeps_valkey() {
+        for (engine, scheme) in [
+            (EngineKind::Valkey, "valkey"),
+            (EngineKind::KeyDb, "keydb"),
+            (EngineKind::Dragonfly, "dragonfly"),
+        ] {
+            let mut form = ConnectionForm::new(engine);
+            for (pasted, copied) in [("redis://h:7000/2", ""), ("rediss://h:7000/2", "s")] {
+                form.apply_url(&parse_for_engine(pasted, engine).unwrap());
+                assert_eq!(form.engine, engine);
+                let url = format!("{scheme}{copied}://h:7000/2");
+                assert_eq!(connection_url(&form).as_deref(), Some(&*url));
+                let back = parse_for_engine(&url, EngineKind::Redis).unwrap();
+                assert_eq!((back.engine, back.tls), (EngineKind::Redis, form.tls_enabled));
+            }
+            assert!(parse_for_engine("mongodb://h", engine).is_err());
+        }
+    }
+
+    #[test]
+    fn a_cluster_url_in_a_form_without_clusters_is_kept_with_a_notice() {
+        let url = "redis://h:7000/0?topology=cluster&nodes=h2:7000";
+        let mut form = ConnectionForm::new(EngineKind::Dragonfly);
+        assert_eq!(form.topology_notice(), None);
+        form.apply_url(&parse_for_engine(url, EngineKind::Dragonfly).unwrap());
+        let notice = form.topology_notice().unwrap();
+        assert!(notice.starts_with("Cluster is not supported for this engine."), "{notice}");
+        let topology = &EngineKind::Dragonfly.spec().server_extra_fields[0];
+        assert!(form.shows_extra_field(topology));
+        form.choose("topology", "standalone");
+        assert!(!form.shows_extra_field(topology));
+        assert_eq!(form.topology_notice(), None);
+    }
+
+    #[test]
+    fn sentinel_url_round_trip() {
+        let mut form = ConnectionForm::new(EngineKind::Redis);
+        let url = "redis://s1:26379/2?topology=sentinel&master=my%20master%26co&nodes=s2:26379,s3";
+        assert_eq!(paste_redis(&mut form, url), url);
+        assert_eq!(
+            redis_options(&form),
+            Some(EngineOptions::Redis {
+                topology: KvTopology::Sentinel,
+                extra_nodes: vec!["s2:26379".into(), "s3".into()],
+                sentinel_master: Some("my master&co".into()),
+                sentinel_uses_auth: false,
+                key_separator: None,
+            })
+        );
+        // Sentinels listen on another port than servers.
+        let fill = parse_connection_url("redis://s1?topology=Sentinel&master=m").unwrap();
+        assert_eq!(fill.port, Some(26379));
+    }
+
+    #[test]
+    fn a_redis_url_without_topology_leaves_no_old_nodes() {
+        let mut form = ConnectionForm::new(EngineKind::Redis);
+        form.extra_fields.insert("key_separator".into(), "/".into());
+        form.extra_fields.insert("sentinel_uses_auth".into(), "true".into());
+        paste_redis(&mut form, "redis://h1/0?topology=sentinel&master=m&nodes=h2");
+        // Only for the Sentinels that it was typed for.
+        assert_eq!(form.extra_fields["sentinel_uses_auth"], "false");
+        form.extra_fields.insert("sentinel_uses_auth".into(), "true".into());
+        paste_redis(&mut form, "redis://h1/1?topology=sentinel&master=m2&nodes=h2");
+        assert_eq!(form.extra_fields["sentinel_uses_auth"], "true");
+        paste_redis(&mut form, "redis://h1/0?topology=cluster&nodes=h3");
+        assert_eq!(form.extra_fields["sentinel_master"], "");
+        assert_eq!(form.extra_fields["sentinel_uses_auth"], "false");
+        assert_eq!(form.extra_fields["extra_nodes"], "h3");
+        let url = paste_redis(&mut form, "redis://h9:6379/1?client_name=x&nodes=h8&master=m");
+        assert_eq!(url, "redis://h9:6379/1");
+        assert_eq!(
+            redis_options(&form),
+            Some(EngineOptions::Redis {
+                topology: KvTopology::Standalone,
+                extra_nodes: Vec::new(),
+                sentinel_master: None,
+                sentinel_uses_auth: false,
+                key_separator: Some("/".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn a_redis_url_that_cannot_work_says_why() {
+        for (url, part) in [
+            ("redis://h1?topology=foo", "“foo”"),
+            ("redis://h1/1?topology=cluster", "database 0"),
+            ("redis://h1?topology=sentinel", "master name"),
+            ("redis://h1?topology=cluster&nodes=h2:x", "“h2:x”"),
+            ("redis+ssh://h1?topology=cluster&ssh=ops@bastion", "SSH tunnel"),
+        ] {
+            let error = parse_connection_url(url).err().expect(url).to_string();
+            assert!(error.contains(part), "{error}");
+        }
+        // It names the engine of the form and not the one of the scheme.
+        let url = "redis://h1/1?topology=cluster";
+        let error = parse_for_engine(url, EngineKind::Valkey).err().unwrap().to_string();
+        assert!(error.contains("Valkey Cluster") && error.contains("database 0"), "{error}");
+        let wrong = Some(UrlError::WrongEngine(EngineKind::Postgres));
+        assert_eq!(parse_for_engine(url, EngineKind::Postgres).err(), wrong);
+        for node in ["u:secret@h2", "u:$secret@h2"] {
+            let url = format!("redis://h1?topology=cluster&nodes={node}");
+            let error = parse_connection_url(&url).err().expect(&url).to_string();
+            assert!(!error.contains("secret"), "{error}");
+        }
+        // From a file that somebody edited.
+        let mut form = ConnectionForm::new(EngineKind::Redis);
+        form.host = "h1".into();
+        form.extra_fields.insert("topology".into(), "cluster".into());
+        form.extra_fields.insert("extra_nodes".into(), "u:secret@h2, h3".into());
+        let url = connection_url(&form).unwrap();
+        assert!(url.ends_with("?topology=cluster&nodes=h3"), "{url}");
+        // Not a setting of another engine.
+        assert!(parse_connection_url("postgres://h1/app?topology=foo").is_ok());
     }
 }

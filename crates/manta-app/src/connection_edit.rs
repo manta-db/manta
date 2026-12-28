@@ -1,6 +1,6 @@
 //! GPUI-free classification of what an edit changed, so the shell knows what to refresh.
 
-use manta_core::connection::{AccessMode, ConnectionConfig};
+use manta_core::connection::{AccessMode, ConnectionConfig, EngineOptions};
 
 /// What differs between the saved config and the edited one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -10,10 +10,29 @@ pub struct ConnectionChange {
     pub scope: bool,
     /// Anything that affects how the connection is made (or a secret): drop the cached driver.
     pub details: bool,
+    /// Only the names of keys are split differently: the server stays the same.
+    pub key_separator: bool,
     /// The new access mode is read-only and the old one was not.
     pub became_read_only: bool,
     /// The project repo path changed: applies to agents launched afterwards.
     pub repo_path: bool,
+}
+
+/// The options that affect how the connection is made, without the ones that say nothing new.
+fn connect_options(cfg: &ConnectionConfig) -> Option<EngineOptions> {
+    let mut options = cfg.engine_options.clone()?;
+    // Each field by name, so that a new one has to be sorted in here.
+    if let EngineOptions::Redis {
+        topology: _,
+        extra_nodes: _,
+        sentinel_master: _,
+        sentinel_uses_auth: _,
+        key_separator,
+    } = &mut options
+    {
+        *key_separator = None;
+    }
+    options.unless_default()
 }
 
 /// Compares `old` and `new`; `secrets_edited` is true when any secret was set or cleared.
@@ -27,7 +46,9 @@ pub fn classify_change(
             || old.env_tag != new.env_tag
             || old.access_mode != new.access_mode
             || old.agent_query_timeout_secs != new.agent_query_timeout_secs,
-        details: old.host != new.host
+        // Only an import can change the engine.
+        details: old.engine != new.engine
+            || old.host != new.host
             || old.port != new.port
             || old.username != new.username
             || old.default_database != new.default_database
@@ -40,11 +61,29 @@ pub fn classify_change(
             || old.ssh_profile_id != new.ssh_profile_id
             || old.aws_iam != new.aws_iam
             || old.socks5_proxy != new.socks5_proxy
+            || connect_options(old) != connect_options(new)
             || secrets_edited,
+        key_separator: old.key_separator() != new.key_separator(),
         became_read_only: new.access_mode == AccessMode::ReadOnly
             && old.access_mode != AccessMode::ReadOnly,
         repo_path: old.project_repo_path != new.project_repo_path,
     }
+}
+
+/// The connections of `old` that are saved with other settings in `new`: before, now and what
+/// changed. `overwritten` has the ids whose secrets may be others, which the lists do not tell.
+pub fn changed_connections(
+    old: &[ConnectionConfig],
+    new: &[ConnectionConfig],
+    overwritten: &[String],
+) -> Vec<(ConnectionConfig, ConnectionConfig, ConnectionChange)> {
+    old.iter()
+        .filter_map(|old| {
+            let new = new.iter().find(|new| new.id == old.id)?;
+            let change = classify_change(old, new, overwritten.contains(&new.id));
+            (change != ConnectionChange::default()).then(|| (old.clone(), new.clone(), change))
+        })
+        .collect()
 }
 
 /// Note on pending approvals rejected when a connection becomes read-only.
@@ -79,8 +118,11 @@ pub fn apply_steps(change: ConnectionChange) -> Vec<ApplyStep> {
     } else if change.details {
         steps.push(ApplyStep::RejectPending(SETTINGS_CHANGED_NOTE));
     }
-    if change.details {
+    // The driver splits the key names of the sidebar.
+    if change.details || change.key_separator {
         steps.push(ApplyStep::RetireDriver);
+    }
+    if change.details {
         steps.push(ApplyStep::ReloadTrees);
     }
     steps
@@ -133,6 +175,7 @@ pub fn delete_outcome(store_result: Result<(), String>) -> DeleteOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::form::{ConnectionForm, StoredSecrets};
     use manta_core::connection::{
         AwsIamAuthConfig, CredentialSource, EngineKind, EnvTag, Socks5ProxyConfig, TlsConfig,
     };
@@ -199,5 +242,113 @@ mod tests {
             username: None,
         });
         assert!(classify_change(&base, &c5, false).details);
+    }
+
+    fn changed(
+        base: &ConnectionConfig,
+        change: impl FnOnce(&mut ConnectionConfig),
+    ) -> ConnectionChange {
+        let mut new = base.clone();
+        change(&mut new);
+        classify_change(base, &new, false)
+    }
+
+    #[test]
+    fn a_reload_finds_the_connections_with_other_settings() {
+        let named = |id: &str| ConnectionConfig { id: id.into(), ..sample_cfg() };
+        let old = ["same", "moved", "password", "renamed", "sorted", "deleted"].map(named);
+        let mut new = old[..5].to_vec();
+        new[1].host = Some("other".into());
+        new[3].name = "new name".into();
+        (new[4].favorite, new[4].group) = (true, Some("team".into()));
+        // Written by the driver when it got its first tokens.
+        new[4].secret_ref = Some("ref".into());
+        new.push(named("added"));
+        new.reverse();
+
+        let overwritten = ["password".to_string(), "added".into()];
+        let found = changed_connections(&old, &new, &overwritten);
+        let details = ConnectionChange { details: true, ..Default::default() };
+        let scope = ConnectionChange { scope: true, ..Default::default() };
+        let ids: Vec<_> = found.iter().map(|(old, _, change)| (&*old.id, *change)).collect();
+        assert_eq!(ids, [("moved", details), ("password", details), ("renamed", scope)]);
+        assert_eq!((&found[0].0, &found[0].1), (&old[1], &new[4]));
+
+        let mut engine = old[0].clone();
+        engine.engine = EngineKind::Redis;
+        assert!(classify_change(&old[0], &engine, false).details);
+    }
+
+    #[test]
+    fn options_that_lead_to_another_server_are_details() {
+        let mut redis = sample_cfg();
+        redis.engine = EngineKind::Redis;
+        let with = |json: serde_json::Value| {
+            let options = serde_json::from_value(json).unwrap();
+            move |c: &mut ConnectionConfig| c.engine_options = Some(options)
+        };
+        let reconnect = [
+            ApplyStep::RejectPending(SETTINGS_CHANGED_NOTE),
+            ApplyStep::RetireDriver,
+            ApplyStep::ReloadTrees,
+        ];
+        assert!(changed(&redis, |c| c.host = Some("other".into())).details);
+        for options in [
+            serde_json::json!({"kind": "redis", "topology": "cluster"}),
+            serde_json::json!({"kind": "redis", "extra_nodes": ["h2"]}),
+            serde_json::json!({"kind": "redis", "sentinel_master": "m"}),
+            serde_json::json!({"kind": "redis", "sentinel_uses_auth": true}),
+        ] {
+            let change = changed(&redis, with(options.clone()));
+            assert!(change.details, "{options}");
+            assert_eq!(apply_steps(change), reconnect);
+        }
+        // What an older file says, and what is saved now.
+        let same = changed(&redis, with(serde_json::json!({"kind": "redis"})));
+        assert_eq!(same, ConnectionChange::default());
+
+        let mut clickhouse = sample_cfg();
+        clickhouse.engine = EngineKind::ClickHouse;
+        with(serde_json::json!({"kind": "click_house", "native_port": 9000}))(&mut clickhouse);
+        assert_eq!(changed(&clickhouse, |_| {}), ConnectionChange::default());
+        let other = serde_json::json!({"kind": "click_house", "native_port": 9001});
+        assert_eq!(apply_steps(changed(&clickhouse, with(other))), reconnect);
+        assert!(changed(&clickhouse, |c| c.engine_options = None).details);
+    }
+
+    #[test]
+    fn another_key_separator_only_gets_a_new_driver() {
+        let mut redis = sample_cfg();
+        redis.engine = EngineKind::Redis;
+        let separator = |text: &str| {
+            let json = serde_json::json!({"kind": "redis", "key_separator": text});
+            let options = serde_json::from_value(json).unwrap();
+            move |c: &mut ConnectionConfig| c.engine_options = Some(options)
+        };
+        let change = changed(&redis, separator("/"));
+        assert!(!change.details && change.key_separator);
+        assert_eq!(apply_steps(change), [ApplyStep::RetireDriver]);
+        assert_eq!(changed(&redis, separator(":")), ConnectionChange::default());
+    }
+
+    #[test]
+    fn a_rename_that_writes_default_options_is_no_changed_connection() {
+        for engine in [
+            EngineKind::Redshift,
+            EngineKind::Trino,
+            EngineKind::Presto,
+            EngineKind::Druid,
+            EngineKind::Pinot,
+        ] {
+            let mut old = sample_cfg();
+            old.engine = engine;
+            let mut form = ConnectionForm::from_config(&old);
+            form.name = "renamed".into();
+            let (new, _) = form.to_config_and_edits(&old, &StoredSecrets::default()).unwrap();
+            assert!(new.engine_options.is_some(), "{engine:?}");
+            let change = classify_change(&old, &new, false);
+            let renamed = ConnectionChange { scope: true, ..Default::default() };
+            assert_eq!(change, renamed, "{engine:?}");
+        }
     }
 }

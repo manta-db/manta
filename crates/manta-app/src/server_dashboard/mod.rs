@@ -11,6 +11,7 @@ mod mongo;
 mod mysql;
 mod olap_mysql;
 mod postgres;
+mod redis;
 mod redshift;
 mod snowflake;
 mod sqlite;
@@ -18,9 +19,14 @@ mod trino;
 
 pub use dialect::{DashboardDialect, dashboard_dialect};
 
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
+
 use crate::grid::split_object_ref;
 use manta_core::connection::{AccessMode, EngineKind};
-use manta_core::driver::{QueryResult, Value};
+use manta_core::driver::{DataModel, DriverAdapter, QueryResult, Value};
+use manta_core::MantaError;
+use manta_core::keyvalue::KvCapabilities;
 use manta_drivers::sql_util::{quote_ident, quote_qualified};
 
 /// Sub-tab inside a Server Dashboard workspace tab.
@@ -68,6 +74,63 @@ pub struct ServerSession {
     pub query: String,
     pub is_self: bool,
     pub is_active: bool,
+    /// The node of a cluster that has this session. Another node can use the same ID.
+    pub node: Option<String>,
+}
+
+impl ServerSession {
+    /// The ID, which is unique with the node.
+    pub fn key(&self) -> String {
+        match &self.node {
+            Some(node) => format!("{} on {node}", self.id),
+            None => self.id.clone(),
+        }
+    }
+
+    /// Why no action can be taken against this session, whatever the access mode.
+    pub fn action_refusal(&self) -> Option<&'static str> {
+        self.node.as_ref().map(|_| {
+            "Not available in a cluster, because an ID means another client on each node. Use \
+             redis-cli with the address of the node."
+        })
+    }
+}
+
+/// The server that gave a list of sessions. Another server can use the same IDs.
+#[derive(Clone)]
+pub struct SessionSource {
+    /// Each change of the connection's settings leads to another driver.
+    driver: Weak<dyn DriverAdapter>,
+    changes: u64,
+}
+
+impl SessionSource {
+    /// Call it before `driver` reads the list.
+    pub fn new(driver: &Arc<dyn DriverAdapter>, database: &str) -> Self {
+        Self { driver: Arc::downgrade(driver), changes: driver.kv_server_changes(database) }
+    }
+
+    /// Fails if `driver` leads to another server now.
+    pub async fn check(
+        &self,
+        driver: &Arc<dyn DriverAdapter>,
+        database: &str,
+    ) -> manta_core::Result<()> {
+        // A lost connection shows only when it is used, and the next one can lead elsewhere.
+        if driver.engine().data_model() == DataModel::KeyValue {
+            driver.execute_read(database, "PING", None).await?;
+        }
+        let same = Weak::ptr_eq(&self.driver, &Arc::downgrade(driver))
+            && driver.kv_server_changes(database) == self.changes;
+        if same {
+            return Ok(());
+        }
+        Err(MantaError::Connection(
+            "another server answers now, or the server was restarted, so the IDs of this list may \
+             belong to other sessions. Nothing was sent. The list is read again"
+                .into(),
+        ))
+    }
 }
 
 /// High-level summary metrics shown above the session list.
@@ -80,6 +143,8 @@ pub struct ServerMetrics {
     pub server_version: Option<String>,
     /// Engine-specific metric pairs rendered as summary cards (e.g., Cache Hit, DB Size, Slow Queries).
     pub extra: Vec<(String, String)>,
+    /// What is wrong on the server, one sentence each.
+    pub problems: Vec<String>,
 }
 
 /// Action that can be taken against an active backend session.
@@ -121,6 +186,15 @@ pub fn build_session_action_sql(
         .build_session_action_sql(action, id)
 }
 
+/// Why the server's reply to [`build_session_action_sql`] means that nothing happened.
+pub fn session_action_problem(
+    engine: EngineKind,
+    id: &str,
+    result: &QueryResult,
+) -> Option<String> {
+    dashboard_dialect(engine).as_supported()?.session_action_problem(id, result)
+}
+
 /// Checks whether a session action may run given the connection's `AccessMode` and `is_self`.
 pub fn check_session_action(access: AccessMode, is_self: bool) -> Result<(), &'static str> {
     if access == AccessMode::ReadOnly {
@@ -140,6 +214,11 @@ pub fn sessions_query(engine: EngineKind) -> Option<&'static str> {
 /// Returns the primary read-only SQL query fetching server metrics for `engine`.
 pub fn metrics_query(engine: EngineKind) -> Option<&'static str> {
     dashboard_dialect(engine).as_supported()?.metrics_query()
+}
+
+/// How many rows of [`metrics_query`] to read. `None` reads all of them.
+pub fn metrics_row_limit(engine: EngineKind) -> Option<usize> {
+    dashboard_dialect(engine).as_supported()?.metrics_row_limit()
 }
 
 /// Optional best-effort status query for MySQL/MariaDB (uptime, slow queries, questions).
@@ -240,11 +319,48 @@ pub fn filter_sessions<'a>(
                 || s.state.to_ascii_lowercase().contains(&needle)
                 || s.command.to_ascii_lowercase().contains(&needle)
                 || s.query.to_ascii_lowercase().contains(&needle)
-                || s.client_addr
-                    .as_deref()
-                    .is_some_and(|c| c.to_ascii_lowercase().contains(&needle))
+                || [&s.client_addr, &s.node]
+                    .into_iter()
+                    .flatten()
+                    .any(|text| text.to_ascii_lowercase().contains(&needle))
         })
         .collect()
+}
+
+/// How many sessions the table shows. Redis sends every client, and the table draws every row.
+pub const MAX_LISTED_SESSIONS: usize = 200;
+
+/// Says that the table shows only the first of `matching` sessions.
+pub fn sessions_note(matching: usize) -> Option<String> {
+    (matching > MAX_LISTED_SESSIONS).then(|| {
+        format!(
+            "The first {MAX_LISTED_SESSIONS} of {matching} sessions are listed. Use Find Sessions \
+             in the menu to narrow the list."
+        )
+    })
+}
+
+/// Cuts a list that is too long, and says so. Each node of a cluster keeps the same share.
+pub fn cut_sessions(sessions: &mut Vec<&ServerSession>) -> Option<String> {
+    let matching = sessions.len();
+    let mut shown: HashMap<Option<&str>, usize> = HashMap::new();
+    sessions.iter().for_each(|s| *shown.entry(s.node.as_deref()).or_default() = 0);
+    let nodes = shown.len();
+    if nodes < 2 || matching <= MAX_LISTED_SESSIONS {
+        sessions.truncate(MAX_LISTED_SESSIONS);
+        return sessions_note(matching);
+    }
+    let share = (MAX_LISTED_SESSIONS / nodes).max(1);
+    sessions.retain(|s| {
+        let count = shown.entry(s.node.as_deref()).or_default();
+        *count += 1;
+        *count <= share
+    });
+    Some(format!(
+        "{} of {matching} sessions are listed, up to {share} of each node. Use Find Sessions in \
+         the menu to narrow the list.",
+        sessions.len()
+    ))
 }
 
 // ---------------------------------------------------------------- maintenance
@@ -263,6 +379,11 @@ pub enum MaintenanceOp {
     MongoValidate,
     MongoCollStats,
     MongoCompact,
+    RedisSlowLog,
+    RedisMemoryDoctor,
+    RedisSlowLogReset,
+    RedisBgSave,
+    RedisRewriteAof,
 }
 
 /// Whether a maintenance operation targets the whole database, a single table, or either.
@@ -287,6 +408,11 @@ impl MaintenanceOp {
             Self::MongoValidate => "Validate Collection",
             Self::MongoCollStats => "Collection Stats",
             Self::MongoCompact => "Compact Collection",
+            Self::RedisSlowLog => "Slow log",
+            Self::RedisMemoryDoctor => "Memory doctor",
+            Self::RedisSlowLogReset => "Reset slow log",
+            Self::RedisBgSave => "Save to disk",
+            Self::RedisRewriteAof => "Rewrite AOF",
         }
     }
 
@@ -309,6 +435,13 @@ impl MaintenanceOp {
             Self::MongoCompact => {
                 "Rewrite and defragment collection data and indexes to reclaim disk space."
             }
+            Self::RedisSlowLog => "Show the 100 newest commands that took too long to run.",
+            Self::RedisMemoryDoctor => "Ask the server to look for problems with its memory use.",
+            Self::RedisSlowLogReset => "Delete every entry of the slow log.",
+            Self::RedisBgSave => "Start to write all databases to the RDB file in the background.",
+            Self::RedisRewriteAof => {
+                "Start to rewrite the append-only file in the background to make it smaller."
+            }
         }
     }
 
@@ -316,8 +449,17 @@ impl MaintenanceOp {
     pub fn is_read_only(self) -> bool {
         matches!(
             self,
-            Self::IntegrityCheck | Self::MongoValidate | Self::MongoCollStats
+            Self::IntegrityCheck
+                | Self::MongoValidate
+                | Self::MongoCollStats
+                | Self::RedisSlowLog
+                | Self::RedisMemoryDoctor
         )
+    }
+
+    /// True when the server only starts the work and answers before it is done.
+    pub fn runs_in_background(self) -> bool {
+        matches!(self, Self::RedisBgSave | Self::RedisRewriteAof)
     }
 
     /// Scope capability of `self` on `engine`.
@@ -333,6 +475,17 @@ pub fn available_ops(engine: EngineKind) -> &'static [MaintenanceOp] {
     dashboard_dialect(engine)
         .as_supported()
         .map_or(&[], |d| d.available_ops())
+}
+
+/// The operations of `engine` that `server` has.
+pub fn ops_of_server(engine: EngineKind, server: &KvCapabilities) -> Vec<MaintenanceOp> {
+    let mut ops = available_ops(engine).to_vec();
+    ops.retain(|op| match op {
+        MaintenanceOp::RedisMemoryDoctor => server.memory_doctor,
+        MaintenanceOp::RedisRewriteAof => server.rewrite_aof,
+        _ => true,
+    });
+    ops
 }
 
 /// Concrete target for a maintenance operation.
@@ -369,6 +522,26 @@ pub fn build_maintenance_sql(
         return Err(format!("{} is not supported on this engine.", op.label()));
     }
     dialect.build_maintenance_sql(op, scope, database)
+}
+
+/// The lines to show for the output of a maintenance operation.
+pub fn format_maintenance_output(
+    engine: EngineKind,
+    op: MaintenanceOp,
+    result: &QueryResult,
+) -> Vec<String> {
+    dashboard_dialect(engine)
+        .as_supported()
+        .map_or_else(Vec::new, |d| d.format_output(op, result))
+}
+
+/// The title and the lines for the answer to a command that runs in the background. The answer of a
+/// single server is the title. `lines`: from [`format_maintenance_output`].
+pub fn background_reply(lines: Vec<String>) -> (String, Vec<String>) {
+    match lines.len() {
+        0 | 1 => (lines.concat(), Vec::new()),
+        nodes => (format!("{nodes} nodes answered"), lines),
+    }
 }
 
 /// Checks whether a maintenance operation is permitted under `access`.
@@ -468,6 +641,8 @@ pub struct ServerRole {
     pub can_create_db: bool,
     pub can_create_role: bool,
     pub connection_limit: Option<i64>,
+    /// On how many nodes of a cluster this user does not exist.
+    pub missing_on: usize,
 }
 
 impl ServerRole {
@@ -497,6 +672,14 @@ pub fn fallback_roles_query(engine: EngineKind) -> Option<&'static str> {
     dashboard_dialect(engine)
         .as_supported()?
         .fallback_roles_query()
+}
+
+/// The text for an error from [`roles_query`] or [`role_grants_query`].
+pub fn users_error(engine: EngineKind, error: String) -> String {
+    match dashboard_dialect(engine).as_supported() {
+        Some(d) => d.users_error(error),
+        None => error,
+    }
 }
 
 pub(super) fn parse_roles_with_default_login(
@@ -542,6 +725,7 @@ pub(super) fn parse_roles_with_default_login(
                 can_create_db,
                 can_create_role,
                 connection_limit,
+                missing_on: 0,
             })
         })
         .collect()
@@ -632,6 +816,10 @@ pub enum Privilege {
     MongoDbAdmin,
     MongoUserAdmin,
     MongoDbOwner,
+    RedisRead,
+    RedisWrite,
+    RedisAdmin,
+    RedisDangerous,
 }
 
 impl Privilege {
@@ -650,6 +838,10 @@ impl Privilege {
             Self::MongoDbAdmin => "dbAdmin",
             Self::MongoUserAdmin => "userAdmin",
             Self::MongoDbOwner => "dbOwner",
+            Self::RedisRead => "@read",
+            Self::RedisWrite => "@write",
+            Self::RedisAdmin => "@admin",
+            Self::RedisDangerous => "@dangerous",
         }
     }
 
@@ -711,6 +903,61 @@ pub fn check_grant_access(access: AccessMode) -> Result<(), &'static str> {
         return Err("Connection is read-only; modifying user privileges is disabled.");
     }
     Ok(())
+}
+
+/// Asks the server which user Manta is connected as.
+pub fn connected_user_query(engine: EngineKind) -> Option<&'static str> {
+    dashboard_dialect(engine).as_supported()?.connected_user_query()
+}
+
+/// The user in the reply to [`connected_user_query`], written as [`ServerRole::name`].
+pub fn parse_connected_user(engine: EngineKind, result: &QueryResult) -> Option<String> {
+    dashboard_dialect(engine).as_supported()?.parse_connected_user(result)
+}
+
+/// Finds out if `role` still exists, where [`build_grant_sql`] would create a missing one.
+pub fn role_check_query(engine: EngineKind, role: &ServerRole) -> Option<String> {
+    dashboard_dialect(engine).as_supported()?.role_check_query(role)
+}
+
+/// Reads the reply to [`role_check_query`].
+pub fn role_exists(engine: EngineKind, result: &QueryResult) -> bool {
+    dashboard_dialect(engine).as_supported().is_none_or(|d| d.role_exists(result))
+}
+
+/// Why nothing was changed, if [`role_exists`] is `false` for `result`.
+pub fn missing_role_text(engine: EngineKind, name: &str, result: &QueryResult) -> String {
+    let nodes = dashboard_dialect(engine)
+        .as_supported()
+        .map_or_else(Vec::new, |d| d.role_missing_on(result));
+    match nodes.is_empty() {
+        true => format!("{name} no longer exists. Nothing was changed."),
+        false => format!(
+            "{name} does not exist on {}, and the change would create it there. Nothing was \
+             changed.",
+            nodes.join(", ")
+        ),
+    }
+}
+
+/// Whether a grant or revoke can change what [`parse_roles`] returns.
+pub fn grants_change_roles(engine: EngineKind) -> bool {
+    dashboard_dialect(engine).as_supported().is_some_and(|d| d.grants_change_roles())
+}
+
+/// What to know about every change that [`build_grant_sql`] makes.
+pub fn grant_note(engine: EngineKind) -> Option<&'static str> {
+    dashboard_dialect(engine).as_supported()?.grant_note()
+}
+
+/// Why this change could shut Manta out. `connected_user` is `None` if it is not known.
+pub fn grant_warning(
+    engine: EngineKind,
+    action: GrantAction,
+    role: &ServerRole,
+    connected_user: Option<&str>,
+) -> Option<String> {
+    dashboard_dialect(engine).as_supported()?.grant_warning(action, role, connected_user)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -813,6 +1060,57 @@ fn val_text(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_action_goes_only_to_the_driver_that_gave_the_list() {
+        use manta_core::connection::{ConnectionConfig, EnvTag};
+        let open = async || {
+            let mut config = ConnectionConfig::new("c", EngineKind::Sqlite, EnvTag::Local);
+            config.file_path = Some(":memory:".into());
+            let secrets = Default::default();
+            let driver = manta_drivers::sqlite::SqliteDriver::connect(&config, &secrets).await;
+            let driver: Arc<dyn DriverAdapter> = Arc::new(driver.unwrap());
+            driver
+        };
+        let (first, second) = (open().await, open().await);
+        let source = SessionSource::new(&first, "main");
+        source.check(&first, "main").await.unwrap();
+        drop(first);
+        let error = source.check(&second, "main").await.unwrap_err();
+        assert!(error.to_string().contains("Nothing was sent"), "{error}");
+    }
+
+    #[test]
+    fn a_long_session_list_says_that_it_is_cut() {
+        assert_eq!(sessions_note(MAX_LISTED_SESSIONS), None);
+        assert!(sessions_note(3412).unwrap().contains("200 of 3412"));
+
+        let session = |node: Option<&str>| ServerSession {
+            node: node.map(String::from),
+            ..parse_sessions(
+                EngineKind::Redis,
+                &QueryResult { rows: vec![vec![Value::Text("id=1".into())]], ..Default::default() },
+            )
+            .remove(0)
+        };
+        let cut = |nodes: &[(Option<&str>, usize)]| {
+            let all: Vec<ServerSession> =
+                nodes.iter().flat_map(|(node, n)| vec![session(*node); *n]).collect();
+            let mut shown = all.iter().collect::<Vec<_>>();
+            let note = cut_sessions(&mut shown);
+            let counts: Vec<usize> = nodes
+                .iter()
+                .map(|(node, _)| shown.iter().filter(|s| s.node.as_deref() == *node).count())
+                .collect();
+            (counts, note)
+        };
+        assert_eq!(cut(&[(None, 3412)]), (vec![200], sessions_note(3412)));
+        assert_eq!(cut(&[(Some("a"), 100), (Some("b"), 100)]), (vec![100, 100], None));
+        // Each node of a cluster stays in the list.
+        let (counts, note) = cut(&[(Some("a"), 900), (Some("b"), 30), (Some("c"), 300)]);
+        assert_eq!(counts, [66, 30, 66]);
+        assert!(note.unwrap().starts_with("162 of 1230 sessions are listed, up to 66 of each"));
+    }
 
     #[test]
     fn default_sub_tab_matches_engine_capabilities() {
@@ -1072,6 +1370,7 @@ mod tests {
             can_create_db: false,
             can_create_role: false,
             connection_limit: Some(-1),
+            missing_on: 0,
         };
         let col_grant = build_grant_sql(
             EngineKind::Postgres,
@@ -1097,6 +1396,7 @@ mod tests {
             can_create_db: false,
             can_create_role: false,
             connection_limit: None,
+            missing_on: 0,
         };
         let my_revoke = build_grant_sql(
             EngineKind::MySql,
@@ -1196,6 +1496,7 @@ mod tests {
             query: "SELECT 1".into(),
             is_self: false,
             is_active: true,
+            node: None,
         };
         assert_eq!(filter_sessions(&[session], false, "JOB-ABC").len(), 1);
     }

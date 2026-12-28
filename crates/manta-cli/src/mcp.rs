@@ -902,7 +902,7 @@ fn workspace_tools(ann: bool) -> Vec<Value> {
         ),
         tool_def(
             "query",
-            "Run a read-only query against a database (strictly enforced by Manta's read-only layer). Accepts SQL for tabular engines, MongoDB MQL (`db.<collection>.find/aggregate/countDocuments/distinct`) for MongoDB, and read-only Redis CLI commands (`GET`, `SCAN`, `HGETALL`, etc.) for Redis. Writes and session switches are rejected.",
+            "Run a read-only query against a database (strictly enforced by Manta's read-only layer). Accepts SQL for tabular engines, MongoDB MQL (`db.<collection>.find/aggregate/countDocuments/distinct`) for MongoDB, and read-only Redis CLI commands (`GET`, `SCAN`, `HGETALL`, etc.) for Redis, Valkey, KeyDB and Dragonfly. Writes and session switches are rejected.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1001,7 +1001,7 @@ fn worktree_tools(ann: bool, cross: bool) -> Vec<Value> {
         ),
         tool_def(
             "query",
-            "Run a read-only query against the active database (SQL for tabular engines, MongoDB MQL `db.<collection>.<op>(...)` for MongoDB, or Redis CLI read commands for Redis).",
+            "Run a read-only query against the active database (SQL for tabular engines, MongoDB MQL `db.<collection>.<op>(...)` for MongoDB, or Redis CLI read commands for Redis, Valkey, KeyDB and Dragonfly).",
             json!({
                 "type": "object",
                 "properties": {

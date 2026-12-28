@@ -250,6 +250,7 @@ impl DashboardDialect for MongoDashboard {
                     query,
                     is_self,
                     is_active: active,
+                    node: None,
                 })
             })
             .collect()
@@ -361,7 +362,12 @@ impl DashboardDialect for MongoDashboard {
         match op {
             MaintenanceOp::MongoValidate
             | MaintenanceOp::MongoCollStats
-            | MaintenanceOp::MongoCompact => OpScopeKind::TableOnly,
+            | MaintenanceOp::MongoCompact
+            | MaintenanceOp::RedisSlowLog
+            | MaintenanceOp::RedisMemoryDoctor
+            | MaintenanceOp::RedisSlowLogReset
+            | MaintenanceOp::RedisBgSave
+            | MaintenanceOp::RedisRewriteAof => OpScopeKind::TableOnly,
             MaintenanceOp::Vacuum
             | MaintenanceOp::VacuumAnalyze
             | MaintenanceOp::Analyze
@@ -390,7 +396,12 @@ impl DashboardDialect for MongoDashboard {
             | MaintenanceOp::OptimizeTable
             | MaintenanceOp::CheckTable
             | MaintenanceOp::IntegrityCheck
-            | MaintenanceOp::Checkpoint => {
+            | MaintenanceOp::Checkpoint
+            | MaintenanceOp::RedisSlowLog
+            | MaintenanceOp::RedisMemoryDoctor
+            | MaintenanceOp::RedisSlowLogReset
+            | MaintenanceOp::RedisBgSave
+            | MaintenanceOp::RedisRewriteAof => {
                 Err(format!("{} is not supported on this engine.", op.label()))
             }
         }
@@ -468,6 +479,7 @@ impl DashboardDialect for MongoDashboard {
                     can_create_db,
                     can_create_role,
                     connection_limit: None,
+                    missing_on: 0,
                 })
             })
             .collect();

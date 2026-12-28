@@ -464,11 +464,9 @@ impl DocumentView {
         self.connection_name = connection.name.clone();
         self.access = connection.access_mode;
         self.env_tag = connection.env_tag;
+        // What is staged or typed stays: only the commit is refused.
         if self.access == AccessMode::ReadOnly {
-            self.staged.clear();
             self.confirm_delete_commit = false;
-            self.tree_edit = None;
-            self.tree_add_field = None;
             self.indexes_state.drawer_open = false;
             self.indexes_state.dropping = None;
             self.agg_state.confirm_write_open = false;

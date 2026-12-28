@@ -17,7 +17,7 @@ use manta_drivers::sql_util::quote_ident;
 #[test]
 fn engine_kind_all_covers_every_variant() {
     let mut seen = HashSet::new();
-    let mut counts = [0usize; 21];
+    let mut counts = [0usize; 24];
 
     for &engine in EngineKind::ALL {
         let slot = match engine {
@@ -42,6 +42,9 @@ fn engine_kind_all_covers_every_variant() {
             EngineKind::Athena => 18,
             EngineKind::MongoDb => 19,
             EngineKind::Redis => 20,
+            EngineKind::Valkey => 21,
+            EngineKind::KeyDb => 22,
+            EngineKind::Dragonfly => 23,
         };
         counts[slot] += 1;
         assert!(
@@ -82,7 +85,10 @@ fn spec_features_match_domain_dialect_resolvers() {
             | EngineKind::Databricks
             | EngineKind::Athena
             | EngineKind::MongoDb
-            | EngineKind::Redis => {}
+            | EngineKind::Redis
+            | EngineKind::Valkey
+            | EngineKind::KeyDb
+            | EngineKind::Dragonfly => {}
         }
 
         let spec = engine.spec();
@@ -140,6 +146,18 @@ fn spec_features_match_domain_dialect_resolvers() {
             backup.is_supported(),
             "{engine:?} supports_backup_restore drift"
         );
+        if let Some(backup) = backup.as_supported() {
+            assert_eq!(
+                backup.strategy().is_built_in(),
+                backup.backup_tool().is_none(),
+                "{engine:?} backup tool drift"
+            );
+            let format = backup.default_backup_format();
+            assert!(
+                backup.supported_backup_formats().contains(&format),
+                "{engine:?} cannot write its default format {format:?}"
+            );
+        }
 
         let cli = interactive_cli_dialect(engine);
         assert_eq!(
@@ -196,6 +214,10 @@ fn release_complete_engines_have_zero_todo_dialects() {
         EngineKind::Databricks,
         EngineKind::Athena,
         EngineKind::MongoDb,
+        EngineKind::Redis,
+        EngineKind::Valkey,
+        EngineKind::KeyDb,
+        EngineKind::Dragonfly,
     ] {
         assert_eq!(
             expected_complete.spec().release_status,
@@ -226,7 +248,10 @@ fn release_complete_engines_have_zero_todo_dialects() {
             | EngineKind::Databricks
             | EngineKind::Athena
             | EngineKind::MongoDb
-            | EngineKind::Redis => {}
+            | EngineKind::Redis
+            | EngineKind::Valkey
+            | EngineKind::KeyDb
+            | EngineKind::Dragonfly => {}
         }
 
         if engine.spec().release_status != ReleaseStatus::ReleaseComplete {
@@ -292,7 +317,10 @@ fn every_engine_has_brand_form_skill_url_and_safe_classifier() {
             | EngineKind::Databricks
             | EngineKind::Athena
             | EngineKind::MongoDb
-            | EngineKind::Redis => {}
+            | EngineKind::Redis
+            | EngineKind::Valkey
+            | EngineKind::KeyDb
+            | EngineKind::Dragonfly => {}
         }
 
         let spec = engine.spec();
@@ -333,7 +361,7 @@ fn every_engine_has_brand_form_skill_url_and_safe_classifier() {
         let skill = render_skill(engine, db, AccessMode::ApprovalRequired);
         assert!(!skill.is_empty(), "{engine:?} empty skill output");
         assert!(
-            skill.contains(&format!("{engine:?}")),
+            skill.contains(&format!("- Engine: `{}`", spec.label)),
             "{engine:?} skill missing engine name"
         );
         assert!(

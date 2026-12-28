@@ -13,6 +13,7 @@ pub mod driver;
 pub mod engine_spec;
 pub mod error;
 pub mod ipc;
+pub mod keyvalue;
 pub mod policy;
 pub mod skill;
 

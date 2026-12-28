@@ -1,5 +1,40 @@
 # Manta changelog
 
+## [Next] - Unreleased
+
+A full workspace for Redis: browse and edit keys of every common type, without overwriting what someone else just changed.
+
+### New
+- **Redis keys open in their own tab.**
+  - Browse keys as a tree or a list, search by text or pattern, and filter by type. Keys load page by page, so a large database stays responsive. Expiry times count down as you watch.
+  - View and edit strings (as text, JSON or hex), hashes, lists, sets, sorted sets and RedisJSON documents. Add and delete stream entries. Binary keys and values stay exact.
+  - Edits are staged, with a preview of the commands. A save writes only what you changed, and it stops with a conflict if someone else changed the same data in the meantime.
+  - Create, rename and delete keys, set or remove their expiry, and copy a key as a command.
+  - Delete every key that matches a pattern, with progress and a Stop button, or empty a whole database. On production you type the pattern or the database name first.
+  - Export the keys that match a pattern to every export format except SQL.
+  - Choose what splits key names into folders, such as `/` or `::`, with Key separator in the connection settings.
+- **Redis Sentinel.** Choose Sentinel under Topology in the connection settings, and list your Sentinels and the master name. Manta finds the primary, and finds the new one after a failover without a reconnect. Before each change, Manta asks Sentinel for the primary. If another server took over while the old connection was open, the change is not sent, and Manta asks you to refresh and try again. Only saves of edited keys and rows go to the new primary, after their check for conflicts. Redis itself can still lose changes from the last second before a failover, as well as changes that no replica had yet. A restore or a delete by pattern that meets a failover stops and says so.
+- **Redis Cluster.** Choose Cluster under Topology in the connection settings, and list one or more nodes. Manta finds the others and sends each command to the node that has the key. Browsing, editing, deleting by pattern, export, backup and restore work across the whole cluster, and the dashboard shows which node a client or slow command belongs to. If slots move while keys are listed, the list starts again by itself. Around a failover, Redis itself can lose changes that the old node had confirmed. A restore or a delete by pattern that meets a failover stops and says so. A change for the whole cluster, such as Flush Database, starts only if every node with keys can be reached. Rows of different slots cannot be saved together, and one client cannot be disconnected from the dashboard. SSH tunnels and proxies do not work with a cluster.
+- **Redis in the query editor.** Command, option and key names complete as you type, with a short description of each command, and commands are highlighted. Hashes, scores, stream entries and INFO show as tables.
+- **Server dashboard for Redis.** Connected clients, memory and hit rate, the slow log, the memory doctor, background saves, and users with their rights.
+- **Backup and restore for Redis** with no extra tools. One file holds every key of a database with its expiry, and it is checked before a restore changes anything.
+- **redis-cli in a terminal**, or valkey-cli, signed in and through your SSH tunnel. It is not offered on read-only connections. TLS connections that check certificates need redis-cli 8.12 or later, because older versions do not check the server's name.
+- Agents can run more Redis reads, such as XREAD, GEOSEARCH and JSON.GET. Passwords and password hashes in the replies to CONFIG GET and ACL commands are hidden, for agents and in query results.
+- **Valkey, KeyDB and Dragonfly.** Each is an engine of its own now, with keys, editing, dashboard, backup and restore, and the CLI. Dragonfly has no memory doctor, AOF rewrite, time of the last save or key encoding, so Manta does not show them there. Valkey also has Sentinel and Cluster, and KeyDB has Sentinel. A Redis connection to one of these servers keeps working as it is. You can paste a `redis://` URL into their forms.
+
+### Changed
+- An older Manta cannot open its list of connections until you update it, if the list has a Valkey, KeyDB or Dragonfly connection, or a Redis connection with Cluster, Sentinel or its own key separator. It does not change the list.
+- An older Manta cannot read your open tabs if one of them is a key tab. It renames `workspace.json` to `workspace.json.bad` and starts without your tabs and query drafts.
+- The copied URL of a Redis connection with TLS starts with `rediss://`.
+- Redis commands that block or change the session, such as BLPOP, MULTI and SELECT, are now refused in the query editor as well as for agents. Use the database CLI tab for them.
+
+### Fixed
+- **Redis: editing a value could lose data.** Saving a large collection that was only partly loaded removed the items that were not shown, and an edit could drop a key's expiry or replace a key that already existed.
+- **Redis: after a cancelled command, the next one could get the wrong answer or write to the wrong database.**
+- Editing an engine's own settings, such as the MongoDB replica set or the ClickHouse native port, now reconnects right away. Before, the old connection stayed in use.
+- Parquet exports work out column types from all rows, for every engine. Before, an export could fail when a later row did not fit the first 256.
+- The database CLI tab uses SSH tunnel profiles, credential profiles and environment variables from the connection, for every engine.
+
 ## [0.2.0] - 2026-12-25
 
 Twelve analytics engines, and a full workspace for MongoDB. Manta now connects to 21 database engines.

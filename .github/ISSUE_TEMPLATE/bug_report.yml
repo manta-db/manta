@@ -70,6 +70,9 @@ body:
         - Microsoft SQL Server
         - MongoDB
         - Redis
+        - Valkey
+        - KeyDB
+        - Dragonfly
     validations:
       required: false
 

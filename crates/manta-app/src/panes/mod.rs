@@ -3,6 +3,7 @@
 pub(crate) mod database_panel;
 mod db_tree_view;
 mod explorer_pane;
+mod flush;
 mod sidebar;
 pub(crate) mod workspace_pane;
 
@@ -27,7 +28,7 @@ use manta_app::agent_status::{AgentState, StatusTracker};
 use manta_app::compare::EndpointSpec;
 use manta_app::connection_edit::{
     ApplyStep, ConnectionChange, DELETED_NOTE, DeleteImpact, DeleteOutcome, apply_steps,
-    classify_change, delete_outcome,
+    changed_connections, classify_change, delete_outcome,
 };
 use manta_app::connection_org::{
     ConnectionFilter, GroupBy, GroupError, GroupOrder, SectionView, SortBy,
@@ -56,6 +57,8 @@ use manta_app::mcp::{
 };
 use manta_app::sql_complete::CompletionSchema;
 use manta_app::query_library::QueryLibrary;
+use manta_app::keyvalue::dialogs::Dialogs;
+use manta_app::keyvalue::keyspace_counts;
 use manta_app::layout::{SplitAxis, SplitNode};
 use manta_app::state::{
     ApprovalSheetUiState, Direction, DropAnchor, DropTarget, LayoutId, PaneDrop, RightDockState,
@@ -119,6 +122,7 @@ use manta_core::driver::{
     DataModel, DriverProvider as _, ObjectSchema, RoutineDefinition, RoutineInfo, RoutineKind,
 };
 use manta_core::ipc::UiEvent;
+use manta_core::keyvalue::KvTopology;
 use manta_terminal::pty::PtySession;
 use manta_terminal::view::{
     TerminalFooterChanged, TerminalInput, TerminalTitleChanged, TerminalView,
@@ -158,6 +162,8 @@ use crate::views::confirm_dialog::{
     TableOpConfirm, UpdateRestartConfirm, close_reason,
 };
 use crate::views::document_view::{DocumentView, DocumentViewEvent};
+use crate::views::keyvalue_view::{KeyTabs, KeyValueView, KeyValueViewEvent};
+use crate::views::keyvalue_writer::Writer;
 use manta_app::document::DocumentSubTab;
 use crate::views::connection_form::{ConnectionFormView, FormEvent, FormServices};
 use crate::views::connection_import_dialog::{
@@ -187,6 +193,7 @@ use crate::views::tabular_grid::{
 };
 use crate::views::window_frame;
 use explorer_pane::{ConnDropTarget, DraggedConnection, DraggedGroup};
+use flush::FlushConfirm;
 use workspace_pane::{DraggedLayout, DraggedObject, DraggedTab, TabDrag};
 
 /// Size of a new agent PTY until the terminal view lays out and resizes it.
@@ -316,6 +323,9 @@ pub struct Shell {
     favorite_in_flight: HashSet<String>,
     /// Databases (worktrees) per connection id, loaded when the connection is selected.
     databases: HashMap<String, Loadable<Vec<String>>>,
+    /// Keys per database, by connection id. Only for key-value connections, and only while the
+    /// server tells. A database that is missing has no keys.
+    key_counts: HashMap<String, HashMap<String, u64>>,
     /// Object tree per database, loaded when the database is selected.
     objects: HashMap<WorktreeKey, Loadable<Vec<SchemaGroup>>>,
     /// Table and column names per database, from the same load, for Query-tab completion.
@@ -396,6 +406,7 @@ pub struct Shell {
     update_restart_confirm: Option<UpdateRestartConfirm>,
     /// The open table lifecycle confirm dialog (`Rename`, `Truncate`, `Drop`).
     table_confirm: Option<TableOpConfirm>,
+    flush: Dialogs<FlushConfirm>,
     /// The open "New Collection…" modal (`DataModel::Document`).
     new_collection_dialog: Option<NewCollectionDialog>,
     /// Abort handle for an in-flight `db.createCollection(...)` job.
@@ -433,6 +444,10 @@ pub struct Shell {
     /// Views of Document tabs (`TabKind::Document`, `DataModel::Document`), with event,
     /// inspector, density, and hoisted-modal subscriptions.
     pub(crate) documents: HashMap<(WorktreeKey, TabId), (Entity<DocumentView>, Vec<Subscription>)>,
+    /// Views of KeyValue tabs (`TabKind::KeyValue`), with their event subscription.
+    keyvalues: HashMap<(WorktreeKey, TabId), (Entity<KeyValueView>, [Subscription; 2])>,
+    /// The views of `keyvalues`, shared with the Query tabs.
+    key_tabs: KeyTabs,
     /// Sampled field names per `(WorktreeKey -> collection -> field_paths)` from `DocumentView`
     /// Schema Sampling, forwarded to `QueryView` for MQL autocomplete.
     sampled_fields: HashMap<WorktreeKey, HashMap<String, Vec<String>>>,
@@ -493,6 +508,8 @@ pub struct Shell {
     pub(crate) focus: FocusHandle,
     /// Why the last agent launch failed, shown above the workspace.
     agent_error: Option<String>,
+    /// How many new CLI tabs wait until Sentinel names the primary, or a cluster node answers.
+    finding_primary: usize,
     /// The account sign-in running in the background (Claude Code, Codex), if any.
     account_login: Option<(LoginView, LoginRun)>,
     /// Active Full-Page Settings view, when open.
@@ -699,6 +716,7 @@ impl Shell {
             connection_groups: Vec::new(),
             favorite_in_flight: HashSet::new(),
             databases: HashMap::new(),
+            key_counts: HashMap::new(),
             objects: HashMap::new(),
             completion_schemas: HashMap::new(),
             schemas: HashMap::new(),
@@ -741,6 +759,7 @@ impl Shell {
             close_export_confirm: None,
             update_restart_confirm: None,
             table_confirm: None,
+            flush: Dialogs::default(),
             new_collection_dialog: None,
             new_collection_abort: None,
             table_op_generation: 0,
@@ -756,6 +775,8 @@ impl Shell {
             cli_tabs: HashMap::new(),
             tables: HashMap::new(),
             documents: HashMap::new(),
+            keyvalues: HashMap::new(),
+            key_tabs: KeyTabs::default(),
             sampled_fields: HashMap::new(),
             imports: HashMap::new(),
             import_modal: None,
@@ -783,6 +804,7 @@ impl Shell {
             palette,
             focus,
             agent_error: workspace_notice,
+            finding_primary: 0,
             account_login: None,
             settings_page: None,
             settings_restore_focus: None,
@@ -968,7 +990,10 @@ impl Shell {
                                 );
                                 return;
                             }
-                            shell.state.apply_ui_event(event);
+                            let connections = &shell.connections;
+                            shell
+                                .state
+                                .apply_ui_event(event, |id| connection_data_model(connections, id));
                             cx.notify();
                         })
                         .is_err()
@@ -1735,15 +1760,19 @@ impl Shell {
         let Some(agent) = self.agents.get(session_id) else {
             return false;
         };
+        self.tab_drawn(&agent.worktree, agent.tab)
+    }
+
+    fn tab_drawn(&self, worktree: &WorktreeKey, tab: TabId) -> bool {
         workspace_pane::shown_worktree(self).is_some_and(|(key, wt)| {
             let layouts = wt.layouts();
-            key == &agent.worktree
+            key == worktree
                 && !layouts.shown_tabs().is_empty()
                 && layouts.active().is_some_and(|id| {
-                    layouts.layout_of(agent.tab) == Some(id)
+                    layouts.layout_of(tab) == Some(id)
                         && layouts
                             .get(id)
-                            .is_some_and(|l| l.zoomed.is_none_or(|z| z == agent.tab))
+                            .is_some_and(|l| l.zoomed.is_none_or(|z| z == tab))
                 })
         })
     }
@@ -1986,6 +2015,12 @@ impl Shell {
     }
 
     pub(crate) fn reload_connections(&mut self, cx: &mut Context<Self>) {
+        self.reload_overwritten(Vec::new(), cx);
+    }
+
+    /// Reads the saved connections again. One with other settings is treated like an edit in the
+    /// form. `overwritten`: the ids whose secrets may be others too.
+    fn reload_overwritten(&mut self, overwritten: Vec<String>, cx: &mut Context<Self>) {
         let store = self.services.store.clone();
         let job = self
             .services
@@ -2000,7 +2035,11 @@ impl Shell {
                     (list, groups)
                 })
             });
-        Self::on_done(cx, job, |shell, result, cx| {
+        Self::on_done(cx, job, move |shell, result, cx| {
+            let changed = match (&shell.connections, &result) {
+                (Loadable::Ready(old), Ok((new, _))) => changed_connections(old, new, &overwritten),
+                _ => Vec::new(),
+            };
             // Only a list that loaded proves a saved worktree's connection is gone.
             if let Ok((list, _)) = &result
                 && let Some(ids) = first_prune_ids(
@@ -2021,6 +2060,17 @@ impl Shell {
                     list
                 })
                 .into();
+            let connections = &shell.connections;
+            shell.state.migrate_keyvalue_tabs(|id| {
+                connection_data_model(connections, id) == DataModel::KeyValue
+            });
+            // The views of the table tabs that just became key-value tabs.
+            shell.tables.retain(|(key, _), _| {
+                connection_data_model(connections, &key.connection_id) != DataModel::KeyValue
+            });
+            for (old, new, change) in &changed {
+                shell.apply_connection_change(old, new, *change, cx);
+            }
             shell.sync_history_names(cx);
             shell.sync_mcp_workspace_connections(cx);
             shell.sync_compare_connections(cx);
@@ -2094,9 +2144,30 @@ impl Shell {
         let ready = result.as_ref().ok().cloned();
         self.databases.insert(id.clone(), result.into());
         if let Some(dbs) = ready {
+            self.load_key_counts(&id, cx);
             self.maybe_activate_initial_worktree(&id, &dbs, cx);
         }
         self.sync_mcp_dialog_view(cx); // refresh connected dots
+    }
+
+    /// Asks a key-value server how many keys its databases have. When it refuses, the sidebar
+    /// shows no counts.
+    fn load_key_counts(&self, id: &str, cx: &mut Context<Self>) {
+        if connection_data_model(&self.connections, id) != DataModel::KeyValue {
+            return;
+        }
+        let (manager, id) = (self.services.manager.clone(), id.to_string());
+        let conn = id.clone();
+        let job = self.services.runtime.spawn(async move {
+            let driver = manager.driver(&conn).await?;
+            Ok::<_, LoadError>(driver.execute_read("", "INFO keyspace", None).await?)
+        });
+        Self::on_done(cx, job, move |shell, result, _| {
+            match result {
+                Ok(info) => shell.key_counts.insert(id, keyspace_counts(&info)),
+                Err(_) => shell.key_counts.remove(&id),
+            };
+        });
     }
 
     fn maybe_activate_initial_worktree(
@@ -2155,7 +2226,10 @@ impl Shell {
             let ready = result.as_ref().ok().cloned();
             shell.databases.insert(id.clone(), result.into());
             shell.sync_mcp_dialog_view(cx); // refresh connected dots
+            // Also after a failure: the tab then says why it has no keys.
+            shell.views_reconnected(&id, cx);
             if let Some(dbs) = ready {
+                shell.load_key_counts(&id, cx);
                 shell.maybe_activate_initial_worktree(&id, &dbs, cx);
                 let trees: Vec<WorktreeKey> = shell
                     .objects
@@ -2570,6 +2644,13 @@ impl Shell {
             cx.notify();
             return;
         };
+        // Before the job asks for a password or opens a tunnel.
+        if let Some(reason) =
+            manta_app::backup::tools::interactive_cli_launch_refusal(&conn, Some(&conn))
+        {
+            self.launch_failed(&key, into, reason.into(), reason.into(), cx);
+            return;
+        }
         let tool_display = tool_kind.display_name(conn.engine).to_string();
         let install_hint = tool_kind.install_hint(conn.engine);
 
@@ -2578,20 +2659,45 @@ impl Shell {
         let data_dir = self.services.data_dir.clone();
         let conn_for_job = conn.clone();
         let database = key.database.clone();
+        // Where the CLI starts: the primary that Sentinel names, or a cluster node that answers.
+        let node = match conn.kv_topology() {
+            KvTopology::Standalone => None,
+            KvTopology::Cluster => Some("a node of the cluster"),
+            KvTopology::Sentinel => Some("the primary"),
+        };
+        // The pane of an asleep tab already says that it starts.
+        let shows_wait = node.is_some() && into.is_none();
+        let (asks, asked) = tokio::sync::oneshot::channel();
 
         let job = self.services.runtime.spawn(async move {
+            let conn_for_cli = conn_for_job.clone();
             let tool = tokio::task::spawn_blocking(move || {
-                manta_app::backup::tools::detect_tool(conn_for_job.engine, tool_kind, None)
+                manta_app::backup::tools::detect_interactive_cli(&conn_for_cli, tool_kind)
             })
             .await
             .map_err(|e| format!("CLI detection task failed: {e}"))?
             .ok_or_else(|| format!("`{tool_display}` not found on PATH. {install_hint}"))?;
 
-            let conn_id = conn_for_job.id.clone();
-            let secrets = tokio::task::spawn_blocking(move || store.resolve_secrets(&conn_id))
-                .await
-                .map_err(|e| format!("Secret load task failed: {e}"))?
-                .map_err(|e| format!("Could not resolve secrets: {e}"))?;
+            let (mut conn_for_job, secrets) = tokio::task::spawn_blocking(move || {
+                let secrets = store.resolve_secrets(&conn_for_job.id)?;
+                // The same tunnel profile, `$VAR` values and password source as the driver.
+                manta_drivers::profiles::resolve_effective_connection(
+                    conn_for_job,
+                    secrets,
+                    manta_drivers::profiles::default_profiles_path().as_deref(),
+                )
+            })
+            .await
+            .map_err(|e| format!("Secret load task failed: {e}"))?
+            .map_err(|e| format!("Could not prepare the connection: {e}"))?;
+
+            if let Some(node) = node {
+                let _ = asks.send(());
+                let (host, port) = manta_drivers::redis::resolve_primary(&conn_for_job, &secrets)
+                    .await
+                    .map_err(|e| format!("Could not find {node}: {e}"))?;
+                (conn_for_job.host, conn_for_job.port) = (Some(host), Some(port));
+            }
 
             let tunnel = if conn_for_job.ssh.is_some()
                 || conn_for_job.tunnel_command.is_some()
@@ -2628,12 +2734,22 @@ impl Shell {
 
         let handle = window.window_handle();
         cx.spawn(async move |this, cx| {
+            // An error means that the job ended before it asked.
+            let shows_wait = shows_wait && asked.await.is_ok();
+            if shows_wait {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.finding_primary += 1;
+                    cx.notify();
+                });
+            }
             let prepared = match job.await {
                 Ok(res) => res,
                 Err(e) => Err(format!("CLI launch task failed: {e}")),
             };
             let _ = handle.update(cx, |_, window, cx| {
                 this.update(cx, |shell, cx| {
+                    shell.finding_primary -= usize::from(shows_wait);
+                    cx.notify();
                     // A tab closed while its CLI started never gets it.
                     if into.is_some_and(|tab| !shell.waking.contains(&(key.clone(), tab))) {
                         return;
@@ -2661,6 +2777,18 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let (label, cmd_spec, tunnel, temp_dir, into) = prepared;
+        // The password source and the tunnel can take so long that the settings change meanwhile.
+        let refusal = match self.services.store.get(&conn.id) {
+            Ok(now) => {
+                manta_app::backup::tools::interactive_cli_launch_refusal(&conn, now.as_ref())
+                    .map(String::from)
+            }
+            Err(e) => Some(format!("Could not read the connection: {e}")),
+        };
+        if let Some(reason) = refusal {
+            self.launch_failed(&key, into, reason.clone(), reason, cx);
+            return;
+        }
         let cwd = conn
             .project_repo_path
             .clone()
@@ -3051,14 +3179,26 @@ impl Shell {
             .is_some_and(|c| c.engine.spec().data_model == DataModel::Document)
     }
 
-    /// Shows `object` (a driver object reference) of the active database in its Table or
-    /// Document tab, opening one unless it is already open.
+    fn data_model(&self, key: &WorktreeKey) -> DataModel {
+        connection_data_model(&self.connections, &key.connection_id)
+    }
+
+    /// Shows `object` (a driver object reference) of the active database in its Table,
+    /// Document or KeyValue tab, opening one unless it is already open.
     fn open_object(&mut self, key: &WorktreeKey, object: String, cx: &mut Context<Self>) {
-        if self.is_document_worktree(key) {
-            self.state.worktree_mut(key).open_document(object, None);
-        } else {
-            self.state.worktree_mut(key).open_object(object);
-        }
+        let model = self.data_model(key);
+        let worktree = self.state.worktree_mut(key);
+        match model {
+            DataModel::Tabular => worktree.open_object(object),
+            DataModel::Document => worktree.open_document(object, None),
+            DataModel::KeyValue => {
+                let id = worktree.open_keyvalue(object.clone());
+                if let Some((view, _)) = self.keyvalues.get(&(key.clone(), id)) {
+                    view.update(cx, |view, cx| view.search_for(object, cx));
+                }
+                id
+            }
+        };
         self.sync_inspector_flags(cx);
         cx.notify();
     }
@@ -3074,21 +3214,14 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let is_doc = self.is_document_worktree(key);
-        let kind = if is_doc {
-            TabKind::Document {
-                object,
-                initial_filter: None,
-            }
-        } else {
-            TabKind::Table { object, jump: None }
-        };
+        let model = self.data_model(key);
+        let kind = TabKind::for_object(model, object);
         self.state.worktree_mut(key).open_tab_beside(target, kind, side);
         if self.state.active_worktree_key() == Some(key) {
-            if is_doc {
-                self.ensure_document_views(window, cx);
-            } else {
-                self.ensure_table_views(window, cx);
+            match model {
+                DataModel::Tabular => self.ensure_table_views(window, cx),
+                DataModel::Document => self.ensure_document_views(window, cx),
+                DataModel::KeyValue => self.ensure_keyvalue_views(window, cx),
             }
         }
         self.sync_inspector_flags(cx);
@@ -3259,7 +3392,8 @@ impl Shell {
     }
 
     /// Opens or activates `object` in `key` and switches its `TableView` to Structure mode
-    /// (or its `DocumentView` to Indexes on `DataModel::Document` engines).
+    /// (or its `DocumentView` to Indexes on `DataModel::Document` engines). Keys have no
+    /// structure: `DataModel::KeyValue` engines open the keys.
     pub(crate) fn open_object_structure(
         &mut self,
         key: WorktreeKey,
@@ -3267,9 +3401,16 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_document_worktree(&key) {
-            self.open_document_sub_tab(key, object, DocumentSubTab::Indexes, window, cx);
-            return;
+        match self.data_model(&key) {
+            DataModel::Tabular => {}
+            DataModel::Document => {
+                self.open_document_sub_tab(key, object, DocumentSubTab::Indexes, window, cx);
+                return;
+            }
+            DataModel::KeyValue => {
+                self.open_object(&key, object, cx);
+                return;
+            }
         }
         let tab_id = self.state.worktree_mut(&key).open_object(object);
         if self.state.active_worktree_key() == Some(&key) {
@@ -3379,6 +3520,101 @@ impl Shell {
             );
         }
         self.sync_inspector_flags(cx);
+    }
+
+    /// The views of `id` that load again when its connection has a new driver.
+    fn views_reconnected(&self, id: &str, cx: &mut Context<Self>) {
+        for ((key, _), (view, _)) in &self.server_dashboards {
+            if key.connection_id == id {
+                view.update(cx, |view, cx| view.reconnected(cx));
+            }
+        }
+        for ((key, _), (view, _)) in &self.keyvalues {
+            if key.connection_id == id {
+                view.update(cx, |view, cx| view.reconnected(cx));
+            }
+        }
+    }
+
+    /// Tells every key browser whether a pane shows it: a hidden one does not scan.
+    fn sync_shown_keyvalues(&self, cx: &mut Context<Self>) {
+        for ((key, tab), (view, _)) in &self.keyvalues {
+            let shown = self.tab_drawn(key, *tab);
+            view.update(cx, |view, cx| view.set_shown(shown, cx));
+        }
+    }
+
+    /// Creates the views of the active worktree's KeyValue tabs that have none yet.
+    fn ensure_keyvalue_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.state.active_worktree_key().cloned() else {
+            return;
+        };
+        let (Some(conn), Some(worktree)) = (
+            self.connection(&key.connection_id).cloned(),
+            self.state.worktree(&key),
+        ) else {
+            return;
+        };
+        let missing: Vec<(TabId, String, Option<String>)> = worktree
+            .tabs
+            .iter()
+            .filter_map(|t| match &t.kind {
+                TabKind::KeyValue {
+                    pattern,
+                    selected_key,
+                } => Some((t.id, pattern.clone(), selected_key.clone())),
+                _ => None,
+            })
+            .filter(|(id, ..)| !self.keyvalues.contains_key(&(key.clone(), *id)))
+            .collect();
+        for (id, pattern, selected) in missing {
+            let view = cx.new(|cx| {
+                KeyValueView::new(
+                    key.clone(),
+                    &conn,
+                    pattern,
+                    selected,
+                    self.run_history.clone(),
+                    &self.services,
+                    window,
+                    cx,
+                )
+            });
+            let wk = key.clone();
+            let sub = cx.subscribe(&view, move |this, _, event: &KeyValueViewEvent, cx| {
+                match event {
+                    KeyValueViewEvent::OpenInQuery(command) => {
+                        this.open_query_with(&wk, command.clone(), None, None, cx);
+                    }
+                    KeyValueViewEvent::SelectionChanged(selected) => {
+                        this.state
+                            .worktree_mut(&wk)
+                            .set_selected_key(id, selected.clone());
+                    }
+                    KeyValueViewEvent::KeyspaceChanged => {
+                        this.load_key_counts(&wk.connection_id, cx);
+                        this.load_objects(wk.clone(), cx);
+                    }
+                    KeyValueViewEvent::KeysChanged { keys, list } => {
+                        for ((key, tab), (view, _)) in &this.keyvalues {
+                            if *key == wk && *tab != id {
+                                view.update(cx, |view, cx| view.keys_changed(keys, *list, cx));
+                            }
+                        }
+                    }
+                    KeyValueViewEvent::KeysDeleted(connection, delete) => {
+                        this.show_deleted(&wk, connection, delete, cx);
+                    }
+                }
+            });
+            let modal_sub = self.subscribe_hoisted_modal(&view, cx);
+            let mut key_tabs = self.key_tabs.borrow_mut();
+            key_tabs.retain(|(_, view)| view.upgrade().is_some());
+            key_tabs.push((key.clone(), view.downgrade()));
+            drop(key_tabs);
+            self.keyvalues
+                .insert((key.clone(), id), (view, [sub, modal_sub]));
+        }
     }
 
     /// Creates the views of the active worktree's Table and Schema tabs that have none yet.
@@ -4097,6 +4333,7 @@ impl Shell {
                         draft,
                         saved,
                         schema,
+                        key_tabs: self.key_tabs.clone(),
                         start: self.pending_starts.remove(&(key.clone(), id)),
                         file,
                     },
@@ -4243,6 +4480,10 @@ impl Shell {
             _ => false,
         };
         let running_terminal = self.cli_tabs.get(&slot).is_some_and(|c| c.exit.is_none());
+        let keyvalue = self.keyvalues.get(&slot).map(|(v, _)| v.read(cx));
+        if keyvalue.is_some_and(|v| v.saving(cx)) {
+            return Some(CloseReason::Saving);
+        }
         let dirty = workspace_pane::schema_dirty(self, key, tab, cx)
             || self
                 .tables
@@ -4252,6 +4493,7 @@ impl Shell {
                 .documents
                 .get(&slot)
                 .is_some_and(|(v, _)| v.read(cx).has_staged_changes())
+            || keyvalue.is_some_and(|v| v.has_edits(cx))
             || self
                 .queries
                 .get(&slot)
@@ -4311,6 +4553,7 @@ impl Shell {
         if self.close_export_confirm.is_some()
             || self.delete_confirm.is_some()
             || self.table_confirm.is_some()
+            || self.flush.is_open()
         {
             return;
         }
@@ -4329,13 +4572,17 @@ impl Shell {
         cx.notify();
     }
 
-    /// Whether the Table, Document, Query, or Result tab at `slot` is running an export.
+    /// Whether the Table, Document, KeyValue, Query, or Result tab at `slot` is running an export.
     fn exporting(&self, slot: &(WorktreeKey, TabId), cx: &App) -> bool {
         self.tables
             .get(slot)
             .is_some_and(|(v, _)| v.read(cx).exporting())
             || self
                 .documents
+                .get(slot)
+                .is_some_and(|(v, _)| v.read(cx).exporting())
+            || self
+                .keyvalues
                 .get(slot)
                 .is_some_and(|(v, _)| v.read(cx).exporting())
             || self
@@ -4372,7 +4619,12 @@ impl Shell {
             .map(|wt| wt.other_tabs(tab))
             .unwrap_or_default();
         for other in others {
-            if !self.exporting(&(key.clone(), other), cx) {
+            let slot = (key.clone(), other);
+            let has_edits = self
+                .keyvalues
+                .get(&slot)
+                .is_some_and(|(v, _)| v.read(cx).has_edits(cx));
+            if !self.exporting(&slot, cx) && !has_edits {
                 self.close_tab(key, other, cx);
             }
         }
@@ -4554,7 +4806,7 @@ impl Shell {
         }
     }
 
-    /// Opens the Export dialog of the active Table, Document, Query, or Result tab, when its Export is enabled.
+    /// Opens the Export dialog of the active Table, Document, KeyValue, Query, or Result tab, when its Export is enabled.
     fn export_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(slot) = self.active_export_slot(cx) else {
             return;
@@ -4563,6 +4815,8 @@ impl Shell {
             view.update(cx, |v, cx| v.open_export(window, cx));
         } else if let Some((view, _)) = self.documents.get(&slot) {
             view.update(cx, |v, cx| v.request_export(window, cx));
+        } else if let Some((view, _)) = self.keyvalues.get(&slot) {
+            view.update(cx, |v, cx| v.request_export(None, window, cx));
         } else if let Some((view, _)) = self.queries.get(&slot) {
             view.update(cx, |v, cx| v.open_export(window, cx));
         } else if let Some((view, _)) = self.results.get(&slot) {
@@ -4570,7 +4824,8 @@ impl Shell {
         }
     }
 
-    /// Opens the Export dialog for `object` in `key` (activating or opening its Table or Document tab).
+    /// Opens the Export dialog for `object` in `key` (activating or opening its Table, Document or
+    /// KeyValue tab).
     pub(crate) fn export_table(
         &mut self,
         key: WorktreeKey,
@@ -4578,17 +4833,32 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_document_worktree(&key) {
-            let tab_id = self.state.worktree_mut(&key).open_document(object, None);
-            self.sync_inspector_flags(cx);
-            if self.state.active_worktree_key() == Some(&key) {
-                self.ensure_document_views(window, cx);
+        match self.data_model(&key) {
+            DataModel::Tabular => {}
+            DataModel::Document => {
+                let tab_id = self.state.worktree_mut(&key).open_document(object, None);
+                self.sync_inspector_flags(cx);
+                if self.state.active_worktree_key() == Some(&key) {
+                    self.ensure_document_views(window, cx);
+                }
+                if let Some((view, _)) = self.documents.get(&(key, tab_id)) {
+                    view.update(cx, |dv, cx| dv.request_export(window, cx));
+                }
+                cx.notify();
+                return;
             }
-            if let Some((view, _)) = self.documents.get(&(key, tab_id)) {
-                view.update(cx, |dv, cx| dv.request_export(window, cx));
+            DataModel::KeyValue => {
+                let tab_id = self.state.worktree_mut(&key).open_keyvalue(object.clone());
+                self.sync_inspector_flags(cx);
+                if self.state.active_worktree_key() == Some(&key) {
+                    self.ensure_keyvalue_views(window, cx);
+                }
+                if let Some((view, _)) = self.keyvalues.get(&(key, tab_id)) {
+                    view.update(cx, |v, cx| v.request_export(Some(object), window, cx));
+                }
+                cx.notify();
+                return;
             }
-            cx.notify();
-            return;
         }
         let tab_id = self.state.worktree_mut(&key).open_object(object);
         self.sync_inspector_flags(cx);
@@ -4601,7 +4871,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// The active tab's key when it is a Table, Document, Query, or Result tab whose Export is enabled.
+    /// The active tab's key when it is a Table, Document, KeyValue, Query, or Result tab whose Export is enabled.
     fn active_export_slot(&self, cx: &App) -> Option<(WorktreeKey, TabId)> {
         let key = self.state.active_worktree_key()?;
         let slot = (key.clone(), self.state.worktree(key)?.active_tab()?);
@@ -4611,6 +4881,10 @@ impl Shell {
             .is_some_and(|(v, _)| v.read(cx).can_export())
             || self
                 .documents
+                .get(&slot)
+                .is_some_and(|(v, _)| v.read(cx).can_export())
+            || self
+                .keyvalues
                 .get(&slot)
                 .is_some_and(|(v, _)| v.read(cx).can_export())
             || self
@@ -4629,6 +4903,7 @@ impl Shell {
         // Dropping a table, document, structure editor, ER diagram, or query view cancels its running task.
         self.tables.remove(&(key.clone(), tab));
         self.documents.remove(&(key.clone(), tab));
+        self.keyvalues.remove(&(key.clone(), tab));
         self.new_tables.remove(&(key.clone(), tab));
         self.er_diagrams.remove(&(key.clone(), tab));
         self.routine_views.remove(&(key.clone(), tab));
@@ -4798,11 +5073,16 @@ impl Shell {
     }
 
     fn open_jump(&mut self, key: &WorktreeKey, target: &FkTarget, cx: &mut Context<Self>) {
-        self.state.worktree_mut(key).open_jump(
-            target.object.clone(),
-            target.filter.clone(),
-            target.tab_title(),
-        );
+        let model = self.data_model(key);
+        let worktree = self.state.worktree_mut(key);
+        match model {
+            DataModel::Tabular | DataModel::Document => worktree.open_jump(
+                target.object.clone(),
+                target.filter.clone(),
+                target.tab_title(),
+            ),
+            DataModel::KeyValue => worktree.open_keyvalue(target.object.clone()),
+        };
         self.sync_inspector_flags(cx);
         cx.notify();
     }
@@ -5303,6 +5583,7 @@ impl Shell {
             }
             AppAction::Refresh => {
                 if let Some(key) = self.state.active_worktree_key().cloned() {
+                    self.load_key_counts(&key.connection_id, cx);
                     self.load_objects(key, cx);
                 }
             }
@@ -5437,7 +5718,12 @@ impl Shell {
                     AppAction::OpenServerDashboard,
                 ));
             }
-            if active_features.is_none_or(|f| f.supports_interactive_cli) {
+            if active_features.is_none_or(|f| f.supports_interactive_cli)
+                && !(self.active_read_only()
+                    && self
+                        .active_engine()
+                        .is_some_and(manta_app::backup::tools::interactive_cli_refuses_read_only))
+            {
                 items.push(action(
                     "Open DB CLI Terminal",
                     active_location.clone(),
@@ -5685,7 +5971,7 @@ impl Shell {
         for conn in connections {
             items.push(PaletteItem {
                 title: conn.name.clone(),
-                subtitle: Some(format!("{:?} · {}", conn.engine, env_label(conn.env_tag))),
+                subtitle: Some(format!("{} · {}", conn.engine.spec().label, env_label(conn.env_tag))),
                 kind: PaletteKind::Connection,
                 target: PaletteTarget::SelectConnection(conn.id.clone()),
             });
@@ -5734,7 +6020,7 @@ impl Shell {
                     _ => location.clone(),
                 };
                 for kind_group in &group.kinds {
-                    let kind = if kind_group.kind == "table" {
+                    let kind = if kind_group.kind == "table" || kind_group.kind == "keyspace" {
                         PaletteKind::Table
                     } else if kind_group.kind.contains("view") {
                         PaletteKind::View
@@ -5810,6 +6096,10 @@ impl Shell {
             .iter()
             .any(|((key, _), (view, _))| key == active_key && view.read(cx).has_modal_open())
             || self
+                .keyvalues
+                .iter()
+                .any(|((key, _), (view, _))| key == active_key && view.read(cx).has_dialog())
+            || self
                 .queries
                 .iter()
                 .any(|((key, _), (view, _))| key == active_key && view.read(cx).has_export_dialog())
@@ -5842,6 +6132,7 @@ impl Shell {
             || self.close_export_confirm.is_some()
             || self.update_restart_confirm.is_some()
             || self.table_confirm.is_some()
+            || self.flush.is_open()
             || self.new_collection_dialog.is_some()
             || self.has_active_view_modal_open(cx)
     }
@@ -5869,6 +6160,10 @@ impl Shell {
         }
         if let Some(confirm) = &self.table_confirm {
             confirm.cancel_focus.focus(window, cx);
+            return;
+        }
+        if let Some(confirm) = self.flush.current() {
+            confirm.focus_first(window, cx);
             return;
         }
         if let Some(dialog) = &self.new_collection_dialog {
@@ -5938,6 +6233,12 @@ impl Shell {
             for ((key, tab_id), (view, _)) in &self.compare_syncs {
                 if key == active_key && matches_tab(*tab_id) && view.read(cx).has_confirm_open() {
                     view.update(cx, |v, cx| v.focus_confirm_overlay(window, cx));
+                    return true;
+                }
+            }
+            for ((key, tab_id), (view, _)) in &self.keyvalues {
+                if key == active_key && matches_tab(*tab_id) && view.read(cx).has_dialog() {
+                    view.update(cx, |v, cx| v.focus_dialog(window, cx));
                     return true;
                 }
             }
@@ -6034,6 +6335,8 @@ impl Shell {
             if !confirm.running {
                 self.cancel_table_op(window, cx);
             }
+        } else if self.flush.is_open() {
+            self.close_flush(window, cx);
         } else if let Some(dialog) = &self.new_collection_dialog {
             if !dialog.running {
                 self.cancel_new_collection(window, cx);
@@ -6894,6 +7197,7 @@ impl Shell {
     }
 
     pub(crate) fn refresh_database(&mut self, key: WorktreeKey, cx: &mut Context<Self>) {
+        self.load_key_counts(&key.connection_id, cx);
         self.load_objects(key.clone(), cx);
         self.refresh_linked_sql_folder(&key, cx);
     }
@@ -6926,7 +7230,8 @@ impl Shell {
                     && let Loadable::Ready(list) = &mut shell.connections
                     && let Some(slot) = list.iter_mut().find(|c| c.id == updated.id)
                 {
-                    *slot = updated;
+                    // Other settings that differ are for `reload_connections`, which applies them.
+                    slot.favorite = updated.favorite;
                 }
                 cx.notify();
             })
@@ -7021,12 +7326,12 @@ impl Shell {
                 ConnectionImportEvent::Imported(saved) => {
                     shell.close_import_connections_dialog(window, cx);
                     let first_id = saved.first().map(|c| c.id.clone());
-                    if let Loadable::Ready(list) = &mut shell.connections {
-                        for cfg in saved {
-                            match list.iter_mut().find(|c| c.id == cfg.id) {
-                                Some(slot) => *slot = cfg.clone(),
-                                None => list.push(cfg.clone()),
-                            }
+                    for cfg in saved {
+                        if let Some(old) = shell.connection(&cfg.id).cloned() {
+                            let change = classify_change(&old, cfg, true);
+                            shell.apply_connection_change(&old, cfg, change, cx);
+                        } else if let Loadable::Ready(list) = &mut shell.connections {
+                            list.push(cfg.clone());
                         }
                     }
                     if let Some(id) = first_id {
@@ -7081,6 +7386,9 @@ impl Shell {
         }
         self.dismiss_explorer_popovers();
 
+        let history = self.run_history.clone();
+        let writer = Writer::new(&self.services, history, worktree.database.clone());
+        let conn = writer.with_current_tag(conn);
         let tables = self.available_tables(&worktree);
         let services = BackupDialogServices {
             store: self.services.store.clone(),
@@ -7099,7 +7407,12 @@ impl Shell {
                 BackupRestoreEvent::BackupFinished => {
                     cx.notify();
                 }
-                BackupRestoreEvent::RestoreFinished { worktree } => {
+                BackupRestoreEvent::RestoreFinished { worktree, connection }
+                    if connection.engine.spec().data_model == DataModel::KeyValue =>
+                {
+                    shell.show_all_changed(worktree, connection, cx);
+                }
+                BackupRestoreEvent::RestoreFinished { worktree, .. } => {
                     shell.load_objects(worktree.clone(), cx);
                     for ((wk, _), (view, _)) in &shell.tables {
                         if wk == worktree {
@@ -7202,6 +7515,7 @@ impl Shell {
             || self.group_delete_confirm.is_some()
             || self.close_export_confirm.is_some()
             || self.table_confirm.is_some()
+            || self.flush.is_open()
             || self.import_modal.is_some()
             || self.settings_page.is_some()
             || self.shortcuts_dialog.is_some()
@@ -7619,10 +7933,13 @@ impl Shell {
                     for folder in folders {
                         if let Ok(rep) =
                             manta_app::manta_bundle::sync_linked_connection_folder(&folder, &store)
-                            && (rep.added > 0 || rep.updated > 0)
+                            && rep.added == 0
+                            && rep.updated == 0
                         {
-                            any = true;
+                            continue;
                         }
+                        // Also after an error: the connections before it are saved.
+                        any = true;
                     }
                     any
                 })
@@ -7666,8 +7983,8 @@ impl Shell {
         let dlg = cx.new(|cx| MantaBundleDialog::new(store, conns, window, cx));
         let sub = cx.subscribe_in(&dlg, window, |this, _, event: &MantaBundleEvent, window, cx| {
             match event {
-                MantaBundleEvent::ConnectionsChanged => {
-                    this.reload_connections(cx);
+                MantaBundleEvent::ConnectionsChanged(overwritten) => {
+                    this.reload_overwritten(overwritten.clone(), cx);
                 }
                 MantaBundleEvent::Closed => {
                     this.close_manta_bundle_dialog(window, cx);
@@ -8654,6 +8971,12 @@ impl Shell {
             self.table_op_generation = self.table_op_generation.wrapping_add(1);
             self.table_confirm = None;
         }
+        // A flush that was sent goes on, and is recorded.
+        if let Some(flush) = self.flush.id()
+            && self.flush.current().is_some_and(|c| c.key.connection_id == id)
+        {
+            self.flush.close(flush);
+        }
         if self
             .new_collection_dialog
             .as_ref()
@@ -8707,6 +9030,7 @@ impl Shell {
         match outcome {
             DeleteOutcome::Removed => {
                 self.databases.remove(&id);
+                self.key_counts.remove(&id);
                 self.objects.retain(|key, _| key.connection_id != id);
                 self.completion_schemas
                     .retain(|key, _| key.connection_id != id);
@@ -8808,6 +9132,11 @@ impl Shell {
                 view.update(cx, |view, cx| view.set_connection(new, cx));
             }
         }
+        for ((key, _), (view, _)) in &self.keyvalues {
+            if key.connection_id == id {
+                view.update(cx, |view, cx| view.set_connection(new, cx));
+            }
+        }
         for ((key, _), (editor, _)) in &self.new_tables {
             if key.connection_id == id {
                 editor.update(cx, |editor, cx| editor.set_connection(new, cx));
@@ -8821,6 +9150,11 @@ impl Shell {
         for ((key, _), (view, _)) in &self.results {
             if key.connection_id == id {
                 view.update(cx, |view, cx| view.set_connection(new, cx));
+            }
+        }
+        for ((key, _), (view, _)) in &self.server_dashboards {
+            if key.connection_id == id && change.details {
+                view.update(cx, |view, cx| view.connection_changed(cx));
             }
         }
         for agent in self.agents.values_mut() {
@@ -8846,6 +9180,7 @@ impl Shell {
         if steps.is_empty() {
             return;
         }
+        let new_driver = steps.contains(&ApplyStep::RetireDriver);
         let reload = steps.contains(&ApplyStep::ReloadTrees) && self.databases.contains_key(&id);
         let bridge = self.services.bridge.as_ref().ok().map(|b| b.handle.clone());
         let approvals = self.services.approvals.clone();
@@ -8878,7 +9213,14 @@ impl Shell {
         if reload {
             self.reconnect_after(id, apply, cx);
         } else {
-            self.services.runtime.spawn(apply);
+            let job = self.services.runtime.spawn(async move {
+                apply.await;
+                Ok::<_, LoadError>(())
+            });
+            // A restored tab can be open while its connection's databases were never loaded.
+            if new_driver {
+                Self::on_done(cx, job, move |shell, _, cx| shell.views_reconnected(&id, cx));
+            }
         }
     }
 
@@ -11187,6 +11529,18 @@ impl Shell {
                 }
             }
         }
+        for ((key, tab_id), (view, _)) in &self.keyvalues {
+            if key == active_key
+                && let Some(dialog) = view.read(cx).render_dialog(view, window, cx)
+            {
+                let target = if Some(*tab_id) == active_tab {
+                    &mut active_out
+                } else {
+                    &mut out
+                };
+                target.push(dialog);
+            }
+        }
         for ((key, tab_id), (view, _)) in &self.queries {
             if key == active_key
                 && let Some(dialog) = view.read(cx).export_dialog()
@@ -11263,6 +11617,8 @@ impl Render for Shell {
         let p = palette(cx);
         self.ensure_table_views(window, cx);
         self.ensure_document_views(window, cx);
+        self.ensure_keyvalue_views(window, cx);
+        self.sync_shown_keyvalues(cx);
         self.ensure_new_table_views(window, cx);
         self.ensure_er_views(window, cx);
         self.ensure_routine_views(cx);
@@ -11598,6 +11954,7 @@ impl Render for Shell {
             .when_some(self.table_confirm.as_ref(), |d, confirm| {
                 d.child(confirm_dialog::render_table_op(confirm, window, cx))
             })
+            .children(self.render_flush(window, cx))
             .when_some(self.new_collection_dialog.as_ref(), |d, dialog| {
                 d.child(confirm_dialog::render_new_collection(dialog, window, cx))
             })
@@ -11687,6 +12044,18 @@ fn parse_function_ref(s: &str) -> (Option<String>, String) {
     (parts.pop(), name)
 }
 
+/// The data model of connection `id`; `Tabular` while it is not known (deleted, or the list is
+/// not loaded yet).
+fn connection_data_model(connections: &Loadable<Vec<ConnectionConfig>>, id: &str) -> DataModel {
+    match connections {
+        Loadable::Ready(list) => list
+            .iter()
+            .find(|c| c.id == id)
+            .map_or(DataModel::Tabular, |c| c.engine.spec().data_model),
+        Loadable::Loading | Loadable::Failed(_) => DataModel::Tabular,
+    }
+}
+
 /// Connection ids to drop restored worktrees by: only the first loaded list, and only when it
 /// is not empty (a missing connections file loads empty and must not wipe saved tabs). Later
 /// reloads never prune: a connection deleted while running is handled by its delete.
@@ -11720,6 +12089,34 @@ fn sweep_session_files(services: &Services, asleep: &HashMap<(WorktreeKey, TabId
             }
         }
     });
+}
+
+#[cfg(test)]
+mod data_model_tests {
+    use super::connection_data_model;
+    use manta_app::explorer::{LoadError, Loadable};
+    use manta_core::connection::{ConnectionConfig, EngineKind, EnvTag};
+    use manta_core::driver::DataModel;
+
+    #[test]
+    fn unknown_connections_count_as_tabular() {
+        let list = [EngineKind::Postgres, EngineKind::MongoDb, EngineKind::Redis]
+            .map(|engine| ConnectionConfig::new("c", engine, EnvTag::Local));
+        let ids = list.each_ref().map(|c| c.id.clone());
+        let ready = Loadable::Ready(list.to_vec());
+        assert_eq!(
+            ids.each_ref().map(|id| connection_data_model(&ready, id)),
+            [DataModel::Tabular, DataModel::Document, DataModel::KeyValue]
+        );
+        assert_eq!(connection_data_model(&ready, "gone"), DataModel::Tabular);
+        let redis = &ids[2];
+        for not_loaded in [
+            Loadable::Loading,
+            Loadable::Failed(LoadError::Other("no file".into())),
+        ] {
+            assert_eq!(connection_data_model(&not_loaded, redis), DataModel::Tabular);
+        }
+    }
 }
 
 #[cfg(test)]

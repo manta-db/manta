@@ -118,16 +118,20 @@ pub fn render_skill(engine: EngineKind, database: &str, access_mode: AccessMode)
              - Read (`manta query`): `db.<collection>.find({\"field\": \"val\"}, {\"proj\": 1})`, `db.<collection>.findOne({...})`, `db.<collection>.countDocuments({...})`, `db.<collection>.distinct(\"field\", {...})`, `db.<collection>.aggregate([{...}])`.\n\
              - Write (`manta mutate`): `db.<collection>.insertOne({...})`, `insertMany([...])`, `updateOne({filter}, {\"$set\": {...}})`, `updateMany(...)`, `replaceOne(...)`, `deleteOne(...)`, `deleteMany(...)`, or `db.runCommand({\"createIndexes\": ...})`. Pair writes with `--preview 'db.<collection>.find({filter})'`."
         }
-        EngineKind::Redis => {
+        EngineKind::Redis | EngineKind::Valkey | EngineKind::KeyDb | EngineKind::Dragonfly => {
             "- **Not SQL!** Pass single Redis CLI commands (one command per call; never send `SELECT <db>` — the session is already bound to the target database).\n\
-             - `manta schema` summarizes key prefixes (`prefix:*`) and key counts.\n\
-             - Read (`manta query`): `SCAN 0 MATCH prefix:* COUNT 100`, `TYPE key`, `TTL key`, `GET key`, `HGETALL key`, `LRANGE key 0 50`, `SMEMBERS key`, `ZRANGE key 0 50 WITHSCORES`.\n\
+             - `manta schema` summarizes key prefixes (`prefix:*`, or with the separator set for the connection) and key counts.\n\
+             - Read (`manta query`): `SCAN 0 MATCH prefix:* COUNT 100`, `TYPE key`, `TTL key`, `GET key`, `HGETALL key`, `LRANGE key 0 50`, `SMEMBERS key`, `ZRANGE key 0 50 WITHSCORES`, `XRANGE key - + COUNT 50`, `XREAD COUNT 50 STREAMS key 0`, `HTTL key FIELDS 1 field`, `HPTTL key FIELDS 1 field`, `JSON.GET key`, `JSON.TYPE key`, `JSON.OBJKEYS key`, `JSON.ARRLEN key $.items`, `GEOSEARCH key FROMLONLAT 2.35 48.85 BYRADIUS 5 km COUNT 10`, `SORT_RO key LIMIT 0 50`, `BITFIELD_RO key GET u8 0`, `LCS key1 key2`. An older server may not know all of them.\n\
+             - Read server state (`manta query`): `INFO memory`, `DBSIZE`, `MEMORY USAGE key`, `SLOWLOG GET 10`, `CLIENT LIST`, `CONFIG GET maxmemory*`, `ACL WHOAMI`, `ACL LIST`.\n\
+             - Passwords and password hashes in the replies to `CONFIG GET`, `ACL LIST` and `ACL GETUSER` are replaced with `<redacted>`.\n\
+             - Commands that block or change the session are refused: `BLPOP`, `XREAD BLOCK`, `MULTI`, `WATCH`, `SUBSCRIBE`, `MONITOR`.\n\
              - Write (`manta mutate`): `SET key \"val\" EX 3600`, `HSET key field \"val\"`, `DEL key`, `EXPIRE key 60` — paired with `--preview \"GET key\"` or `--preview \"TTL key\"`."
         }
     };
 
+    let engine = engine.spec().label;
     format!(
-        "{MANTA_SKILL_MD}\n## Active session\n\n- Engine: `{engine:?}`\n- Database: `{database}`\n- Access mode: `{access_mode:?}`\n\n## Engine dialect notes ({engine:?})\n\n{notes}\n"
+        "{MANTA_SKILL_MD}\n## Active session\n\n- Engine: `{engine}`\n- Database: `{database}`\n- Access mode: `{access_mode:?}`\n\n## Engine dialect notes ({engine})\n\n{notes}\n"
     )
 }
 
@@ -146,6 +150,34 @@ mod tests {
         let redis = render_skill(EngineKind::Redis, "db0", AccessMode::ApprovalRequired);
         assert!(redis.contains("SCAN 0 MATCH"), "{redis}");
         assert!(redis.contains("HGETALL"), "{redis}");
+        assert!(redis.contains("<redacted>"), "{redis}");
+        // Every command that the text calls a read is one.
+        use crate::classifier::redis::{READ_ONLY_COMMANDS, is_read_only_redis_tokens};
+        let reads: Vec<&str> = redis
+            .lines()
+            .filter(|l| l.starts_with("- Read ") && l.contains("(`manta query`)"))
+            .flat_map(|l| l.split('`').skip(1).step_by(2))
+            .filter(|c| !c.starts_with("manta "))
+            .collect();
+        for command in &reads {
+            let tokens: Vec<String> = command.split(' ').map(Into::into).collect();
+            assert!(is_read_only_redis_tokens(&tokens), "{command}");
+        }
+        for added in [
+            "XREAD", "GEOSEARCH", "SORT_RO", "BITFIELD_RO", "LCS", "HTTL", "HPTTL", "JSON.GET",
+            "JSON.TYPE", "JSON.OBJKEYS", "JSON.ARRLEN",
+        ] {
+            assert!(READ_ONLY_COMMANDS.contains(&added), "{added}");
+            assert!(reads.iter().any(|c| c.split(' ').next() == Some(added)), "{added}");
+        }
+        assert!(reads.contains(&"INFO memory") && reads.contains(&"ACL LIST"), "{reads:?}");
+
+        for engine in [EngineKind::Valkey, EngineKind::KeyDb, EngineKind::Dragonfly] {
+            let notes = render_skill(engine, "db0", AccessMode::ApprovalRequired);
+            let label = engine.spec().label;
+            assert_eq!(notes, redis.replace("Redis`\n", &format!("{label}`\n")).replace(
+                "(Redis)", &format!("({label})")));
+        }
 
         let mssql = render_skill(EngineKind::MsSql, "master", AccessMode::ReadOnly);
         assert!(mssql.contains("SELECT TOP"), "{mssql}");
@@ -185,7 +217,7 @@ mod tests {
         }
 
         let qd = render_skill(EngineKind::QuestDb, "qdb", AccessMode::ApprovalRequired);
-        assert!(qd.contains("QuestDb"), "{qd}");
+        assert!(qd.contains("QuestDB"), "{qd}");
         assert!(qd.contains("qdb"), "{qd}");
         assert!(qd.contains("table_columns"), "{qd}");
     }

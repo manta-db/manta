@@ -152,6 +152,7 @@ impl DashboardDialect for RedshiftDashboard {
                     query: i_query.map(|i| val_str(row, i)).unwrap_or_default(),
                     is_self: i_self.is_some_and(|i| val_bool(row, i)),
                     is_active,
+                    node: None,
                 })
             })
             .collect()
@@ -221,7 +222,12 @@ impl DashboardDialect for RedshiftDashboard {
             | MaintenanceOp::Checkpoint
             | MaintenanceOp::MongoValidate
             | MaintenanceOp::MongoCollStats
-            | MaintenanceOp::MongoCompact => OpScopeKind::DatabaseOnly,
+            | MaintenanceOp::MongoCompact
+            | MaintenanceOp::RedisSlowLog
+            | MaintenanceOp::RedisMemoryDoctor
+            | MaintenanceOp::RedisSlowLogReset
+            | MaintenanceOp::RedisBgSave
+            | MaintenanceOp::RedisRewriteAof => OpScopeKind::DatabaseOnly,
         }
     }
 
@@ -249,7 +255,12 @@ impl DashboardDialect for RedshiftDashboard {
             | MaintenanceOp::Checkpoint
             | MaintenanceOp::MongoValidate
             | MaintenanceOp::MongoCollStats
-            | MaintenanceOp::MongoCompact => {
+            | MaintenanceOp::MongoCompact
+            | MaintenanceOp::RedisSlowLog
+            | MaintenanceOp::RedisMemoryDoctor
+            | MaintenanceOp::RedisSlowLogReset
+            | MaintenanceOp::RedisBgSave
+            | MaintenanceOp::RedisRewriteAof => {
                 Err(format!("{} is not supported on this engine.", op.label()))
             }
         }
@@ -368,6 +379,7 @@ mod tests {
                     can_create_db: false,
                     can_create_role: false,
                     connection_limit: None,
+                    missing_on: 0,
                 })
                 .unwrap(),
         ] {
@@ -521,6 +533,7 @@ mod tests {
             can_create_db: false,
             can_create_role: false,
             connection_limit: None,
+            missing_on: 0,
         };
         assert_eq!(
             REDSHIFT_DASHBOARD

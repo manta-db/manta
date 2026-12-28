@@ -46,7 +46,8 @@ enum BusyAction {
 }
 
 pub enum MantaBundleEvent {
-    ConnectionsChanged,
+    /// The ids are of connections that were overwritten, with their secrets.
+    ConnectionsChanged(Vec<String>),
     Closed,
     /// "Enter license key" was clicked; the shell closes the dialog and opens Settings.
     OpenLicense,
@@ -383,9 +384,9 @@ impl MantaBundleDialog {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut existing = store.list().map_err(|e| e.to_string())?;
+                    let mut existing = store.list().map_err(|e| (e.to_string(), Vec::new()))?;
                     let mut added = 0usize;
-                    let mut updated = 0usize;
+                    let mut updated = Vec::new();
                     let mut skipped = 0usize;
                     for (entry, dup_id) in preview {
                         if let Some(existing_id) = dup_id {
@@ -410,23 +411,21 @@ impl MantaBundleDialog {
                                     .as_ref()
                                     .map(secret_edits_from_resolved)
                                     .unwrap_or_default();
+                                updated.push(existing_id);
                                 let saved = store
                                     .update(merged, edits)
-                                    .map_err(|e| e.to_string())?;
+                                    .map_err(|e| (e.to_string(), updated.clone()))?;
                                 existing[pos] = saved;
-                                updated += 1;
                                 continue;
                             }
                         }
                         let saved = store
                             .save(entry.config, entry.secrets.unwrap_or_default())
-                            .map_err(|e| e.to_string())?;
+                            .map_err(|e| (e.to_string(), updated.clone()))?;
                         existing.push(saved);
                         added += 1;
                     }
-                    Ok::<(usize, usize, usize, Vec<ConnectionConfig>), String>((
-                        added, updated, skipped, existing,
-                    ))
+                    Ok((added, updated, skipped, existing))
                 })
                 .await;
             let _ = this.update(cx, |d, cx| {
@@ -447,8 +446,8 @@ impl MantaBundleDialog {
                         if added > 0 {
                             parts.push(format!("{added} added"));
                         }
-                        if updated > 0 {
-                            parts.push(format!("{updated} overwritten"));
+                        if !updated.is_empty() {
+                            parts.push(format!("{} overwritten", updated.len()));
                         }
                         if skipped > 0 {
                             parts.push(format!("{skipped} skipped"));
@@ -459,12 +458,14 @@ impl MantaBundleDialog {
                             format!("Import complete: {}", parts.join(", "))
                         };
                         d.status = Some((false, summary));
-                        if added > 0 || updated > 0 {
-                            cx.emit(MantaBundleEvent::ConnectionsChanged);
+                        if added > 0 || !updated.is_empty() {
+                            cx.emit(MantaBundleEvent::ConnectionsChanged(updated));
                         }
                     }
-                    Err(err) => {
+                    Err((err, updated)) => {
                         d.status = Some((true, err));
+                        // The connections before the one that failed are saved.
+                        cx.emit(MantaBundleEvent::ConnectionsChanged(updated));
                     }
                 }
                 cx.notify();
@@ -543,11 +544,13 @@ impl MantaBundleDialog {
                             ),
                         ));
                         if rep.added > 0 || rep.updated > 0 {
-                            cx.emit(MantaBundleEvent::ConnectionsChanged);
+                            cx.emit(MantaBundleEvent::ConnectionsChanged(Vec::new()));
                         }
                     }
                     Err(err) => {
                         d.status = Some((true, err));
+                        // The connections before the one that failed are saved.
+                        cx.emit(MantaBundleEvent::ConnectionsChanged(Vec::new()));
                     }
                 }
                 cx.notify();

@@ -296,6 +296,18 @@ where
                 expand_opt_str(replica_set, lookup);
                 expand_opt_str(read_preference, lookup);
             }
+            EngineOptions::Redis {
+                topology: _,
+                extra_nodes,
+                sentinel_master,
+                sentinel_uses_auth: _,
+                key_separator: _,
+            } => {
+                for node in extra_nodes.iter_mut() {
+                    *node = expand_env_vars(node, lookup);
+                }
+                expand_opt_str(sentinel_master, lookup);
+            }
         }
     }
 }
@@ -549,6 +561,7 @@ mod tests {
             AwsAuthMode, BigQueryAuthMode, DatabricksAuthMode, EngineOptions, HttpAuthMode,
             RedshiftAuthMode, SnowflakeAuthMode,
         };
+        use manta_core::keyvalue::KvTopology;
 
         let lookup = |k: &str| match k {
             "SNOW_ACCT" => Some("acme-us-east".into()),
@@ -687,6 +700,26 @@ mod tests {
             Some(EngineOptions::Pinot {
                 controller_url: Some("https://pinot-ctrl.internal:9000".into()),
                 auth_mode: HttpAuthMode::BearerToken,
+            })
+        );
+
+        let mut redis = ConnectionConfig::new("redis", EngineKind::Redis, EnvTag::Prod);
+        redis.engine_options = Some(EngineOptions::Redis {
+            topology: KvTopology::Sentinel,
+            extra_nodes: vec!["$DB_HOST:26380".into(), "${NODE:-h3:1}".into()],
+            sentinel_master: Some("${MASTER:-main}".into()),
+            sentinel_uses_auth: true,
+            key_separator: Some("$SNOW_WH".into()),
+        });
+        expand_connection_env_with(&mut redis, lookup);
+        assert_eq!(
+            redis.engine_options,
+            Some(EngineOptions::Redis {
+                topology: KvTopology::Sentinel,
+                extra_nodes: vec!["dbc-123.cloud.databricks.com:26380".into(), "h3:1".into()],
+                sentinel_master: Some("main".into()),
+                sentinel_uses_auth: true,
+                key_separator: Some("$SNOW_WH".into()),
             })
         );
     }

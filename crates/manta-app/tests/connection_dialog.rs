@@ -72,14 +72,20 @@ fn step_clamps_in_list_order() {
     p.step(1);
     assert_eq!(p.current(), Some(EngineKind::Redis));
     p.step(1);
-    assert_eq!(p.current(), Some(EngineKind::Redis));
+    assert_eq!(p.current(), Some(EngineKind::Valkey));
+    p.step(1);
+    assert_eq!(p.current(), Some(EngineKind::KeyDb));
+    p.step(1);
+    assert_eq!(p.current(), Some(EngineKind::Dragonfly));
+    p.step(1);
+    assert_eq!(p.current(), Some(EngineKind::Dragonfly));
 }
 
 #[test]
 fn step_from_nothing_backwards_picks_last() {
     let mut p = Picker::default();
     p.step(-1);
-    assert_eq!(p.current(), Some(EngineKind::Redis));
+    assert_eq!(p.current(), Some(EngineKind::Dragonfly));
 }
 
 #[test]

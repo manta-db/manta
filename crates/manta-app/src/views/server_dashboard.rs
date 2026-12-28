@@ -24,12 +24,18 @@ use manta_app::explorer::{LoadError, Loadable};
 use manta_app::grid::row_is_zebra;
 use manta_app::server_dashboard::{
     DashboardSubTab, GrantAction, GrantScopeKind, MaintenanceOp, MaintenanceScope, OpScopeKind,
-    Privilege, ServerMetrics, ServerRole, ServerSession, SessionAction, available_ops,
-    available_privileges, build_grant_sql, build_maintenance_sql, build_session_action_sql,
-    check_grant_access, check_maintenance_access, check_session_action, default_sub_tab,
-    fallback_roles_query, filter_sessions, format_duration, format_uptime, metrics_query,
-    optional_status_query, parse_metrics, parse_role_grants, parse_roles, parse_sessions,
-    preview_sql, prune_privileges_for_scope, role_grants_query, roles_query, sessions_query,
+    Privilege, ServerMetrics, ServerRole, ServerSession, SessionAction, SessionSource,
+    available_ops,
+    available_privileges, background_reply, build_grant_sql, build_maintenance_sql,
+    build_session_action_sql,
+    check_grant_access, check_maintenance_access, check_session_action, connected_user_query,
+    cut_sessions, default_sub_tab, fallback_roles_query, filter_sessions, format_duration,
+    format_maintenance_output, format_uptime, grant_note, grant_warning, grants_change_roles,
+    metrics_query, metrics_row_limit, missing_role_text, ops_of_server, optional_status_query,
+    parse_connected_user, parse_metrics,
+    parse_role_grants, parse_roles, parse_sessions, preview_sql, prune_privileges_for_scope,
+    role_check_query, role_exists, role_grants_query, roles_query, session_action_problem,
+    sessions_query, users_error,
 };
 use manta_app::ui::chrome::{
     TypeStyleExt, empty_state, partition_toolbar_actions, segmented_switch, sub_strip_frame,
@@ -43,7 +49,8 @@ use manta_app::ui::theme_runtime::{
 };
 use manta_app::ui::tokens::{Palette, TypeRole};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
-use manta_core::driver::DriverProvider as _;
+use manta_core::driver::{DataModel, DriverProvider as _};
+use manta_core::keyvalue::MAYBE_SAVED;
 use manta_drivers::manager::ConnectionManager;
 use tokio::runtime::Handle;
 
@@ -67,7 +74,7 @@ pub enum ServerDashboardEvent {
 
 struct MaintenanceResult {
     sql: String,
-    elapsed_ms: u64,
+    title: String,
     rows: Vec<String>,
 }
 
@@ -76,6 +83,8 @@ pub struct ServerDashboardView {
     engine: EngineKind,
     access_mode: AccessMode,
     connection_name: String,
+    /// What the server says about this connection. `None` if it is not known.
+    connected_user: Option<String>,
     manager: Arc<ConnectionManager>,
     runtime: Handle,
     focus: FocusHandle,
@@ -87,11 +96,14 @@ pub struct ServerDashboardView {
 
     // Sessions & metrics state.
     sessions: Loadable<(Vec<ServerSession>, ServerMetrics)>,
+    /// The server that gave `sessions`.
+    session_source: Option<SessionSource>,
     active_only: bool,
     auto_refresh: bool,
     search_input: Entity<InputState>,
     selected_session: Option<String>,
-    pending_action: Option<(String, SessionAction, String)>,
+    /// With the server that gave the list when the user asked: a newer list can be of another one.
+    pending_action: Option<(String, SessionAction, String, SessionSource)>,
     action_busy: bool,
     action_status: Option<(bool, String)>,
     load_task: Task<()>,
@@ -100,6 +112,8 @@ pub struct ServerDashboardView {
 
     // Maintenance state.
     tables: Vec<String>,
+    ops: Vec<MaintenanceOp>,
+    ops_task: Task<()>,
     selected_op: Option<MaintenanceOp>,
     scope_table: Option<String>,
     confirm_maintenance: bool,
@@ -150,7 +164,11 @@ impl ServerDashboardView {
         let access_mode = conn.access_mode;
         let connection_name = conn.name.clone();
         let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Filter by user, db, state, host or SQL…")
+            InputState::new(window, cx).placeholder(if engine.data_model() == DataModel::KeyValue {
+                "Filter by name, address, user…"
+            } else {
+                "Filter by user, db, state, host or SQL…"
+            })
         });
         let search_sub = cx.subscribe_in(&search_input, window, |_, _, event, _, cx| {
             if matches!(event, InputEvent::Change) {
@@ -180,7 +198,9 @@ impl ServerDashboardView {
         let initial_scope_table = selected_op
             .filter(|op| op.scope_kind(engine) == OpScopeKind::TableOnly)
             .and_then(|_| initial_tables.first().cloned());
-        let needs_tables = initial_tables.is_empty();
+        // Keyspaces are no targets here, and listing them scans the database.
+        let needs_tables =
+            initial_tables.is_empty() && engine.data_model() != DataModel::KeyValue;
 
         let initial_grant_scope = if !available_privileges(engine, GrantScopeKind::Table).is_empty()
         {
@@ -197,6 +217,7 @@ impl ServerDashboardView {
             engine,
             access_mode,
             connection_name,
+            connected_user: None,
             manager: services.manager.clone(),
             runtime: services.runtime.clone(),
             focus: cx.focus_handle(),
@@ -209,6 +230,7 @@ impl ServerDashboardView {
             } else {
                 Loadable::Ready((Vec::new(), ServerMetrics::default()))
             },
+            session_source: None,
             active_only: false,
             auto_refresh: false,
             search_input,
@@ -220,6 +242,8 @@ impl ServerDashboardView {
             action_task: Task::ready(()),
             refresh_timer: Task::ready(()),
             tables: initial_tables,
+            ops: available_ops(engine).to_vec(),
+            ops_task: Task::ready(()),
             selected_op,
             scope_table: initial_scope_table,
             confirm_maintenance: false,
@@ -271,6 +295,42 @@ impl ServerDashboardView {
         cx.notify();
     }
 
+    /// The connection leads to another server or user: what the old one told is dropped, and so is
+    /// each confirmation. [`Self::reconnected`] loads again.
+    pub fn connection_changed(&mut self, cx: &mut Context<Self>) {
+        self.load_task = Task::ready(());
+        self.ops_task = Task::ready(());
+        self.tables_task = Task::ready(());
+        self.roles_task = Task::ready(());
+        self.grants_task = Task::ready(());
+        if sessions_query(self.engine).is_some() {
+            self.sessions = Loadable::Loading;
+        }
+        self.session_source = None;
+        self.selected_session = None;
+        self.pending_action = None;
+        self.action_status = None;
+        self.confirm_maintenance = false;
+        self.maint_output = None;
+        self.connected_user = None;
+        self.roles = Loadable::Loading;
+        self.roles_loaded_once = false;
+        self.selected_role = None;
+        self.role_grants = Loadable::Ready(Vec::new());
+        self.confirm_grant = false;
+        self.grant_status = None;
+        cx.emit(ServerDashboardEvent::InspectorChanged);
+        cx.notify();
+    }
+
+    /// The connection has a new driver.
+    pub fn reconnected(&mut self, cx: &mut Context<Self>) {
+        self.refresh_sessions(cx);
+        if self.sub_tab == DashboardSubTab::UsersRoles {
+            self.refresh_roles(cx);
+        }
+    }
+
     /// Updates the cached table list used by the Maintenance scope picker.
     pub fn set_tables(&mut self, tables: Vec<String>, cx: &mut Context<Self>) {
         self.tables = tables;
@@ -294,6 +354,19 @@ impl ServerDashboardView {
         }
     }
 
+    fn is_key_value(&self) -> bool {
+        self.engine.data_model() == DataModel::KeyValue
+    }
+
+    /// `text` with SQL colors, or plain if the engine does not speak SQL.
+    fn statement(&self, text: String, cx: &App) -> StyledText {
+        if self.is_key_value() {
+            StyledText::new(text)
+        } else {
+            highlighted_sql(text, cx)
+        }
+    }
+
     /// Returns the selected session's SQL inspector element for `RightDock`.
     pub fn inspector_element(&self, entity: &Entity<Self>, cx: &App) -> Option<AnyElement> {
         if self.sub_tab != DashboardSubTab::Sessions {
@@ -303,7 +376,7 @@ impl ServerDashboardView {
         let Loadable::Ready((all, _)) = &self.sessions else {
             return None;
         };
-        let sel = all.iter().find(|s| s.id == sid)?;
+        let sel = all.iter().find(|s| s.key() == sid)?;
         let p = palette(cx);
         let mono = mono_font(cx);
         let full_sql = sel.query.clone();
@@ -359,7 +432,7 @@ impl ServerDashboardView {
                                     .font_family(mono.clone())
                                     .type_role(TypeRole::SectionTitle)
                                     .text_color(rgb(p.text))
-                                    .child(format!("Session #{}", sel.id)),
+                                    .child(format!("Session #{}", sel.key())),
                             )
                             .when(sel.is_self, |d| {
                                 d.child(pill(
@@ -404,10 +477,13 @@ impl ServerDashboardView {
                     .child("(no active query text)")
                     .into_any_element()
             } else {
-                highlighted_sql(full_sql, cx).into_any_element()
+                self.statement(full_sql, cx).into_any_element()
             });
 
         let has_sql = !open_sql.trim().is_empty();
+        // A key-value session has details here, not a statement that could run.
+        let is_statement = !self.is_key_value();
+        let copy_label = if is_statement { "Copy SQL" } else { "Copy details" };
         let footer = div()
             .flex_none()
             .px_3()
@@ -418,25 +494,27 @@ impl ServerDashboardView {
             .items_center()
             .gap_1p5()
             .child(
-                ghost_button("sd-ins-copy-sql", "Copy SQL", Some(IconName::Copy))
+                ghost_button("sd-ins-copy-sql", copy_label, Some(IconName::Copy))
                     .flex_1()
                     .disabled(!has_sql)
                     .on_click(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(copy_sql.clone()));
                     }),
             )
-            .child(
-                primary_button("sd-ins-open-query", "Open in Query", Some(IconName::SquareCode))
-                    .flex_1()
-                    .disabled(!has_sql)
-                    .on_click(move |_, _, cx| {
-                        let sql = open_sql.clone();
-                        weak.update(cx, |_, cx| {
-                            cx.emit(ServerDashboardEvent::OpenInQuery(sql));
-                        })
-                        .ok();
-                    }),
-            );
+            .when(is_statement, |d| {
+                d.child(
+                    primary_button("sd-ins-open-query", "Open in Query", Some(IconName::SquareCode))
+                        .flex_1()
+                        .disabled(!has_sql)
+                        .on_click(move |_, _, cx| {
+                            let sql = open_sql.clone();
+                            weak.update(cx, |_, cx| {
+                                cx.emit(ServerDashboardEvent::OpenInQuery(sql));
+                            })
+                            .ok();
+                        }),
+                )
+            });
 
         Some(
             div()
@@ -480,11 +558,37 @@ impl ServerDashboardView {
         });
     }
 
+    /// Hides the operations that the server does not have.
+    fn load_ops(&mut self, cx: &mut Context<Self>) {
+        let (manager, conn) = (self.manager.clone(), self.key.connection_id.clone());
+        let job = self.runtime.spawn(async move {
+            let driver = manager.driver(&conn).await.ok()?;
+            driver.kv_capabilities().await.ok()
+        });
+        self.ops_task = cx.spawn(async move |this, cx| {
+            if let Ok(Some(server)) = job.await {
+                this.update(cx, |view, cx| {
+                    view.ops = ops_of_server(view.engine, &server);
+                    if view.selected_op.is_some_and(|op| !view.ops.contains(&op))
+                        && let Some(&first) = view.ops.first()
+                    {
+                        view.select_maintenance_op(first, cx);
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
+        });
+    }
+
     /// Refreshes active sessions and summary metrics off the UI thread.
     pub fn refresh_sessions(&mut self, cx: &mut Context<Self>) {
         let Some(sess_sql) = sessions_query(self.engine) else {
             return;
         };
+        if self.is_key_value() {
+            self.load_ops(cx);
+        }
         let metrics_sql = metrics_query(self.engine);
         let status_sql = optional_status_query(self.engine);
         let engine = self.engine;
@@ -496,10 +600,11 @@ impl ServerDashboardView {
         }
         let job = self.runtime.spawn(async move {
             let driver = manager.driver(&conn).await?;
+            let source = SessionSource::new(&driver, &db);
             let sess_res = driver.execute_read(&db, sess_sql, Some(200)).await?;
             let sessions = parse_sessions(engine, &sess_res);
             let primary = match metrics_sql {
-                Some(sql) => driver.execute_read(&db, sql, Some(1)).await.ok(),
+                Some(sql) => driver.execute_read(&db, sql, metrics_row_limit(engine)).await.ok(),
                 None => None,
             };
             let status = match status_sql {
@@ -507,7 +612,7 @@ impl ServerDashboardView {
                 None => None,
             };
             let metrics = parse_metrics(engine, &sessions, primary.as_ref(), status.as_ref());
-            Ok::<_, LoadError>((sessions, metrics))
+            Ok::<_, LoadError>(((sessions, metrics), source))
         });
         self.load_task = cx.spawn(async move |this, cx| {
             let result = job
@@ -519,7 +624,12 @@ impl ServerDashboardView {
                     view.auto_refresh = false;
                     view.refresh_timer = Task::ready(());
                 }
-                view.sessions = result.into();
+                let (listed, source) = result.map_or_else(
+                    |error| (Err(error), None),
+                    |(listed, source)| (Ok(listed), Some(source)),
+                );
+                view.sessions = listed.into();
+                view.session_source = source;
                 cx.emit(ServerDashboardEvent::InspectorChanged);
                 cx.notify();
             })
@@ -573,7 +683,10 @@ impl ServerDashboardView {
         let Some(sql) = build_session_action_sql(self.engine, action, id) else {
             return;
         };
-        self.pending_action = Some((id.to_string(), action, sql));
+        let Some(source) = self.session_source.clone() else {
+            return;
+        };
+        self.pending_action = Some((id.to_string(), action, sql, source));
         self.action_status = None;
         cx.notify();
     }
@@ -582,7 +695,7 @@ impl ServerDashboardView {
         if self.action_busy {
             return;
         }
-        let Some((id, action, sql)) = self.pending_action.take() else {
+        let Some((id, action, sql, source)) = self.pending_action.take() else {
             return;
         };
         if let Err(msg) = check_session_action(self.access_mode, false) {
@@ -594,11 +707,12 @@ impl ServerDashboardView {
         self.action_status = None;
         let manager = self.manager.clone();
         let (conn, db) = (self.key.connection_id.clone(), self.key.database.clone());
-        let sql_run = sql.clone();
+        let (engine, id_run) = (self.engine, id.clone());
         let job = self.runtime.spawn(async move {
             let driver = manager.driver(&conn).await?;
-            driver.execute_write(&db, &sql_run).await?;
-            Ok::<_, LoadError>(())
+            source.check(&driver, &db).await?;
+            let reply = driver.execute_write(&db, &sql).await?;
+            Ok::<_, LoadError>(session_action_problem(engine, &id_run, &reply))
         });
         self.action_task = cx.spawn(async move |this, cx| {
             let result = job
@@ -607,13 +721,16 @@ impl ServerDashboardView {
             this.update(cx, |view, cx| {
                 view.action_busy = false;
                 match result {
-                    Ok(()) => {
-                        view.action_status =
-                            Some((true, format!("{} sent for session {id}.", action.label())));
+                    Ok(problem) => {
+                        view.action_status = Some(match problem {
+                            None => (true, format!("{} sent for session {id}.", action.label())),
+                            Some(problem) => (false, problem),
+                        });
                         view.refresh_sessions(cx);
                     }
                     Err(e) => {
                         view.action_status = Some((false, e.to_string()));
+                        view.refresh_sessions(cx);
                     }
                 }
                 cx.notify();
@@ -692,32 +809,27 @@ impl ServerDashboardView {
         let read_only = op.is_read_only();
         let manager = self.manager.clone();
         let (conn, db) = (self.key.connection_id.clone(), self.key.database.clone());
-        let sql_run = sql.clone();
+        let engine = self.engine;
         let job = self.runtime.spawn(async move {
             let started = Instant::now();
             let driver = manager.driver(&conn).await?;
-            let rows = if read_only {
-                let res = driver
-                    .execute_read(&db, &sql_run, Some(MAX_OUTPUT_ROWS))
-                    .await?;
-                res.rows
-                    .into_iter()
-                    .map(|r| {
-                        r.into_iter()
-                            .map(|v| v.to_string())
-                            .collect::<Vec<_>>()
-                            .join(" | ")
-                    })
-                    .collect()
+            let mut rows = Vec::new();
+            let mut reply = None;
+            if read_only {
+                let res = driver.execute_read(&db, &sql, Some(MAX_OUTPUT_ROWS)).await?;
+                rows = format_maintenance_output(engine, op, &res);
             } else {
-                driver.execute_write(&db, &sql_run).await?;
-                Vec::new()
-            };
-            Ok::<_, LoadError>(MaintenanceResult {
-                sql: sql_run,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                rows,
-            })
+                let res = driver.execute_write(&db, &sql).await?;
+                if op.runs_in_background() {
+                    // The server's own words: it says whether the work started or has to wait.
+                    let (title, lines) =
+                        background_reply(format_maintenance_output(engine, op, &res));
+                    (reply, rows) = (Some(title), lines);
+                }
+            }
+            let title = reply
+                .unwrap_or_else(|| format!("Completed in {} ms", started.elapsed().as_millis()));
+            Ok::<_, LoadError>(MaintenanceResult { sql, title, rows })
         });
         self.maint_task = cx.spawn(async move |this, cx| {
             let result = job
@@ -736,11 +848,19 @@ impl ServerDashboardView {
     // --------------------------------------------------------- users & roles
 
     fn refresh_roles(&mut self, cx: &mut Context<Self>) {
+        self.load_roles(None, cx);
+    }
+
+    /// Reads the users again. `change` tells how a grant or revoke ended. It stays visible, and so
+    /// does the old list until the new one is there.
+    fn load_roles(&mut self, change: Option<(bool, String)>, cx: &mut Context<Self>) {
         let Some(sql) = roles_query(self.engine) else {
             return;
         };
         self.roles_loaded_once = true;
-        self.roles = Loadable::Loading;
+        if change.is_none() {
+            self.roles = Loadable::Loading;
+        }
         let manager = self.manager.clone();
         let (conn, db, engine) = (
             self.key.connection_id.clone(),
@@ -757,7 +877,13 @@ impl ServerDashboardView {
                     None => return Err(primary_err.into()),
                 },
             };
-            Ok::<_, LoadError>(parse_roles(engine, &res))
+            let connected = match connected_user_query(engine) {
+                // The server may refuse to tell.
+                Some(sql) => driver.execute_read(&db, sql, None).await.ok(),
+                None => None,
+            };
+            let connected = connected.and_then(|res| parse_connected_user(engine, &res));
+            Ok::<_, LoadError>((parse_roles(engine, &res), connected))
         });
         self.roles_task = cx.spawn(async move |this, cx| {
             let res = job
@@ -765,7 +891,8 @@ impl ServerDashboardView {
                 .unwrap_or_else(|e| Err(LoadError::Other(format!("background task failed: {e}"))));
             this.update(cx, |view, cx| {
                 match res {
-                    Ok(list) => {
+                    Ok((list, connected)) => {
+                        view.connected_user = connected;
                         let first_role = list.first().cloned();
                         let keep_selected = view
                             .selected_role
@@ -775,6 +902,7 @@ impl ServerDashboardView {
                         if !keep_selected {
                             if let Some(first) = first_role {
                                 view.select_role(first, cx);
+                                view.grant_status = change;
                             } else {
                                 view.selected_role = None;
                                 view.role_grants = Loadable::Ready(Vec::new());
@@ -783,13 +911,27 @@ impl ServerDashboardView {
                             view.refresh_role_grants(&role, cx);
                         }
                     }
-                    Err(e) => view.roles = Loadable::Failed(e),
+                    Err(e) => {
+                        view.roles = Loadable::Failed(match (view.users_error(e), change) {
+                            (LoadError::Other(e), Some((_, change))) => {
+                                LoadError::Other(format!("{e} ({change})"))
+                            }
+                            (e, _) => e,
+                        });
+                    }
                 }
                 cx.notify();
             })
             .ok();
         });
         cx.notify();
+    }
+
+    fn users_error(&self, error: LoadError) -> LoadError {
+        match error {
+            LoadError::Other(text) => LoadError::Other(users_error(self.engine, text)),
+            host_key => host_key,
+        }
     }
 
     fn active_role(&self) -> Option<ServerRole> {
@@ -832,7 +974,7 @@ impl ServerDashboardView {
             this.update(cx, |view, cx| {
                 view.role_grants = match res {
                     Ok(lines) => Loadable::Ready(lines),
-                    Err(e) => Loadable::Failed(e),
+                    Err(e) => Loadable::Failed(view.users_error(e)),
                 };
                 cx.notify();
             })
@@ -885,11 +1027,20 @@ impl ServerDashboardView {
         self.grant_status = None;
         let manager = self.manager.clone();
         let (conn, db) = (self.key.connection_id.clone(), self.key.database.clone());
+        let engine = self.engine;
+        let role_name = self.active_role().map(|role| role.name).unwrap_or_default();
+        let check = self.active_role().and_then(|role| role_check_query(engine, &role));
         let sql_run = sql.clone();
         let job = self.runtime.spawn(async move {
             let driver = manager.driver(&conn).await?;
+            if let Some(check) = check {
+                let reply = driver.execute_read(&db, &check, None).await?;
+                if !role_exists(engine, &reply) {
+                    return Ok(Some(missing_role_text(engine, &role_name, &reply)));
+                }
+            }
             driver.execute_write(&db, &sql_run).await?;
-            Ok::<_, LoadError>(())
+            Ok::<_, LoadError>(None)
         });
         self.grant_exec_task = cx.spawn(async move |this, cx| {
             let res = job
@@ -898,13 +1049,24 @@ impl ServerDashboardView {
             this.update(cx, |view, cx| {
                 view.grant_busy = false;
                 match res {
-                    Ok(()) => {
-                        view.grant_status = Some((true, format!("Executed: {sql}")));
-                        if let Some(role) = view.active_role() {
+                    Ok(refused) => {
+                        let changed = refused.is_none();
+                        let status = (changed, refused.unwrap_or(format!("Executed: {sql}")));
+                        view.grant_status = Some(status.clone());
+                        if !changed || grants_change_roles(engine) {
+                            view.load_roles(Some(status), cx);
+                        } else if let Some(role) = view.active_role() {
                             view.refresh_role_grants(&role, cx);
                         }
                     }
-                    Err(e) => view.grant_status = Some((false, e.to_string())),
+                    Err(e) => {
+                        let status = (false, e.to_string());
+                        view.grant_status = Some(status.clone());
+                        // It worked on some nodes of a cluster, or nobody knows.
+                        if status.1.contains(MAYBE_SAVED) && grants_change_roles(engine) {
+                            view.load_roles(Some(status), cx);
+                        }
+                    }
                 }
                 cx.notify();
             })
@@ -1207,7 +1369,7 @@ impl ServerDashboardView {
 
         let mut root = div().flex().flex_col().flex_1().min_h_0();
 
-        if let Some((id, action, sql)) = &self.pending_action {
+        if let Some((id, action, sql, _)) = &self.pending_action {
             let sql_text = sql.clone();
             let title = format!("{} #{id}?", action.label());
             let confirm_bar = div()
@@ -1299,7 +1461,14 @@ impl ServerDashboardView {
                 cx,
             )),
             Loadable::Ready((all, metrics)) => {
-                let filtered = filter_sessions(all, self.active_only, &search);
+                let mut filtered = filter_sessions(all, self.active_only, &search);
+                let cut_note = cut_sessions(&mut filtered);
+                let has_nodes = all.iter().any(|s| s.node.is_some());
+                let key_value = self.is_key_value();
+                // Redis numbers every client since its start.
+                let id_width = px(if key_value { 120. } else { 72. });
+                let actions_width = px(if key_value { 64. } else { 152. });
+                let place_width = px(if has_nodes { 170. } else { 110. });
                 let mono = mono_font(cx);
 
                 let metric_item = |label: &str, value: String, value_color: u32| {
@@ -1324,6 +1493,8 @@ impl ServerDashboardView {
                     .min_w_0()
                     .overflow_hidden()
                     .gap_4()
+                    // Redis has more metrics than a narrow pane can show in one line.
+                    .when(key_value, |d| d.h_auto().flex_wrap().gap_y_1().py_2())
                     .child(metric_item(
                         "Active",
                         metrics.active_connections.to_string(),
@@ -1380,13 +1551,17 @@ impl ServerDashboardView {
                     .border_color(rgb(p.border))
                     .type_role(TypeRole::ColHeader)
                     .text_color(rgb(p.text))
-                    .child(div().w(px(72.)).child("ID"))
+                    .child(div().w(id_width).child("ID"))
                     .child(div().w(px(110.)).child("User"))
-                    .child(div().w(px(110.)).child("Database"))
+                    // A cluster has only one database.
+                    .child(match has_nodes {
+                        true => div().w(place_width).child("Node"),
+                        false => div().w(place_width).child("Database"),
+                    })
                     .child(div().w(px(110.)).child("State"))
-                    .child(div().w(px(76.)).child("Duration"))
-                    .child(div().flex_1().min_w_0().child("Query"))
-                    .child(div().w(px(152.)).text_right().child("Actions"));
+                    .child(div().w(px(76.)).child(if key_value { "Age" } else { "Duration" }))
+                    .child(div().flex_1().min_w_0().child(if key_value { "Client" } else { "Query" }))
+                    .child(div().w(actions_width).text_right().child("Actions"));
 
                 let mut rows_col = div()
                     .id("sd-session-rows")
@@ -1400,7 +1575,7 @@ impl ServerDashboardView {
                     rows_col = rows_col.child(empty_state(p, "No matching sessions."));
                 } else {
                     for (idx, s) in filtered.into_iter().enumerate() {
-                        let sid = s.id.clone();
+                        let sid = s.key();
                         let is_self = s.is_self;
                         let is_selected =
                             self.selected_session.as_deref() == Some(sid.as_str());
@@ -1423,14 +1598,16 @@ impl ServerDashboardView {
                             preview_sql(&s.query, MAX_PREVIEW_CHARS)
                         };
                         let id_label = if is_self {
-                            format!("{sid} (self)")
+                            format!("{} (self)", s.id)
                         } else {
-                            sid.clone()
+                            s.id.clone()
                         };
-                        let disable_actions = read_only || is_self || self.action_busy;
+                        let refusal = s.action_refusal();
+                        let disable_actions =
+                            read_only || is_self || self.action_busy || refusal.is_some();
                         let sid_row = sid.clone();
-                        let sid_cancel = sid.clone();
-                        let sid_kill = sid.clone();
+                        let sid_cancel = s.id.clone();
+                        let sid_kill = s.id.clone();
 
                         rows_col = rows_col.child(
                             div()
@@ -1459,7 +1636,7 @@ impl ServerDashboardView {
                                 }))
                                 .child(
                                     div()
-                                        .w(px(72.))
+                                        .w(id_width)
                                         .font_family(mono.clone())
                                         .text_size(px(mono_sz))
                                         .text_color(rgb(if is_self { p.accent } else { p.text }))
@@ -1476,11 +1653,11 @@ impl ServerDashboardView {
                                 )
                                 .child(
                                     div()
-                                        .w(px(110.))
+                                        .w(place_width)
                                         .type_role(TypeRole::Body)
                                         .text_color(rgb(p.muted))
                                         .truncate()
-                                        .child(s.database.clone()),
+                                        .child(s.node.as_ref().unwrap_or(&s.database).clone()),
                                 )
                                 .child(
                                     div()
@@ -1510,11 +1687,12 @@ impl ServerDashboardView {
                                 )
                                 .child(
                                     div()
-                                        .w(px(152.))
+                                        .w(actions_width)
                                         .flex()
                                         .justify_end()
                                         .gap_1()
-                                        .child(
+                                        // Redis cannot stop a command of another client.
+                                        .when(!key_value, |d| d.child(
                                             ghost_button(
                                                 SharedString::from(format!("sd-cancel-{sid}")),
                                                 "Cancel",
@@ -1532,7 +1710,7 @@ impl ServerDashboardView {
                                                     );
                                                 },
                                             )),
-                                        )
+                                        ))
                                         .child(
                                             danger_button(
                                                 SharedString::from(format!("sd-kill-{sid}")),
@@ -1540,6 +1718,7 @@ impl ServerDashboardView {
                                                 None,
                                             )
                                             .disabled(disable_actions)
+                                            .when_some(refusal, |b, why| b.tooltip(why))
                                             .on_click(cx.listener(
                                                 move |this, _: &ClickEvent, _, cx| {
                                                     cx.stop_propagation();
@@ -1557,7 +1736,24 @@ impl ServerDashboardView {
                     }
                 }
 
-                root.child(metrics_strip).child(
+                let strip_note = |text: String, tone: u32| {
+                    div()
+                        .flex_none()
+                        .px_3()
+                        .py_1()
+                        .bg(rgb(composite(tone, 0.10, p.bg)))
+                        .border_b_1()
+                        .border_color(rgb(p.border))
+                        .type_role(TypeRole::Secondary)
+                        .text_color(rgb(tone))
+                        .child(text)
+                };
+                root.children((!metrics.problems.is_empty()).then(|| {
+                    strip_note(metrics.problems.join(" "), p.danger)
+                }))
+                .child(metrics_strip)
+                .children(cut_note.map(|note| strip_note(note, p.warning)))
+                .child(
                     div()
                         .id("sd-sessions-scroll")
                         .flex_1()
@@ -1573,7 +1769,6 @@ impl ServerDashboardView {
     }
 
     fn render_maintenance(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let ops = available_ops(self.engine);
         let Some(op) = self.selected_op else {
             return div()
                 .flex()
@@ -1590,7 +1785,7 @@ impl ServerDashboardView {
         let access_err = check_maintenance_access(self.access_mode, op).err();
 
         let mut op_pills = div().flex().flex_wrap().gap_2();
-        for &candidate in ops {
+        for &candidate in &self.ops {
             let active = candidate == op;
             op_pills = op_pills.child(sub_tab_button(
                 SharedString::from(format!("sd-op-{}", candidate.label())),
@@ -1726,7 +1921,7 @@ impl ServerDashboardView {
                         div()
                             .type_role(TypeRole::GroupLabel)
                             .text_color(rgb(p.muted))
-                            .child("SQL PREVIEW"),
+                            .child(if self.is_key_value() { "COMMAND PREVIEW" } else { "SQL PREVIEW" }),
                     )
                     .child(div().flex_1())
                     .when_some(sql_preview.clone().ok(), |d, sql| {
@@ -1743,7 +1938,7 @@ impl ServerDashboardView {
                     .font_family(mono_font(cx))
                     .text_size(px(mono_font_size(cx)))
                     .child(match &sql_preview {
-                        Ok(sql) => highlighted_sql(sql.clone(), cx).into_any_element(),
+                        Ok(sql) => self.statement(sql.clone(), cx).into_any_element(),
                         Err(msg) => div()
                             .text_color(rgb(p.warning))
                             .child(msg.clone())
@@ -1772,7 +1967,11 @@ impl ServerDashboardView {
                         .flex_1()
                         .type_role(TypeRole::Body)
                         .text_color(rgb(p.text))
-                        .child("Run this maintenance command against the live database?"),
+                        .child(if self.is_key_value() {
+                            "Run this command on the live server? It is not limited to one database."
+                        } else {
+                            "Run this maintenance command against the live database?"
+                        }),
                 )
                 .child(
                     ghost_button("sd-maint-cancel", "Cancel", None).on_click(cx.listener(
@@ -1824,7 +2023,7 @@ impl ServerDashboardView {
                                 .type_role(TypeRole::Body)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(p.success))
-                                .child(format!("Completed in {} ms", res.elapsed_ms)),
+                                .child(res.title.clone()),
                         )
                         .child(
                             div()
@@ -1862,6 +2061,7 @@ impl ServerDashboardView {
 
     fn render_users_roles(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let mono = mono_font(cx);
+        let key_value = self.is_key_value();
         let query = self.role_search.read(cx).value().trim().to_lowercase();
         let left: AnyElement = match &self.roles {
             Loadable::Loading => empty_state(p, "Loading users & roles…").into_any_element(),
@@ -1923,15 +2123,24 @@ impl ServerDashboardView {
                                 )
                                 .when(role.is_superuser, |d| {
                                     d.child(pill(
-                                        "SUPER",
+                                        if key_value { "+@all" } else { "SUPER" },
                                         None,
                                         p.danger,
                                         with_alpha(p.danger, 0.14),
                                     ))
                                 })
-                                .when(!role.can_login, |d| {
+                                .when(role.missing_on > 0, |d| {
+                                    let nodes = if role.missing_on == 1 { "node" } else { "nodes" };
                                     d.child(pill(
-                                        "ROLE",
+                                        format!("Missing on {} {nodes}", role.missing_on),
+                                        None,
+                                        p.warning,
+                                        with_alpha(p.warning, 0.14),
+                                    ))
+                                })
+                                .when(!role.can_login && role.missing_on == 0, |d| {
+                                    d.child(pill(
+                                        if key_value { "OFF" } else { "ROLE" },
                                         None,
                                         p.muted,
                                         with_alpha(p.muted, 0.14),
@@ -2032,6 +2241,8 @@ impl ServerDashboardView {
 
         let sql_res = self.current_grant_sql(cx);
         let access_err = check_grant_access(self.access_mode).err();
+        let warning =
+            grant_warning(self.engine, self.grant_action, &role, self.connected_user.as_deref());
         let can_run = sql_res.is_ok() && access_err.is_none() && !self.grant_busy;
 
         let right = div()
@@ -2120,7 +2331,8 @@ impl ServerDashboardView {
                                         })),
                                 ],
                             ))
-                            .child(segmented_switch(
+                            // Rights in Redis have no scope: they hold for the whole server.
+                            .when(!key_value, |d| d.child(segmented_switch(
                                 p,
                                 GrantScopeKind::ALL
                                     .into_iter()
@@ -2145,7 +2357,7 @@ impl ServerDashboardView {
                                                 },
                                             ))
                                     }),
-                            ))
+                            )))
                             .when(self.grant_scope != GrantScopeKind::Database, |d| {
                                 d.child(table_picker).child(
                                     icon_button(
@@ -2197,7 +2409,7 @@ impl ServerDashboardView {
                             .bg(rgb(p.panel))
                             .border_1()
                             .border_color(rgb(p.border))
-                            .child(highlighted_sql(sql.clone(), cx))
+                            .child(self.statement(sql.clone(), cx))
                             .into_any_element(),
                         Err(err) => div()
                             .type_role(TypeRole::Secondary)
@@ -2205,6 +2417,18 @@ impl ServerDashboardView {
                             .child(err.clone())
                             .into_any_element(),
                     })
+                    .children(grant_note(self.engine).map(|note| {
+                        div()
+                            .type_role(TypeRole::Secondary)
+                            .text_color(rgb(p.muted))
+                            .child(note)
+                    }))
+                    .children(warning.map(|warning| {
+                        div()
+                            .type_role(TypeRole::Secondary)
+                            .text_color(rgb(p.warning))
+                            .child(warning)
+                    }))
                     .child(
                         div()
                             .flex()

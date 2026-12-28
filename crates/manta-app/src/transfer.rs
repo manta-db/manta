@@ -159,8 +159,8 @@ pub fn type_mapper(engine: EngineKind) -> DialectSupport<dyn TypeMapper> {
         EngineKind::MongoDb => {
             DialectSupport::NotApplicable("MongoDB is schemaless and has no SQL DDL types")
         }
-        EngineKind::Redis => {
-            DialectSupport::NotApplicable("Redis is key-value and has no SQL DDL types")
+        EngineKind::Redis | EngineKind::Valkey | EngineKind::KeyDb | EngineKind::Dragonfly => {
+            DialectSupport::NotApplicable("A key-value engine has no SQL DDL types")
         }
     }
 }
@@ -2015,7 +2015,11 @@ mod tests {
                 | EngineKind::Athena => {
                     assert!(matches!(support, DialectSupport::Supported(_)), "{engine:?}");
                 }
-                EngineKind::MongoDb | EngineKind::Redis => {
+                EngineKind::MongoDb
+                | EngineKind::Redis
+                | EngineKind::Valkey
+                | EngineKind::KeyDb
+                | EngineKind::Dragonfly => {
                     assert!(
                         matches!(support, DialectSupport::NotApplicable(_)),
                         "{engine:?}"

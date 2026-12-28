@@ -12,5 +12,5 @@ trademark rights.
 | `claude-code.svg`, `codex.svg`, `antigravity.svg` | herdr-app `defaults/icons` (as above), from LobeHub icons | MIT, [LICENSE-LobeHub.txt](LICENSE-LobeHub.txt) |
 | `codex-mono.svg`, `antigravity-mono.svg`, `gemini-color.svg` | LobeHub icons `@lobehub/icons-static-svg` 1.107.0 (<https://github.com/lobehub/lobe-icons>) | MIT, [LICENSE-LobeHub.txt](LICENSE-LobeHub.txt) |
 
-MS SQL Server has no logo here (no freely licensed source); Manta draws a
-letter badge instead. Aider and Devin are shown with generic Lucide icons.
+MS SQL Server, Valkey, KeyDB and Dragonfly have no logo here; Manta draws letter
+badges instead. Aider and Devin are shown with generic Lucide icons.

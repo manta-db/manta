@@ -276,6 +276,8 @@ fn insert(conn: &Connection, run: &NewRun) -> rusqlite::Result<bool> {
     let (outcome, count, error) = match &run.outcome {
         Outcome::Rows(n) => ("rows", Some(*n as i64), None),
         Outcome::Affected(n) => ("affected", Some(*n as i64), None),
+        // An older version shows it as "0 affected".
+        Outcome::Done => ("affected", None, None),
         Outcome::Plan => ("plan", None, None),
         Outcome::Error(message) => ("error", None, Some(message.as_str())),
     };
@@ -301,9 +303,11 @@ fn insert(conn: &Connection, run: &NewRun) -> rusqlite::Result<bool> {
 }
 
 fn read_run(row: &Row<'_>) -> rusqlite::Result<Run> {
-    let count = row.get::<_, Option<i64>>(9)?.unwrap_or(0) as u64;
+    let known = row.get::<_, Option<i64>>(9)?;
+    let count = known.unwrap_or(0) as u64;
     let outcome = match row.get::<_, String>(8)?.as_str() {
         "rows" => Outcome::Rows(count),
+        "affected" if known.is_none() => Outcome::Done,
         "affected" => Outcome::Affected(count),
         "plan" => Outcome::Plan,
         _ => Outcome::Error(row.get::<_, Option<String>>(10)?.unwrap_or_default()),
@@ -413,6 +417,7 @@ mod tests {
         let runs = [
             (Source::Query, Outcome::Rows(12)),
             (Source::Query, Outcome::Affected(4)),
+            (Source::Query, Outcome::Done),
             (Source::ExplainAnalyze, Outcome::Plan),
             (Source::Explain, Outcome::Error("boom\nline 2".into())),
             (Source::Schema, Outcome::Affected(0)),

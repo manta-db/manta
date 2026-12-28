@@ -8,13 +8,17 @@ use manta_app::state::{
 use manta_core::approval::{ApprovalEvent, ApprovalPreview, ApprovalRecord, ApprovalRequest, ApprovalState};
 use manta_core::classifier::StatementKind;
 use manta_core::connection::{EngineKind, WorktreeKey};
-use manta_core::driver::{QueryResult, Value};
+use manta_core::driver::{DataModel, QueryResult, Value};
 use manta_core::ipc::UiEvent;
 
 const NOW: u64 = 1_000_000_000;
 
 fn db(name: &str) -> WorktreeKey {
     WorktreeKey::new("conn-1", name)
+}
+
+fn tabular(_connection_id: &str) -> DataModel {
+    DataModel::Tabular
 }
 
 fn record(id: &str, key: &WorktreeKey, session: &str, state: ApprovalState) -> ApprovalRecord {
@@ -66,7 +70,7 @@ fn open_query_result_tab_targets_worktree() {
         title: "SELECT 1".into(),
         result: result.clone(),
         agent_session_id: None,
-    });
+    }, tabular);
 
     assert!(
         ws.worktree(&a).unwrap().tabs.is_empty(),
@@ -111,7 +115,7 @@ fn open_object_tab_reuses_existing() {
         worktree: a.clone(),
         object: "public.users".into(),
         agent_session_id: None,
-    });
+    }, tabular);
     let wt = ws.worktree(&a).unwrap();
     assert_eq!(wt.tabs.len(), 2, "no duplicate Table tab");
     assert_eq!(wt.active_tab(), Some(query), "an agent open never moves focus");
@@ -121,7 +125,7 @@ fn open_object_tab_reuses_existing() {
         worktree: a.clone(),
         object: "public.orders".into(),
         agent_session_id: None,
-    });
+    }, tabular);
     let wt = ws.worktree(&a).unwrap();
     assert_eq!(wt.tabs.len(), 3);
     assert_eq!(
@@ -186,7 +190,7 @@ fn approval_events_update_badges_and_cards() {
         agent_session_id: "s1".into(),
         statement: "UPDATE users SET name='Y' WHERE id=1".into(),
         outcome: "executed".into(),
-    });
+    }, tabular);
     assert!(ws.worktree(&b).unwrap().session_history.is_empty());
 
     let done = record("ap-1", &b, "s1", executed(1));
@@ -233,7 +237,7 @@ fn approval_events_update_badges_and_cards() {
         agent_session_id: "s2".into(),
         statement: "DELETE FROM t".into(),
         outcome: "executed".into(),
-    });
+    }, tabular);
     let last = ws.worktree(&b).unwrap().session_history.last().unwrap();
     assert_eq!(last.approval_id, None);
     assert_eq!(last.statement, "DELETE FROM t");
@@ -263,7 +267,7 @@ fn closed_session_audit_clears_executing_card() {
             agent_session_id: "s1".into(),
             statement: "UPDATE t SET x=1".into(),
             outcome: outcome.into(),
-        });
+        }, tabular);
         let wt = ws.worktree(&a).unwrap();
         assert!(wt.pending_approvals.is_empty());
         assert_eq!(wt.session_history.len(), 1);
@@ -606,8 +610,8 @@ fn agent_opened_tab_goes_to_a_background_tab_without_focus() {
     wt.activate_tab(agent);
     let active = wt.layouts().active();
 
-    ws.apply_ui_event(result_event(&a));
-    ws.apply_ui_event(open_object_event(&a, "orders"));
+    ws.apply_ui_event(result_event(&a), tabular);
+    ws.apply_ui_event(open_object_event(&a, "orders"), tabular);
     let wt = ws.worktree(&a).unwrap();
     let n = wt.tabs.len();
     let (result, orders) = (wt.tabs[n - 2].id, wt.tabs[n - 1].id);
@@ -627,7 +631,7 @@ fn agent_opened_tab_goes_to_a_background_tab_without_focus() {
 fn agent_opened_tab_in_an_empty_worktree_becomes_active() {
     let a = db("a");
     let mut ws = WorkspaceState::default();
-    ws.apply_ui_event(open_object_event(&a, "orders"));
+    ws.apply_ui_event(open_object_event(&a, "orders"), tabular);
     let wt = ws.worktree(&a).unwrap();
     let orders = wt.tabs[0].id;
     assert_eq!(wt.layouts().tabs().len(), 1);
@@ -645,7 +649,7 @@ fn agent_reopening_an_open_table_changes_nothing() {
     wt.open_object("orders".into());
     let agent = wt.open_tab(agent_tab("s1"));
     let before = ws.worktree(&a).unwrap().clone();
-    ws.apply_ui_event(open_object_event(&a, "orders"));
+    ws.apply_ui_event(open_object_event(&a, "orders"), tabular);
     let wt = ws.worktree(&a).unwrap();
     assert_eq!(wt, &before);
     assert_eq!(wt.shown_tabs(), vec![agent]);
@@ -842,7 +846,7 @@ fn agent_open_splits_right_of_its_agent_without_focus() {
     let a = db("a");
     let (mut ws, agent, _) = agent_setup(&a);
     let active = ws.worktree(&a).unwrap().layouts().active();
-    ws.apply_ui_event(agent_open(&a, "orders", "s1"));
+    ws.apply_ui_event(agent_open(&a, "orders", "s1"), tabular);
     let orders = tab_of(&ws, &a, "orders");
     let wt = ws.worktree(&a).unwrap();
     assert_eq!(layout_panes(&ws, &a, agent), vec![agent, orders]);
@@ -855,7 +859,7 @@ fn further_agent_opens_stack_in_the_right_column_up_to_three() {
     let a = db("a");
     let (mut ws, agent, _) = agent_setup(&a);
     for o in ["t1", "t2", "t3"] {
-        ws.apply_ui_event(agent_open(&a, o, "s1"));
+        ws.apply_ui_event(agent_open(&a, o, "s1"), tabular);
     }
     let ids: Vec<_> = ["t1", "t2", "t3"].iter().map(|o| tab_of(&ws, &a, o)).collect();
     assert_eq!(layout_panes(&ws, &a, agent), vec![agent, ids[0], ids[1], ids[2]]);
@@ -866,12 +870,12 @@ fn fourth_agent_open_goes_to_a_background_tab_with_overflow_hint() {
     let a = db("a");
     let (mut ws, agent, _) = agent_setup(&a);
     for o in ["t1", "t2", "t3"] {
-        ws.apply_ui_event(agent_open(&a, o, "s1"));
+        ws.apply_ui_event(agent_open(&a, o, "s1"), tabular);
     }
     let wt = ws.worktree(&a).unwrap();
     let (l, active) = (wt.layouts().layout_of(agent).unwrap(), wt.layouts().active());
     let before = wt.layouts().tabs().len();
-    ws.apply_ui_event(agent_open(&a, "t4", "s1"));
+    ws.apply_ui_event(agent_open(&a, "t4", "s1"), tabular);
     let wt = ws.worktree(&a).unwrap();
     assert_eq!(wt.agent_overflow_count(l), 1);
     assert_eq!(wt.layouts().active(), active);
@@ -884,7 +888,7 @@ fn activating_the_overflow_tab_clears_the_hint() {
     let a = db("a");
     let (mut ws, agent, _) = agent_setup(&a);
     for o in ["t1", "t2", "t3", "t4"] {
-        ws.apply_ui_event(agent_open(&a, o, "s1"));
+        ws.apply_ui_event(agent_open(&a, o, "s1"), tabular);
     }
     let t4 = tab_of(&ws, &a, "t4");
     let wt = ws.worktree_mut(&a);
@@ -898,9 +902,9 @@ fn activating_the_overflow_tab_clears_the_hint() {
 fn agent_open_of_a_table_already_beside_it_changes_nothing() {
     let a = db("a");
     let (mut ws, _, _) = agent_setup(&a);
-    ws.apply_ui_event(agent_open(&a, "orders", "s1"));
+    ws.apply_ui_event(agent_open(&a, "orders", "s1"), tabular);
     let before = ws.worktree(&a).unwrap().clone();
-    ws.apply_ui_event(agent_open(&a, "orders", "s1"));
+    ws.apply_ui_event(agent_open(&a, "orders", "s1"), tabular);
     assert_eq!(ws.worktree(&a).unwrap(), &before);
 }
 
@@ -910,7 +914,7 @@ fn agent_open_of_a_table_open_in_another_tab_adds_a_pane_beside_the_agent() {
     let (mut ws, agent, _) = agent_setup(&a);
     let orders = ws.worktree_mut(&a).open_object("orders".into());
     ws.worktree_mut(&a).activate_tab(agent);
-    ws.apply_ui_event(agent_open(&a, "orders", "s1"));
+    ws.apply_ui_event(agent_open(&a, "orders", "s1"), tabular);
     let wt = ws.worktree(&a).unwrap();
     let new = wt.tabs.last().unwrap().id;
     assert_ne!(new, orders);
@@ -922,7 +926,7 @@ fn agent_open_in_an_inactive_tab_keeps_the_active_tab() {
     let a = db("a");
     let (mut ws, agent, other) = agent_setup(&a);
     ws.worktree_mut(&a).activate_tab(other);
-    ws.apply_ui_event(agent_open(&a, "orders", "s1"));
+    ws.apply_ui_event(agent_open(&a, "orders", "s1"), tabular);
     let orders = tab_of(&ws, &a, "orders");
     let wt = ws.worktree(&a).unwrap();
     assert_eq!(wt.active_tab(), Some(other));
@@ -933,8 +937,8 @@ fn agent_open_in_an_inactive_tab_keeps_the_active_tab() {
 fn agent_open_without_a_live_agent_pane_falls_back_to_a_background_tab() {
     let a = db("a");
     let (mut ws, agent, _) = agent_setup(&a);
-    ws.apply_ui_event(open_object_event(&a, "orders"));
-    ws.apply_ui_event(agent_open(&a, "users", "ghost"));
+    ws.apply_ui_event(open_object_event(&a, "orders"), tabular);
+    ws.apply_ui_event(agent_open(&a, "users", "ghost"), tabular);
     let (orders, users) = (tab_of(&ws, &a, "orders"), tab_of(&ws, &a, "users"));
     let wt = ws.worktree(&a).unwrap();
     assert_eq!(layout_panes(&ws, &a, orders), vec![orders]);
@@ -947,11 +951,11 @@ fn closing_a_companion_frees_its_slot() {
     let a = db("a");
     let (mut ws, agent, _) = agent_setup(&a);
     for o in ["t1", "t2", "t3"] {
-        ws.apply_ui_event(agent_open(&a, o, "s1"));
+        ws.apply_ui_event(agent_open(&a, o, "s1"), tabular);
     }
     let t2 = tab_of(&ws, &a, "t2");
     ws.worktree_mut(&a).close_tab(t2);
-    ws.apply_ui_event(agent_open(&a, "t4", "s1"));
+    ws.apply_ui_event(agent_open(&a, "t4", "s1"), tabular);
     let t4 = tab_of(&ws, &a, "t4");
     assert!(layout_panes(&ws, &a, agent).contains(&t4));
     let l = ws.worktree(&a).unwrap().layouts().layout_of(agent).unwrap();
@@ -964,10 +968,10 @@ fn repeat_agent_open_returns_the_pane_beside_the_agent_not_the_outside_one() {
     let (mut ws, agent, _) = agent_setup(&a);
     ws.worktree_mut(&a).open_object("orders".into());
     ws.worktree_mut(&a).activate_tab(agent);
-    ws.apply_ui_event(agent_open(&a, "orders", "s1"));
+    ws.apply_ui_event(agent_open(&a, "orders", "s1"), tabular);
     let before = ws.worktree(&a).unwrap().clone();
     let panes = layout_panes(&ws, &a, agent);
-    ws.apply_ui_event(agent_open(&a, "orders", "s1"));
+    ws.apply_ui_event(agent_open(&a, "orders", "s1"), tabular);
     assert_eq!(ws.worktree(&a).unwrap(), &before);
     assert_eq!(layout_panes(&ws, &a, agent), panes);
 }
@@ -977,7 +981,7 @@ fn emptied_overflow_layout_leaves_no_stale_hint() {
     let a = db("a");
     let (mut ws, agent, other) = agent_setup(&a);
     for o in ["t1", "t2", "t3", "t4"] {
-        ws.apply_ui_event(agent_open(&a, o, "s1"));
+        ws.apply_ui_event(agent_open(&a, o, "s1"), tabular);
     }
     let t4 = tab_of(&ws, &a, "t4");
     let wt = ws.worktree_mut(&a);
@@ -1021,7 +1025,7 @@ impl WorktreeStateProbe {
         Self(ws)
     }
     fn apply(&mut self, e: UiEvent) {
-        self.0.apply_ui_event(e);
+        self.0.apply_ui_event(e, tabular);
     }
 }
 

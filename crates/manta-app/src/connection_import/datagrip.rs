@@ -178,6 +178,7 @@ pub fn parse_str(xml: &str, project_dir: Option<&Path>) -> Result<ScanReport, St
         cfg.host = Some(host);
         cfg.port = fill.port.or_else(|| default_port(engine));
         cfg.default_database = fill.database;
+        cfg.engine_options = fill.redis_options;
         cfg.username = ds
             .attr_or_child("user-name")
             .and_then(non_empty_trimmed)
@@ -322,5 +323,23 @@ mod tests {
             Some(PathBuf::from("/work/proj/data/app.db"))
         );
         assert!(!sq.needs_password);
+    }
+
+    #[test]
+    fn a_redis_cluster_url_stays_a_cluster() {
+        let xml = r#"<project><component name="DataSourceManagerImpl">
+            <data-source name="Cache">
+              <jdbc-driver>jdbc.RedisDriver</jdbc-driver>
+              <jdbc-url>jdbc:redis://h1:6379/0?topology=cluster&amp;nodes=h2:6379</jdbc-url>
+            </data-source>
+        </component></project>"#;
+        let report = parse_str(xml, None).unwrap();
+        assert_eq!(
+            report.candidates[0].config.engine_options,
+            serde_json::from_str(
+                r#"{"kind":"redis","topology":"cluster","extra_nodes":["h2:6379"]}"#
+            )
+            .unwrap()
+        );
     }
 }

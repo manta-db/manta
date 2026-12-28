@@ -96,6 +96,20 @@ jobs:
             -p manta-drivers -p manta-terminal -p manta-app
           cargo test --locked --tests -p manta-e2e
 
+      - name: Test against a live Redis
+        if: runner.os == 'Linux'
+        env:
+          MANTA_TEST_REDIS_URL: redis://127.0.0.1:6379
+        run: |
+          docker run -d --name redis -p 127.0.0.1:6379:6379 \
+            --health-cmd "redis-cli ping" --health-interval 1s --health-retries 60 redis:8
+          timeout 90 sh -c \
+            'until [ "$(docker inspect -f "{{.State.Health.Status}}" redis)" = healthy ]; do sleep 1; done'
+          # The same packages as in "Run tests". With fewer, Cargo builds DuckDB again.
+          cargo test --locked --test redis_live \
+            -p manta-core -p manta-bridge -p manta-cli \
+            -p manta-drivers -p manta-terminal -p manta-app -- --ignored
+
       - name: Test vendored crates
         if: runner.os == 'Linux'
         run: |

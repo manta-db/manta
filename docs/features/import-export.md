@@ -26,13 +26,13 @@ Import:
 
 Export:
 - `crates/manta-app/src/export/options.rs` — `ExportFormat`, `Delimiter`, `CsvOptions`, `JsonOptions`, `SqlOptions`, `ExportSettings`, `EXPORT_BATCH` (1000).
-- `crates/manta-app/src/export/dialog.rs` — `ExportDialogModel`, `ExportOrigin` (`Table` | `Query`), `RowsChoice` (`All` | `Loaded`), label helpers (`thousands`, `size_label`, …).
+- `crates/manta-app/src/export/dialog.rs` — `ExportDialogModel`, `ExportOrigin` (`Table` | `Query` | `Keys`), `RowsChoice` (`All` | `Loaded`), label helpers (`thousands`, `size_label`, …).
 - `crates/manta-app/src/export/writer.rs` — the `RowWriter` enum dispatch (`begin`/`rows`/`finish`) and `preview`.
 - `crates/manta-app/src/export/csv.rs`, `json.rs`, `sql.rs` — streaming writers.
 - `crates/manta-app/src/export/extra.rs` — `MarkdownWriter`, `HtmlWriter`, `XmlWriter`, `XlsxWriter` (`zip`), `ParquetWriter` (via `manta_drivers::duckdb::write_parquet_bytes`).
 - `crates/manta-app/src/export/value_text.rs` — `sql_literal`, `is_exact_number_type`, `unique_names`, `hex`. Also used by transfer and rewind.
 - `crates/manta-app/src/export/run.rs` — `run_export`, `write_loaded`, `ExportProgress`, `ExportSummary`, `ExportError`, `PartFile`.
-- `crates/manta-app/src/views/export_controller.rs` — `ExportController<V>` (one per Table, Query or result tab), `ExportSource`.
+- `crates/manta-app/src/views/export_controller.rs` — `ExportController<V>` (one per Table, Query, result or KeyValue tab), `ExportSource`.
 - `crates/manta-app/src/views/export_dialog.rs` — `ExportDialog` (format chips, options, live preview).
 - `crates/manta-app/src/views/export_status.rs` — `ExportState`, progress strip, toast.
 
@@ -80,6 +80,7 @@ Export:
    - `RowsChoice::Loaded` calls `write_loaded`, which writes the in-memory rows and shows indeterminate progress.
 3. `PartFile` writes `.<name>.<pid>-<n>.part` next to the target. `commit` flushes, fsyncs, checks cancel, then renames over the target. On drop without commit, the part file is removed.
 4. SQL INSERT with "Create table" (Table origin only) prepends `reconstruct_ddl` of the source structure, renamed to the user's target table.
+5. A key-value source (`ExportOrigin::Keys`) exports every key that matches the pattern, of every type and in no order: the type filter of the key list does not limit it. The dialog shows the pattern and notes (`keys_section`) in place of the preview and the Rows choice, because a scan gives no exact count. The notes say that keys that expire during the export are left out (the driver does not report how many), that a type Manta cannot read has only its name as the value (`<vectorset>`), and how bytes that are not text are written. SQL is not offered, because the engine has no `spec().sql`.
 
 Bundles:
 1. Plain export (`manta-bundle-v1`) is pretty JSON `{format, version, exported_at_ms, connections:[{config}]}`. `strip_secret_refs` removes the `secret_ref` keychain references.

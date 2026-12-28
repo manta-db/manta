@@ -207,6 +207,22 @@ fn render_agent_error_banner(
     )
 }
 
+/// Shown while a new CLI tab waits for Sentinel or a node of a cluster, which can take a while
+/// during a failover.
+fn render_finding_primary_banner(shell: &Shell, cx: &mut Context<Shell>) -> Option<Div> {
+    let p = palette(cx);
+    (shell.finding_primary > 0).then(|| {
+        div()
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .type_role(TypeRole::Body)
+            .text_color(rgb(p.muted))
+            .child("Looking for the server to connect to. The CLI opens when it is found…")
+    })
+}
+
 /// The connect-prompt banner shows while the prompt lives in the sidebar tree (see
 /// `database_panel::prompt_in_panel`) but the tree cannot show it (`prompt_hidden_in_tree`);
 /// it never opens anything.
@@ -303,7 +319,8 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
         .flex()
         .flex_col()
         .children(error_banner)
-        .children(connect_banner);
+        .children(connect_banner)
+        .children(render_finding_primary_banner(shell, cx));
 
     let (stage_content, peek, import_toast, import_strip) =
         if let Some((view, _)) = &shell.data_file_view {
@@ -809,6 +826,7 @@ fn tab_icon(shell: &Shell, tab: &TabState) -> IconRef {
         TabKind::Cli { .. } => IconName::Terminal,
         TabKind::Table { .. } => IconName::Table,
         TabKind::Document { .. } => IconName::Braces,
+        TabKind::KeyValue { .. } => IconName::Key,
         TabKind::Schema { .. } | TabKind::NewTable { .. } => IconName::TableProperties,
         TabKind::Query { .. } => IconName::SquareCode,
         TabKind::Result { .. } => IconName::Rows3,
@@ -2426,6 +2444,10 @@ fn pane_card(
             }
         }
         TabKind::Document { .. } => match shell.documents.get(&(key.clone(), id)) {
+            Some((view, _)) => view.clone().into_any_element(),
+            None => empty_state(&p, "Loading…").into_any_element(),
+        },
+        TabKind::KeyValue { .. } => match shell.keyvalues.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
             None => empty_state(&p, "Loading…").into_any_element(),
         },

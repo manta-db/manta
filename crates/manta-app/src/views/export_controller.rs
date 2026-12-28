@@ -260,7 +260,7 @@ impl<V: EventEmitter<HoistedModalChanged> + 'static> ExportController<V> {
                 });
                 let total = match &model.origin {
                     ExportOrigin::Table { total, .. } => *total,
-                    ExportOrigin::Query { .. } => None,
+                    ExportOrigin::Query { .. } | ExportOrigin::Keys { .. } => None,
                 };
                 (job, total)
             }

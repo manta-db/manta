@@ -150,6 +150,7 @@ impl ExportDialog {
                 },
                 RowsChoice::All,
             ) => (!truncated).then_some(*shown_rows as u64),
+            (ExportOrigin::Keys { .. }, _) => None,
         }
     }
 
@@ -630,9 +631,23 @@ impl Render for ExportDialog {
             .when_some(self.render_rows(&p, cx), |d, rows| {
                 d.child(section("Rows", rows, &p))
             })
+            .when_some(self.model.keys_section(), |d, (pattern, notes)| {
+                let notes = notes.map(|note| div().text_color(rgb(p.muted)).child(note));
+                let keys = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .pt_1()
+                    .child(div().font_family(mono_font(cx)).child(pattern))
+                    .children(notes);
+                d.child(section("Pattern", keys, &p))
+            })
             .child(section("Options", self.render_options(&p, cx), &p))
             .children(staged)
-            .child(self.render_preview(&p, cx));
+            // No row of the keys is loaded.
+            .when(self.model.keys_section().is_none(), |d| {
+                d.child(self.render_preview(&p, cx))
+            });
 
         let footer_left = div()
             .flex()

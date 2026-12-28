@@ -97,7 +97,8 @@ pub fn backup_sqlite(
         BackupFormat::PgCustom
         | BackupFormat::DuckDbFile
         | BackupFormat::MongoArchive
-        | BackupFormat::MongoArchiveGzip => Err(BackupError::UnsupportedFormat(format!(
+        | BackupFormat::MongoArchiveGzip
+        | BackupFormat::KeyValueDump => Err(BackupError::UnsupportedFormat(format!(
             "{} format is not supported for SQLite",
             opts.format.label()
         ))),
@@ -158,6 +159,8 @@ fn backup_sqlite_file(
         output_path: output_path.to_path_buf(),
         bytes_written,
         elapsed_ms: started.elapsed().as_millis() as u64,
+        keys: None,
+        notice: None,
     })
 }
 
@@ -268,6 +271,8 @@ fn backup_sqlite_sql(
         output_path: output_path.to_path_buf(),
         bytes_written,
         elapsed_ms: started.elapsed().as_millis() as u64,
+        keys: None,
+        notice: None,
     })
 }
 
@@ -595,7 +600,8 @@ pub fn restore_sqlite(
         RestoreFormat::PgArchive
         | RestoreFormat::DuckDbFile
         | RestoreFormat::MongoArchive
-        | RestoreFormat::MongoArchiveGzip => Err(BackupError::UnsupportedFormat(format!(
+        | RestoreFormat::MongoArchiveGzip
+        | RestoreFormat::KeyValueDump => Err(BackupError::UnsupportedFormat(format!(
             "{} cannot be restored into SQLite",
             format.label()
         ))),
@@ -677,6 +683,7 @@ fn restore_sqlite_file(
         bytes_read: total,
         elapsed_ms: started.elapsed().as_millis() as u64,
         pre_restore_backup,
+        keys: None,
     })
 }
 
@@ -778,6 +785,7 @@ fn restore_sqlite_sql(
         bytes_read,
         elapsed_ms: started.elapsed().as_millis() as u64,
         pre_restore_backup,
+        keys: None,
     })
 }
 

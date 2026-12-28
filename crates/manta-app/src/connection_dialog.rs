@@ -150,6 +150,7 @@ pub fn field_tab(field: Field) -> FormTab {
         Field::Name
         | Field::Host
         | Field::Port
+        | Field::Database
         | Field::FilePath
         | Field::ExtraField(_)
         | Field::CloudField(_) => FormTab::General,
@@ -401,6 +402,7 @@ mod tests {
             sql: None,
             server_extra_fields: &[],
             options_kind: EngineOptionsKind::None,
+            kv_topologies: &[],
             features: EngineFeatures {
                 supports_ddl_editor: false,
                 supports_schema_sync: false,

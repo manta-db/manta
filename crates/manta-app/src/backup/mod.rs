@@ -1,4 +1,5 @@
-//! GPUI-free database backup & restore engine for PostgreSQL, MySQL, MariaDB, SQLite, and DuckDB.
+//! GPUI-free database backup & restore engine for PostgreSQL, MySQL, MariaDB, SQLite, DuckDB,
+//! MongoDB, Redis, Valkey, KeyDB and Dragonfly.
 
 pub mod dialect;
 pub mod duckdb;
@@ -23,6 +24,9 @@ use flate2::read::GzDecoder;
 use manta_core::connection::EngineKind;
 use serde::{Deserialize, Serialize};
 
+use crate::grid::thousands;
+use crate::keyvalue::backup::check_header;
+
 const MAX_LOG_LINES: usize = 100;
 
 /// Supported output formats for database backups.
@@ -42,13 +46,15 @@ pub enum BackupFormat {
     MongoArchive,
     /// Gzip-compressed MongoDB archive (`mongodump --archive --gzip`, `.archive.gz`).
     MongoArchiveGzip,
+    /// Every key of one database, see [`crate::keyvalue::backup`] (`.mkv.gz`).
+    KeyValueDump,
 }
 
 impl BackupFormat {
-    /// True for single-file binary snapshots that copy the whole database file
-    /// without SQL/table-level options (SQLite `.db`, DuckDB `.duckdb`).
+    /// True for formats that hold the whole database, without SQL/table-level options
+    /// (SQLite `.db`, DuckDB `.duckdb`, key-value `.mkv.gz`).
     pub fn is_single_file_snapshot(self) -> bool {
-        matches!(self, Self::SqliteFile | Self::DuckDbFile)
+        matches!(self, Self::SqliteFile | Self::DuckDbFile | Self::KeyValueDump)
     }
 
     pub fn formats_for(engine: EngineKind) -> &'static [Self] {
@@ -74,6 +80,7 @@ impl BackupFormat {
             Self::DuckDbFile => "DuckDB file (.duckdb)",
             Self::MongoArchive => "MongoDB archive (.archive)",
             Self::MongoArchiveGzip => "Gzip MongoDB archive (.archive.gz)",
+            Self::KeyValueDump => "Key-value backup (.mkv.gz)",
         }
     }
 
@@ -86,6 +93,7 @@ impl BackupFormat {
             Self::DuckDbFile => "duckdb",
             Self::MongoArchive => "archive",
             Self::MongoArchiveGzip => "archive.gz",
+            Self::KeyValueDump => "mkv.gz",
         }
     }
 }
@@ -100,6 +108,7 @@ pub enum RestoreFormat {
     DuckDbFile,
     MongoArchive,
     MongoArchiveGzip,
+    KeyValueDump,
 }
 
 impl RestoreFormat {
@@ -112,6 +121,7 @@ impl RestoreFormat {
             Self::DuckDbFile => "DuckDB database file",
             Self::MongoArchive => "MongoDB archive (mongorestore)",
             Self::MongoArchiveGzip => "Gzip MongoDB archive (mongorestore)",
+            Self::KeyValueDump => "Key-value backup",
         }
     }
 }
@@ -173,6 +183,8 @@ pub struct RestoreOptions {
     /// `--nsFrom` / `--nsTo` cross-DB remapping).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_database: Option<String>,
+    /// Key-value databases only: replace the keys that exist. Otherwise they are skipped.
+    pub replace_existing: bool,
     pub custom_tool_path: Option<PathBuf>,
 }
 
@@ -183,6 +195,7 @@ impl Default for RestoreOptions {
             stop_on_error: true,
             single_transaction: true,
             source_database: None,
+            replace_existing: false,
             custom_tool_path: None,
         }
     }
@@ -192,6 +205,10 @@ impl Default for RestoreOptions {
 #[derive(Clone, Default)]
 pub struct BackupProgress {
     pub bytes_processed: Arc<AtomicU64>,
+    /// Key-value databases only.
+    pub keys_processed: Arc<AtomicU64>,
+    /// 0 while the number is not known.
+    pub keys_total: Arc<AtomicU64>,
     pub log_lines: Arc<Mutex<VecDeque<String>>>,
 }
 
@@ -206,6 +223,17 @@ impl BackupProgress {
 
     pub fn bytes(&self) -> u64 {
         self.bytes_processed.load(Ordering::Relaxed)
+    }
+
+    /// `1,200 of 5,000 keys`, if keys are counted.
+    pub fn keys_text(&self) -> Option<String> {
+        let keys = self.keys_processed.load(Ordering::Relaxed);
+        match self.keys_total.load(Ordering::Relaxed) {
+            0 if keys == 0 => None,
+            // Keys can expire or be deleted after a backup has read them.
+            total if total < keys => Some(format!("{} keys", thousands(keys))),
+            total => Some(format!("{} of {} keys", thousands(keys), thousands(total))),
+        }
     }
 
     /// Appends a log line after redacting any known secrets of length >= 6.
@@ -254,6 +282,10 @@ pub struct BackupSummary {
     pub output_path: PathBuf,
     pub bytes_written: u64,
     pub elapsed_ms: u64,
+    /// Key-value databases only.
+    pub keys: Option<u64>,
+    /// What a restore of the file needs.
+    pub notice: Option<String>,
 }
 
 /// Result summary of a completed restore.
@@ -263,6 +295,8 @@ pub struct RestoreSummary {
     pub bytes_read: u64,
     pub elapsed_ms: u64,
     pub pre_restore_backup: Option<PathBuf>,
+    /// Key-value databases only: what happened to the keys of the file.
+    pub keys: Option<String>,
 }
 
 /// Typed errors returned by backup & restore operations.
@@ -275,6 +309,9 @@ pub enum BackupError {
     SqlCipherUnsupported,
     InMemoryUnsupported,
     Cancelled,
+    /// A restore that ended early, or that some keys failed in. `message` says how many keys the
+    /// database got.
+    Incomplete { cancelled: bool, message: String },
     ProcessFailed { exit_code: Option<i32>, stderr_tail: String },
     Io(String),
     SshOrAuth(String),
@@ -298,6 +335,7 @@ impl fmt::Display for BackupError {
                 f.write_str("Backup & restore is not supported for in-memory databases")
             }
             Self::Cancelled => f.write_str("Operation cancelled"),
+            Self::Incomplete { message, .. } => f.write_str(message),
             Self::ProcessFailed {
                 exit_code,
                 stderr_tail,
@@ -348,6 +386,7 @@ pub fn rewrite_extension(path: &Path, format: BackupFormat) -> PathBuf {
     let stripped = [
         ".sql.gz",
         ".archive.gz",
+        ".mkv.gz",
         ".archive",
         ".sql",
         ".dump",
@@ -689,6 +728,10 @@ pub fn probe_restore_file(path: &Path, engine: EngineKind) -> Result<RestoreFile
             let mut decoder = GzDecoder::new(BufReader::new(f));
             parse_mongo_archive_source_dbs(&mut decoder)?
         }
+        RestoreFormat::KeyValueDump => {
+            check_header(path)?;
+            Vec::new()
+        }
         _ => Vec::new(),
     };
     Ok(RestoreFileProbe {
@@ -760,6 +803,10 @@ mod tests {
         assert_eq!(
             rewrite_extension(Path::new("/tmp/app.archive"), BackupFormat::MongoArchiveGzip),
             PathBuf::from("/tmp/app.archive.gz")
+        );
+        assert_eq!(
+            rewrite_extension(Path::new("/tmp/db0.mkv.gz"), BackupFormat::KeyValueDump),
+            PathBuf::from("/tmp/db0.mkv.gz")
         );
     }
 
@@ -877,6 +924,24 @@ mod tests {
             probe_restore_file(&plain, EngineKind::Postgres).unwrap().format,
             RestoreFormat::SqlPlain
         );
+    }
+
+    #[test]
+    fn progress_shows_the_number_of_keys_when_there_is_one() {
+        let progress = BackupProgress::new();
+        assert_eq!(progress.keys_text(), None);
+        progress.keys_processed.store(1_200, Ordering::Relaxed);
+        assert_eq!(progress.keys_text().unwrap(), "1,200 keys");
+        progress.keys_total.store(5_000, Ordering::Relaxed);
+        assert_eq!(progress.keys_text().unwrap(), "1,200 of 5,000 keys");
+        progress.keys_total.store(900, Ordering::Relaxed);
+        assert_eq!(progress.keys_text().unwrap(), "1,200 keys");
+    }
+
+    #[test]
+    fn old_restore_options_do_not_replace_keys() {
+        let options: RestoreOptions = serde_json::from_str("{}").unwrap();
+        assert!(!options.replace_existing);
     }
 
     #[test]

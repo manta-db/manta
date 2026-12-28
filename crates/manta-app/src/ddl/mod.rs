@@ -238,7 +238,11 @@ pub fn ddl_dialect(engine: EngineKind) -> DialectSupport<dyn DdlDialect> {
         EngineKind::BigQuery => DialectSupport::Supported(&bigquery::BIGQUERY_DDL),
         EngineKind::Databricks => DialectSupport::Supported(&databricks::DATABRICKS_DDL),
         EngineKind::Athena => DialectSupport::Supported(&athena::ATHENA_DDL),
-        EngineKind::MongoDb | EngineKind::Redis => {
+        EngineKind::MongoDb
+        | EngineKind::Redis
+        | EngineKind::Valkey
+        | EngineKind::KeyDb
+        | EngineKind::Dragonfly => {
             DialectSupport::NotApplicable("Non-relational engine has no SQL table DDL")
         }
     }
@@ -717,7 +721,13 @@ mod tests {
             "MsSql should be Todo"
         );
 
-        for engine in [EngineKind::MongoDb, EngineKind::Redis] {
+        for engine in [
+            EngineKind::MongoDb,
+            EngineKind::Redis,
+            EngineKind::Valkey,
+            EngineKind::KeyDb,
+            EngineKind::Dragonfly,
+        ] {
             assert!(
                 matches!(ddl_dialect(engine), DialectSupport::NotApplicable(_)),
                 "{engine:?} should be NotApplicable"

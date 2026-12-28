@@ -4,6 +4,8 @@
 //! `/* ... */` nested on PostgreSQL, MySQL `/*!...*/`), PostgreSQL `$tag$...$tag$`, and
 //! MySQL `DELIMITER`.
 
+use std::ops::Range;
+
 use manta_core::connection::EngineKind;
 use manta_core::engine_spec::{ClassifierKind, IdentQuoteStyle, SqlParserDialectKind};
 
@@ -357,39 +359,50 @@ fn split_with_windows(engine: EngineKind, sql: &str) -> Vec<SpanWindow> {
     out
 }
 
-fn split_redis_with_windows(input: &str) -> Vec<SpanWindow> {
-    let content_start = if input.starts_with('\u{feff}') {
+/// The lines of a Redis script, each with the start of the next one. A byte order mark and the
+/// line breaks do not belong to the lines.
+pub fn redis_lines(input: &str) -> impl Iterator<Item = (Range<usize>, usize)> + '_ {
+    let mut next = if input.starts_with('\u{feff}') {
         '\u{feff}'.len_utf8()
     } else {
         0
     };
+    std::iter::from_fn(move || {
+        let start = next;
+        let rest = input.get(start..).filter(|rest| !rest.is_empty())?;
+        let line = rest.find('\n').map_or(rest, |end| &rest[..end]);
+        next = (start + line.len() + 1).min(input.len());
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        Some((start..start + line.len(), next))
+    })
+}
+
+/// Whether a line of a Redis script is a note, not a command.
+pub(crate) fn is_redis_note(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with('#') || line.starts_with("//")
+}
+
+fn split_redis_with_windows(input: &str) -> Vec<SpanWindow> {
     let mut out = Vec::new();
     let mut next_index = 1u64;
-    let mut line_start = content_start;
-
-    while line_start < input.len() {
-        let line_end = input[line_start..]
-            .find('\n')
-            .map_or(input.len(), |off| line_start + off);
-        let win_end = (line_end + 1).min(input.len());
-        if let Some((start, end)) = trim_span(input, line_start, line_end) {
-            let trimmed = &input[start..end];
-            if !trimmed.starts_with('#') && !trimmed.starts_with("//") {
-                out.push(SpanWindow {
-                    span: StatementSpan {
-                        index: next_index,
-                        start,
-                        end,
-                        line: line_number_at(input, start),
-                        sql: trimmed.to_string(),
-                    },
-                    win_start: line_start,
-                    win_end,
-                });
-                next_index += 1;
-            }
+    for (line, win_end) in redis_lines(input) {
+        if let Some((start, end)) = trim_span(input, line.start, line.end)
+            && !is_redis_note(&input[start..end])
+        {
+            out.push(SpanWindow {
+                span: StatementSpan {
+                    index: next_index,
+                    start,
+                    end,
+                    line: line_number_at(input, start),
+                    sql: input[start..end].to_string(),
+                },
+                win_start: line.start,
+                win_end,
+            });
+            next_index += 1;
         }
-        line_start = win_end;
     }
     out
 }

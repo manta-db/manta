@@ -186,6 +186,15 @@ pub(super) fn render_header_menu(
                 ));
             }
         }
+        if spec.data_model == DataModel::KeyValue {
+            let k_flush = k();
+            let flush = item(
+                "Flush Database…",
+                IconName::Trash,
+                Box::new(move |this, window, cx| this.open_flush(k_flush.clone(), window, cx)),
+            );
+            menu = menu.separator().item(flush.disabled(read_only));
+        }
         menu.separator()
             .item(item(
                 "Link SQL folder…",

@@ -10,11 +10,14 @@ use std::time::{Duration, Instant};
 use manta_core::connection::{
     AccessMode, ConnectionConfig, EngineKind, EngineOptions, HttpAuthMode, ResolvedSecrets,
 };
+use manta_core::driver::DataModel;
+use manta_core::keyvalue::KvTopology;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
 use super::dialect::{CliCommandContext, backup_dialect, interactive_cli_dialect};
 use super::temp_secrets::TempSecretDir;
 use super::{BackupFormat, BackupOptions, RestoreFormat, RestoreOptions};
+use crate::connection_edit::classify_change;
 use crate::form::default_port;
 use crate::grid::split_object_ref;
 
@@ -37,6 +40,9 @@ pub enum ToolKind {
     MongoDump,
     MongoRestore,
     Mongosh,
+    RedisCli,
+    ValkeyCli,
+    KeyDbCli,
 }
 
 fn is_mariadb_flavor(engine: EngineKind) -> bool {
@@ -71,6 +77,9 @@ impl ToolKind {
             (Self::MongoDump, _) => "mongodump",
             (Self::MongoRestore, _) => "mongorestore",
             (Self::Mongosh, _) => "mongosh",
+            (Self::RedisCli, _) => "redis-cli / valkey-cli",
+            (Self::ValkeyCli, _) => "valkey-cli / redis-cli",
+            (Self::KeyDbCli, _) => "keydb-cli / redis-cli",
         }
     }
 
@@ -119,6 +128,12 @@ impl ToolKind {
             (Self::Mongosh, _) => {
                 "Install MongoDB Shell (e.g. `brew install mongosh` or download from mongodb.com/try/download/shell) or set a custom binary path."
             }
+            (Self::RedisCli | Self::ValkeyCli, _) => {
+                "Install `redis-cli` (e.g. `brew install redis` or `apt install redis-tools`) or `valkey-cli` (e.g. `dnf install valkey`)."
+            }
+            (Self::KeyDbCli, _) => {
+                "Install `keydb-cli`, which comes with KeyDB, or `redis-cli` (e.g. `brew install redis` or `apt install redis-tools`)."
+            }
         }
     }
 
@@ -146,6 +161,9 @@ impl ToolKind {
             (Self::MongoDump, _) => &["mongodump"],
             (Self::MongoRestore, _) => &["mongorestore"],
             (Self::Mongosh, _) => &["mongosh"],
+            (Self::RedisCli, _) => &["redis-cli", "valkey-cli"],
+            (Self::ValkeyCli, _) => &["valkey-cli", "redis-cli"],
+            (Self::KeyDbCli, _) => &["keydb-cli", "redis-cli"],
         }
     }
 }
@@ -155,6 +173,40 @@ pub fn interactive_cli_tool(engine: EngineKind) -> Option<ToolKind> {
     interactive_cli_dialect(engine)
         .as_supported()
         .map(|d| d.cli_tool())
+}
+
+/// True when the CLI of `engine` cannot open a Read-Only connection.
+pub fn interactive_cli_refuses_read_only(engine: EngineKind) -> bool {
+    interactive_cli_dialect(engine)
+        .as_supported()
+        .is_some_and(|d| d.read_only_refusal().is_some())
+}
+
+/// Why the CLI that is built from the settings `built` must not start, when the saved ones are
+/// `now`. `None` for `now` means that the connection was deleted.
+pub fn interactive_cli_launch_refusal(
+    built: &ConnectionConfig,
+    now: Option<&ConnectionConfig>,
+) -> Option<&'static str> {
+    let Some(now) = now else {
+        return Some("The connection was deleted.");
+    };
+    if let Some(reason) = now.kv_topology().unsupported(now.engine.spec().kv_topologies) {
+        return Some(reason);
+    }
+    let change = classify_change(built, now, false);
+    if now.access_mode == AccessMode::ReadOnly
+        && let Some(reason) =
+            interactive_cli_dialect(now.engine).as_supported().and_then(|d| d.read_only_refusal())
+    {
+        Some(reason)
+    } else if change.became_read_only {
+        Some("The connection is now read-only. Open the CLI again.")
+    } else if change.details {
+        Some("The connection settings have changed. Open the CLI again.")
+    } else {
+        None
+    }
 }
 
 /// CLI flavor distinction for MySQL vs MariaDB SSL & dump flags.
@@ -199,6 +251,9 @@ const AMBIENT_ENV_SCRUB: &[&str] = &[
     "DATABRICKS_TOKEN",
     "DATABRICKS_HOST",
     "MANTA_MONGO_URI",
+    "REDISCLI_AUTH",
+    "VALKEYCLI_AUTH",
+    "VALKEYCLI_USER",
 ];
 
 /// Pure, testable process specification built before spawning a database CLI.
@@ -268,6 +323,27 @@ pub fn detect_tool(
         }
     }
     None
+}
+
+/// [`detect_tool`] for the CLI tab of `cfg`. When the CLI must check the server's name, one that can
+/// is taken before one that would be refused.
+pub fn detect_interactive_cli(cfg: &ConnectionConfig, kind: ToolKind) -> Option<ToolInfo> {
+    pick_interactive_cli(cfg, kind, |kind| detect_tool(cfg.engine, kind, None))
+}
+
+fn pick_interactive_cli(
+    cfg: &ConnectionConfig,
+    kind: ToolKind,
+    detect: impl Fn(ToolKind) -> Option<ToolInfo>,
+) -> Option<ToolInfo> {
+    let found = detect(kind)?;
+    let must_check = cfg.engine.spec().data_model == DataModel::KeyValue
+        && cfg.tls.enabled
+        && !cfg.tls.danger_accept_invalid_certs;
+    if must_check && !redis_cli_checks_host_name(&found) {
+        return detect(ToolKind::RedisCli).filter(redis_cli_checks_host_name).or(Some(found));
+    }
+    Some(found)
 }
 
 fn exe_name(base: &str) -> String {
@@ -503,7 +579,8 @@ pub fn build_pg_dump_command(
         BackupFormat::SqliteFile
         | BackupFormat::DuckDbFile
         | BackupFormat::MongoArchive
-        | BackupFormat::MongoArchiveGzip => {
+        | BackupFormat::MongoArchiveGzip
+        | BackupFormat::KeyValueDump => {
             return Err(format!(
                 "{} format is not valid for PostgreSQL",
                 opts.format.label()
@@ -588,7 +665,8 @@ pub fn build_pg_restore_command(
         RestoreFormat::SqliteFile
         | RestoreFormat::DuckDbFile
         | RestoreFormat::MongoArchive
-        | RestoreFormat::MongoArchiveGzip => {
+        | RestoreFormat::MongoArchiveGzip
+        | RestoreFormat::KeyValueDump => {
             return Err(format!(
                 "{} cannot be restored into PostgreSQL",
                 format.label()
@@ -1173,6 +1251,105 @@ fn validate_cli_token<'a>(field: &str, value: &'a str) -> Result<&'a str, String
         return Err(format!("{field} contains disallowed whitespace characters"));
     }
     Ok(trimmed)
+}
+
+/// Whether `tool` compares the server's certificate with a host name. `redis-cli` does since 8.12.
+/// Before that, and in `valkey-cli`, any certificate of a trusted CA passes.
+fn redis_cli_checks_host_name(tool: &ToolInfo) -> bool {
+    tool.version_line
+        .as_deref()
+        .and_then(|line| line.strip_prefix("redis-cli "))
+        .is_some_and(|version| parse_version_tuple(version) >= vec![8, 12])
+}
+
+/// Connects like `RedisDriver`. Every option takes the argument after it, whatever it looks like.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_redis_connection(
+    tool: &ToolInfo,
+    cfg: &ConnectionConfig,
+    secrets: &ResolvedSecrets,
+    database: &str,
+    tunnel_port: Option<u16>,
+    temp_dir: &mut TempSecretDir,
+    args: &mut Vec<String>,
+    env: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    // Go to the node that serves a key.
+    match cfg.kv_topology() {
+        KvTopology::Cluster => args.push("-c".into()),
+        KvTopology::Standalone | KvTopology::Sentinel => {}
+    }
+    let mut option = |name: &str, value: String| args.extend([name.to_string(), value]);
+    let host = cfg
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .unwrap_or("127.0.0.1")
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let (dial_host, port) = match tunnel_port {
+        Some(local) => ("127.0.0.1", local),
+        None => (host, cfg.port.unwrap_or(6379)),
+    };
+    let db = if database.trim().is_empty() {
+        cfg.default_database.as_deref().unwrap_or("")
+    } else {
+        database
+    };
+    option("-h", dial_host.to_string());
+    option("-p", port.to_string());
+    option("-n", manta_drivers::redis::parse_db_index(db)?.to_string());
+
+    if let Some(pw) = secrets.password.as_deref().filter(|p| !p.is_empty()) {
+        env.push(("REDISCLI_AUTH".to_string(), pw.to_string()));
+        let user = cfg.username.as_deref().map(str::trim);
+        if let Some(user) = user.filter(|u| !u.is_empty()) {
+            option("--user", user.to_string());
+        }
+    }
+
+    if !cfg.tls.enabled {
+        return Ok(());
+    }
+    // TLS server names cannot be IP addresses.
+    if host.parse::<std::net::IpAddr>().is_err() {
+        option("--sni", host.to_string());
+    }
+    if !cfg.tls.danger_accept_invalid_certs {
+        if !redis_cli_checks_host_name(tool) {
+            return Err(format!(
+                "{} checks the server's certificate but not its host name, so it could send the password to another server. Install `redis-cli` 8.12 or later to use the CLI tab with this TLS connection.",
+                tool.version_line.as_deref().unwrap_or("This CLI")
+            ));
+        }
+        // A build that cannot check the name refuses this option.
+        option("--tls-expected-peer-name", host.to_string());
+        if let Some(ca) = &cfg.tls.ca_cert_path {
+            option("--cacert", ca.display().to_string());
+        }
+    }
+    match (&cfg.tls.client_cert_path, &secrets.tls_client_key_pem) {
+        (Some(cert), Some(key_pem)) => {
+            let key_path = temp_dir.write_secret_file("redis-client.key", key_pem.as_bytes())?;
+            option("--cert", cert.display().to_string());
+            option("--key", key_path.display().to_string());
+        }
+        (Some(_), None) => {
+            return Err("TLS client certificate is configured, but no client key is stored".into());
+        }
+        (None, Some(_)) => {
+            return Err(
+                "TLS client key is stored, but no client certificate path is configured".into(),
+            );
+        }
+        (None, None) => {}
+    }
+    args.push("--tls".to_string());
+    if cfg.tls.danger_accept_invalid_certs {
+        args.push("--insecure".to_string());
+    }
+    Ok(())
 }
 
 pub(super) fn append_snowflake_cli_connection(
@@ -2502,5 +2679,79 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_cli_that_can_check_the_name_of_the_server_is_taken_first() {
+        let tool = |line: &str| ToolInfo {
+            path: line.split(' ').next().unwrap().into(),
+            version_line: Some(line.into()),
+            mysql_flavor: None,
+        };
+        let pick = |cfg: &ConnectionConfig, redis: Option<&str>| {
+            let detect = |kind| match kind {
+                ToolKind::RedisCli => redis.map(tool),
+                _ => Some(tool("valkey-cli 8.1.13")),
+            };
+            let found = pick_interactive_cli(cfg, ToolKind::ValkeyCli, detect).unwrap();
+            found.path.display().to_string()
+        };
+        let new = Some("redis-cli 8.12.0");
+        let mut cfg = ConnectionConfig::new("c", EngineKind::Valkey, EnvTag::Local);
+        assert_eq!(pick(&cfg, new), "valkey-cli");
+        cfg.tls.enabled = true;
+        assert_eq!(pick(&cfg, new), "redis-cli");
+        assert_eq!(pick(&cfg, Some("redis-cli 8.0.0")), "valkey-cli");
+        assert_eq!(pick(&cfg, None), "valkey-cli");
+        cfg.tls.danger_accept_invalid_certs = true;
+        assert_eq!(pick(&cfg, new), "valkey-cli");
+    }
+
+    #[test]
+    fn a_cli_does_not_start_on_a_connection_that_changed_meanwhile() {
+        let refusal = |built: &ConnectionConfig, change: &dyn Fn(&mut ConnectionConfig)| {
+            let mut now = built.clone();
+            change(&mut now);
+            interactive_cli_launch_refusal(built, Some(&now))
+        };
+        let read_only = |c: &mut ConnectionConfig| c.access_mode = AccessMode::ReadOnly;
+        for engine in [EngineKind::Postgres, EngineKind::ClickHouse, EngineKind::Redis] {
+            let built = ConnectionConfig::new("c", engine, EnvTag::Local);
+            assert_eq!(refusal(&built, &|_| {}), None);
+            assert_eq!(refusal(&built, &|c| c.name = "other".into()), None);
+            assert!(refusal(&built, &read_only).unwrap().to_lowercase().contains("read-only"));
+            assert!(refusal(&built, &|c| c.host = Some("other".into())).unwrap().contains("changed"));
+            assert!(interactive_cli_launch_refusal(&built, None).unwrap().contains("deleted"));
+        }
+        let built = ConnectionConfig::new("c", EngineKind::ClickHouse, EnvTag::Local);
+        let port = |c: &mut ConnectionConfig| {
+            c.engine_options = Some(EngineOptions::ClickHouse { native_port: Some(9001) })
+        };
+        assert!(refusal(&built, &port).unwrap().contains("changed"));
+
+        let mut redis = ConnectionConfig::new("c", EngineKind::Redis, EnvTag::Local);
+        let options = |json: &str| {
+            let options: EngineOptions = serde_json::from_str(json).unwrap();
+            move |c: &mut ConnectionConfig| c.engine_options = Some(options.clone())
+        };
+        let nodes = options(r#"{"kind":"redis","extra_nodes":["h2"]}"#);
+        assert!(refusal(&redis, &nodes).unwrap().contains("changed"));
+        assert_eq!(refusal(&redis, &options(r#"{"kind":"redis","key_separator":"/"}"#)), None);
+        let sentinel = r#"{"kind":"redis","topology":"sentinel","sentinel_master":"m"}"#;
+        assert!(refusal(&redis, &options(sentinel)).unwrap().contains("changed"));
+        options(sentinel)(&mut redis);
+        assert_eq!(refusal(&redis, &|_| {}), None);
+        options(r#"{"kind":"redis","topology":"cluster"}"#)(&mut redis);
+        assert_eq!(refusal(&redis, &|_| {}), None);
+        assert!(refusal(&redis, &options(sentinel)).unwrap().contains("changed"));
+
+        // Built as Read-Only: a CLI with its own read-only mode starts, `redis-cli` does not.
+        let [mut postgres, mut redis] = [EngineKind::Postgres, EngineKind::Redis]
+            .map(|engine| ConnectionConfig::new("c", engine, EnvTag::Local));
+        read_only(&mut postgres);
+        read_only(&mut redis);
+        assert_eq!(refusal(&postgres, &|_| {}), None);
+        assert_eq!(refusal(&postgres, &|c| c.access_mode = AccessMode::ApprovalRequired), None);
+        assert!(refusal(&redis, &|_| {}).unwrap().contains("no read-only mode"));
     }
 }

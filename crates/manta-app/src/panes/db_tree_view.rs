@@ -13,6 +13,7 @@ use manta_app::db_tree::{
     changed_span, match_range, navigate, selection_fill,
 };
 use manta_app::explorer::{LoadError, Loadable, filter_explorer_tree, kind_heading};
+use manta_app::grid::thousands;
 use manta_app::state::TabKind;
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use manta_app::ui::chrome::{CornerExt as _, TypeStyleExt, ui_rem};
@@ -22,6 +23,8 @@ use manta_app::ui::theme_runtime::{palette, with_alpha};
 use manta_app::ui::tokens::{Palette, TypeRole};
 use manta_app::workspace_folders::worktree_folder_key;
 use manta_core::connection::{AccessMode, WorktreeKey};
+use manta_core::driver::DataModel;
+use manta_core::keyvalue::KvBytes;
 
 use super::Shell;
 use super::database_panel::{
@@ -178,7 +181,10 @@ fn active_object<'a>(shell: &'a Shell, key: &WorktreeKey) -> Option<&'a str> {
     match &wt.tabs.iter().find(|t| t.id == id)?.kind {
         TabKind::Table { object, .. }
         | TabKind::Schema { object }
-        | TabKind::Document { object, .. } => Some(object.as_str()),
+        | TabKind::Document { object, .. }
+        | TabKind::KeyValue {
+            pattern: object, ..
+        } => Some(object.as_str()),
         _ => None,
     }
 }
@@ -737,6 +743,12 @@ impl Shell {
                 this.press_tree_chevron(&row_id, cx);
             }));
         let (click_section, click_key, new_key) = (section.to_string(), key.clone(), key.clone());
+        // Dim only what is known to be empty.
+        let keys = self
+            .key_counts
+            .get(&key.connection_id)
+            .map(|counts| counts.get(&key.database).copied().unwrap_or(0));
+        let empty = keys == Some(0);
         let tabs_label = match tabs {
             0 => None,
             1 => Some("1 tab".to_string()),
@@ -760,7 +772,8 @@ impl Shell {
                 Icon::new(IconName::Database)
                     .size(ui_rem(14.))
                     .flex_none()
-                    .text_color(rgb(if active { p.accent } else { p.muted })),
+                    .text_color(rgb(if active { p.accent } else { p.muted }))
+                    .when(empty && !active, |d| d.opacity(0.5)),
             )
             .child(
                 div()
@@ -770,8 +783,18 @@ impl Shell {
                     .when(active, |d| {
                         d.font_weight(FontWeight::MEDIUM).text_color(rgb(p.text))
                     })
+                    .when(empty && !active, |d| d.opacity(0.5))
                     .child(match_label(&key.database, &query, p)),
             )
+            .when_some(keys.filter(|keys| *keys > 0), |d, keys| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .type_role(TypeRole::Micro)
+                        .text_color(rgb(p.muted))
+                        .child(thousands(keys)),
+                )
+            })
             .when(badge > 0, |d| d.child(approval_badge(p, badge)))
             .child(
                 // `N tabs` and the hover buttons share this slot.
@@ -841,6 +864,11 @@ impl Shell {
             return div().into_any_element();
         };
         let query = self.conn_filter.read(cx).value().to_string();
+        let label = match conn.engine.spec().data_model {
+            // As in the key list, because a line break would need a second line.
+            DataModel::KeyValue => KvBytes(name.as_bytes().into()).display(),
+            DataModel::Tabular | DataModel::Document => name.to_string(),
+        };
         let is_table = kind == "table";
         let hover = (is_table || kind.contains("view")).then(|| {
             let (data_key, data_obj) = (key.clone(), object.to_string());
@@ -891,7 +919,7 @@ impl Shell {
                 .group(ROW_GROUP)
                 .gap_1p5()
                 .child(tree_chevron(None, p.muted)),
-            name,
+            &label,
             &query,
             active_object(self, key) == Some(object.as_str()),
             hover,

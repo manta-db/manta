@@ -602,6 +602,7 @@ fn candidate_from_url_fill(
     cfg.username = fill.username.filter(|u| !has_unresolved_template(u));
     cfg.default_database = fill.database.filter(|d| !has_unresolved_template(d));
     cfg.tls.enabled = fill.tls;
+    cfg.engine_options = fill.redis_options;
 
     let password = fill.password.filter(|p| !p.is_empty() && !has_unresolved_template(p));
     let needs_password = password.is_none();
@@ -1560,6 +1561,7 @@ fn scan_rails_database_yml(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use manta_core::keyvalue::KvTopology;
 
     #[test]
     fn detects_dotenv_interpolation_comments_skips_templates_and_https_urls() {
@@ -1628,6 +1630,16 @@ PGDATABASE=splitdb
             .unwrap();
         assert_eq!(prod.config.env_tag, EnvTag::Prod);
         assert_eq!(prod.config.host.as_deref(), Some("db.prod.internal"));
+    }
+
+    #[test]
+    fn a_redis_cluster_url_is_not_taken_for_one_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = "redis://h1:6379/0?topology=cluster&nodes=h2:6379";
+        std::fs::write(dir.path().join(".env"), format!("REDIS_URL={url}\n")).unwrap();
+        let report = detect_project_connections(dir.path(), &[]);
+        assert_eq!(report.candidates.len(), 1);
+        assert_eq!(report.candidates[0].config.kv_topology(), KvTopology::Cluster);
     }
 
     #[test]
@@ -1831,7 +1843,10 @@ datasource db {
             root.join(".env"),
             "MSSQL_URL=mssql://sa:pw@db.internal/app\n\
              CH_URL=clickhouse://ch@analytics.internal/events\n\
-             DUCK_URL=duckdb:./warehouse.duckdb\n",
+             DUCK_URL=duckdb:./warehouse.duckdb\n\
+             CACHE_URL=valkey://cache.internal/0\n\
+             QUEUE_URL=keydb://queue.internal/0\n\
+             FLY_URL=dragonfly://fly.internal/0\n",
         )
         .unwrap();
 
@@ -1849,6 +1864,11 @@ datasource db {
             .find(|c| c.config.engine == EngineKind::ClickHouse)
             .expect("ClickHouse URL detected");
         assert_eq!(ch.config.port, Some(8123));
+
+        for engine in [EngineKind::Valkey, EngineKind::KeyDb, EngineKind::Dragonfly] {
+            let found = report.candidates.iter().find(|c| c.config.engine == engine);
+            assert_eq!(found.and_then(|c| c.config.port), Some(6379), "{engine:?}");
+        }
 
         let dk = report
             .candidates

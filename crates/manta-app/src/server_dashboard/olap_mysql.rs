@@ -237,6 +237,7 @@ impl DashboardDialect for OlapMySqlDashboard {
                     query: i_query.map(|i| val_str(row, i)).unwrap_or_default(),
                     is_self,
                     is_active,
+                    node: None,
                 })
             })
             .collect()
@@ -321,7 +322,12 @@ impl DashboardDialect for OlapMySqlDashboard {
             | MaintenanceOp::Checkpoint
             | MaintenanceOp::MongoValidate
             | MaintenanceOp::MongoCollStats
-            | MaintenanceOp::MongoCompact => OpScopeKind::DatabaseOnly,
+            | MaintenanceOp::MongoCompact
+            | MaintenanceOp::RedisSlowLog
+            | MaintenanceOp::RedisMemoryDoctor
+            | MaintenanceOp::RedisSlowLogReset
+            | MaintenanceOp::RedisBgSave
+            | MaintenanceOp::RedisRewriteAof => OpScopeKind::DatabaseOnly,
         }
     }
 
@@ -345,7 +351,12 @@ impl DashboardDialect for OlapMySqlDashboard {
             | MaintenanceOp::Checkpoint
             | MaintenanceOp::MongoValidate
             | MaintenanceOp::MongoCollStats
-            | MaintenanceOp::MongoCompact => {
+            | MaintenanceOp::MongoCompact
+            | MaintenanceOp::RedisSlowLog
+            | MaintenanceOp::RedisMemoryDoctor
+            | MaintenanceOp::RedisSlowLogReset
+            | MaintenanceOp::RedisBgSave
+            | MaintenanceOp::RedisRewriteAof => {
                 Err(format!("{} is not supported on this engine.", op.label()))
             }
         }
@@ -399,6 +410,7 @@ impl DashboardDialect for OlapMySqlDashboard {
                     can_create_db: false,
                     can_create_role: false,
                     connection_limit: None,
+                    missing_on: 0,
                 })
             })
             .collect()
@@ -496,7 +508,11 @@ impl DashboardDialect for OlapMySqlDashboard {
                             | Privilege::MongoReadWrite
                             | Privilege::MongoDbAdmin
                             | Privilege::MongoUserAdmin
-                            | Privilege::MongoDbOwner => None,
+                            | Privilege::MongoDbOwner
+                            | Privilege::RedisRead
+                            | Privilege::RedisWrite
+                            | Privilege::RedisAdmin
+                            | Privilege::RedisDangerous => None,
                         })
                         .collect::<Vec<_>>()
                         .join(", ")
@@ -536,7 +552,11 @@ impl DashboardDialect for OlapMySqlDashboard {
                                 | Privilege::MongoReadWrite
                                 | Privilege::MongoDbAdmin
                                 | Privilege::MongoUserAdmin
-                                | Privilege::MongoDbOwner => None,
+                                | Privilege::MongoDbOwner
+                                | Privilege::RedisRead
+                                | Privilege::RedisWrite
+                                | Privilege::RedisAdmin
+                                | Privilege::RedisDangerous => None,
                             })
                             .collect::<Vec<_>>()
                             .join(", ")
@@ -604,6 +624,7 @@ mod tests {
                 can_create_db: false,
                 can_create_role: false,
                 connection_limit: None,
+                missing_on: 0,
             };
             for sql in [
                 dash.sessions_query().unwrap(),
@@ -811,6 +832,7 @@ mod tests {
             can_create_db: false,
             can_create_role: false,
             connection_limit: None,
+            missing_on: 0,
         };
         // Doris: SELECT_PRIV, LOAD_PRIV, CREATE_PRIV, ALL, and `'user'@'host'` principals.
         assert!(

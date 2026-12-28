@@ -1,6 +1,7 @@
 //! GPUI-free logic behind the Query editor: running editor text through the shared execution
 //! policy, the status line, and schema-aware keyword completion.
 
+use manta_core::classifier::redis::{parse_cli_tokens, session_block_reason};
 use manta_core::connection::{AccessMode, EngineKind};
 use manta_core::driver::{
     DriverAdapter, ObjectSchema, QueryResult, ScriptStatementOutcome, script_sql_preview,
@@ -167,9 +168,14 @@ fn check_non_sql(
     access: AccessMode,
     text: &str,
 ) -> Option<Result<NonSqlOutcome>> {
-    let is_read = match engine.spec().classifier {
+    let (is_read, session_block) = match engine.spec().classifier {
         ClassifierKind::Sql | ClassifierKind::MongoMql => return None,
-        ClassifierKind::RedisCli => is_redis_read_query(text),
+        ClassifierKind::RedisCli => (
+            is_redis_read_query(text),
+            parse_cli_tokens(text.trim())
+                .ok()
+                .and_then(|tokens| session_block_reason(&tokens)),
+        ),
     };
     if is_read {
         Some(Ok(NonSqlOutcome::Read))
@@ -178,6 +184,8 @@ fn check_non_sql(
             "Connection is Read-Only: mutating {:?} commands are blocked",
             engine
         ))))
+    } else if let Some(reason) = session_block {
+        Some(Err(MantaError::SessionSwitchBlocked(reason)))
     } else {
         Some(Ok(NonSqlOutcome::Write))
     }
@@ -1087,5 +1095,111 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(*rs_seen.lock().unwrap(), Some(true));
+    }
+
+    /// Counts every statement and edit that reaches it.
+    struct Untouched(std::sync::atomic::AtomicUsize);
+
+    type Fut<'a, T> =
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>>;
+
+    impl Untouched {
+        fn call<'a, T: 'a>(&'a self) -> Fut<'a, T> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Err(MantaError::Unsupported("mock".into())) })
+        }
+    }
+
+    impl DriverAdapter for Untouched {
+        fn engine(&self) -> EngineKind {
+            EngineKind::Redis
+        }
+        fn capabilities(&self) -> manta_core::driver::DriverCapabilities {
+            Default::default()
+        }
+        fn list_databases<'a, 't>(&'a self) -> Fut<'t, Vec<String>>
+        where
+            'a: 't,
+        {
+            self.call()
+        }
+        fn get_schema<'a, 'b, 'c, 't>(
+            &'a self,
+            _: &'b str,
+            _: Option<&'c str>,
+        ) -> Fut<'t, manta_core::driver::SchemaSummary>
+        where
+            'a: 't,
+            'b: 't,
+            'c: 't,
+        {
+            self.call()
+        }
+        fn fetch_page<'a, 'b, 't>(
+            &'a self,
+            _: &'b str,
+            _: manta_core::driver::PageRequest,
+        ) -> Fut<'t, QueryResult>
+        where
+            'a: 't,
+            'b: 't,
+        {
+            self.call()
+        }
+        fn execute_read<'a, 'b, 'c, 't>(
+            &'a self,
+            _: &'b str,
+            _: &'c str,
+            _: Option<usize>,
+        ) -> Fut<'t, QueryResult>
+        where
+            'a: 't,
+            'b: 't,
+            'c: 't,
+        {
+            self.call()
+        }
+        fn execute_write<'a, 'b, 'c, 't>(&'a self, _: &'b str, _: &'c str) -> Fut<'t, QueryResult>
+        where
+            'a: 't,
+            'b: 't,
+            'c: 't,
+        {
+            self.call()
+        }
+        fn apply_edits<'a, 'b, 'c, 'd, 't>(
+            &'a self,
+            _: &'b str,
+            _: &'c str,
+            _: &'d [manta_core::driver::CellEdit],
+        ) -> Fut<'t, u64>
+        where
+            'a: 't,
+            'b: 't,
+            'c: 't,
+            'd: 't,
+        {
+            self.call()
+        }
+        fn close<'a, 't>(&'a self) -> Fut<'t, ()>
+        where
+            'a: 't,
+        {
+            self.call()
+        }
+    }
+
+    #[tokio::test]
+    async fn redis_session_commands_never_reach_the_driver() {
+        let driver = Untouched(Default::default());
+        let run = |access| run_query(&driver, EngineKind::Redis, access, "db0", "SELECT 3");
+        let err = run(AccessMode::ApprovalRequired).await.unwrap_err();
+        assert!(
+            matches!(&err, MantaError::SessionSwitchBlocked(m) if m.ends_with("Use the database CLI tab for this command.")),
+            "{err}"
+        );
+        let err = run(AccessMode::ReadOnly).await.unwrap_err();
+        assert!(matches!(err, MantaError::ReadOnlyBlocked(_)), "{err}");
+        assert_eq!(driver.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

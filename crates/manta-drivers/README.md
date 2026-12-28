@@ -4,7 +4,7 @@ database drivers, connection manager, SSH/SOCKS5 tunnels, TLS, cloud authenticat
 
 ## features
 
-default features: `sqlite`, `postgres`, `redshift`, `questdb`, `mysql`, `doris`, `starrocks`, `duckdb`, `clickhouse`, `trino`, `presto`, `druid`, `pinot`, `snowflake`, `bigquery`, `databricks`, `athena`, `mssql`, `redis`, `mongodb` (covering all 21 engines; `mysql` serves both MySQL and MariaDB).
+default features: `sqlite`, `postgres`, `redshift`, `questdb`, `mysql`, `doris`, `starrocks`, `duckdb`, `clickhouse`, `trino`, `presto`, `druid`, `pinot`, `snowflake`, `bigquery`, `databricks`, `athena`, `mssql`, `redis`, `mongodb` (covering all 24 engines; `mysql` serves both MySQL and MariaDB, and `redis` serves Redis, Valkey, KeyDB and Dragonfly).
 
 | feature | notes |
 |---|---|

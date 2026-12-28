@@ -59,6 +59,12 @@ fn schemes_map_to_engines() {
     assert!(ok("athena://us-east-1/primary").tls);
     assert_eq!(ok("redis://h/0").engine, EngineKind::Redis);
     assert!(ok("rediss://h/2").tls);
+    assert_eq!(ok("valkey://h/0").engine, EngineKind::Valkey);
+    assert!(!ok("valkey://h/0").tls && ok("valkeys://h/0").tls);
+    assert_eq!(ok("keydb://h/0").engine, EngineKind::KeyDb);
+    assert!(ok("keydbs://h/0").tls);
+    assert_eq!(ok("dragonfly://h/0").engine, EngineKind::Dragonfly);
+    assert!(ok("dragonflys://h/0").tls);
     assert_eq!(ok("mongodb://h/app").engine, EngineKind::MongoDb);
     assert!(ok("mongodb+srv://cluster.example.net/app").tls);
     assert_eq!(ok("MYSQL://h").engine, EngineKind::MySql);
@@ -117,7 +123,7 @@ fn bad_input_errors() {
 fn error_texts() {
     assert_eq!(
         UrlError::Unsupported("oracle".into()).to_string(),
-        "“oracle” URLs are not supported — PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, ClickHouse, MSSQL, Redis and MongoDB URLs are supported"
+        "“oracle” URLs are not supported — PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, ClickHouse, MSSQL, Redis, Valkey, KeyDB, Dragonfly and MongoDB URLs are supported"
     );
     assert_eq!(UrlError::BadPort.to_string(), "Port must be 1-65535");
 }

@@ -2,6 +2,7 @@
 
 use crate::classifier::{Classification, QueryClassifier, StatementKind};
 use crate::connection::{AccessMode, EngineKind};
+use crate::engine_spec::ClassifierKind;
 use crate::error::{MantaError, Result};
 
 /// What the caller intends the statement to do.
@@ -34,9 +35,17 @@ pub fn check_execution(
     let classification = QueryClassifier::classify(engine, input);
 
     if classification.kind == StatementKind::SessionSwitch {
+        let advice = match engine.spec().classifier {
+            ClassifierKind::Sql | ClassifierKind::MongoMql => {
+                "each run uses an arbitrary pooled connection, so session state would not persist. \
+                 Choose another worktree instead of using `USE`/`SET`"
+            }
+            ClassifierKind::RedisCli => {
+                "Manta cannot run it on a shared connection. The database is chosen with the worktree"
+            }
+        };
         return Err(MantaError::SessionSwitchBlocked(format!(
-            "{}; each run uses an arbitrary pooled connection, so session state would not persist. \
-             Choose another worktree instead of using `USE`/`SET`",
+            "{}; {advice}",
             classification.reason
         )));
     }

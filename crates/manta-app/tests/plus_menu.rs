@@ -118,6 +118,21 @@ fn new_table_entry_is_disabled_with_hint_when_read_only() {
 }
 
 #[test]
+fn cli_entry_is_disabled_when_the_tool_has_no_read_only_mode() {
+    let cli = |engine, read_only| {
+        plus_menu_entries(&[], read_only, Some(engine))
+            .into_iter()
+            .find(|e| e.action == PlusAction::OpenDbCli)
+            .unwrap()
+    };
+    let redis = cli(EngineKind::Redis, true);
+    assert!(!redis.enabled);
+    assert_eq!(redis.disabled_hint, Some("read-only"));
+    assert!(cli(EngineKind::Redis, false).enabled);
+    assert!(cli(EngineKind::Postgres, true).enabled);
+}
+
+#[test]
 fn highlight_steps_over_disabled_entries_and_wraps() {
     let entries = plus_menu_entries(&[], false, None);
     // Indices 8 (Claude Code) and 9 (Codex) are disabled; 10 is Configure AI Agents….
@@ -169,8 +184,8 @@ fn plus_menu_gates_actions_for_redis_and_postgres() {
     assert!(redis_labels.contains(&"Open Table…"));
     assert!(redis_labels.contains(&"Approvals"));
     assert!(!redis_labels.contains(&"New Table"));
-    assert!(!redis_labels.contains(&"DB CLI Terminal"));
+    assert!(redis_labels.contains(&"DB CLI Terminal"));
     assert!(!redis_labels.contains(&"ER Diagram"));
     assert!(!redis_labels.contains(&"Compare & Sync"));
-    assert!(!redis_labels.contains(&"Server Dashboard"));
+    assert!(redis_labels.contains(&"Server Dashboard"));
 }

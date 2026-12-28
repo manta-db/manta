@@ -144,6 +144,7 @@ impl DashboardDialect for DruidDashboard {
                     query: i_query.map(|i| val_str(row, i)).unwrap_or_default(),
                     is_self: false,
                     is_active,
+                    node: None,
                 })
             })
             .collect()

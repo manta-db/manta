@@ -200,6 +200,10 @@ pub const ENGINE_PICKER: &str = "EnginePicker";
 pub const QUERY_VIEW: &str = "QueryView";
 /// Key context of a Table tab's data grid.
 pub const TABLE_GRID: &str = "TableGrid";
+/// Key context of a KeyValue tab.
+pub const KEY_VALUE: &str = "KeyValue";
+/// Where edits are staged.
+const STAGED_EDITS: &str = "TableGrid || KeyValue";
 /// Key context of a Query tab's result grid.
 pub const QUERY_RESULT_GRID: &str = "QueryResultGrid";
 /// Key context of a Table tab's cell inspector drawer.
@@ -677,11 +681,11 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(COPY_KEYS, CopyHistoryRun, Some(HISTORY_LIST)),
         KeyBinding::new(PEEK_KEYS, PeekReference, Some(TABLE_GRID)),
         KeyBinding::new("space", ToggleInspector, Some(TABLE_GRID)),
-        KeyBinding::new(COMMIT_STAGED_KEYS, CommitStaged, Some(TABLE_GRID)),
+        KeyBinding::new(COMMIT_STAGED_KEYS, CommitStaged, Some(STAGED_EDITS)),
         KeyBinding::new(COMMIT_STAGED_KEYS, CommitStaged, Some(CELL_INSPECTOR)),
         KeyBinding::new(COPY_KEYS, CopyGridCell, Some(TABLE_GRID)),
         KeyBinding::new(FIND_KEYS, FindInGrid, Some(TABLE_GRID)),
-        KeyBinding::new(UNDO_KEYS, UndoStaged, Some(TABLE_GRID)),
+        KeyBinding::new(UNDO_KEYS, UndoStaged, Some(STAGED_EDITS)),
         KeyBinding::new("delete", DeleteGridRows, Some(TABLE_GRID)),
         KeyBinding::new("up", SelectCellUp, Some(TABLE_GRID)),
         KeyBinding::new("down", SelectCellDown, Some(TABLE_GRID)),
@@ -1472,7 +1476,7 @@ fn default_bindings_filtered(overridden: &std::collections::HashSet<&str>) -> Ve
         out.push(KeyBinding::new(
             COMMIT_STAGED_KEYS,
             CommitStaged,
-            Some(TABLE_GRID),
+            Some(STAGED_EDITS),
         ));
         out.push(KeyBinding::new(
             COMMIT_STAGED_KEYS,
@@ -1490,7 +1494,7 @@ fn default_bindings_filtered(overridden: &std::collections::HashSet<&str>) -> Ve
         ));
     }
     if !has("undo_staged") {
-        out.push(KeyBinding::new(UNDO_KEYS, UndoStaged, Some(TABLE_GRID)));
+        out.push(KeyBinding::new(UNDO_KEYS, UndoStaged, Some(STAGED_EDITS)));
     }
     out.extend([
         KeyBinding::new("delete", DeleteGridRows, Some(TABLE_GRID)),
@@ -1582,7 +1586,7 @@ pub fn effective_key_bindings(overrides: &BTreeMap<String, String>, cx: &App) ->
                     custom.push(b);
                     added = true;
                 }
-                load_dynamic_binding(keys, Box::new(CommitStaged), Some(TABLE_GRID), cx)
+                load_dynamic_binding(keys, Box::new(CommitStaged), Some(STAGED_EDITS), cx)
             }
             "find_in_grid" => {
                 if let Some(b) =
@@ -1593,7 +1597,9 @@ pub fn effective_key_bindings(overrides: &BTreeMap<String, String>, cx: &App) ->
                 }
                 load_dynamic_binding(keys, Box::new(FindInGrid), Some(TABLE_GRID), cx)
             }
-            "undo_staged" => load_dynamic_binding(keys, Box::new(UndoStaged), Some(TABLE_GRID), cx),
+            "undo_staged" => {
+                load_dynamic_binding(keys, Box::new(UndoStaged), Some(STAGED_EDITS), cx)
+            }
             "refresh_er" => {
                 load_dynamic_binding(keys, Box::new(RefreshErDiagram), Some(ER_DIAGRAM), cx)
             }
@@ -1687,11 +1693,18 @@ mod tests {
         } else {
             "ctrl-s"
         };
+        let undo_chord = if cfg!(target_os = "macos") {
+            "cmd-z"
+        } else {
+            "ctrl-z"
+        };
+        assert_eq!(STAGED_EDITS, format!("{TABLE_GRID} || {KEY_VALUE}"));
         assert!(has_binding(
             commit_chord,
-            TABLE_GRID,
+            STAGED_EDITS,
             CommitStaged.type_id()
         ));
+        assert!(has_binding(undo_chord, STAGED_EDITS, UndoStaged.type_id()));
         assert!(has_binding(
             commit_chord,
             CELL_INSPECTOR,

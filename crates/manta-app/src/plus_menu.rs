@@ -7,6 +7,8 @@ use manta_core::agent::{AgentId, BuiltInAgent};
 use manta_core::connection::EngineKind;
 use manta_core::driver::DataModel;
 
+use crate::backup::tools::interactive_cli_refuses_read_only;
+
 /// One candidate AI agent shown in the "+" menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlusAgentItem {
@@ -96,7 +98,12 @@ pub fn plus_menu_entries(
     }
     entries.push(action("Approvals", Some("Ctrl+Shift+A"), PlusAction::Approvals));
     if can_db_cli {
-        entries.push(action("DB CLI Terminal", None, PlusAction::OpenDbCli));
+        let refused = read_only && engine.is_some_and(interactive_cli_refuses_read_only);
+        entries.push(PlusEntry {
+            enabled: !refused,
+            disabled_hint: refused.then_some("read-only"),
+            ..action("DB CLI Terminal", None, PlusAction::OpenDbCli)
+        });
     }
     if can_er {
         entries.push(action(
@@ -240,10 +247,10 @@ mod tests {
         assert!(redis.contains(&PlusAction::OpenTable));
         assert!(redis.contains(&PlusAction::Approvals));
         assert!(!redis.contains(&PlusAction::NewTable));
-        assert!(!redis.contains(&PlusAction::OpenDbCli));
+        assert!(redis.contains(&PlusAction::OpenDbCli));
         assert!(!redis.contains(&PlusAction::OpenErDiagram));
         assert!(!redis.contains(&PlusAction::OpenCompareSync));
-        assert!(!redis.contains(&PlusAction::OpenServerDashboard));
+        assert!(redis.contains(&PlusAction::OpenServerDashboard));
 
         let mssql = actions(Some(EngineKind::MsSql));
         assert!(mssql.contains(&PlusAction::OpenErDiagram));

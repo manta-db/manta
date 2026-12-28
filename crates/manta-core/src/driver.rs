@@ -10,6 +10,10 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
+use crate::keyvalue::{
+    KvApplyOutcome, KvBytes, KvCapabilities, KvDumpEntry, KvKeyChange, KvKeyInfo, KvReadRequest,
+    KvRestoreOutcome, KvScanPage, KvScanRequest, KvValuePage,
+};
 use crate::{MantaError, Result};
 
 /// High-level data model exposed by a database engine.
@@ -588,6 +592,91 @@ pub trait DriverAdapter: Send + Sync {
     ) -> Result<Option<String>> {
         let _ = (database, schema, name);
         Err(MantaError::Unsupported("view definitions".into()))
+    }
+
+    /// Returns one `SCAN` page of keys with their type and TTL.
+    async fn kv_scan(&self, database: &str, req: KvScanRequest) -> Result<KvScanPage> {
+        let _ = (database, req);
+        Err(MantaError::Unsupported("key-value access".into()))
+    }
+
+    /// Reads one page of a key's value.
+    async fn kv_read(&self, database: &str, req: KvReadRequest) -> Result<KvValuePage> {
+        let _ = (database, req);
+        Err(MantaError::Unsupported("key-value access".into()))
+    }
+
+    /// Reads the type, TTL and length of `key` without its value; `None` if the key does not exist.
+    /// The length is `None` where the server cannot tell it cheaply.
+    async fn kv_describe(
+        &self,
+        database: &str,
+        key: &KvBytes,
+    ) -> Result<Option<(KvKeyInfo, Option<u64>)>> {
+        let _ = (database, key);
+        Err(MantaError::Unsupported("key-value access".into()))
+    }
+
+    /// Applies all changes to one key atomically.
+    async fn kv_apply(&self, database: &str, change: KvKeyChange) -> Result<KvApplyOutcome> {
+        let _ = (database, change);
+        Err(MantaError::Unsupported("key-value access".into()))
+    }
+
+    /// Deletes `keys` and returns how many existed.
+    async fn kv_delete(&self, database: &str, keys: &[KvBytes]) -> Result<u64> {
+        let _ = (database, keys);
+        Err(MantaError::Unsupported("key-value access".into()))
+    }
+
+    /// Serializes `keys` for backup.
+    async fn kv_dump(&self, database: &str, keys: &[KvBytes]) -> Result<Vec<KvDumpEntry>> {
+        let _ = (database, keys);
+        Err(MantaError::Unsupported("key-value access".into()))
+    }
+
+    /// Restores dumped keys, replacing existing ones only when `replace` is set.
+    async fn kv_restore(
+        &self,
+        database: &str,
+        entries: &[KvDumpEntry],
+        replace: bool,
+    ) -> Result<KvRestoreOutcome> {
+        let _ = (database, entries, replace);
+        Err(MantaError::Unsupported("key-value access".into()))
+    }
+
+    /// The server that changes go to now, if Sentinel chooses it. For a cluster, a text that
+    /// changes when a replica takes over slots. A job of several steps compares this: after a
+    /// failover, the new server may lack the last changes.
+    async fn kv_primary(&self, database: &str) -> Result<Option<String>> {
+        let _ = database;
+        Ok(None)
+    }
+
+    /// Goes up each time that another server process answers for `database` than before: the server
+    /// was restarted, or its address leads to another one. What is read after that can lack keys
+    /// that were there, so a backup or a delete that saw it go up must look for its keys again.
+    fn kv_server_changes(&self, database: &str) -> u64 {
+        let _ = database;
+        0
+    }
+
+    /// The names for a question that every server with keys of `database` must answer, and who
+    /// answers each: `name`, or for a cluster one like it for each primary. Fails if a primary
+    /// cannot be asked.
+    async fn kv_names_everywhere(
+        &self,
+        database: &str,
+        name: KvBytes,
+    ) -> Result<Vec<(KvBytes, Option<String>)>> {
+        let _ = database;
+        Ok(vec![(name, None)])
+    }
+
+    /// Topology and optional server features.
+    async fn kv_capabilities(&self) -> Result<KvCapabilities> {
+        Err(MantaError::Unsupported("key-value access".into()))
     }
 
     /// Fetches a paginated slice of rows/items from an object.
