@@ -78,7 +78,7 @@ The Server Dashboard is a per-worktree workspace tab (`TabKind::ServerDashboard`
 6. **Kill and cancel.** Each row's Cancel/Terminate button calls `request_session_action(id, is_self, action)`:
    1. `check_session_action` runs. On failure the view sets `action_status` to the error.
    2. Otherwise `build_session_action_sql` builds the SQL, and the view stores it in `pending_action` and shows an inline confirmation with the exact SQL.
-   3. On confirm, `execute_pending_session_action` re-checks access and calls `driver.execute_write(db, sql)`.
+   3. On confirm, `execute_pending_session_action` re-checks access and calls `driver.execute_write(db, sql)`. An ID means nothing on another server, so `SessionSource::check` first refuses if the list came from another driver. For a key-value engine it also sends `PING` and refuses if another process answers than the one that gave the list.
    4. On success the view sets `action_status` and calls `refresh_sessions`.
 
    The row buttons are disabled when the connection is read-only, the row `is_self`, or `action_busy` is set.
@@ -93,7 +93,7 @@ The Server Dashboard is a per-worktree workspace tab (`TabKind::ServerDashboard`
    - `current_grant_sql` falls back to `tables.first()` when no table is chosen.
    - A confirm step sets `confirm_grant`.
    - `run_grant_sql` calls `check_grant_access`, then `execute_write`, then reloads the role's grants. If `grants_change_roles`, it reloads the whole list instead (`load_roles`), keeps the selection, and shows the old list until the new one is there.
-10. **Live connection changes.** When the connection list updates, `Shell` calls `set_connection_meta(name, access)` on every dashboard. Switching to ReadOnly clears `pending_action`, `confirm_maintenance` and `confirm_grant`. Every call forgets `connected_user`, because the connection may have another user now. The next load of the users asks again.
+10. **Live connection changes.** When the connection list updates, `Shell` calls `set_connection_meta(name, access)` on every dashboard. Switching to ReadOnly clears `pending_action`, `confirm_maintenance` and `confirm_grant`. If the connection may lead to another server or user, `connection_changed` drops the sessions, the pending action and `connected_user`. After the new connection, `reconnected` loads the sessions again.
 11. **Teardown.** `close_tab` removes the entry from `server_dashboards`, and removing a connection drops all of its dashboards. Dropping the view drops its tasks, which cancels them.
 
 ## Redis, Valkey, KeyDB and Dragonfly

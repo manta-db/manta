@@ -75,7 +75,8 @@ A connection is a persisted `ConnectionConfig`: JSON with no secrets, plus one s
    - New: `store.save(cfg, secrets)`.
    - Edit: `store.update(cfg, SecretEdits)`. `to_config_and_edits` keeps the original's `id`, `secret_ref`, `engine` and `credential_source`.
    - The view emits `FormEvent::Saved` / `Updated{old,new,secrets_edited}`.
-   - The shell runs `classify_change`, then `apply_steps`. A `details` change (also in `engine_options`) rejects pending approvals and runs `ConnectionManager::retire` and a tree reload. Another Redis key separator alone only retires the driver: staged saves and a running restore go on, and the sidebar uses it after a refresh. A downgrade to read-only rejects pending approvals with `READ_ONLY_NOTE`.
+   - The shell runs `classify_change`, then `apply_steps`. A `details` change (also in `engine_options`) rejects pending approvals and runs `ConnectionManager::retire` and a tree reload. Another Redis key separator alone only retires the driver: staged saves and a running restore go on, the open key tabs use it at once, and the sidebar after a refresh. A downgrade to read-only rejects pending approvals with `READ_ONLY_NOTE`.
+   - An import or a folder sync also overwrites connections. `reload_overwritten` compares the new list with the old one (`changed_connections`) and does the same for each that differs. An import that changes only a secret shows no difference, so the import dialog passes the ids that it wrote. A folder sync never changes secrets.
 6. Delete: `store.delete(id)` removes the keyring blob first, then the JSON row. `delete_message(DeleteImpact)` gives the confirm text.
 
 ### Connect-time resolution

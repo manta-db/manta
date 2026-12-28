@@ -20,7 +20,7 @@ Every Run and Explain started in a Query tab, plus every Schema Editor DDL commi
 history/mod.rs
 - `PAGE` (200) rows per page. `RETENTION_MS` (90 days) is the default used by `prune`. `RETENTION_RUNS` (10,000) is the maximum number of rows kept.
 - `Source::{Query, Explain, ExplainAnalyze, Schema}` with `as_str()` / `parse()`, stored as `query|explain|explain_analyze|schema`.
-- `Outcome::{Rows(u64), Affected(u64), Plan, Error(String)}`.
+- `Outcome::{Rows(u64), Affected(u64), Done, Plan, Error(String)}`. `Done` is a write of which nobody knows how much it changed.
 - `NewRun` (to insert) / `Run` (read back, has `id`; `is_of(&WorktreeKey)`).
 - `Scope::{Database(WorktreeKey), Connection(String), All}`; `ScopeKind` (drawer choice, `scope(key)`).
 - `OutcomeFilter::{Any, Succeeded, Failed}`; `TimeRange::{All, LastHour, Today, Last7Days, Last4Weeks}`.
@@ -77,14 +77,14 @@ Recording:
 4. `RunHistory::write` runs `store.record` + `prune_with_retention(now, retention_ms)` on the background executor. It then bumps `revision` and `cx.notify()`s. Errors are only logged.
 5. Schema Editor commits are recorded in `panes/mod.rs` with `Source::Schema`.
 6. `Writer` (`views/keyvalue_writer.rs`) records as `Source::Query`:
-   - a change of a key that the server applied, with the names and sizes of `KvKeyChange::summary_lines` and no values or members;
+   - a change of a key that the server applied, or whose result is unknown, for example `# HSET user:42 email <7 bytes>`: the names and sizes of `KvKeyChange::summary_lines` and no values or members;
    - each delete by pattern, also a stopped or failed one, for example `# Deleted 20,000 keys matching big:*`, with no key names;
    - a flush, for example `# Flushed db1, which had 9 keys`, also if its result is unknown, but not one that was refused.
 
-   The last two are notes, not commands. `#` is no Redis command, so loading and running them again deletes nothing.
+   All of them are notes, not commands. `#` is no Redis command, so loading and running them again changes nothing. Without it, `RPUSH key <5 bytes>` would write that text.
 
 Storage (`HistoryStore`):
-- `insert` trims the SQL and skips it if blank. It also stores `sql_lower` for search. `outcome` is stored as `rows|affected|plan|error`, with `count` or `error` columns.
+- `insert` trims the SQL and skips it if blank. It also stores `sql_lower` for search. `outcome` is stored as `rows|affected|plan|error`, with `count` or `error` columns. `Done` is `affected` without a `count`, which an older Manta shows as "0 affected".
 - `where_clause` builds the filters. Scope becomes `connection_id`/`database` equality. Outcome becomes `outcome <> 'error'` or `= 'error'`. The time range becomes `at_ms >= ?`. Each search word adds `sql_lower LIKE '%word%' ESCAPE '\'`, with `\ % _` escaped, so all words must match.
 - `query` orders by `at_ms DESC, id DESC` and uses `LIMIT/OFFSET`.
 - `prune_with_retention` first deletes rows older than the window, then everything beyond the newest `RETENTION_RUNS`.

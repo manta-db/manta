@@ -115,6 +115,8 @@ Dialog (`BackupRestoreDialog`):
 - The header names the server by its own version field (`server_identity`), so a file from a Redis connection to a Valkey server says "Valkey".
 - KeyDB: a backup stops at a nested hash (`KEYDB.NHSET`) or a cron job (`KEYDB.CRON`), whose `TYPE` is `unknown`, because `DUMP` of a nested hash crashes KeyDB 6.3.4. Expiry times of single members (`EXPIREMEMBER`) are not in the file, because `DUMP` leaves them out.
 - Never send `REPLACE` when only asking the server about a payload: a time that has passed would delete the key.
+- Key-value: each value must arrive within 60 s, so a very large key over a slow line makes every backup fail (see drivers.md). No file is written then.
+- If another server process answers during a key-value backup (a restart, a failover, or a proxy that leads to another server), the scan starts again. Keys that are in the file already are left out, and keys that a process lacked are looked for again. The file then holds the keys of both processes. If a value was being read when the connection broke, the backup can also end with the error of the connection.
 - The first batch of a key-value backup has 10 keys, whatever their size, and each value is one reply. So the memory it needs depends on the largest values.
 - A key-value restore writes directly to the live database. After it ends in any way, the shell reads the key tabs and key counts of the database again (`Shell::show_all_changed`), and staged edits stay.
 - SQLite restore without `clean_before_restore` seeds staging from the existing DB, so data-only and partial dumps merge rather than replace.
