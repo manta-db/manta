@@ -747,6 +747,22 @@ mod tests {
         assert_eq!(mock.times("EXEC"), 1);
     }
 
+    #[tokio::test]
+    async fn every_row_that_was_not_deleted_is_named() {
+        let (drv, mock, _server) = connect_mock().await;
+        mock.answer_once("EXEC", "*3\r\n+OK\r\n:0\r\n:0");
+        let rows = [insert("new", "string", "x"), delete("board"), delete("user:2")];
+        let error = drv.apply_mutations("db0", "*", &rows).await.unwrap_err().to_string();
+        for key in ["board", "user:2"] {
+            assert!(error.contains(&format!("'{key}': it answered 0")), "{error}");
+        }
+        assert!(error.contains("The other changes were saved"), "{error}");
+
+        mock.answer_once("EXEC", "*2\r\n:0\r\n:0");
+        let error = drv.apply_mutations("db0", "*", &rows[1..]).await.unwrap_err().to_string();
+        assert!(error.contains("'user:2'") && error.contains("Nothing was changed"), "{error}");
+    }
+
     async fn update_value(drv: &RedisDriver, key: &str, value: &str) -> Result<u64> {
         drv.apply_mutations("db0", "*", &[update(key, "value", value)]).await
     }

@@ -774,6 +774,22 @@ fn row_commands(row: &RowMutation, key: &KvBytes, state: &mut RowState) -> Resul
     Ok(commands)
 }
 
+/// The keys that a save did not delete, each with the reason. Of many, only the number.
+fn named(kept: &[(&KvBytes, String)]) -> String {
+    const NAMES: usize = 5;
+    let mut names: Vec<String> = kept
+        .iter()
+        .take(NAMES)
+        .map(|(key, why)| format!("'{}': {why}", key.display()))
+        .collect();
+    match kept.len().saturating_sub(NAMES) {
+        0 => {}
+        1 => names.push("and 1 more key".into()),
+        more => names.push(format!("and {more} more keys")),
+    }
+    names.join("; ")
+}
+
 impl RedisDriver {
     /// Runs `commands`, which delete only keys that `conn` watches and that exist. Returns whether
     /// they were saved.
@@ -796,17 +812,14 @@ impl RedisDriver {
         };
         deletes.retain(|i| replies.get(*i) == Some(&Reply::Int(0)));
         let kept = self.still_there(db, deletes.iter().map(|i| &commands[*i][1]).collect()).await;
-        let Some((key, why)) = kept.first() else {
+        if kept.is_empty() {
             return Ok(true);
-        };
+        }
         let rest = match commands.len() > kept.len() {
             true => "The other changes were saved. Refresh before you try again",
             false => "Nothing was changed. Try again",
         };
-        Err(MantaError::Driver(format!(
-            "the server did not delete '{}': {why}. {rest}",
-            key.display()
-        )))
+        Err(MantaError::Driver(format!("the server did not delete {}. {rest}", named(&kept))))
     }
 
     /// Which of `keys` a delete left there although the server answered 0 instead of an error, and
@@ -1544,6 +1557,16 @@ mod tests {
                 assert_eq!(mock.times(&format!("{not_sent} {key}")), 0, "{reply}");
             }
         }
+    }
+
+    #[test]
+    fn a_long_list_of_keys_that_were_not_deleted_ends_with_a_number() {
+        let key = bytes("k");
+        let kept = |count: usize| super::named(&vec![(&key, "why".into()); count]);
+        assert_eq!(kept(2), "'k': why; 'k': why");
+        assert_eq!(kept(5).matches("'k'").count(), 5);
+        assert!(kept(6).ends_with("'k': why; and 1 more key"));
+        assert!(kept(1_005).ends_with("'k': why; and 1000 more keys"));
     }
 
     /// KeyDB answers 0 and keeps the key while another client scans, for `DEL` too if
