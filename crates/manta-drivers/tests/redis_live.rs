@@ -238,8 +238,8 @@ async fn run(drv: &RedisDriver, command: &str) -> Vec<Vec<Value>> {
 }
 
 async fn knows(drv: &RedisDriver, command: &str) -> bool {
-    // The reply of a server that does not know it is a single nil.
-    run(drv, &format!("COMMAND INFO {command}")).await.len() > 1
+    // The reply holds a nil for a command that the server does not know.
+    run(drv, &format!("COMMAND INFO {command}")).await[0][1] != Value::Null
 }
 
 async fn one(drv: &RedisDriver, command: &str) -> Value {
@@ -1184,6 +1184,55 @@ async fn live_delete_goes_on_after_a_refused_key() {
     assert!(err.contains(&b) && err.contains("NOPERM"), "{err}");
     assert_eq!(column(&admin, &format!("KEYS {prefix}*"), 1).await, [b.as_str()]);
     run(&admin, &format!("DEL {b}")).await;
+}
+
+/// KeyDB answers 0 to `UNLINK` and keeps the key while another client scans. With
+/// `lazyfree-lazy-user-del yes`, `DEL` does it too.
+#[tokio::test]
+#[ignore = "needs a live Redis"]
+async fn live_a_delete_during_scans_is_saved_or_an_error() {
+    let drv = connect().await;
+    let prefix = unique_prefix();
+    for chunk in (0..20_000).collect::<Vec<_>>().chunks(1000) {
+        let pairs: String = chunk.iter().map(|i| format!(" {prefix}:fill:{i} x")).collect();
+        run(&drv, &format!("MSET{pairs}")).await;
+    }
+    let scans: Vec<_> = (0..3)
+        .map(|_| {
+            tokio::spawn(async {
+                let drv = connect().await;
+                loop {
+                    drv.execute_read(DB, "SCAN 0 MATCH no-such-key COUNT 20000", None).await.unwrap();
+                }
+            })
+        })
+        .collect();
+    let (mut kept, mut lies) = (0, Vec::new());
+    for i in 0..200 {
+        let key = format!("{prefix}:list:{i}");
+        run(&drv, &format!("RPUSH {key} a b")).await;
+        let result = if i % 2 == 0 {
+            apply(&drv, &key, Some(KvType::List), vec![KvOp::DeleteKey]).await.map(drop)
+        } else {
+            drv.kv_delete(DB, &[bytes(&key)]).await.map(drop)
+        };
+        let there = one(&drv, &format!("EXISTS {key}")).await == Value::Int(1);
+        kept += usize::from(there);
+        if there == result.is_ok() {
+            lies.push((key, result));
+        }
+    }
+    for scan in &scans {
+        assert!(!scan.is_finished(), "a scan failed");
+        scan.abort();
+    }
+    eprintln!("{kept} of 200 keys were kept by the server");
+    let names = column(&drv, &format!("KEYS {prefix}*"), 1).await;
+    for names in names.chunks(1000) {
+        let names: Vec<_> = names.iter().map(|name| bytes(name)).collect();
+        drv.kv_delete(DB, &names).await.unwrap();
+    }
+    assert!(lies.is_empty(), "{lies:?}");
 }
 
 #[tokio::test]

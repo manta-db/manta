@@ -530,9 +530,12 @@ pub(super) fn field_ttls(reply: Reply) -> Result<Option<Vec<i64>>> {
     }
 }
 
-/// Runs `commands` in one transaction on a connection that watches their keys. Returns whether
-/// they were saved: if a watched key has changed, none of them is.
-async fn commit(mut conn: MultiplexedConnection, commands: &Commands) -> Result<bool> {
+/// Runs `commands` in one transaction on a connection that watches their keys. Returns the reply to
+/// each, or `None` if a watched key has changed: then none of them was saved.
+async fn commit(
+    mut conn: MultiplexedConnection,
+    commands: &Commands,
+) -> Result<Option<Vec<Reply>>> {
     // On its own, because behind a refused `MULTI` the server would run every command alone.
     run(conn.clone(), &cmd("MULTI")).await.map_err(redis_error)?;
     let mut queue = pipe();
@@ -545,17 +548,17 @@ async fn commit(mut conn: MultiplexedConnection, commands: &Commands) -> Result<
         // Returning closes the connection, and the server then forgets the queue.
         parse::<Reply>(reply)?;
     }
-    let failure = match run(conn, &cmd("EXEC")).await.map_err(write_error)? {
-        Reply::Nil => return Ok(false),
-        Reply::Array(replies) => replies.iter().find_map(refusal),
-        _ => Some("the reply to EXEC is unexpected".into()),
+    let why = match run(conn, &cmd("EXEC")).await.map_err(write_error)? {
+        Reply::Nil => return Ok(None),
+        Reply::Array(replies) => match replies.iter().find_map(refusal) {
+            None => return Ok(Some(replies)),
+            Some(why) => why,
+        },
+        _ => "the reply to EXEC is unexpected".into(),
     };
-    match failure {
-        None => Ok(true),
-        Some(why) => Err(MantaError::Driver(format!(
-            "{why}. Some of the change {MAYBE_SAVED}. Refresh to check before you try again"
-        ))),
-    }
+    Err(MantaError::Driver(format!(
+        "{why}. Some of the change {MAYBE_SAVED}. Refresh to check before you try again"
+    )))
 }
 
 /// A key as the server holds it, or as the earlier rows of the same save leave it.
@@ -771,11 +774,72 @@ fn row_commands(row: &RowMutation, key: &KvBytes, state: &mut RowState) -> Resul
 }
 
 impl RedisDriver {
-    async fn commit(&self, conn: MultiplexedConnection, mut commands: Commands) -> Result<bool> {
-        for command in commands.iter_mut().filter(|command| command[0] == word("UNLINK")) {
-            command[0] = word(self.delete_command().await?);
+    /// Runs `commands`, which delete only keys that `conn` watches and that exist. Returns whether
+    /// they were saved.
+    async fn commit(
+        &self,
+        db: u32,
+        conn: MultiplexedConnection,
+        mut commands: Commands,
+    ) -> Result<bool> {
+        let mut deletes = Vec::new();
+        for (i, command) in commands.iter_mut().enumerate() {
+            if command[0] == word("UNLINK") {
+                command[0] = word(self.delete_command().await?);
+                deletes.push(i);
+            }
         }
-        commit(conn, &commands).await.map_err(|e| self.pool.after_demotion(e))
+        let replies = commit(conn, &commands).await.map_err(|e| self.pool.after_demotion(e))?;
+        let Some(replies) = replies else {
+            return Ok(false);
+        };
+        deletes.retain(|i| replies.get(*i) == Some(&Reply::Int(0)));
+        let kept = self.still_there(db, deletes.iter().map(|i| &commands[*i][1]).collect()).await;
+        let Some((key, why)) = kept.first() else {
+            return Ok(true);
+        };
+        let rest = match commands.len() > kept.len() {
+            true => "The other changes were saved. Refresh before you try again",
+            false => "Nothing was changed. Try again",
+        };
+        Err(MantaError::Driver(format!(
+            "the server did not delete '{}': {why}. {rest}",
+            key.display()
+        )))
+    }
+
+    /// Which of `keys` a delete left there although the server answered 0 instead of an error, and
+    /// what to tell the user. KeyDB does that while another client scans. Most such keys were gone
+    /// before the delete.
+    async fn still_there<'a>(
+        &self,
+        db: u32,
+        keys: Vec<&'a KvBytes>,
+    ) -> Vec<(&'a KvBytes, String)> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let mut types = pipe();
+        types.ignore_errors();
+        for key in &keys {
+            types.cmd("TYPE").arg(&key.0);
+        }
+        let unknown = |why: String| {
+            format!("it answered 0, and Manta could not check whether the key is still there: {why}")
+        };
+        let replies = match self.pool.read_pipe(db, &types).await {
+            Ok(replies) => replies,
+            Err(e) => {
+                let why = unknown(e.to_string());
+                return keys.into_iter().map(|key| (key, why.clone())).collect();
+            }
+        };
+        let why = |reply: Reply| match refusal(&reply) {
+            Some(why) => Some(unknown(why)),
+            None => KvType::from_reply(&parse::<String>(reply).unwrap_or_default())
+                .map(|_| "it answered 0, and the key is still there".into()),
+        };
+        keys.into_iter().zip(replies).filter_map(|(key, r)| Some((key, why(r)?))).collect()
     }
 
     pub(super) async fn apply_change(
@@ -801,7 +865,7 @@ impl RedisDriver {
         let mut conn = self.pool.dedicated(db, &change.key).await?;
         let reason = match check(&mut conn, change).await? {
             Ok(commands) => {
-                if self.commit(conn, commands).await? {
+                if self.commit(db, conn, commands).await? {
                     return Ok(KvApplyOutcome::Applied);
                 }
                 "the key was changed or has expired while it was being saved".into()
@@ -891,7 +955,7 @@ impl RedisDriver {
             changed += u64::from(!row.is_empty());
             commands.extend(row);
         }
-        if commands.is_empty() || self.commit(conn, commands).await? {
+        if commands.is_empty() || self.commit(db, conn, commands).await? {
             return Ok(changed);
         }
         Err(MantaError::Driver(
@@ -916,6 +980,7 @@ impl RedisDriver {
             pipe.cmd(command).arg(&key.0);
         }
         let (mut deleted, mut failed) = (0, None::<(&KvBytes, String)>);
+        let mut not_deleted = Vec::new();
         for (key, reply) in keys.iter().zip(self.pool.write_pipe(db, &pipe).await?) {
             match refusal(&reply) {
                 // An unknown result matters more than a refusal: it changes what the count means.
@@ -927,8 +992,14 @@ impl RedisDriver {
                     failed = Some((key, why));
                 }
                 Some(_) => {}
-                None => deleted += parse::<u64>(reply)?,
+                None => match parse::<u64>(reply)? {
+                    0 => not_deleted.push(key),
+                    count => deleted += count,
+                },
             }
+        }
+        if failed.is_none() {
+            failed = self.still_there(db, not_deleted).await.into_iter().next();
         }
         match failed {
             None => Ok(deleted),
@@ -940,6 +1011,8 @@ impl RedisDriver {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
+        // shortcut: a key that becomes a nested hash after this question still crashes KeyDB, no
+        // command dumps only a known type.
         let mut types = pipe();
         types.ignore_errors();
         for key in keys {
@@ -1042,7 +1115,8 @@ mod tests {
 
     use manta_core::driver::DriverAdapter;
     use manta_core::keyvalue::{
-        KvApplyOutcome, KvBytes, KvDumpEntry, KvKeyChange, KvOp, KvType, deleted_despite,
+        KvApplyOutcome, KvBytes, KvDumpEntry, KvKeyChange, KvOp, KvType, MAYBE_SAVED,
+        deleted_despite,
     };
     use manta_core::{MantaError, Result};
 
@@ -1455,6 +1529,50 @@ mod tests {
                 assert_eq!(mock.times(&format!("{not_sent} {key}")), 0, "{reply}");
             }
         }
+    }
+
+    /// KeyDB answers 0 and keeps the key while another client scans, for `DEL` too if
+    /// `lazyfree-lazy-user-del` is on.
+    #[tokio::test]
+    async fn a_delete_that_the_server_did_not_do_is_an_error() {
+        // With 1 the scripted `EXEC` empties the database: the key went away by itself.
+        for goes_away in [false, true] {
+            let (drv, mock, _server) = connect_mock().await;
+            let store = mock.clone();
+            mock.script(move |c| {
+                (c[0] == "EXEC").then(|| {
+                    if goes_away {
+                        store.clear();
+                    }
+                    (b"*1\r\n:0\r\n".to_vec(), NO_DELAY)
+                })
+            });
+            let outcome = apply(&drv, "user:2", Some(KvType::Hash), vec![KvOp::DeleteKey]).await;
+            if goes_away {
+                assert_eq!(outcome.unwrap(), KvApplyOutcome::Applied);
+            } else {
+                let error = outcome.unwrap_err().to_string();
+                assert!(error.contains("did not delete 'user:2'"), "{error}");
+                assert!(error.contains("Nothing was changed"), "{error}");
+                assert!(!error.contains(MAYBE_SAVED), "{error}");
+            }
+            assert_eq!((mock.times("EXEC"), mock.times("UNLINK user:2")), (1, 1));
+        }
+
+        let (drv, mock, _server) = connect_mock().await;
+        assert_eq!(drv.kv_delete("db0", &[bytes("nope")]).await.unwrap(), 0);
+        mock.answer_once("UNLINK user:1", ":0");
+        let keys = ["nope", "user:1", "board"].map(bytes);
+        let error = drv.kv_delete("db0", &keys).await.unwrap_err();
+        assert_eq!(deleted_despite(&error), 1, "{error}");
+        assert!(error.to_string().contains("'user:1' was not"), "{error}");
+        assert_eq!(mock.times("UNLINK user:1"), 1);
+
+        // Nobody can tell whether the key is still there.
+        mock.answer_once("UNLINK user:1", ":0");
+        mock.answer_once("TYPE user:1", "-NOPERM no");
+        let error = drv.kv_delete("db0", &[bytes("user:1")]).await.unwrap_err().to_string();
+        assert!(error.contains("NOPERM") && error.contains("'user:1' was not"), "{error}");
     }
 
     /// `alive` has a TTL of 5 s, `forever` has none, `dying` expires after its `DUMP`.

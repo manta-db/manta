@@ -716,6 +716,17 @@ mod tests {
         })
     }
 
+    #[tokio::test]
+    async fn a_row_that_was_not_deleted_does_not_hide_the_saved_ones() {
+        let (drv, mock, _server) = connect_mock().await;
+        mock.answer_once("EXEC", "*3\r\n+OK\r\n:1\r\n:0");
+        let rows = [insert("new", "string", "x"), delete("board"), delete("user:2")];
+        let error = drv.apply_mutations("db0", "*", &rows).await.unwrap_err().to_string();
+        assert!(error.contains("did not delete 'user:2'"), "{error}");
+        assert!(error.contains("The other changes were saved"), "{error}");
+        assert_eq!(mock.times("EXEC"), 1);
+    }
+
     async fn update_value(drv: &RedisDriver, key: &str, value: &str) -> Result<u64> {
         drv.apply_mutations("db0", "*", &[update(key, "value", value)]).await
     }
