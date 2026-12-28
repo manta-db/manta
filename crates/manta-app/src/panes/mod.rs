@@ -5939,7 +5939,7 @@ impl Shell {
         for conn in connections {
             items.push(PaletteItem {
                 title: conn.name.clone(),
-                subtitle: Some(format!("{:?} · {}", conn.engine, env_label(conn.env_tag))),
+                subtitle: Some(format!("{} · {}", conn.engine.spec().label, env_label(conn.env_tag))),
                 kind: PaletteKind::Connection,
                 target: PaletteTarget::SelectConnection(conn.id.clone()),
             });

@@ -129,8 +129,9 @@ pub fn render_skill(engine: EngineKind, database: &str, access_mode: AccessMode)
         }
     };
 
+    let engine = engine.spec().label;
     format!(
-        "{MANTA_SKILL_MD}\n## Active session\n\n- Engine: `{engine:?}`\n- Database: `{database}`\n- Access mode: `{access_mode:?}`\n\n## Engine dialect notes ({engine:?})\n\n{notes}\n"
+        "{MANTA_SKILL_MD}\n## Active session\n\n- Engine: `{engine}`\n- Database: `{database}`\n- Access mode: `{access_mode:?}`\n\n## Engine dialect notes ({engine})\n\n{notes}\n"
     )
 }
 
@@ -173,8 +174,9 @@ mod tests {
 
         for engine in [EngineKind::Valkey, EngineKind::KeyDb, EngineKind::Dragonfly] {
             let notes = render_skill(engine, "db0", AccessMode::ApprovalRequired);
-            assert_eq!(notes, redis.replace("Redis`\n", &format!("{engine:?}`\n")).replace(
-                "(Redis)", &format!("({engine:?})")));
+            let label = engine.spec().label;
+            assert_eq!(notes, redis.replace("Redis`\n", &format!("{label}`\n")).replace(
+                "(Redis)", &format!("({label})")));
         }
 
         let mssql = render_skill(EngineKind::MsSql, "master", AccessMode::ReadOnly);
@@ -215,7 +217,7 @@ mod tests {
         }
 
         let qd = render_skill(EngineKind::QuestDb, "qdb", AccessMode::ApprovalRequired);
-        assert!(qd.contains("QuestDb"), "{qd}");
+        assert!(qd.contains("QuestDB"), "{qd}");
         assert!(qd.contains("qdb"), "{qd}");
         assert!(qd.contains("table_columns"), "{qd}");
     }

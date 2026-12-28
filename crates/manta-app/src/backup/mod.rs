@@ -1,5 +1,5 @@
 //! GPUI-free database backup & restore engine for PostgreSQL, MySQL, MariaDB, SQLite, DuckDB,
-//! MongoDB and Redis.
+//! MongoDB, Redis, Valkey, KeyDB and Dragonfly.
 
 pub mod dialect;
 pub mod duckdb;

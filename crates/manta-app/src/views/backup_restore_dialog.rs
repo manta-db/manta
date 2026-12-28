@@ -1,5 +1,5 @@
 //! Unified Backup & Restore modal dialog for PostgreSQL, MySQL, MariaDB, SQLite, DuckDB,
-//! MongoDB and Redis.
+//! MongoDB, Redis, Valkey, KeyDB and Dragonfly.
 //! Reuses each connection's saved SSH tunnel, TLS configuration, and keyring credentials.
 
 use manta_app::ui::chrome::CornerExt as _;
@@ -117,9 +117,9 @@ pub struct BackupRestoreDialog {
     /// Of a key-value backup, once the whole file is checked.
     kv_file: Option<FileInfo>,
     kv_check: Option<AbortHandle>,
-    /// Of a key-value database, if it is known.
     /// The engine of the connection until the server has told its name.
     server_name: String,
+    /// Of a key-value database, if it is known.
     server_version: String,
     prod_confirm: Entity<InputState>,
     /// Tool detection & optional custom path.
