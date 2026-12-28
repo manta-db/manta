@@ -361,7 +361,7 @@ fn every_engine_has_brand_form_skill_url_and_safe_classifier() {
         let skill = render_skill(engine, db, AccessMode::ApprovalRequired);
         assert!(!skill.is_empty(), "{engine:?} empty skill output");
         assert!(
-            skill.contains(&format!("{engine:?}")),
+            skill.contains(&format!("- Engine: `{}`", spec.label)),
             "{engine:?} skill missing engine name"
         );
         assert!(
