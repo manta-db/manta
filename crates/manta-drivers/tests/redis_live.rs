@@ -1197,10 +1197,14 @@ async fn live_the_operations_that_the_server_lacks_are_known() {
 }
 
 /// KeyDB answers 0 to `UNLINK` and keeps the key while another client scans. With
-/// `lazyfree-lazy-user-del yes`, `DEL` does it too.
+/// `lazyfree-lazy-user-del yes`, `DEL` does it too. The scans disturb the other tests in the same way.
 #[tokio::test]
-#[ignore = "needs a live Redis"]
+#[ignore = "needs a live Redis for itself"]
 async fn live_a_delete_during_scans_is_saved_or_an_error() {
+    if std::env::var("MANTA_TEST_REDIS_ALONE").is_err() {
+        eprintln!("skipped: MANTA_TEST_REDIS_ALONE is not set");
+        return;
+    }
     let drv = connect().await;
     let prefix = unique_prefix();
     for chunk in (0..20_000).collect::<Vec<_>>().chunks(1000) {
