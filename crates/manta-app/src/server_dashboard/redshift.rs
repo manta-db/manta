@@ -379,6 +379,7 @@ mod tests {
                     can_create_db: false,
                     can_create_role: false,
                     connection_limit: None,
+                    missing_on: 0,
                 })
                 .unwrap(),
         ] {
@@ -532,6 +533,7 @@ mod tests {
             can_create_db: false,
             can_create_role: false,
             connection_limit: None,
+            missing_on: 0,
         };
         assert_eq!(
             REDSHIFT_DASHBOARD

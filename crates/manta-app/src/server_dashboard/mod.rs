@@ -484,6 +484,15 @@ pub fn format_maintenance_output(
         .map_or_else(Vec::new, |d| d.format_output(op, result))
 }
 
+/// The title and the lines for the answer to a command that runs in the background. The answer of a
+/// single server is the title. `lines`: from [`format_maintenance_output`].
+pub fn background_reply(lines: Vec<String>) -> (String, Vec<String>) {
+    match lines.len() {
+        0 | 1 => (lines.concat(), Vec::new()),
+        nodes => (format!("{nodes} nodes answered"), lines),
+    }
+}
+
 /// Checks whether a maintenance operation is permitted under `access`.
 pub fn check_maintenance_access(access: AccessMode, op: MaintenanceOp) -> Result<(), &'static str> {
     if access == AccessMode::ReadOnly && !op.is_read_only() {
@@ -581,6 +590,8 @@ pub struct ServerRole {
     pub can_create_db: bool,
     pub can_create_role: bool,
     pub connection_limit: Option<i64>,
+    /// On how many nodes of a cluster this user does not exist.
+    pub missing_on: usize,
 }
 
 impl ServerRole {
@@ -663,6 +674,7 @@ pub(super) fn parse_roles_with_default_login(
                 can_create_db,
                 can_create_role,
                 connection_limit,
+                missing_on: 0,
             })
         })
         .collect()
@@ -860,6 +872,21 @@ pub fn role_check_query(engine: EngineKind, role: &ServerRole) -> Option<String>
 /// Reads the reply to [`role_check_query`].
 pub fn role_exists(engine: EngineKind, result: &QueryResult) -> bool {
     dashboard_dialect(engine).as_supported().is_none_or(|d| d.role_exists(result))
+}
+
+/// Why nothing was changed, if [`role_exists`] is `false` for `result`.
+pub fn missing_role_text(engine: EngineKind, name: &str, result: &QueryResult) -> String {
+    let nodes = dashboard_dialect(engine)
+        .as_supported()
+        .map_or_else(Vec::new, |d| d.role_missing_on(result));
+    match nodes.is_empty() {
+        true => format!("{name} no longer exists. Nothing was changed."),
+        false => format!(
+            "{name} does not exist on {}, and the change would create it there. Nothing was \
+             changed.",
+            nodes.join(", ")
+        ),
+    }
 }
 
 /// Whether a grant or revoke can change what [`parse_roles`] returns.
@@ -1273,6 +1300,7 @@ mod tests {
             can_create_db: false,
             can_create_role: false,
             connection_limit: Some(-1),
+            missing_on: 0,
         };
         let col_grant = build_grant_sql(
             EngineKind::Postgres,
@@ -1298,6 +1326,7 @@ mod tests {
             can_create_db: false,
             can_create_role: false,
             connection_limit: None,
+            missing_on: 0,
         };
         let my_revoke = build_grant_sql(
             EngineKind::MySql,

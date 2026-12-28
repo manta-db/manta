@@ -617,6 +617,7 @@ mod tests {
             can_create_db: false,
             can_create_role: false,
             connection_limit: None,
+            missing_on: 0,
         };
         let grants_sql = CLICKHOUSE_DASHBOARD
             .role_grants_query(&role)

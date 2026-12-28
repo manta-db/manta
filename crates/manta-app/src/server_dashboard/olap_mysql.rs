@@ -410,6 +410,7 @@ impl DashboardDialect for OlapMySqlDashboard {
                     can_create_db: false,
                     can_create_role: false,
                     connection_limit: None,
+                    missing_on: 0,
                 })
             })
             .collect()
@@ -623,6 +624,7 @@ mod tests {
                 can_create_db: false,
                 can_create_role: false,
                 connection_limit: None,
+                missing_on: 0,
             };
             for sql in [
                 dash.sessions_query().unwrap(),
@@ -830,6 +832,7 @@ mod tests {
             can_create_db: false,
             can_create_role: false,
             connection_limit: None,
+            missing_on: 0,
         };
         // Doris: SELECT_PRIV, LOAD_PRIV, CREATE_PRIV, ALL, and `'user'@'host'` principals.
         assert!(

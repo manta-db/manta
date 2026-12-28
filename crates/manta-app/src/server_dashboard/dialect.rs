@@ -157,6 +157,11 @@ pub trait DashboardDialect: Send + Sync {
         true
     }
 
+    /// The nodes of a cluster without the role, if other nodes have it.
+    fn role_missing_on(&self, _result: &QueryResult) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Whether a grant or revoke can change what [`Self::parse_roles`] returns.
     fn grants_change_roles(&self) -> bool {
         false
@@ -496,6 +501,7 @@ mod tests {
             can_create_db: false,
             can_create_role: false,
             connection_limit: None,
+            missing_on: 0,
         };
         assert_eq!(
             maria

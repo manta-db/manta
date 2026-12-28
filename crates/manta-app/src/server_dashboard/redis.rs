@@ -490,14 +490,22 @@ impl DashboardDialect for RedisDashboard {
     /// Each user once, with the rights that every node of a cluster gives.
     fn parse_roles(&self, result: &QueryResult) -> Vec<ServerRole> {
         let mut roles: Vec<ServerRole> = Vec::new();
-        for role in result.rows.iter().filter_map(|row| parse_acl_user(row.get(1)?)) {
-            match roles.iter_mut().find(|known| known.name == role.name) {
-                Some(known) => {
-                    known.can_login &= role.can_login;
-                    known.is_superuser &= role.is_superuser;
+        let nodes = by_node(result);
+        let count = nodes.len();
+        for (_, users) in nodes {
+            for role in users.rows.iter().filter_map(|row| parse_acl_user(row.get(1)?)) {
+                match roles.iter_mut().find(|known| known.name == role.name) {
+                    Some(known) => {
+                        known.can_login &= role.can_login;
+                        known.is_superuser &= role.is_superuser;
+                        known.missing_on -= 1;
+                    }
+                    None => roles.push(ServerRole { missing_on: count - 1, ..role }),
                 }
-                None => roles.push(role),
             }
+        }
+        for role in roles.iter_mut().filter(|role| role.missing_on > 0) {
+            (role.can_login, role.is_superuser) = (false, false);
         }
         roles
     }
@@ -557,6 +565,15 @@ impl DashboardDialect for RedisDashboard {
     /// On every node: a change would create the user where it is missing.
     fn role_exists(&self, result: &QueryResult) -> bool {
         by_node(result).iter().all(|(_, reply)| role_rights(reply).is_some())
+    }
+
+    fn role_missing_on(&self, result: &QueryResult) -> Vec<String> {
+        let (with, without): (Vec<_>, Vec<_>) =
+            by_node(result).into_iter().partition(|(_, reply)| role_rights(reply).is_some());
+        match with.is_empty() {
+            true => Vec::new(),
+            false => without.into_iter().filter_map(|(node, _)| node).collect(),
+        }
     }
 
     fn grants_change_roles(&self) -> bool {
@@ -628,10 +645,10 @@ mod tests {
 
     use super::*;
     use crate::server_dashboard::{
-        build_grant_sql, build_maintenance_sql, build_session_action_sql, check_grant_access,
-        check_maintenance_access, check_session_action, connected_user_query, grant_warning,
-        grants_change_roles, metrics_row_limit, parse_connected_user, role_check_query, role_exists,
-        session_action_problem, users_error,
+        background_reply, build_grant_sql, build_maintenance_sql, build_session_action_sql,
+        check_grant_access, check_maintenance_access, check_session_action, connected_user_query,
+        grant_warning, grants_change_roles, metrics_row_limit, missing_role_text,
+        parse_connected_user, role_check_query, role_exists, session_action_problem, users_error,
     };
 
     const ENGINE: EngineKind = EngineKind::Redis;
@@ -801,6 +818,9 @@ Replication connected_slaves 2";
         let reply = cluster(&[started("h1:1"), started("h2:2")]);
         let lines = REDIS_DASHBOARD.format_output(MaintenanceOp::RedisBgSave, &reply);
         assert_eq!(lines[1], "h2:2: Background saving started");
+        assert_eq!(background_reply(lines.clone()), ("2 nodes answered".into(), lines));
+        let single = vec!["Background saving started".to_string()];
+        assert_eq!(background_reply(single.clone()), (single[0].clone(), Vec::new()));
 
         let entry = json!([1, 1_700_000_000, 12, ["GET", "k"], "10.0.0.1:5", "app"]);
         let log = |node| (node, list(vec![Value::Json(entry.clone())]));
@@ -826,6 +846,15 @@ Replication connected_slaves 2";
         let shown: Vec<_> =
             roles.iter().map(|r| (&*r.name, r.can_login, r.is_superuser)).collect();
         assert_eq!(shown, [("default", true, true), ("bob", false, false)]);
+        assert!(roles.iter().all(|role| role.missing_on == 0));
+        // Only the first node knows this one, so it does not have these rights everywhere.
+        let nodes = [
+            ("h1:1", acl(&["user default on ~* +@all", "user eve on ~* +@all"])),
+            ("h2:2", acl(&["user default on ~* +@all"])),
+        ];
+        let roles = REDIS_DASHBOARD.parse_roles(&cluster(&nodes));
+        assert_eq!((roles[0].missing_on, roles[1].missing_on), (0, 1));
+        assert!(!roles[1].can_login && !roles[1].is_superuser);
 
         let user = |commands: &str| {
             list(vec![text("flags"), Value::Json(json!(["on"])), text("commands"), text(commands)])
@@ -837,11 +866,16 @@ Replication connected_slaves 2";
         // A change would create the user on the second node.
         let half = cluster(&[("h1:1", user("+get")), ("h2:2", gone())]);
         assert!(!REDIS_DASHBOARD.role_exists(&half));
+        let why = missing_role_text(ENGINE, "bob", &half);
+        assert!(why.starts_with("bob does not exist on h2:2, and"), "{why}");
+        let single = missing_role_text(ENGINE, "bob", &gone());
+        assert_eq!(single, "bob no longer exists. Nothing was changed.");
         let lines = REDIS_DASHBOARD.parse_role_grants(&half);
         assert!(lines[0].contains("do not agree"), "{lines:?}");
         assert_eq!(lines[4..], ["On h2:2:", "This user does not exist."]);
         let none = cluster(&[("h1:1", gone()), ("h2:2", gone())]);
         assert_eq!(REDIS_DASHBOARD.parse_role_grants(&none), ["This user no longer exists."]);
+        assert_eq!(missing_role_text(ENGINE, "bob", &none), single);
     }
 
     #[test]

@@ -25,11 +25,13 @@ use manta_app::grid::row_is_zebra;
 use manta_app::server_dashboard::{
     DashboardSubTab, GrantAction, GrantScopeKind, MaintenanceOp, MaintenanceScope, OpScopeKind,
     Privilege, ServerMetrics, ServerRole, ServerSession, SessionAction, available_ops,
-    available_privileges, build_grant_sql, build_maintenance_sql, build_session_action_sql,
+    available_privileges, background_reply, build_grant_sql, build_maintenance_sql,
+    build_session_action_sql,
     check_grant_access, check_maintenance_access, check_session_action, connected_user_query,
     cut_sessions, default_sub_tab, fallback_roles_query, filter_sessions, format_duration,
     format_maintenance_output, format_uptime, grant_note, grant_warning, grants_change_roles,
-    metrics_query, metrics_row_limit, optional_status_query, parse_connected_user, parse_metrics,
+    metrics_query, metrics_row_limit, missing_role_text, optional_status_query,
+    parse_connected_user, parse_metrics,
     parse_role_grants, parse_roles, parse_sessions, preview_sql, prune_privileges_for_scope,
     role_check_query, role_exists, role_grants_query, roles_query, session_action_problem,
     sessions_query, users_error,
@@ -47,6 +49,7 @@ use manta_app::ui::theme_runtime::{
 use manta_app::ui::tokens::{Palette, TypeRole};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{DataModel, DriverProvider as _};
+use manta_core::keyvalue::MAYBE_SAVED;
 use manta_drivers::manager::ConnectionManager;
 use tokio::runtime::Handle;
 
@@ -739,7 +742,9 @@ impl ServerDashboardView {
                 let res = driver.execute_write(&db, &sql).await?;
                 if op.runs_in_background() {
                     // The server's own words: it says whether the work started or has to wait.
-                    reply = Some(format_maintenance_output(engine, op, &res).join(" "));
+                    let (title, lines) =
+                        background_reply(format_maintenance_output(engine, op, &res));
+                    (reply, rows) = (Some(title), lines);
                 }
             }
             let title = reply
@@ -948,13 +953,14 @@ impl ServerDashboardView {
         let sql_run = sql.clone();
         let job = self.runtime.spawn(async move {
             let driver = manager.driver(&conn).await?;
-            if let Some(check) = check
-                && !role_exists(engine, &driver.execute_read(&db, &check, None).await?)
-            {
-                return Ok(false);
+            if let Some(check) = check {
+                let reply = driver.execute_read(&db, &check, None).await?;
+                if !role_exists(engine, &reply) {
+                    return Ok(Some(missing_role_text(engine, &role_name, &reply)));
+                }
             }
             driver.execute_write(&db, &sql_run).await?;
-            Ok::<_, LoadError>(true)
+            Ok::<_, LoadError>(None)
         });
         self.grant_exec_task = cx.spawn(async move |this, cx| {
             let res = job
@@ -963,12 +969,9 @@ impl ServerDashboardView {
             this.update(cx, |view, cx| {
                 view.grant_busy = false;
                 match res {
-                    Ok(changed) => {
-                        let status = if changed {
-                            (true, format!("Executed: {sql}"))
-                        } else {
-                            (false, format!("{role_name} no longer exists. Nothing was changed."))
-                        };
+                    Ok(refused) => {
+                        let changed = refused.is_none();
+                        let status = (changed, refused.unwrap_or(format!("Executed: {sql}")));
                         view.grant_status = Some(status.clone());
                         if !changed || grants_change_roles(engine) {
                             view.load_roles(Some(status), cx);
@@ -976,7 +979,14 @@ impl ServerDashboardView {
                             view.refresh_role_grants(&role, cx);
                         }
                     }
-                    Err(e) => view.grant_status = Some((false, e.to_string())),
+                    Err(e) => {
+                        let status = (false, e.to_string());
+                        view.grant_status = Some(status.clone());
+                        // It worked on some nodes of a cluster, or nobody knows.
+                        if status.1.contains(MAYBE_SAVED) && grants_change_roles(engine) {
+                            view.load_roles(Some(status), cx);
+                        }
+                    }
                 }
                 cx.notify();
             })
@@ -2040,7 +2050,16 @@ impl ServerDashboardView {
                                         with_alpha(p.danger, 0.14),
                                     ))
                                 })
-                                .when(!role.can_login, |d| {
+                                .when(role.missing_on > 0, |d| {
+                                    let nodes = if role.missing_on == 1 { "node" } else { "nodes" };
+                                    d.child(pill(
+                                        format!("Missing on {} {nodes}", role.missing_on),
+                                        None,
+                                        p.warning,
+                                        with_alpha(p.warning, 0.14),
+                                    ))
+                                })
+                                .when(!role.can_login && role.missing_on == 0, |d| {
                                     d.child(pill(
                                         if key_value { "OFF" } else { "ROLE" },
                                         None,

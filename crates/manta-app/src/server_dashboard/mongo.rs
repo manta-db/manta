@@ -479,6 +479,7 @@ impl DashboardDialect for MongoDashboard {
                     can_create_db,
                     can_create_role,
                     connection_limit: None,
+                    missing_on: 0,
                 })
             })
             .collect();
