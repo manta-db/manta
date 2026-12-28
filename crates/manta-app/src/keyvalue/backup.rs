@@ -1682,7 +1682,8 @@ mod tests {
         let out = folder.0.path().join("none/db0.mkv.gz");
         let (progress, cancel) = (BackupProgress::new(), AtomicBool::new(false));
         let result = run_kv_backup(&Server::many(1), "db0", &out, &progress, &cancel).await;
-        assert!(result.unwrap_err().to_string().contains("os error 2"));
+        // Linux and macOS say 2 for a missing folder, Windows says 3.
+        assert!(result.unwrap_err().to_string().contains("os error"));
         assert!(!out.parent().unwrap().exists());
     }
 
