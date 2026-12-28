@@ -67,6 +67,8 @@ pub enum Outcome {
     Rows(u64),
     /// A write affecting this many rows.
     Affected(u64),
+    /// A write that changed nobody knows how much.
+    Done,
     /// An Explain that showed a plan.
     Plan,
     /// The run failed with this message (kept whole).

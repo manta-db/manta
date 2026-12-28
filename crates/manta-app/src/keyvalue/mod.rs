@@ -384,11 +384,14 @@ pub fn flush_history(database: &str, keys: Option<u64>, lost: bool) -> String {
     }
 }
 
-/// How many keys a flush deleted that did not end well. A single server deletes all or none, but
+/// What a flush that did not end well can have done. A single server deletes all or none, but
 /// the nodes of a cluster can differ.
 pub fn flush_unknown(keys: Option<u64>) -> String {
-    let of = keys.map_or(String::new(), |keys| format!(" of {}", thousands(keys)));
-    format!("At least 0{of} keys were deleted.")
+    match keys {
+        Some(1) => "The key may be deleted.".into(),
+        Some(keys) => format!("Some or all of the {} keys may be deleted.", thousands(keys)),
+        None => "Some or all keys may be deleted.".into(),
+    }
 }
 
 /// A pattern that matches like `MATCH` on the server, byte by byte.
@@ -538,7 +541,7 @@ mod tests {
     use manta_core::driver::{
         CellEdit, DriverCapabilities, DriverRegistry, PageRequest, SchemaSummary,
     };
-    use manta_core::keyvalue::{KvKeyInfo, KvScanPage, partly_deleted};
+    use manta_core::keyvalue::{KvKeyChange, KvKeyInfo, KvOp, KvScanPage, partly_deleted};
     use manta_drivers::ssh::SshTunnelManager;
     use manta_drivers::store::{ConnectionStore, InMemorySecretStore};
 
@@ -1195,10 +1198,21 @@ mod tests {
             assert_eq!(parse_cli_tokens(&entry).unwrap()[0], "#", "no server has this command");
             assert_eq!(rerun_start(Source::Query, EngineKind::Redis, &entry), None, "{entry}");
         }
+        // A save is many commands, and one with `<6 bytes>` could run and write that.
+        let ops = ["a", "b\nFLUSHALL"].map(|text| KvOp::ListPush { value: bytes(text), front: false });
+        let change = KvKeyChange { key: bytes("k\nx"), expected: None, ops: ops.into() };
+        let entry = change.summary_lines("UNLINK").join("\n");
+        assert_eq!(entry.lines().count(), 2, "{entry}");
+        for line in entry.lines() {
+            assert_eq!(parse_cli_tokens(line).unwrap()[0], "#", "{line}");
+        }
+        assert_eq!(rerun_start(Source::Query, EngineKind::Redis, &entry), None, "{entry}");
         assert_eq!(
             flush_history("db1", Some(1_234), true),
-            "# Flush of db1, result unknown. At least 0 of 1,234 keys were deleted."
+            "# Flush of db1, result unknown. Some or all of the 1,234 keys may be deleted."
         );
+        assert_eq!(flush_unknown(None), "Some or all keys may be deleted.");
+        assert_eq!(flush_unknown(Some(1)), "The key may be deleted.");
     }
 
     #[test]

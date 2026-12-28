@@ -80,8 +80,14 @@ impl Writer {
                 ))
             },
             move |outcome| {
-                let sql = summary.get().filter(|_| *outcome == Ok(KvApplyOutcome::Applied))?;
-                Some((sql.clone(), Outcome::Affected(count)))
+                let result = match outcome {
+                    Ok(KvApplyOutcome::Applied) => Outcome::Affected(count),
+                    Err(error) if error.contains(MAYBE_SAVED) => {
+                        Outcome::Error("The result is unknown.".into())
+                    }
+                    _ => return None,
+                };
+                Some((summary.get()?.clone(), result))
             },
             cx,
         )
@@ -159,7 +165,7 @@ impl Writer {
             move |result| match result {
                 Ok(()) => Some((
                     flush_history(&name, keys, false),
-                    Outcome::Affected(keys.unwrap_or(0)),
+                    keys.map_or(Outcome::Done, Outcome::Affected),
                 )),
                 Err(error) if error.contains(MAYBE_SAVED) => Some((
                     flush_history(&name, keys, true),
@@ -235,13 +241,9 @@ async fn send(
     summary: Arc<OnceLock<String>>,
 ) -> Result<KvApplyOutcome, String> {
     let driver = driver_for(&manager, &edited).await?;
-    check(&store, &edited, false).map_err(|why| format!("{why} Nothing was saved."))?;
-    let outcome = driver
-        .kv_apply(&database, change.clone())
-        .await
-        .map_err(|e| e.to_string())?;
-    // The driver knows it by now if the change deletes the key.
+    // Before the write: afterwards a lost connection would delay the answer.
     let delete_command = driver.kv_capabilities().await.map_or("UNLINK", |c| c.delete_command());
     summary.set(change.summary_lines(delete_command).join("\n")).ok();
-    Ok(outcome)
+    check(&store, &edited, false).map_err(|why| format!("{why} Nothing was saved."))?;
+    driver.kv_apply(&database, change).await.map_err(|e| e.to_string())
 }

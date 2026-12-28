@@ -76,6 +76,7 @@ pub fn outcome_text(outcome: &Outcome) -> String {
         Outcome::Rows(1) => "1 row".into(),
         Outcome::Rows(n) => format!("{n} rows"),
         Outcome::Affected(n) => format!("{n} affected"),
+        Outcome::Done => "done".into(),
         Outcome::Plan => "plan".into(),
         Outcome::Error(message) => message
             .lines()
@@ -221,6 +222,7 @@ mod tests {
         assert_eq!(outcome_text(&Outcome::Rows(1)), "1 row");
         assert_eq!(outcome_text(&Outcome::Rows(12)), "12 rows");
         assert_eq!(outcome_text(&Outcome::Affected(1)), "1 affected");
+        assert_eq!(outcome_text(&Outcome::Done), "done");
         assert_eq!(outcome_text(&Outcome::Plan), "plan");
         assert_eq!(
             outcome_text(&Outcome::Error(

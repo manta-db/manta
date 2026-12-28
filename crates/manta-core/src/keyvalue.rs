@@ -513,9 +513,12 @@ impl KvKeyChange {
     }
 
     /// [`Self::preview_lines`] without values or members, for the run history. `delete_command`: see
-    /// [`KvCapabilities::delete_command`].
+    /// [`KvCapabilities::delete_command`]. No server has a command `#`, so running a line again
+    /// does not write `<6 bytes>`.
     pub fn summary_lines(&self, delete_command: &str) -> Vec<String> {
-        self.lines(delete_command, |v| format!("<{} bytes>", v.0.len()))
+        let mut lines = self.lines(delete_command, |v| format!("<{} bytes>", v.0.len()));
+        lines.iter_mut().for_each(|line| line.insert_str(0, "# "));
+        lines
     }
 
     fn lines(&self, delete_command: &str, data: impl Fn(&KvBytes) -> String) -> Vec<String> {
@@ -905,9 +908,9 @@ mod tests {
             rewrite_aof: true,
         };
         let change = change("k", vec![KvOp::DeleteKey]);
-        assert_eq!(change.summary_lines(server.delete_command()), ["DEL k"]);
+        assert_eq!(change.summary_lines(server.delete_command()), ["# DEL k"]);
         server.unlink = true;
-        assert_eq!(change.summary_lines(server.delete_command()), ["UNLINK k"]);
+        assert_eq!(change.summary_lines(server.delete_command()), ["# UNLINK k"]);
     }
 
     #[test]
@@ -920,7 +923,7 @@ mod tests {
                 new: bytes("a@x.com"),
             }],
         );
-        assert_eq!(change.summary_lines("UNLINK"), ["HSET user:42 email <7 bytes>"]);
+        assert_eq!(change.summary_lines("UNLINK"), ["# HSET user:42 email <7 bytes>"]);
     }
 
     #[test]
@@ -984,19 +987,19 @@ mod tests {
         assert_eq!(
             change.summary_lines("UNLINK"),
             [
-                r#"LSET "my key" 3 <6 bytes>"#,
-                r#"JSON.SET "my key" $ <8 bytes>"#,
-                r#"SET "my key" <6 bytes>"#,
-                r#"LSET "my key" 4 __manta_deleted__"#,
-                r#"SREM "my key" <6 bytes>"#,
-                r#"ZREM "my key" <6 bytes>"#,
-                r#"XDEL "my key" 1-0"#,
-                r#"LREM "my key" 0 __manta_deleted__"#,
-                r#"LPUSH "my key" <6 bytes>"#,
-                r#"SADD "my key" <6 bytes>"#,
-                r#"ZADD "my key" 1.5 <6 bytes>"#,
-                r#"XADD "my key" * user <6 bytes>"#,
-                r#"PERSIST "my key""#,
+                r#"# LSET "my key" 3 <6 bytes>"#,
+                r#"# JSON.SET "my key" $ <8 bytes>"#,
+                r#"# SET "my key" <6 bytes>"#,
+                r#"# LSET "my key" 4 __manta_deleted__"#,
+                r#"# SREM "my key" <6 bytes>"#,
+                r#"# ZREM "my key" <6 bytes>"#,
+                r#"# XDEL "my key" 1-0"#,
+                r#"# LREM "my key" 0 __manta_deleted__"#,
+                r#"# LPUSH "my key" <6 bytes>"#,
+                r#"# SADD "my key" <6 bytes>"#,
+                r#"# ZADD "my key" 1.5 <6 bytes>"#,
+                r#"# XADD "my key" * user <6 bytes>"#,
+                r#"# PERSIST "my key""#,
             ]
         );
     }
