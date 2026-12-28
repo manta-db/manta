@@ -1463,7 +1463,16 @@ fn scan_all(prefix: &str, cursor: Option<String>) -> KvScanRequest {
 
 /// The names that a complete scan finds, with repeated ones, and how often it started again.
 async fn scan_names(drv: &RedisDriver, prefix: &str) -> (Vec<KvBytes>, usize) {
-    let (mut names, mut cursor, mut restarts) = (Vec::new(), None, 0);
+    scan_names_from(drv, prefix, None).await
+}
+
+/// Like [`scan_names`], but goes on at `cursor`.
+async fn scan_names_from(
+    drv: &RedisDriver,
+    prefix: &str,
+    mut cursor: Option<String>,
+) -> (Vec<KvBytes>, usize) {
+    let (mut names, mut restarts) = (Vec::new(), 0);
     loop {
         let page = drv.kv_scan("db0", scan_all(prefix, cursor)).await.unwrap();
         if page.restart {
@@ -1617,6 +1626,42 @@ async fn live_cluster_commands_reach_the_right_nodes() {
     assert_eq!(delete_all(&drv, &prefix).await + delete_all(&drv, &format!("{{{prefix}")).await, 102);
 }
 
+/// A primary: address, ID, and a driver for this node alone.
+type Primary = ((String, u16), String, RedisDriver);
+
+/// Moves the first `limit` keys that `source` holds in `slot`, and returns their names. The slot can
+/// also hold keys of other tests.
+async fn migrate(source: &RedisDriver, slot: &str, to: &Primary, limit: usize) -> Vec<String> {
+    let keys = run_db0(source, &format!("CLUSTER GETKEYSINSLOT {slot} {limit}")).await.unwrap();
+    let keys: Vec<String> = keys.iter().map(|row| row.last().unwrap().to_string()).collect();
+    if !keys.is_empty() {
+        let (host, port) = &to.0;
+        let line = format!("MIGRATE {host} {port} \"\" 0 5000 KEYS {}", keys.join(" "));
+        run_db0(source, &line).await.unwrap();
+    }
+    keys
+}
+
+/// Gives `slot` to the primary `to`, with all keys that others still hold.
+async fn hand_over(primaries: &[Primary], slot: &str, to: usize) {
+    let target = &primaries[to];
+    // After half a move back, the target sends clients to the other node.
+    run_db0(&target.2, &format!("CLUSTER SETSLOT {slot} STABLE")).await.unwrap();
+    let others = || primaries.iter().filter(|node| node.1 != target.1);
+    for (_, id, source) in others() {
+        // Refused if the slot is its own already.
+        let _ = run_db0(&target.2, &format!("CLUSTER SETSLOT {slot} IMPORTING {id}")).await;
+        while !migrate(source, slot, target, 1_000).await.is_empty() {}
+    }
+    for (.., node) in std::iter::once(target).chain(others()) {
+        run_db0(node, &format!("CLUSTER SETSLOT {slot} NODE {}", target.1)).await.unwrap();
+    }
+    // A node that imported the slot goes on waiting for it.
+    for (.., node) in others() {
+        run_db0(node, &format!("CLUSTER SETSLOT {slot} STABLE")).await.unwrap();
+    }
+}
+
 /// Moves one slot with keys from its node to another one, and back.
 #[tokio::test]
 #[ignore = "needs Redis Cluster"]
@@ -1629,8 +1674,7 @@ async fn live_cluster_slot_moves_while_a_scan_runs() {
     fill(&drv, &tagged, 300).await;
     let slot = one_db0(&drv, &format!("CLUSTER KEYSLOT {tagged}")).await.to_string();
 
-    // The primaries, each with a connection of its own: address, ID and driver.
-    let mut primaries = Vec::new();
+    let mut primaries: Vec<Primary> = Vec::new();
     let view = connect_to(("127.0.0.1".into(), 17000), None).await;
     let nodes = one_db0(&view, "CLUSTER NODES").await.to_string();
     for line in nodes.lines().filter(|line| line.contains("master") && line.contains('-')) {
@@ -1649,59 +1693,72 @@ async fn live_cluster_slot_moves_while_a_scan_runs() {
         }
         owner.expect("an owner")
     };
-    let primary = drv.kv_primary("db0").await.unwrap();
 
+    let test = move_a_slot_and_back(&drv, &primaries, owner, &slot, &prefix, &tagged);
+    let test = futures_util::FutureExt::catch_unwind(AssertUnwindSafe(test));
+    if let Err(panic) = test.await {
+        // The next run needs a cluster without a half moved slot.
+        hand_over(&primaries, &slot, owner).await;
+        resume_unwind(panic);
+    }
+    assert_eq!(delete_all(&drv, &tagged).await, 300);
+    assert_eq!(delete_all(&drv, &prefix).await, 3_000);
+}
+
+async fn move_a_slot_and_back(
+    drv: &RedisDriver,
+    primaries: &[Primary],
+    owner: usize,
+    slot: &str,
+    prefix: &str,
+    tagged: &str,
+) {
+    let primary = drv.kv_primary("db0").await.unwrap();
     for (from, to) in [(owner, (owner + 1) % 3), ((owner + 1) % 3, owner)] {
-        let ((_, from_id, source), (address, to_id, target)) = (&primaries[from], &primaries[to]);
-        let first = drv.kv_scan("db0", scan_all(&prefix, None)).await.unwrap();
+        let ((_, from_id, source), (_, to_id, target)) = (&primaries[from], &primaries[to]);
+        let first = drv.kv_scan("db0", scan_all(prefix, None)).await.unwrap();
         run_db0(target, &format!("CLUSTER SETSLOT {slot} IMPORTING {from_id}")).await.unwrap();
         run_db0(source, &format!("CLUSTER SETSLOT {slot} MIGRATING {to_id}")).await.unwrap();
-        // Half of the keys have moved.
-        let migrate = async |keys: std::ops::Range<usize>| {
-            let keys: Vec<String> = keys.map(|n| format!("{tagged}{n}")).collect();
-            let keys = keys.join(" ");
-            let (host, port) = address;
-            let line = format!("MIGRATE {host} {port} \"\" 0 5000 KEYS {keys}");
-            run_db0(source, &line).await.unwrap();
-        };
-        migrate(0..150).await;
-        for n in [3, 200] {
+        let moved = migrate(source, slot, &primaries[to], 150).await;
+        // One key at each node.
+        let name = |n: &usize| format!("{tagged}{n}");
+        let there = (0..300).find(|n| moved.contains(&name(n))).expect("a moved key");
+        let here = (0..300).find(|n| !moved.contains(&name(n))).expect("a key that stays");
+        for n in [there, here] {
             let value = drv.execute_read("db0", &format!("GET {tagged}{n}"), None).await.unwrap();
             assert_eq!(value.rows[0][0], text(&format!("v{n}")));
         }
-        let error = run_db0(&drv, &format!("SET {tagged}3 lost")).await.unwrap_err().to_string();
+        let error = run_db0(drv, &format!("SET {tagged}{there} lost")).await.unwrap_err().to_string();
         assert!(error.contains("Try again"), "{error}");
-        let keys = [3, 200].map(|n| bytes(&format!("{tagged}{n}")));
+        let keys = [there, here].map(|n| bytes(&name(&n)));
         assert_eq!(drv.kv_dump("db0", &keys).await.unwrap().len(), 2);
-        let ops = vec![set_string(Some("v3"), "lost")];
+        let ops = vec![set_string(Some(&format!("v{there}")), "lost")];
         let change = KvKeyChange { key: keys[0].clone(), expected: Some(KvType::String), ops };
         let error = drv.kv_apply("db0", change).await.unwrap_err().to_string();
         assert!(error.contains("Try again"), "{error}");
         // A whole scan finds every key in the middle of the move.
-        let (mut names, _) = scan_names(&drv, &tagged).await;
+        let (mut names, _) = scan_names(drv, tagged).await;
         names.sort();
         names.dedup();
         assert_eq!(names.len(), 300);
 
-        migrate(150..300).await;
-        for (.., node) in &primaries {
-            run_db0(node, &format!("CLUSTER SETSLOT {slot} NODE {to_id}")).await.unwrap();
-        }
-        // The scan from before the move cannot go on.
+        hand_over(primaries, slot, to).await;
+        // The scan from before the move cannot go on. It learns that from one of the two nodes, so
+        // maybe only on a later page.
         assert!(first.next_cursor.is_some());
-        let page = drv.kv_scan("db0", scan_all(&prefix, first.next_cursor)).await.unwrap();
-        assert!(page.restart, "{page:?}");
-        let (mut names, _) = scan_names(&drv, &prefix).await;
-        names.sort();
-        names.dedup();
-        assert_eq!(names.len(), 3_000);
-        assert_eq!(one_db0(&drv, &format!("GET {tagged}3")).await, text("v3"));
-        assert_eq!(run_db0(&drv, &format!("SET {tagged}3 v3")).await.unwrap().len(), 1);
+        let later = scan_names_from(drv, prefix, first.next_cursor).await;
+        assert!(later.1 > 0, "the scan did not start again");
+        for (mut names, _) in [later, scan_names(drv, prefix).await] {
+            names.sort();
+            names.dedup();
+            assert_eq!(names.len(), 3_000);
+        }
+        let key = name(&there);
+        assert_eq!(one_db0(drv, &format!("GET {key}")).await, text(&format!("v{there}")));
+        assert_eq!(run_db0(drv, &format!("SET {key} v{there}")).await.unwrap().len(), 1);
     }
     // No data was lost, so a restore may go on.
     assert_eq!(drv.kv_primary("db0").await.unwrap(), primary);
-    assert_eq!(delete_all(&drv, &tagged).await, 300);
-    assert_eq!(delete_all(&drv, &prefix).await, 3_000);
 }
 
 /// The replica of the first shard takes over during a restore, and gives its slots back.
