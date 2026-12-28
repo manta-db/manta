@@ -644,7 +644,7 @@ impl ConnectionConfig {
             KvTopology::Standalone => return problems,
             KvTopology::Cluster => {
                 if parse_db_index(self.default_database.as_deref().unwrap_or_default()) != 0 {
-                    problems.push(("database", format!("{label} has only database 0")));
+                    problems.push(("database", format!("Manta supports only database 0 of a {label}")));
                 }
             }
             KvTopology::Sentinel => {
@@ -1053,6 +1053,8 @@ mod tests {
                 assert_eq!(refused.is_some(), topology != KvTopology::Standalone, "{engine:?}");
             }
         }
+        let keydb = EngineKind::KeyDb.spec().kv_topologies;
+        assert_eq!(keydb, [KvTopology::Standalone, KvTopology::Sentinel]);
         assert_eq!(KvTopology::from_id("foo"), None);
     }
 

@@ -130,6 +130,23 @@ fn engine_for_scheme(base_scheme: &str) -> Option<EngineKind> {
 }
 
 pub fn parse_connection_url(text: &str) -> Result<UrlFill, UrlError> {
+    let fill = parse_url(text)?;
+    check_topology(&fill)?;
+    Ok(fill)
+}
+
+fn check_topology(fill: &UrlFill) -> Result<(), UrlError> {
+    if fill.redis_options.is_some() {
+        let mut form = ConnectionForm::new(fill.engine);
+        form.apply_url(fill);
+        if let Some((_, why)) = form.topology_problems(fill.engine.spec()).into_iter().next() {
+            return Err(UrlError::Invalid(why));
+        }
+    }
+    Ok(())
+}
+
+fn parse_url(text: &str) -> Result<UrlFill, UrlError> {
     let text = text.trim();
     // A JDBC URL is the plain URL behind a `jdbc:` prefix.
     let text = match text.get(..5) {
@@ -355,7 +372,7 @@ pub fn parse_connection_url(text: &str) -> Result<UrlFill, UrlError> {
             }),
         ),
     };
-    let fill = UrlFill {
+    Ok(UrlFill {
         engine,
         host,
         port,
@@ -371,15 +388,7 @@ pub fn parse_connection_url(text: &str) -> Result<UrlFill, UrlError> {
         mongo_replica_set,
         mongo_read_preference,
         redis_options,
-    };
-    if fill.redis_options.is_some() {
-        let mut form = ConnectionForm::new(engine);
-        form.apply_url(&fill);
-        if let Some((_, why)) = form.topology_problems(engine.spec()).into_iter().next() {
-            return Err(UrlError::Invalid(why));
-        }
-    }
-    Ok(fill)
+    })
 }
 
 /// Validates an extra `host[:port]` entry (including `[ipv6]:port`) from a multi-host URI.
@@ -596,7 +605,7 @@ pub fn copy_text(cfg: &ConnectionConfig) -> Option<String> {
 /// Parses `text` as a URL for the form's `engine`. MySQL and MariaDB accept each other's
 /// scheme, and so do the key-value engines; the fill then carries `engine`.
 pub fn parse_for_engine(text: &str, engine: EngineKind) -> Result<UrlFill, UrlError> {
-    let mut fill = parse_connection_url(text)?;
+    let mut fill = parse_url(text)?;
     let is_mysql_family = |e: EngineKind| {
         e.spec()
             .sql
@@ -608,6 +617,7 @@ pub fn parse_for_engine(text: &str, engine: EngineKind) -> Result<UrlFill, UrlEr
         return Err(UrlError::WrongEngine(engine));
     }
     fill.engine = engine;
+    check_topology(&fill)?;
     Ok(fill)
 }
 
@@ -1030,6 +1040,12 @@ mod tests {
             let error = parse_connection_url(url).err().expect(url).to_string();
             assert!(error.contains(part), "{error}");
         }
+        // It names the engine of the form and not the one of the scheme.
+        let url = "redis://h1/1?topology=cluster";
+        let error = parse_for_engine(url, EngineKind::Valkey).err().unwrap().to_string();
+        assert!(error.contains("Valkey Cluster") && error.contains("database 0"), "{error}");
+        let wrong = Some(UrlError::WrongEngine(EngineKind::Postgres));
+        assert_eq!(parse_for_engine(url, EngineKind::Postgres).err(), wrong);
         for node in ["u:secret@h2", "u:$secret@h2"] {
             let url = format!("redis://h1?topology=cluster&nodes={node}");
             let error = parse_connection_url(&url).err().expect(&url).to_string();
