@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use manta_core::connection::{
     AccessMode, ConnectionConfig, EngineKind, EngineOptions, HttpAuthMode, ResolvedSecrets,
 };
+use manta_core::driver::DataModel;
 use manta_core::keyvalue::KvTopology;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
@@ -40,6 +41,8 @@ pub enum ToolKind {
     MongoRestore,
     Mongosh,
     RedisCli,
+    ValkeyCli,
+    KeyDbCli,
 }
 
 fn is_mariadb_flavor(engine: EngineKind) -> bool {
@@ -75,6 +78,8 @@ impl ToolKind {
             (Self::MongoRestore, _) => "mongorestore",
             (Self::Mongosh, _) => "mongosh",
             (Self::RedisCli, _) => "redis-cli / valkey-cli",
+            (Self::ValkeyCli, _) => "valkey-cli / redis-cli",
+            (Self::KeyDbCli, _) => "keydb-cli / redis-cli",
         }
     }
 
@@ -123,8 +128,11 @@ impl ToolKind {
             (Self::Mongosh, _) => {
                 "Install MongoDB Shell (e.g. `brew install mongosh` or download from mongodb.com/try/download/shell) or set a custom binary path."
             }
-            (Self::RedisCli, _) => {
+            (Self::RedisCli | Self::ValkeyCli, _) => {
                 "Install `redis-cli` (e.g. `brew install redis` or `apt install redis-tools`) or `valkey-cli` (e.g. `dnf install valkey`)."
+            }
+            (Self::KeyDbCli, _) => {
+                "Install `keydb-cli`, which comes with KeyDB, or `redis-cli` (e.g. `brew install redis` or `apt install redis-tools`)."
             }
         }
     }
@@ -154,6 +162,8 @@ impl ToolKind {
             (Self::MongoRestore, _) => &["mongorestore"],
             (Self::Mongosh, _) => &["mongosh"],
             (Self::RedisCli, _) => &["redis-cli", "valkey-cli"],
+            (Self::ValkeyCli, _) => &["valkey-cli", "redis-cli"],
+            (Self::KeyDbCli, _) => &["keydb-cli", "redis-cli"],
         }
     }
 }
@@ -181,7 +191,7 @@ pub fn interactive_cli_launch_refusal(
     let Some(now) = now else {
         return Some("The connection was deleted.");
     };
-    if let Some(reason) = now.kv_topology().unsupported() {
+    if let Some(reason) = now.kv_topology().unsupported(now.engine.spec().kv_topologies) {
         return Some(reason);
     }
     let change = classify_change(built, now, false);
@@ -313,6 +323,27 @@ pub fn detect_tool(
         }
     }
     None
+}
+
+/// [`detect_tool`] for the CLI tab of `cfg`. When the CLI must check the server's name, one that can
+/// is taken before one that would be refused.
+pub fn detect_interactive_cli(cfg: &ConnectionConfig, kind: ToolKind) -> Option<ToolInfo> {
+    pick_interactive_cli(cfg, kind, |kind| detect_tool(cfg.engine, kind, None))
+}
+
+fn pick_interactive_cli(
+    cfg: &ConnectionConfig,
+    kind: ToolKind,
+    detect: impl Fn(ToolKind) -> Option<ToolInfo>,
+) -> Option<ToolInfo> {
+    let found = detect(kind)?;
+    let must_check = cfg.engine.spec().data_model == DataModel::KeyValue
+        && cfg.tls.enabled
+        && !cfg.tls.danger_accept_invalid_certs;
+    if must_check && !redis_cli_checks_host_name(&found) {
+        return detect(ToolKind::RedisCli).filter(redis_cli_checks_host_name).or(Some(found));
+    }
+    Some(found)
 }
 
 fn exe_name(base: &str) -> String {
@@ -1289,7 +1320,7 @@ pub(super) fn append_redis_connection(
         if !redis_cli_checks_host_name(tool) {
             return Err(format!(
                 "{} checks the server's certificate but not its host name, so it could send the password to another server. Install `redis-cli` 8.12 or later to use the CLI tab with this TLS connection.",
-                tool.version_line.as_deref().unwrap_or("This Redis CLI")
+                tool.version_line.as_deref().unwrap_or("This CLI")
             ));
         }
         // A build that cannot check the name refuses this option.
@@ -2648,6 +2679,32 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_cli_that_can_check_the_name_of_the_server_is_taken_first() {
+        let tool = |line: &str| ToolInfo {
+            path: line.split(' ').next().unwrap().into(),
+            version_line: Some(line.into()),
+            mysql_flavor: None,
+        };
+        let pick = |cfg: &ConnectionConfig, redis: Option<&str>| {
+            let detect = |kind| match kind {
+                ToolKind::RedisCli => redis.map(tool),
+                _ => Some(tool("valkey-cli 8.1.13")),
+            };
+            let found = pick_interactive_cli(cfg, ToolKind::ValkeyCli, detect).unwrap();
+            found.path.display().to_string()
+        };
+        let new = Some("redis-cli 8.12.0");
+        let mut cfg = ConnectionConfig::new("c", EngineKind::Valkey, EnvTag::Local);
+        assert_eq!(pick(&cfg, new), "valkey-cli");
+        cfg.tls.enabled = true;
+        assert_eq!(pick(&cfg, new), "redis-cli");
+        assert_eq!(pick(&cfg, Some("redis-cli 8.0.0")), "valkey-cli");
+        assert_eq!(pick(&cfg, None), "valkey-cli");
+        cfg.tls.danger_accept_invalid_certs = true;
+        assert_eq!(pick(&cfg, new), "valkey-cli");
     }
 
     #[test]

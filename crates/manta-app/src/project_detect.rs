@@ -1843,7 +1843,10 @@ datasource db {
             root.join(".env"),
             "MSSQL_URL=mssql://sa:pw@db.internal/app\n\
              CH_URL=clickhouse://ch@analytics.internal/events\n\
-             DUCK_URL=duckdb:./warehouse.duckdb\n",
+             DUCK_URL=duckdb:./warehouse.duckdb\n\
+             CACHE_URL=valkey://cache.internal/0\n\
+             QUEUE_URL=keydb://queue.internal/0\n\
+             FLY_URL=dragonfly://fly.internal/0\n",
         )
         .unwrap();
 
@@ -1861,6 +1864,11 @@ datasource db {
             .find(|c| c.config.engine == EngineKind::ClickHouse)
             .expect("ClickHouse URL detected");
         assert_eq!(ch.config.port, Some(8123));
+
+        for engine in [EngineKind::Valkey, EngineKind::KeyDb, EngineKind::Dragonfly] {
+            let found = report.candidates.iter().find(|c| c.config.engine == engine);
+            assert_eq!(found.and_then(|c| c.config.port), Some(6379), "{engine:?}");
+        }
 
         let dk = report
             .candidates

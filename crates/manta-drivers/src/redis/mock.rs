@@ -348,7 +348,7 @@ fn mock_reply(store: &mut Store, db: u32, toks: &[String]) -> Vec<u8> {
         "INFO" => bulk(b"# Server\r\nredis_version:8.0.1\r\nos:Linux: x\r\n\r\n# Keyspace\r\ndb0:keys=3\r\n"),
         "COMMAND" => {
             let known = |name: &[u8]| bulk_array(&[name]);
-            array(&[known(b"acl"), known(b"hpttl"), b"*-1\r\n".to_vec(), known(b"memory")])
+            array(&[known(b"acl"), known(b"hpttl"), b"*-1\r\n".to_vec(), known(b"memory"), known(b"httl"), b"*-1\r\n".to_vec()])
         }
         "SCAN" => {
             let pat = toks.get(3).map(String::as_str).unwrap_or("*");
@@ -394,6 +394,7 @@ fn mock_reply(store: &mut Store, db: u32, toks: &[String]) -> Vec<u8> {
         "OBJECT" => bulk(b"raw"),
         "MEMORY" => b":64\r\n".to_vec(),
         "HPTTL" => array(&vec![b":5000\r\n".to_vec(); toks.len() - 4]),
+        "HTTL" => array(&vec![b":5\r\n".to_vec(); toks.len() - 4]),
         "HSCAN" => scan_reply(0, &[b"name", b"bob"]),
         "SSCAN" => scan_reply(0, &[b"a", b"b"]),
         "ZSCAN" => scan_reply(0, &[b"a", b"1"]),
@@ -445,7 +446,7 @@ fn mock_reply(store: &mut Store, db: u32, toks: &[String]) -> Vec<u8> {
             }
             b":1\r\n".to_vec()
         }
-        "HPEXPIRE" => b"*1\r\n:1\r\n".to_vec(),
+        "HPEXPIRE" | "HEXPIRE" => b"*1\r\n:1\r\n".to_vec(),
         "TIME" => bulk_array(&[b"1000", b"500000"]),
         "RENAMENX" => {
             let entry = store.remove(&k).expect("the key exists");

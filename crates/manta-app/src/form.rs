@@ -19,7 +19,7 @@ use manta_core::engine_spec::{
     CloudAuthModeSpec, CloudFieldKind, CloudFieldSpec, CloudFormSpec, ConnectionFormKind,
     EngineCategory, EngineOptionsKind, EngineSpec, ExtraFieldSpec,
 };
-use manta_core::keyvalue::{KvTopology, SUPPORTED_TOPOLOGIES, parse_node};
+use manta_core::keyvalue::{KvTopology, parse_node};
 use manta_drivers::oauth::{OAuthProviderConfig, SnowflakeExternalBrowserConfig};
 use manta_drivers::store::{SecretEdit, SecretEdits};
 
@@ -1121,9 +1121,10 @@ impl ConnectionForm {
     /// Whether the form shows `field`. A hidden field keeps its value.
     pub fn shows_extra_field(&self, field: &ExtraFieldSpec) -> bool {
         let topology = self.kv_topology();
-        let supported = topology.unsupported().is_none();
+        let offered = self.engine.spec().kv_topologies;
+        let supported = topology.unsupported(offered).is_none();
         match field.id {
-            "topology" => SUPPORTED_TOPOLOGIES.len() > 1,
+            "topology" => offered.len() > 1 || !supported,
             "extra_nodes" => supported && topology != KvTopology::Standalone,
             "sentinel_master" | "sentinel_uses_auth" => {
                 supported && topology == KvTopology::Sentinel
@@ -1134,19 +1135,21 @@ impl ConnectionForm {
 
     /// The values of a `Select` field that the form offers.
     pub fn offered_values(
+        &self,
         id: &str,
         values: &[(&'static str, &'static str)],
     ) -> Vec<(&'static str, &'static str)> {
+        let topologies = self.engine.spec().kv_topologies;
         let offered = |value: &str| {
             let topology = KvTopology::from_id(value).filter(|_| id == "topology");
-            topology.is_none_or(|topology| topology.unsupported().is_none())
+            topology.is_none_or(|topology| topology.unsupported(topologies).is_none())
         };
         values.iter().copied().filter(|(value, _)| offered(value)).collect()
     }
 
     /// Says that Manta cannot connect to this kind of server.
     pub fn topology_notice(&self) -> Option<String> {
-        let why = self.kv_topology().unsupported()?;
+        let why = self.kv_topology().unsupported(self.engine.spec().kv_topologies)?;
         Some(format!("{why} You can save the connection, and its settings are kept."))
     }
 
@@ -2499,6 +2502,7 @@ mod tests {
             sql: None,
             server_extra_fields: &[],
             options_kind,
+            kv_topologies: &[],
             features: EngineFeatures {
                 supports_ddl_editor: false,
                 supports_schema_sync: false,
@@ -4180,7 +4184,7 @@ mod tests {
         let CloudFieldKind::Select(values) = spec.server_extra_fields[0].kind else {
             panic!("the topology is not a choice");
         };
-        let offered = ConnectionForm::offered_values("topology", values);
+        let offered = redis_form(&[]).offered_values("topology", values);
         let all = [("standalone", "Standalone"), ("cluster", "Cluster"), ("sentinel", "Sentinel")];
         assert_eq!(offered, all);
         let mongo = ConnectionForm::new(EngineKind::MongoDb);

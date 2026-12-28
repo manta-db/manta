@@ -13,7 +13,7 @@ use super::mongo::MONGO_DASHBOARD;
 use super::mysql::{MARIADB_DASHBOARD, MYSQL_DASHBOARD};
 use super::olap_mysql::{DORIS_DASHBOARD, STARROCKS_DASHBOARD};
 use super::postgres::POSTGRES_DASHBOARD;
-use super::redis::REDIS_DASHBOARD;
+use super::redis::{DRAGONFLY_DASHBOARD, KEYDB_DASHBOARD, REDIS_DASHBOARD, VALKEY_DASHBOARD};
 use super::redshift::REDSHIFT_DASHBOARD;
 use super::snowflake::SNOWFLAKE_DASHBOARD;
 use super::sqlite::SQLITE_DASHBOARD;
@@ -226,6 +226,9 @@ pub fn dashboard_dialect(engine: EngineKind) -> DialectSupport<dyn DashboardDial
         ),
         EngineKind::MongoDb => DialectSupport::Supported(&MONGO_DASHBOARD),
         EngineKind::Redis => DialectSupport::Supported(&REDIS_DASHBOARD),
+        EngineKind::Valkey => DialectSupport::Supported(&VALKEY_DASHBOARD),
+        EngineKind::KeyDb => DialectSupport::Supported(&KEYDB_DASHBOARD),
+        EngineKind::Dragonfly => DialectSupport::Supported(&DRAGONFLY_DASHBOARD),
     }
 }
 

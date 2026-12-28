@@ -2,7 +2,7 @@
 //! the brand colour, or a multi-colour logo on a dark tile. Each brand sits
 //! behind one table entry. Sources and terms: `assets/brand/NOTICE.md`.
 //!
-//! MS SQL keeps the letters fallback (no clean logo source). Aider and Devin keep
+//! MS SQL and the engines related to Redis keep the letters fallback (no clean logo source). Aider and Devin keep
 //! neutral Lucide icons.
 
 use gpui_kit::assets::IconName;
@@ -83,7 +83,10 @@ pub fn engine_icon(e: EngineKind) -> BrandIcon {
         | EngineKind::Snowflake
         | EngineKind::BigQuery
         | EngineKind::Databricks
-        | EngineKind::Athena => return brand_fallback(e),
+        | EngineKind::Athena
+        | EngineKind::Valkey
+        | EngineKind::KeyDb
+        | EngineKind::Dragonfly => return brand_fallback(e),
     };
     BrandIcon::Mono { path, fg, bg }
 }
@@ -114,6 +117,9 @@ pub fn brand_fallback(e: EngineKind) -> BrandIcon {
         EngineKind::Athena => ("AT", WHITE, 0x5b21b6),
         EngineKind::MongoDb => ("MG", WHITE, 0x00684a),
         EngineKind::Redis => ("RD", WHITE, 0xa41e11),
+        EngineKind::Valkey => ("VK", WHITE, 0x4338ca),
+        EngineKind::KeyDb => ("KD", WHITE, 0x374151),
+        EngineKind::Dragonfly => ("DF", WHITE, 0x7e22ce),
     };
     BrandIcon::Letters { text, fg, bg }
 }

@@ -36,7 +36,7 @@ Every agent statement is classified before it reaches a driver. The connection's
 
 ### Classification
 
-1. **SQL engines** (`ClassifierKind::Sql`, every engine except MongoDB and Redis):
+1. **SQL engines** (`ClassifierKind::Sql`, every engine except MongoDB and the key-value engines):
    - `Parser::parse_sql` runs with the dialect in the engine's `SqlSyntaxSpec::parser_dialect` (`SqlParserDialectKind`). A parse error gives `Unknown`, with two exceptions:
      - ClickHouse `INTO OUTFILE` gives `Write`.
      - DuckDB `SUMMARIZE <table>` gives `Read`.
@@ -59,11 +59,11 @@ Every agent statement is classified before it reaches a driver. The connection's
    - Index and collection create/drop/rename -> `Ddl`.
    - `aggregate` with `$out` or `$merge` -> `Write`.
    - `runCommand` is checked against `READ_ONLY_RUN_COMMANDS`, `adminCommand` against `READ_ONLY_ADMIN_COMMANDS`. The first key in document order is the command; duplicate top-level keys -> `Unknown`.
-4. **Redis** (`classify_redis`):
+4. **Redis, Valkey, KeyDB and Dragonfly** (`classify_redis`):
    - `parse_cli_args` handles quotes and escapes (`\a`, `\b` and `\xHH` only in double quotes), returns the exact bytes, and rejects unquoted `\r`/`\n` (no multi-command batches). The driver sends these bytes. `parse_cli_tokens` is the same as text, for classification and display only.
    - The first token is looked up in `READ_ONLY_COMMANDS`, `SESSION_SWITCH_COMMANDS` (`SELECT`, `AUTH`, `HELLO`, `SUBSCRIBE`, `MONITOR`, `QUIT`, `RESET`, ...), `WRITE_COMMANDS` and `DDL_ADMIN_COMMANDS`.
    - Subcommand-aware handling applies to `CONFIG`, `MEMORY`, `OBJECT`, `CLIENT`, `LATENCY`, `SLOWLOG`, `COMMAND`, `ACL`, `PUBSUB`, `FUNCTION` and `SCRIPT`.
-   - Anything else -> `Unknown`.
+   - Anything else -> `Unknown`. This holds for commands that only Valkey, KeyDB or Dragonfly have, such as `COMMANDLOG`, `KEYDB.NHGET` and `STICK`. Do not take over the flags of `COMMAND`: KeyDB calls `KEYDB.NHSET` read-only, but it writes.
    - Commands that change the session or block (`MULTI`, `WATCH`, `BLPOP`, `XREAD BLOCK`, ...) are `SessionSwitch`. `session_block_reason` refuses exactly the `SessionSwitch` commands, so agents, scripts, `execute_write` and the Query editor share one list. The message points to the DB CLI tab, whose commands are not classified; that tab is refused on Read-Only connections.
    - The skill text (`skill.rs`) names the reads that agents may run. A test checks that each one is classified as `Read`.
 

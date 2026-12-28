@@ -118,6 +118,8 @@ pub struct BackupRestoreDialog {
     kv_file: Option<FileInfo>,
     kv_check: Option<AbortHandle>,
     /// Of a key-value database, if it is known.
+    /// The engine of the connection until the server has told its name.
+    server_name: String,
     server_version: String,
     prod_confirm: Entity<InputState>,
     /// Tool detection & optional custom path.
@@ -210,6 +212,7 @@ impl BackupRestoreDialog {
             }
         });
 
+        let server_name = conn.engine.spec().label.into();
         let mut dialog = Self {
             worktree,
             conn,
@@ -226,6 +229,7 @@ impl BackupRestoreDialog {
             restore_probe: None,
             kv_file: None,
             kv_check: None,
+            server_name,
             server_version: String::new(),
             prod_confirm,
             show_custom_tool: false,
@@ -267,6 +271,7 @@ impl BackupRestoreDialog {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(capabilities)) = job.await {
                 this.update(cx, |dialog, cx| {
+                    dialog.server_name = capabilities.server_name;
                     dialog.server_version = capabilities.server_version;
                     cx.notify();
                 })
@@ -2179,7 +2184,6 @@ impl Render for BackupRestoreDialog {
 impl BackupRestoreDialog {
     /// Where the keys of the chosen file come from, and how many there are.
     fn render_kv_file(&self, p: &Palette) -> Div {
-        let engine = self.conn.engine.spec().label;
         let facts = div().mt_1().flex().flex_col().gap_1().type_role(TypeRole::Secondary);
         let Some(FileInfo { header, keys, expired, too_large }) = &self.kv_file else {
             return facts.text_color(rgb(p.muted)).child("Checking the file…");
@@ -2188,7 +2192,7 @@ impl BackupRestoreDialog {
             0 => thousands(*keys),
             _ => format!("{} ({} expired)", thousands(*keys), thousands(*expired)),
         };
-        let notices = [file_notice(header, engine, &self.server_version), too_large.notice()];
+        let notices = [file_notice(header, &self.server_name, &self.server_version), too_large.notice()];
         let target = &self.worktree.database;
         let database = match header.database == *target {
             true => target.clone(),

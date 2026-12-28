@@ -1268,6 +1268,7 @@ mod tests {
             sql: None,
             server_extra_fields: &[],
             options_kind: EngineOptionsKind::Snowflake,
+            kv_topologies: &[],
             features: EngineFeatures {
                 supports_ddl_editor: false,
                 supports_schema_sync: false,

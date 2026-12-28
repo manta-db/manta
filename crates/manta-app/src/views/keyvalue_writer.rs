@@ -1,7 +1,7 @@
 //! What the app sends to change the keys of a database, and its entries in the run history.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use gpui_kit::*;
@@ -60,7 +60,7 @@ impl Writer {
         change: KvKeyChange,
         cx: &mut App,
     ) -> oneshot::Receiver<Result<KvApplyOutcome, String>> {
-        let sql = change.summary_lines().join("\n");
+        let summary = Arc::new(OnceLock::new());
         let count = change.ops.len() as u64;
         let job = send(
             self.manager.clone(),
@@ -68,6 +68,7 @@ impl Writer {
             edited.clone(),
             self.database.clone(),
             change,
+            summary.clone(),
         );
         self.run(
             &edited,
@@ -78,7 +79,8 @@ impl Writer {
                 ))
             },
             move |outcome| {
-                (*outcome == Ok(KvApplyOutcome::Applied)).then_some((sql, Outcome::Affected(count)))
+                let sql = summary.get().filter(|_| *outcome == Ok(KvApplyOutcome::Applied))?;
+                Some((sql.clone(), Outcome::Affected(count)))
             },
             cx,
         )
@@ -225,21 +227,26 @@ fn check(
 }
 
 /// Sends a save. `edited` is the connection that the edits were made on: connecting can take so
-/// long that its settings change meanwhile.
+/// long that its settings change meanwhile. `summary` gets the text for the run history.
 async fn send(
     manager: Arc<ConnectionManager>,
     store: Arc<ConnectionStore>,
     edited: ConnectionConfig,
     database: String,
     change: KvKeyChange,
+    summary: Arc<OnceLock<String>>,
 ) -> Result<KvApplyOutcome, String> {
     let driver = manager
         .driver(&edited.id)
         .await
         .map_err(|e| e.to_string())?;
     check(&store, &edited, false).map_err(|why| format!("{why} Nothing was saved."))?;
-    driver
-        .kv_apply(&database, change)
+    let outcome = driver
+        .kv_apply(&database, change.clone())
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    // The driver knows it by now if the change deletes the key.
+    let delete_command = driver.kv_capabilities().await.map_or("UNLINK", |c| c.delete_command());
+    summary.set(change.summary_lines(delete_command).join("\n")).ok();
+    Ok(outcome)
 }

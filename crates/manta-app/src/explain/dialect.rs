@@ -462,7 +462,9 @@ pub fn explain_dialect(engine: EngineKind) -> DialectSupport<dyn ExplainDialect>
         EngineKind::Snowflake => DialectSupport::Supported(&SNOWFLAKE_EXPLAIN),
         EngineKind::BigQuery => DialectSupport::Supported(&BIGQUERY_EXPLAIN),
         EngineKind::MongoDb => DialectSupport::Supported(&MONGO_EXPLAIN),
-        EngineKind::Redis => DialectSupport::NotApplicable("Redis has no query execution plan"),
+        EngineKind::Redis | EngineKind::Valkey | EngineKind::KeyDb | EngineKind::Dragonfly => {
+            DialectSupport::NotApplicable("A key-value engine has no query execution plan")
+        }
     }
 }
 
@@ -1204,7 +1206,9 @@ mod tests {
 
     #[test]
     fn unsupported_explain_engines_fail_explicitly() {
-        for engine in [EngineKind::Redis] {
+        for engine in
+            [EngineKind::Redis, EngineKind::Valkey, EngineKind::KeyDb, EngineKind::Dragonfly]
+        {
             assert!(crate::explain::explain_sql(engine, "SELECT 1", false).is_err());
             assert!(
                 crate::explain::parse_plan(engine, &result(&["x"], vec![])).is_err()

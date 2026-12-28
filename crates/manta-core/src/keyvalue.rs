@@ -324,10 +324,6 @@ pub enum KvTopology {
     Sentinel,
 }
 
-/// What Manta can connect to. The form offers these, and the driver refuses the others.
-pub const SUPPORTED_TOPOLOGIES: &[KvTopology] =
-    &[KvTopology::Standalone, KvTopology::Cluster, KvTopology::Sentinel];
-
 impl KvTopology {
     /// The name in files, form fields and URLs.
     pub const fn id(self) -> &'static str {
@@ -344,9 +340,9 @@ impl KvTopology {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Standalone => "Redis",
-            Self::Cluster => "Redis Cluster",
-            Self::Sentinel => "Redis Sentinel",
+            Self::Standalone => "Standalone",
+            Self::Cluster => "Cluster",
+            Self::Sentinel => "Sentinel",
         }
     }
 
@@ -358,15 +354,15 @@ impl KvTopology {
         }
     }
 
-    /// Why Manta cannot connect to it.
-    pub fn unsupported(self) -> Option<&'static str> {
-        if SUPPORTED_TOPOLOGIES.contains(&self) {
+    /// Why Manta cannot connect to it, for an engine with these `EngineSpec::kv_topologies`.
+    pub fn unsupported(self, offered: &[Self]) -> Option<&'static str> {
+        if offered.contains(&self) {
             return None;
         }
         match self {
             Self::Standalone => None,
-            Self::Cluster => Some("Redis Cluster is not supported yet."),
-            Self::Sentinel => Some("Redis Sentinel is not supported yet."),
+            Self::Cluster => Some("Cluster is not supported for this engine."),
+            Self::Sentinel => Some("Sentinel is not supported for this engine."),
         }
     }
 }
@@ -415,11 +411,35 @@ pub fn parse_db_index(db: &str) -> u32 {
 #[derive(Debug, Clone, PartialEq)]
 pub struct KvCapabilities {
     pub topology: KvTopology,
+    /// See [`server_identity`].
+    pub server_name: String,
     pub server_version: String,
     pub acl: bool,
     pub hash_field_ttl: bool,
     pub json: bool,
     pub memory_usage: bool,
+    /// Whether `UNLINK` is safe. KeyDB 6.3.4 answers 0 and keeps the key while another client scans.
+    pub unlink: bool,
+}
+
+impl KvCapabilities {
+    /// The command that deletes a key.
+    pub fn delete_command(&self) -> &'static str {
+        if self.unlink { "UNLINK" } else { "DEL" }
+    }
+}
+
+/// Name and version of the server that sent `INFO`, of which `field` gives the fields. Servers that
+/// speak the protocol of Redis have their own version next to `redis_version`. One that does not say
+/// its name gets `engine`, the engine of the connection.
+pub fn server_identity(
+    field: impl Fn(&str) -> Option<String>,
+    engine: &str,
+) -> Option<(String, String)> {
+    let own = [("valkey_version", "Valkey"), ("dragonfly_version", "Dragonfly")];
+    let own = own.into_iter().find_map(|(name, server)| Some((server, field(name)?)));
+    let (server, version) = own.or_else(|| Some((engine, field("redis_version")?)))?;
+    Some((server.into(), version.trim_start_matches("df-v").into()))
 }
 
 /// The longest TTL that can be set. Redis refuses one that is not much larger.
@@ -470,24 +490,26 @@ pub const LIST_DELETE_MARKER: &str = "__manta_deleted__";
 
 impl KvKeyChange {
     /// The data commands of this change: edits, deletes, adds, TTL, then rename. `marker` is
-    /// written over deleted list items, which `LREM` then removes.
+    /// written over deleted list items, which `LREM` then removes. A deleted key gets `UNLINK`: a
+    /// driver replaces it where [`KvCapabilities::unlink`] is not set.
     pub fn commands(&self, marker: &KvBytes) -> Vec<Vec<KvBytes>> {
-        self.render(marker, KvBytes::clone, KvBytes::clone)
+        self.render(marker, "UNLINK", KvBytes::clone, KvBytes::clone)
     }
 
     /// The commands as shown before a commit.
     pub fn preview_lines(&self) -> Vec<String> {
-        self.lines(KvBytes::to_token)
+        self.lines("UNLINK", KvBytes::to_token)
     }
 
-    /// [`Self::preview_lines`] without values or members, for the run history.
-    pub fn summary_lines(&self) -> Vec<String> {
-        self.lines(|v| format!("<{} bytes>", v.0.len()))
+    /// [`Self::preview_lines`] without values or members, for the run history. `delete_command`: see
+    /// [`KvCapabilities::delete_command`].
+    pub fn summary_lines(&self, delete_command: &str) -> Vec<String> {
+        self.lines(delete_command, |v| format!("<{} bytes>", v.0.len()))
     }
 
-    fn lines(&self, data: impl Fn(&KvBytes) -> String) -> Vec<String> {
+    fn lines(&self, delete_command: &str, data: impl Fn(&KvBytes) -> String) -> Vec<String> {
         let marker = KvBytes(LIST_DELETE_MARKER.into());
-        let commands = self.render(&marker, KvBytes::to_token, data);
+        let commands = self.render(&marker, delete_command, KvBytes::to_token, data);
         commands.into_iter().map(|c| c.join(" ")).collect()
     }
 
@@ -495,6 +517,7 @@ impl KvKeyChange {
     fn render<T>(
         &self,
         marker: &KvBytes,
+        delete_command: &str,
         name: impl Fn(&KvBytes) -> T,
         data: impl Fn(&KvBytes) -> T,
     ) -> Vec<Vec<T>> {
@@ -505,7 +528,7 @@ impl KvKeyChange {
             out
         };
         if self.ops.contains(&KvOp::DeleteKey) {
-            return vec![line("UNLINK", vec![])];
+            return vec![line(delete_command, vec![])];
         }
         let (mut edits, mut deletes, mut adds) = (Vec::new(), Vec::new(), Vec::new());
         let (mut ttl, mut rename) = (Vec::new(), Vec::new());
@@ -541,6 +564,8 @@ impl KvKeyChange {
                     } else {
                         &mut adds
                     };
+                    // Dragonfly refuses a plus sign, but only when it already runs the transaction.
+                    let score = score.strip_prefix('+').unwrap_or(score);
                     phase.push(line("ZADD", vec![word(score), data(member)]));
                 }
                 KvOp::ZSetDel { member, .. } => deletes.push(line("ZREM", vec![data(member)])),
@@ -694,6 +719,36 @@ mod tests {
     }
 
     #[test]
+    fn a_server_is_named_by_its_own_version_field() {
+        let identity = |info: &'static [(&str, &str)], engine: &str| {
+            let field = |name: &str| info.iter().find(|(n, _)| *n == name).map(|(_, v)| v.to_string());
+            server_identity(field, engine).map(|(name, version)| format!("{name} {version}"))
+        };
+        let valkey = &[("redis_version", "7.2.4"), ("valkey_version", "8.1.13")];
+        let dragonfly = &[("redis_version", "7.4.0"), ("dragonfly_version", "df-v2.2.1")];
+        for engine in ["Redis", "Valkey"] {
+            assert_eq!(identity(valkey, engine).as_deref(), Some("Valkey 8.1.13"));
+            assert_eq!(identity(dragonfly, engine).as_deref(), Some("Dragonfly 2.2.1"));
+        }
+        assert_eq!(identity(&[("redis_version", "6.3.4")], "KeyDB").as_deref(), Some("KeyDB 6.3.4"));
+        assert_eq!(identity(&[], "Redis"), None);
+    }
+
+    #[test]
+    fn a_score_is_sent_without_a_plus_sign() {
+        for (typed, sent) in [("+5", "5"), ("+.5", ".5"), ("+inf", "inf"), ("-1", "-1"), ("1e+30", "1e+30")] {
+            let op = KvOp::ZSetAdd { member: KvBytes("m".into()), old_score: None, score: typed.into() };
+            let change = KvKeyChange {
+                key: KvBytes("k".into()),
+                expected: Some(KvType::ZSet),
+                ops: vec![op],
+            };
+            let commands = change.commands(&KvBytes("marker".into()));
+            assert_eq!(commands[0][2], KvBytes(sent.into()), "{typed}");
+        }
+    }
+
+    #[test]
     fn kv_type_reads_type_replies() {
         for name in [
             "string",
@@ -814,6 +869,24 @@ mod tests {
     }
 
     #[test]
+    fn the_history_names_the_delete_command_that_is_sent() {
+        let mut server = KvCapabilities {
+            topology: KvTopology::Standalone,
+            server_name: "KeyDB".into(),
+            server_version: "6.3.4".into(),
+            acl: true,
+            hash_field_ttl: false,
+            json: false,
+            memory_usage: true,
+            unlink: false,
+        };
+        let change = change("k", vec![KvOp::DeleteKey]);
+        assert_eq!(change.summary_lines(server.delete_command()), ["DEL k"]);
+        server.unlink = true;
+        assert_eq!(change.summary_lines(server.delete_command()), ["UNLINK k"]);
+    }
+
+    #[test]
     fn summary_hides_values() {
         let change = change(
             "user:42",
@@ -823,7 +896,7 @@ mod tests {
                 new: bytes("a@x.com"),
             }],
         );
-        assert_eq!(change.summary_lines(), ["HSET user:42 email <7 bytes>"]);
+        assert_eq!(change.summary_lines("UNLINK"), ["HSET user:42 email <7 bytes>"]);
     }
 
     #[test]
@@ -885,7 +958,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            change.summary_lines(),
+            change.summary_lines("UNLINK"),
             [
                 r#"LSET "my key" 3 <6 bytes>"#,
                 r#"JSON.SET "my key" $ <8 bytes>"#,

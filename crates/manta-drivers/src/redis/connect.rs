@@ -34,7 +34,7 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 const ID_AGE: Duration = Duration::from_secs(60);
 
 /// How servers refuse a login, without the parts that can repeat what the client sent.
-const LOGIN_REFUSALS: [&str; 7] = [
+const LOGIN_REFUSALS: [&str; 9] = [
     "WRONGPASS invalid username-password pair or user is disabled",
     "ERR invalid password",
     "ERR AUTH <password> called without any password configured for the default user",
@@ -42,6 +42,8 @@ const LOGIN_REFUSALS: [&str; 7] = [
     "ERR unknown command",
     "ERR max number of clients reached",
     "DENIED Redis is running in protected mode",
+    "DENIED KeyDB is running in protected mode",
+    "DENIED Running in protected mode",
 ];
 
 /// The label of `sentinel_uses_auth` in the connection form.
@@ -148,7 +150,7 @@ impl Connector {
         cfg: &ConnectionConfig,
         secrets: &ResolvedSecrets,
     ) -> Result<Self> {
-        if let Some(why) = cfg.kv_topology().unsupported() {
+        if let Some(why) = cfg.kv_topology().unsupported(cfg.engine.spec().kv_topologies) {
             return Err(MantaError::Unsupported(why.into()));
         }
         if let Some((_, why)) = cfg.topology_problems().into_iter().next() {
@@ -348,7 +350,7 @@ impl Connector {
         let left = deadline.saturating_duration_since(Instant::now());
         within(self.limits.primary.min(left), &addr, connect).await.map_err(|e| match e {
             // Sentinel often names an address that only its own network knows.
-            MantaError::Connection(m) if m.starts_with("Redis connect ") => {
+            MantaError::Connection(m) if m.starts_with("Connect ") => {
                 MantaError::Connection(format!(
                     "{m}. This computer may not reach the address that Sentinel gave, for example \
                      one of a private or container network"
@@ -384,7 +386,7 @@ impl Connector {
     async fn handshake(&self, host: String, addr: &str, db: u32, login: bool) -> Result<Driven> {
         let tcp = TcpStream::connect(addr)
             .await
-            .map_err(|e| MantaError::Connection(format!("Redis connect failed ({addr}): {e}")))?;
+            .map_err(|e| MantaError::Connection(format!("Connect failed ({addr}): {e}")))?;
         let _ = tcp.set_nodelay(true);
         let _ = keep_alive(&tcp);
 
@@ -397,7 +399,7 @@ impl Connector {
             let tls = connector
                 .connect(server_name, tcp)
                 .await
-                .map_err(|e| MantaError::Connection(format!("Redis TLS handshake failed: {e}")))?;
+                .map_err(|e| MantaError::Connection(format!("TLS handshake failed: {e}")))?;
             Box::pin(tls)
         } else {
             Box::pin(tcp)
@@ -787,7 +789,7 @@ pub(super) async fn within<T>(
 ) -> Result<T> {
     tokio::time::timeout(limit, connect)
         .await
-        .map_err(|_| MantaError::Connection(format!("Redis connect timed out: {addr}")))?
+        .map_err(|_| MantaError::Connection(format!("Connect timed out: {addr}")))?
 }
 
 /// The message without the kind of error in front.
@@ -898,7 +900,7 @@ pub(super) fn redis_error(e: RedisError) -> MantaError {
         }
         Some(m) => MantaError::Driver(m),
         None if connection_failed(&e) => {
-            MantaError::Connection(format!("Redis connection failed: {e}"))
+            MantaError::Connection(format!("Connection failed: {e}"))
         }
         None => MantaError::Driver(e.to_string()),
     }
@@ -908,7 +910,7 @@ pub(super) fn redis_error(e: RedisError) -> MantaError {
 pub(super) fn write_error(e: RedisError) -> MantaError {
     if connection_failed(&e) {
         return MantaError::Connection(format!(
-            "Redis connection failed: {e}. The result is unknown: the change {MAYBE_SAVED}. \
+            "Connection failed: {e}. The result is unknown: the change {MAYBE_SAVED}. \
              Refresh to check before you try again"
         ));
     }

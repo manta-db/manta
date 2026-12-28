@@ -1,4 +1,4 @@
-//! Redis / Valkey driver on the `redis` crate, over TCP/TLS with optional SSH tunnel.
+//! Driver for Redis, Valkey, KeyDB and Dragonfly on the `redis` crate, over TCP/TLS with optional SSH tunnel.
 //!
 //! Exposes `DataModel::KeyValue` through `DriverAdapter`:
 //! - `list_databases`: `db0`..`dbN` (from `CONFIG GET databases`, fallback `db0..db15`).
@@ -29,6 +29,7 @@ use manta_core::driver::{
 use manta_core::keyvalue::{
     KvApplyOutcome, KvBytes, KvCapabilities, KvDumpEntry, KvKeyChange, KvKeyInfo, KvReadRequest,
     KvRestoreOutcome, KvScanPage, KvScanRequest, KvTopology, KvValuePage, missing_key,
+    server_identity,
 };
 use manta_core::{MantaError, Result};
 use tokio::sync::OnceCell;
@@ -50,6 +51,8 @@ use reply::info_rows;
 use scan::{MAX_RESTARTS, VALUE_BATCH, cluster_changed};
 
 const SCAN_LIMIT: usize = 2_000;
+/// What `kv_capabilities` asks for. Only KeyDB knows the last one.
+const PROBED_COMMANDS: [&str; 6] = ["ACL", "HPTTL", "JSON.GET", "MEMORY", "HTTL", "KEYDB.CRON"];
 const SCHEMA_KEYS: usize = 5_000;
 const COLLECTION_ITEM_CAP: usize = 200;
 
@@ -73,8 +76,9 @@ fn default_db_index(cfg: &ConnectionConfig) -> u32 {
         .unwrap_or(0)
 }
 
-/// Async Redis / Valkey adapter.
+/// Async adapter for Redis and the servers that speak its protocol.
 pub struct RedisDriver {
+    engine: EngineKind,
     pool: Pool,
     default_db: u32,
     topology: KvTopology,
@@ -90,6 +94,7 @@ impl RedisDriver {
         ssh: Arc<SshTunnelManager>,
     ) -> Result<Self> {
         let drv = Self {
+            engine: cfg.engine,
             pool: Pool::new(Connector::new(cfg, secrets, &ssh).await?).await?,
             default_db: default_db_index(cfg),
             topology: cfg.kv_topology(),
@@ -180,7 +185,7 @@ fn kv_columns() -> Vec<ColumnInfo> {
 #[async_trait]
 impl DriverAdapter for RedisDriver {
     fn engine(&self) -> EngineKind {
-        EngineKind::Redis
+        self.engine
     }
 
     fn capabilities(&self) -> DriverCapabilities {
@@ -419,7 +424,7 @@ impl DriverAdapter for RedisDriver {
         let probe = async || {
             let mut pipe = ::redis::pipe();
             pipe.cmd("INFO").arg("server");
-            pipe.cmd("COMMAND").arg("INFO").arg(&["ACL", "HPTTL", "JSON.GET", "MEMORY"]);
+            pipe.cmd("COMMAND").arg("INFO").arg(&PROBED_COMMANDS);
             let replies = self.pool.read_pipe(self.default_db, pipe.ignore_errors()).await?;
             // A server may refuse either command for good. Then the version or the features stay
             // unknown. Any other error can pass, so it must not be cached.
@@ -434,25 +439,30 @@ impl DriverAdapter for RedisDriver {
                     return Err(redis_error(e.clone().into()));
                 }
             }
-            let version = match replies.first() {
-                Some(Reply::BulkString(info)) => info_rows(info)
-                    .into_iter()
-                    .find_map(|[_, name, value]| (name == "redis_version").then_some(value)),
-                _ => None,
+            let info = match replies.first() {
+                Some(Reply::BulkString(info)) => info_rows(info),
+                _ => Vec::new(),
             };
-            let known = |i: usize| match replies.get(1) {
-                Some(Reply::Array(commands)) => {
-                    matches!(commands.get(i), Some(Reply::Array(info)) if !info.is_empty())
-                }
-                _ => false,
+            let field = |name: &str| info.iter().find(|row| row[1] == name).map(|row| row[2].clone());
+            let engine = self.engine.spec().label;
+            let (server_name, server_version) =
+                server_identity(field, engine).unwrap_or_else(|| (engine.into(), String::new()));
+            let commands = match replies.get(1) {
+                Some(Reply::Array(commands)) => commands.as_slice(),
+                _ => &[],
+            };
+            let known = |i: usize| {
+                matches!(commands.get(i), Some(Reply::Array(info)) if !info.is_empty())
             };
             Ok(KvCapabilities {
                 topology: self.topology,
-                server_version: version.unwrap_or_default(),
+                server_name,
+                server_version,
                 acl: known(0),
-                hash_field_ttl: known(1),
+                hash_field_ttl: known(1) || known(4),
                 json: known(2),
                 memory_usage: known(3),
+                unlink: commands.len() == PROBED_COMMANDS.len() && !known(5),
             })
         };
         self.capabilities.get_or_try_init(probe).await.cloned()
@@ -541,9 +551,13 @@ mod tests {
         options: Option<EngineOptions>,
     ) -> Result<RedisDriver> {
         let mut cfg = ConnectionConfig::new("redis-test", EngineKind::Redis, EnvTag::Local);
-        cfg.host = Some("127.0.0.1".into());
         cfg.port = Some(port);
         cfg.engine_options = options;
+        connect_cfg(cfg, secrets).await
+    }
+
+    async fn connect_cfg(mut cfg: ConnectionConfig, secrets: ResolvedSecrets) -> Result<RedisDriver> {
+        cfg.host = Some("127.0.0.1".into());
         let ssh = Arc::new(SshTunnelManager::new(
             Vec::new(),
             std::env::temp_dir().join("manta-redis-test-kh"),
@@ -1178,11 +1192,13 @@ mod tests {
                 drv.kv_capabilities().await.unwrap(),
                 KvCapabilities {
                     topology: KvTopology::Standalone,
+                    server_name: "Redis".into(),
                     server_version: "8.0.1".into(),
                     acl: true,
                     hash_field_ttl: true,
                     json: false,
                     memory_usage: true,
+                    unlink: true,
                 }
             );
         }
@@ -1190,8 +1206,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_driver_reports_the_engine_of_the_connection_and_the_name_of_the_server() {
+        let connect_as = async |engine: EngineKind| {
+            let (port, mock, _server) = spawn_mock_redis().await;
+            let info = "# Server\r\nredis_version:7.2.4\r\nvalkey_version:8.1.13\r\n";
+            mock.script(move |c| {
+                (c[0] == "INFO").then(|| (format!("${}\r\n{info}\r\n", info.len()).into(), std::time::Duration::ZERO))
+            });
+            let mut cfg = ConnectionConfig::new("c", engine, EnvTag::Local);
+            cfg.port = Some(port);
+            let drv = connect_cfg(cfg, ResolvedSecrets::default()).await.unwrap();
+            let found = drv.kv_capabilities().await.unwrap();
+            assert_eq!((&*found.server_name, &*found.server_version), ("Valkey", "8.1.13"));
+            drv.engine()
+        };
+        for engine in
+            [EngineKind::Redis, EngineKind::Valkey, EngineKind::KeyDb, EngineKind::Dragonfly]
+        {
+            assert_eq!(connect_as(engine).await, engine);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_topology_that_the_engine_does_not_list_is_refused_before_connecting() {
+        let (port, mock, _server) = spawn_mock_redis().await;
+        let mut cfg = ConnectionConfig::new("c", EngineKind::Dragonfly, EnvTag::Local);
+        cfg.port = Some(port);
+        cfg.engine_options = Some(EngineOptions::Redis {
+            topology: KvTopology::Cluster,
+            extra_nodes: Vec::new(),
+            sentinel_master: None,
+            sentinel_uses_auth: false,
+            key_separator: None,
+        });
+        let error = connect_cfg(cfg, ResolvedSecrets::default()).await.err().unwrap().to_string();
+        assert!(error.contains("Cluster is not supported for this engine."), "{error}");
+        assert_eq!(mock.commands().len(), 0);
+    }
+
+    #[tokio::test]
     async fn capabilities_are_probed_again_after_a_busy_server() {
-        for command in ["INFO server", "COMMAND INFO ACL HPTTL JSON.GET MEMORY"] {
+        for command in ["INFO server", "COMMAND INFO ACL HPTTL JSON.GET MEMORY HTTL KEYDB.CRON"] {
             let (drv, mock, _server) = connect_mock().await;
             mock.answer_once(command, "-BUSY Redis is busy running a script.");
             let err = drv.kv_capabilities().await.unwrap_err();
@@ -1210,7 +1265,7 @@ mod tests {
         ] {
             let (drv, mock, _server) = connect_mock().await;
             mock.answer_once("INFO server", refusal);
-            mock.answer_once("COMMAND INFO ACL HPTTL JSON.GET MEMORY", refusal);
+            mock.answer_once("COMMAND INFO ACL HPTTL JSON.GET MEMORY HTTL KEYDB.CRON", refusal);
             for _ in 0..2 {
                 let found = drv.kv_capabilities().await.unwrap();
                 assert_eq!((found.server_version.as_str(), found.acl), ("", false), "{refusal}");
@@ -1307,7 +1362,12 @@ mod tests {
             assert_eq!(connect_after(&|mock| mock.answer_once(NAME, refusal)).await, None);
         }
         // The server says this to a new connection, whatever it sends first, and closes it.
-        for refusal in ["ERR max number of clients reached", "DENIED Redis is running in protected mode"] {
+        for refusal in [
+            "ERR max number of clients reached",
+            "DENIED Redis is running in protected mode",
+            "DENIED KeyDB is running in protected mode",
+            "DENIED Running in protected mode",
+        ] {
             let err = connect_after(&|mock| {
                 mock.answer_once(NAME, &format!("-{refusal}"));
                 mock.hang_up_after(NAME);
@@ -1317,7 +1377,7 @@ mod tests {
             assert!(err.contains(refusal), "{err}");
         }
         let err = connect_after(&|mock| mock.hang_up_instead_of_replying(NAME)).await.unwrap();
-        assert!(err.contains("Redis connection failed"), "{err}");
+        assert!(err.contains("Connection failed"), "{err}");
     }
 
     #[tokio::test]

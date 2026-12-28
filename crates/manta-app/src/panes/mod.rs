@@ -2657,8 +2657,9 @@ impl Shell {
         let (asks, asked) = tokio::sync::oneshot::channel();
 
         let job = self.services.runtime.spawn(async move {
+            let conn_for_cli = conn_for_job.clone();
             let tool = tokio::task::spawn_blocking(move || {
-                manta_app::backup::tools::detect_tool(conn_for_job.engine, tool_kind, None)
+                manta_app::backup::tools::detect_interactive_cli(&conn_for_cli, tool_kind)
             })
             .await
             .map_err(|e| format!("CLI detection task failed: {e}"))?

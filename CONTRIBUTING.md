@@ -9,7 +9,7 @@ By participating in this project, you agree to abide by the [`CODE_OF_CONDUCT.md
 See [`docs/README.md`](docs/README.md) for per-feature technical architecture and module docs.
 
 - [`crates/manta-core`](crates/manta-core/README.md) — shared domain types, declarative `EngineSpec`, SQL/Mongo/Redis statement classification, approval state, and coding agent launch providers.
-- [`crates/manta-drivers`](crates/manta-drivers/README.md) — database engine drivers (SQLite / SQLCipher, PostgreSQL, MySQL, MariaDB, DuckDB, ClickHouse, Microsoft SQL Server, Redis, MongoDB), SSH/SOCKS5 tunnels, TLS, cloud auth, and OS keyring secrets.
+- [`crates/manta-drivers`](crates/manta-drivers/README.md) — database engine drivers (SQLite / SQLCipher, PostgreSQL, MySQL, MariaDB, DuckDB, ClickHouse, Microsoft SQL Server, Redis, Valkey, KeyDB, Dragonfly, MongoDB), SSH/SOCKS5 tunnels, TLS, cloud auth, and OS keyring secrets.
 - [`crates/manta-bridge`](crates/manta-bridge/README.md) — local IPC bridge (Unix domain sockets on Linux/macOS, owner-restricted Named Pipes on Windows) authenticating and routing agent CLI and MCP requests.
 - [`crates/manta-cli`](crates/manta-cli/README.md) — the `manta` CLI binary and built-in `manta mcp` stdio server used by coding agents and external MCP clients.
 - [`crates/manta-terminal`](crates/manta-terminal/README.md) — embedded PTY terminal view.

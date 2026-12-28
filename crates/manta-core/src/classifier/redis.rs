@@ -709,6 +709,21 @@ mod tests {
         assert!(session_block_reason(&[]).is_none());
     }
 
+    /// KeyDB says that `KEYDB.NHSET` only reads, but it writes.
+    #[test]
+    fn commands_of_related_servers_are_not_taken_for_reads() {
+        for command in [
+            "KEYDB.NHSET k f v", "KEYDB.HRENAME k a b", "KEYDB.CRON job single 1 s", "KEYDB.MVCCRESTORE k 0 0 x",
+            "EXPIREMEMBER k f 5", "EXPIREMEMBERAT k f 5", "PEXPIREMEMBERAT k f 5", "EXPDEL k", "REPLPING",
+            "RREPLAY a b", "COMMANDLOG RESET slow", "FIELDEXPIRE k 5 f", "PREPEND k v", "STICK k", "RM a*",
+            "CL.THROTTLE k 1 1 1", "SHRINK", "DFLY LOAD f", "SADDEX k 5 m", "GAT 5 k", "ADDREPLICAOF h 1",
+            "REPLTAKEOVER 5",
+        ] {
+            assert_ne!(classify_redis(command).kind, StatementKind::Read, "{command}");
+            assert!(!is_read_only_redis_tokens(&parse_cli_tokens(command).unwrap()), "{command}");
+        }
+    }
+
     #[test]
     fn redis_command_classes_cover_spec_additions() {
         let cases: [(StatementKind, &[&str]); 4] = [

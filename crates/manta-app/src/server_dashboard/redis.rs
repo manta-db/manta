@@ -1,10 +1,10 @@
-//! Redis Server Dashboard dialect: `CLIENT LIST`, `INFO`, slow log, saves and ACL users.
+//! Server Dashboard dialect of Redis and the servers that speak its protocol: `CLIENT LIST`, `INFO`, slow log, saves and ACL users.
 
 use std::collections::HashMap;
 
 use chrono::{Local, TimeZone as _};
 use manta_core::driver::{QueryResult, Value};
-use manta_core::keyvalue::KvBytes;
+use manta_core::keyvalue::{KvBytes, server_identity};
 use serde_json::Value as JsonValue;
 
 use super::dialect::{DashboardDialect, base_metrics};
@@ -13,9 +13,16 @@ use super::{
     ServerMetrics, ServerRole, ServerSession, SessionAction, format_bytes, format_uptime, val_str,
 };
 
-pub struct RedisDashboard;
+pub struct RedisDashboard {
+    label: &'static str,
+    ops: &'static [MaintenanceOp],
+}
 
-pub static REDIS_DASHBOARD: RedisDashboard = RedisDashboard;
+pub static REDIS_DASHBOARD: RedisDashboard = RedisDashboard { label: "Redis", ops: REDIS_OPS };
+pub static VALKEY_DASHBOARD: RedisDashboard = RedisDashboard { label: "Valkey", ops: REDIS_OPS };
+pub static KEYDB_DASHBOARD: RedisDashboard = RedisDashboard { label: "KeyDB", ops: REDIS_OPS };
+pub static DRAGONFLY_DASHBOARD: RedisDashboard =
+    RedisDashboard { label: "Dragonfly", ops: DRAGONFLY_OPS };
 
 /// The name that Manta gives its connections (`Connector::handshake`).
 const OWN_CLIENT_NAME: &str = "manta";
@@ -26,6 +33,13 @@ const REDIS_OPS: &[MaintenanceOp] = &[
     MaintenanceOp::RedisSlowLogReset,
     MaintenanceOp::RedisBgSave,
     MaintenanceOp::RedisRewriteAof,
+];
+
+/// Dragonfly has no `MEMORY DOCTOR` and no AOF.
+const DRAGONFLY_OPS: &[MaintenanceOp] = &[
+    MaintenanceOp::RedisSlowLog,
+    MaintenanceOp::RedisSlowLogReset,
+    MaintenanceOp::RedisBgSave,
 ];
 
 const REDIS_PRIVILEGES: &[Privilege] = &[
@@ -354,11 +368,16 @@ impl DashboardDialect for RedisDashboard {
         if let Some(clients) = sum("connected_clients") {
             metrics.total_connections = clients;
         }
-        metrics.max_connections = sum("maxclients");
+        // Dragonfly has its own spelling.
+        metrics.max_connections = sum("maxclients").or_else(|| sum("max_clients"));
         // Of the node that started last. `None` is the smallest.
         metrics.uptime_secs = numbers("uptime_in_seconds").into_iter().min().flatten();
-        let versions = texts("redis_version").join(", ");
-        metrics.server_version = (!versions.is_empty()).then(|| format!("Redis {versions}"));
+        let servers: Vec<(String, String)> = nodes
+            .iter()
+            .filter_map(|(_, info)| server_identity(|name| text(info, name), self.label))
+            .collect();
+        let versions = distinct(servers.iter().map(|(_, version)| version.clone())).join(", ");
+        metrics.server_version = servers.first().map(|(name, _)| format!("{name} {versions}"));
 
         let max_memory: Vec<Option<u64>> =
             numbers("maxmemory").into_iter().map(|max| max.filter(|max| *max > 0)).collect();
@@ -447,7 +466,7 @@ impl DashboardDialect for RedisDashboard {
     }
 
     fn available_ops(&self) -> &'static [MaintenanceOp] {
-        REDIS_OPS
+        self.ops
     }
 
     fn maintenance_scope_kind(&self, _op: MaintenanceOp) -> OpScopeKind {
@@ -466,7 +485,7 @@ impl DashboardDialect for RedisDashboard {
             MaintenanceOp::RedisSlowLogReset => Ok("SLOWLOG RESET".into()),
             MaintenanceOp::RedisBgSave => Ok("BGSAVE".into()),
             MaintenanceOp::RedisRewriteAof => Ok("BGREWRITEAOF".into()),
-            other => Err(format!("{} is not supported on Redis.", other.label())),
+            other => Err(format!("{} is not supported on {}.", other.label(), self.label)),
         }
     }
 
@@ -783,6 +802,25 @@ Replication connected_slaves 2";
         assert!(sessions[4].action_refusal().unwrap().contains("redis-cli"));
         let single = REDIS_DASHBOARD.parse_sessions(&reply(text(CLIENTS)));
         assert_eq!((single[0].key(), single[0].action_refusal()), ("11".into(), None));
+    }
+
+    #[test]
+    fn related_servers_show_their_own_name_and_operations() {
+        let lines = "Server redis_version 7.4.0\nServer dragonfly_version df-v2.2.1\nClients max_clients 64000";
+        let found = DRAGONFLY_DASHBOARD.parse_metrics(&[], Some(&info(lines)), None);
+        assert_eq!(found.server_version.as_deref(), Some("Dragonfly 2.2.1"));
+        assert_eq!(found.max_connections, Some(64_000));
+        let found = KEYDB_DASHBOARD.parse_metrics(&[], Some(&info("Server redis_version 6.3.4")), None);
+        assert_eq!(found.server_version.as_deref(), Some("KeyDB 6.3.4"));
+        let lines = "Server redis_version 7.2.4\nServer valkey_version 8.1.13";
+        for dashboard in [&VALKEY_DASHBOARD, &REDIS_DASHBOARD] {
+            let found = dashboard.parse_metrics(&[], Some(&info(lines)), None);
+            assert_eq!(found.server_version.as_deref(), Some("Valkey 8.1.13"));
+        }
+        assert_eq!(VALKEY_DASHBOARD.available_ops(), REDIS_OPS);
+        for missing in [MaintenanceOp::RedisMemoryDoctor, MaintenanceOp::RedisRewriteAof] {
+            assert!(!DRAGONFLY_DASHBOARD.available_ops().contains(&missing));
+        }
     }
 
     #[test]

@@ -1441,7 +1441,7 @@ fn at(node: &Address, e: MantaError) -> MantaError {
     match e {
         MantaError::Connection(m) => {
             let node = name(node);
-            let hint = if m.starts_with("Redis connect ") { UNREACHABLE } else { "" };
+            let hint = if m.starts_with("Connect ") { UNREACHABLE } else { "" };
             let m = if m.contains(&node) { m } else { format!("{node}: {m}") };
             MantaError::Connection(match hint {
                 "" => m,
@@ -1657,7 +1657,7 @@ impl Pool {
 pub(super) fn only_db_0(db: u32, cluster: &Cluster) -> Result<&Cluster> {
     match db {
         0 => Ok(cluster),
-        _ => Err(MantaError::QueryRejected("Redis Cluster has only database 0".into())),
+        _ => Err(MantaError::QueryRejected("A cluster has only database 0".into())),
     }
 }
 
@@ -2108,7 +2108,8 @@ mod tests {
         let ask = format!("-ASK {} 127.0.0.1:{}", slot_of(key.as_bytes()), nodes.ports[1]);
         let source = &nodes.mocks[0];
         source.script(move |c| {
-            (c.len() > 1 && c[0] != "CLUSTER").then(|| (format!("{ask}\r\n").into(), NO_DELAY))
+            let has_key = c.len() > 1 && !["CLUSTER", "COMMAND", "INFO"].contains(&&*c[0]);
+            has_key.then(|| (format!("{ask}\r\n").into(), NO_DELAY))
         });
         let error = error_of(&drv, &format!("SET {key} new")).await;
         assert!(error.contains("moving to another node") && error.contains("Try again"), "{error}");

@@ -857,6 +857,22 @@ mod tests {
 
     use super::*;
 
+    /// So an older Manta does not lose the connections of a newer one.
+    #[test]
+    fn a_file_with_an_unknown_engine_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connections.json");
+        let store = ConnectionStore::new(path.clone(), Arc::new(InMemorySecretStore::default()));
+        let cfg = ConnectionConfig::new("cache", EngineKind::Dragonfly, EnvTag::Local);
+        store.save(cfg.clone(), ResolvedSecrets::default()).unwrap();
+        let newer = std::fs::read_to_string(&path).unwrap().replace("Dragonfly", "NotYetKnown");
+        std::fs::write(&path, &newer).unwrap();
+        assert!(store.list().is_err());
+        assert!(store.save(cfg.clone(), ResolvedSecrets::default()).is_err());
+        assert!(store.delete(&cfg.id).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+    }
+
     #[test]
     fn legacy_secret_blob_deserializes_and_update_oauth_tokens_persists_without_clobbering_other_secrets()
      {

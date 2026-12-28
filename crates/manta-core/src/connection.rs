@@ -8,10 +8,10 @@ use uuid::Uuid;
 
 use crate::driver::DataModel;
 use crate::engine_spec::{
-    ATHENA_SPEC, BIGQUERY_SPEC, CLICKHOUSE_SPEC, DATABRICKS_SPEC, DORIS_SPEC, DRUID_SPEC,
-    DUCKDB_SPEC, EngineSpec, MARIADB_SPEC, MONGODB_SPEC, MSSQL_SPEC, MYSQL_SPEC, PINOT_SPEC,
-    POSTGRES_SPEC, PRESTO_SPEC, QUESTDB_SPEC, REDIS_SPEC, REDSHIFT_SPEC, SNOWFLAKE_SPEC,
-    SQLITE_SPEC, STARROCKS_SPEC, TRINO_SPEC,
+    ATHENA_SPEC, BIGQUERY_SPEC, CLICKHOUSE_SPEC, DATABRICKS_SPEC, DORIS_SPEC, DRAGONFLY_SPEC,
+    DRUID_SPEC, DUCKDB_SPEC, EngineSpec, KEYDB_SPEC, MARIADB_SPEC, MONGODB_SPEC, MSSQL_SPEC,
+    MYSQL_SPEC, PINOT_SPEC, POSTGRES_SPEC, PRESTO_SPEC, QUESTDB_SPEC, REDIS_SPEC, REDSHIFT_SPEC,
+    SNOWFLAKE_SPEC, SQLITE_SPEC, STARROCKS_SPEC, TRINO_SPEC, VALKEY_SPEC,
 };
 use crate::keyvalue::{KvTopology, parse_db_index, parse_node};
 
@@ -39,6 +39,9 @@ pub enum EngineKind {
     Athena,
     MongoDb,
     Redis,
+    Valkey,
+    KeyDb,
+    Dragonfly,
 }
 
 impl EngineKind {
@@ -65,6 +68,9 @@ impl EngineKind {
         Self::Athena,
         Self::MongoDb,
         Self::Redis,
+        Self::Valkey,
+        Self::KeyDb,
+        Self::Dragonfly,
     ];
 
     /// Returns the static declarative specification for this engine.
@@ -91,6 +97,9 @@ impl EngineKind {
             Self::Athena => &ATHENA_SPEC,
             Self::MongoDb => &MONGODB_SPEC,
             Self::Redis => &REDIS_SPEC,
+            Self::Valkey => &VALKEY_SPEC,
+            Self::KeyDb => &KEYDB_SPEC,
+            Self::Dragonfly => &DRAGONFLY_SPEC,
         }
     }
 
@@ -630,7 +639,7 @@ impl ConnectionConfig {
             return Vec::new();
         };
         let mut problems = Vec::new();
-        let label = topology.label();
+        let label = format!("{} {}", self.engine.spec().label, topology.label());
         match topology {
             KvTopology::Standalone => return problems,
             KvTopology::Cluster => {
@@ -1038,7 +1047,11 @@ mod tests {
         for topology in [KvTopology::Standalone, KvTopology::Cluster, KvTopology::Sentinel] {
             assert_eq!(KvTopology::from_id(topology.id()), Some(topology));
             assert_eq!(serde_json::to_value(topology).unwrap(), topology.id());
-            assert_eq!(topology.unsupported(), None);
+            assert_eq!(topology.unsupported(EngineKind::Redis.spec().kv_topologies), None);
+            for engine in [EngineKind::Dragonfly, EngineKind::Postgres] {
+                let refused = topology.unsupported(engine.spec().kv_topologies);
+                assert_eq!(refused.is_some(), topology != KvTopology::Standalone, "{engine:?}");
+            }
         }
         assert_eq!(KvTopology::from_id("foo"), None);
     }

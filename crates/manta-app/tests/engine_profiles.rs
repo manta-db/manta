@@ -38,6 +38,9 @@ fn profiles_list_only_engines_with_drivers() {
             EngineKind::Athena,
             EngineKind::MongoDb,
             EngineKind::Redis,
+            EngineKind::Valkey,
+            EngineKind::KeyDb,
+            EngineKind::Dragonfly,
         ]
     );
     for &engine in EngineKind::ALL {
@@ -68,7 +71,7 @@ fn filter_matches_label_and_alias() {
             EngineKind::Databricks,
         ]
     );
-    assert_eq!(filter_profiles("  ").len(), 21);
+    assert_eq!(filter_profiles("  ").len(), 24);
     assert_eq!(engines(filter_profiles("duck")), [EngineKind::DuckDb]);
     assert_eq!(engines(filter_profiles("ch")), [EngineKind::ClickHouse]);
     assert_eq!(engines(filter_profiles("redshift")), [EngineKind::Redshift]);
@@ -84,8 +87,15 @@ fn filter_matches_label_and_alias() {
     assert_eq!(engines(filter_profiles("databricks")), [EngineKind::Databricks]);
     assert_eq!(engines(filter_profiles("athena")), [EngineKind::Athena]);
     assert_eq!(engines(filter_profiles("redis")), [EngineKind::Redis]);
+    assert_eq!(engines(filter_profiles("keydb")), [EngineKind::KeyDb]);
+    assert_eq!(engines(filter_profiles("dragonfly")), [EngineKind::Dragonfly]);
     assert_eq!(engines(filter_profiles("mongo")), [EngineKind::MongoDb]);
     assert!(filter_profiles("oracle").is_empty());
+}
+
+#[test]
+fn valkey_alias_finds_valkey_not_redis() {
+    assert_eq!(engines(filter_profiles("valkey")), [EngineKind::Valkey]);
 }
 
 #[test]

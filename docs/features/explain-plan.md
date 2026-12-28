@@ -59,7 +59,7 @@ Per-engine EXPLAIN form (`explain_sql`):
 - Druid, Pinot: `EXPLAIN PLAN FOR`.
 - BigQuery: `DriverAdapter::explain_query`, a free `dryRun`, or the job's `queryPlan` stages when analyzing.
 - MongoDB: `queryPlanner`, or `executionStats` when analyzing.
-- All other SQL engines (MariaDB, etc.): plain `EXPLAIN`. ANALYZE is ignored. Redis has no plans.
+- All other SQL engines (MariaDB, etc.): plain `EXPLAIN`. ANALYZE is ignored. The key-value engines have no plans.
 
 Parsing (`parse::parse_nodes`):
 - Postgres -> `parse_postgres`. It reads the JSON text of the first cell (`[{"Plan": …, "Planning Time", "Execution Time"}]`). `analyzed` is true when `Actual Total Time` is present. The `build` step computes each node's own share:

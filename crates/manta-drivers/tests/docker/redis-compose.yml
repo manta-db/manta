@@ -7,6 +7,9 @@
 #          cargo test -p manta-drivers --test redis_live -- --ignored sentinel cluster
 # Remove:  docker compose -f crates/manta-drivers/tests/docker/redis-compose.yml down -v
 #
+# Another engine: set MANTA_TEST_REDIS_IMAGE=valkey/valkey:8 and an empty MANTA_TEST_CLUSTER_OPTIONS
+#          for `docker compose`, and MANTA_TEST_REDIS_ENGINE=Valkey for the test.
+#
 # The master name is `mymaster`. The servers have no password.
 #
 # Every server shares the network of `net`, so they reach each other at 127.0.0.1 with the same
@@ -14,13 +17,13 @@
 name: manta-redis-ha
 
 x-redis: &redis
-  image: redis:8
+  image: ${MANTA_TEST_REDIS_IMAGE-redis:8}
   network_mode: service:net
   depends_on: [net]
 
 services:
   net:
-    image: redis:8
+    image: ${MANTA_TEST_REDIS_IMAGE-redis:8}
     command: sleep infinity
     init: true
     ports:
@@ -84,7 +87,7 @@ services:
       - >-
         exec redis-server --port $$PORT --cluster-enabled yes --cluster-announce-ip 127.0.0.1
         --cluster-node-timeout 5000 --protected-mode no --save ""
-        --cluster-bus-port-protected-mode no
+        ${MANTA_TEST_CLUSTER_OPTIONS---cluster-bus-port-protected-mode no}
     healthcheck:
       <<: *healthy
       test: redis-cli -p $$PORT ping

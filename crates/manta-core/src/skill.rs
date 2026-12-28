@@ -118,7 +118,7 @@ pub fn render_skill(engine: EngineKind, database: &str, access_mode: AccessMode)
              - Read (`manta query`): `db.<collection>.find({\"field\": \"val\"}, {\"proj\": 1})`, `db.<collection>.findOne({...})`, `db.<collection>.countDocuments({...})`, `db.<collection>.distinct(\"field\", {...})`, `db.<collection>.aggregate([{...}])`.\n\
              - Write (`manta mutate`): `db.<collection>.insertOne({...})`, `insertMany([...])`, `updateOne({filter}, {\"$set\": {...}})`, `updateMany(...)`, `replaceOne(...)`, `deleteOne(...)`, `deleteMany(...)`, or `db.runCommand({\"createIndexes\": ...})`. Pair writes with `--preview 'db.<collection>.find({filter})'`."
         }
-        EngineKind::Redis => {
+        EngineKind::Redis | EngineKind::Valkey | EngineKind::KeyDb | EngineKind::Dragonfly => {
             "- **Not SQL!** Pass single Redis CLI commands (one command per call; never send `SELECT <db>` — the session is already bound to the target database).\n\
              - `manta schema` summarizes key prefixes (`prefix:*`, or with the separator set for the connection) and key counts.\n\
              - Read (`manta query`): `SCAN 0 MATCH prefix:* COUNT 100`, `TYPE key`, `TTL key`, `GET key`, `HGETALL key`, `LRANGE key 0 50`, `SMEMBERS key`, `ZRANGE key 0 50 WITHSCORES`, `XRANGE key - + COUNT 50`, `XREAD COUNT 50 STREAMS key 0`, `HTTL key FIELDS 1 field`, `HPTTL key FIELDS 1 field`, `JSON.GET key`, `JSON.TYPE key`, `JSON.OBJKEYS key`, `JSON.ARRLEN key $.items`, `GEOSEARCH key FROMLONLAT 2.35 48.85 BYRADIUS 5 km COUNT 10`, `SORT_RO key LIMIT 0 50`, `BITFIELD_RO key GET u8 0`, `LCS key1 key2`. An older server may not know all of them.\n\
@@ -170,6 +170,12 @@ mod tests {
             assert!(reads.iter().any(|c| c.split(' ').next() == Some(added)), "{added}");
         }
         assert!(reads.contains(&"INFO memory") && reads.contains(&"ACL LIST"), "{reads:?}");
+
+        for engine in [EngineKind::Valkey, EngineKind::KeyDb, EngineKind::Dragonfly] {
+            let notes = render_skill(engine, "db0", AccessMode::ApprovalRequired);
+            assert_eq!(notes, redis.replace("Redis`\n", &format!("{engine:?}`\n")).replace(
+                "(Redis)", &format!("({engine:?})")));
+        }
 
         let mssql = render_skill(EngineKind::MsSql, "master", AccessMode::ReadOnly);
         assert!(mssql.contains("SELECT TOP"), "{mssql}");

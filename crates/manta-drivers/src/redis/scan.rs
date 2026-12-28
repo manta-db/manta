@@ -12,6 +12,7 @@ use manta_core::keyvalue::{
 use manta_core::{MantaError, Result};
 use tokio::sync::mpsc::Sender;
 
+use super::apply::{FIELD_TTL_COMMANDS, field_ttl_command, field_ttls};
 use super::cluster::{Cluster, Pool, only_db_0};
 use super::connect::{Primary, lock, other_server, redis_error};
 use super::reply::{bytes_cell, json, object};
@@ -30,6 +31,8 @@ const MAX_JSON_TEXT: u64 = 10 * 1024 * 1024;
 const MAX_JSON_MEMORY: u64 = 100 * 1024 * 1024;
 /// The reply to `PTTL` for a key that does not exist.
 pub(super) const GONE: i64 = -2;
+/// The reply of KeyDB to `TYPE` for its nested hashes and cron jobs.
+pub(super) const UNKNOWN_TYPE: &str = "unknown";
 /// How many values one pipeline reads.
 pub(super) const VALUE_BATCH: usize = 100;
 /// Items per command when a whole collection is read.
@@ -548,7 +551,7 @@ impl RedisDriver {
         let mut next = || replies.next().filter(|reply| strict || !is_forbidden(reply));
         let mut found = Vec::new();
         for key in keys {
-            let kv_type = next().map_or(Ok("unknown".into()), parse::<String>)?;
+            let kv_type = next().map_or(Ok(UNKNOWN_TYPE.into()), parse::<String>)?;
             let ttl = next().map_or(Ok(-1), parse::<i64>)?;
             if let Some(kv_type) = KvType::from_reply(&kv_type).filter(|_| ttl != GONE) {
                 found.push(KvKeyInfo { key, kv_type, ttl_ms: ttl.try_into().ok() });
@@ -604,6 +607,8 @@ impl RedisDriver {
         // A failed probe counts as a server without optional features.
         let (has_memory, has_field_ttl) =
             features.map_or((false, false), |f| (f.memory_usage, f.hash_field_ttl));
+        // The question crashes KeyDB 6.3.4.
+        let has_memory = has_memory && kv_type.as_redis() != UNKNOWN_TYPE;
 
         let mut loader = Loader::new(
             key,
@@ -702,14 +707,17 @@ impl RedisDriver {
             return Ok(());
         }
         let mut pipe = pipe();
-        pipe.ignore_errors().cmd("HPTTL").arg(&key.0).arg("FIELDS").arg(fields.len());
-        for field in fields.iter() {
-            pipe.arg(&field.field.0);
+        pipe.ignore_errors();
+        for command in FIELD_TTL_COMMANDS {
+            pipe.add_command(field_ttl_command(command, key, fields.iter().map(|f| &f.field)));
         }
-        for reply in self.pool.read_pipe(db, &pipe).await? {
-            let ttls: Vec<i64> = parse(reply).unwrap_or_default();
+        let replies = self.pool.read_pipe(db, &pipe).await?;
+        for (reply, ms) in replies.into_iter().zip([1, 1000]) {
+            // The times are left out if the server refuses to tell them.
+            let ttls = field_ttls(reply).ok().flatten().unwrap_or_default();
             for (field, ttl) in fields.iter_mut().zip(ttls) {
-                field.ttl_ms = ttl.try_into().ok();
+                let ttl = u64::try_from(ttl).ok().map(|ttl| ttl.saturating_mul(ms));
+                field.ttl_ms = field.ttl_ms.or(ttl);
             }
         }
         Ok(())
@@ -1212,6 +1220,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn field_ttls_in_seconds_are_read_too() {
+        let (drv, mock, _server) = connect_mock().await;
+        mock.script(|c| {
+            (c[0] == "HPTTL").then(|| (b"-ERR unknown command `HPTTL`\r\n".to_vec(), NO_DELAY))
+        });
+        let page = drv.kv_read("db0", read("user:2")).await.unwrap();
+        assert!(matches!(&page.items, KvItems::Hash(f) if f[0].ttl_ms == Some(5000)), "{page:?}");
+    }
+
+    #[tokio::test]
     async fn expired_key_reads_as_not_found() {
         let (drv, mock, _server) = connect_mock().await;
         let gone = |res: Result<KvValuePage, MantaError>| match res {
@@ -1250,7 +1268,7 @@ mod tests {
     async fn refused_extras_are_left_out_but_a_refused_page_is_an_error() {
         let (drv, mock, _server) = connect_mock().await;
         mock.script(|c| {
-            ["OBJECT", "MEMORY", "HPTTL", "XINFO"]
+            ["OBJECT", "MEMORY", "HPTTL", "HTTL", "XINFO"]
                 .contains(&c[0].as_str())
                 .then(|| (b"-NOPERM no permissions\r\n".to_vec(), NO_DELAY))
         });

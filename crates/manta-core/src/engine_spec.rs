@@ -5,6 +5,7 @@ use std::fmt;
 
 use crate::connection::EngineKind;
 use crate::driver::DataModel;
+use crate::keyvalue::KvTopology;
 
 /// Explicit 3-state registration for every domain-scoped engine dialect.
 ///
@@ -368,6 +369,9 @@ pub struct EngineSpec {
     pub sql: Option<SqlSyntaxSpec>,
     pub server_extra_fields: &'static [ExtraFieldSpec],
     pub options_kind: EngineOptionsKind,
+    /// What Manta can connect to. The form offers these, and the driver refuses the others. Empty for
+    /// engines that are not key-value.
+    pub kv_topologies: &'static [KvTopology],
     pub features: EngineFeatures,
 }
 
@@ -564,6 +568,7 @@ pub(crate) const SQLITE_SPEC: EngineSpec = EngineSpec {
     }),
     server_extra_fields: &[],
     options_kind: EngineOptionsKind::None,
+    kv_topologies: &[],
     features: EngineFeatures {
         supports_ddl_editor: true,
         supports_schema_sync: true,
@@ -624,6 +629,7 @@ pub(crate) const POSTGRES_SPEC: EngineSpec = EngineSpec {
     }),
     server_extra_fields: &[],
     options_kind: EngineOptionsKind::None,
+    kv_topologies: &[],
     features: EngineFeatures {
         supports_ddl_editor: true,
         supports_schema_sync: true,
@@ -664,6 +670,7 @@ pub(crate) const MYSQL_SPEC: EngineSpec = EngineSpec {
     sql: Some(MYSQL_FAMILY_SQL),
     server_extra_fields: &[],
     options_kind: EngineOptionsKind::None,
+    kv_topologies: &[],
     features: EngineFeatures {
         supports_ddl_editor: true,
         supports_schema_sync: true,
@@ -704,6 +711,7 @@ pub(crate) const MARIADB_SPEC: EngineSpec = EngineSpec {
     sql: Some(MYSQL_FAMILY_SQL),
     server_extra_fields: &[],
     options_kind: EngineOptionsKind::None,
+    kv_topologies: &[],
     features: EngineFeatures {
         supports_explain_analyze: false,
         ..MYSQL_SPEC.features
@@ -750,6 +758,7 @@ pub(crate) const MSSQL_SPEC: EngineSpec = EngineSpec {
     }),
     server_extra_fields: &[],
     options_kind: EngineOptionsKind::None,
+    kv_topologies: &[],
     features: EngineFeatures {
         supports_ddl_editor: false,
         supports_schema_sync: false,
@@ -810,6 +819,7 @@ pub(crate) const DUCKDB_SPEC: EngineSpec = EngineSpec {
     }),
     server_extra_fields: &[],
     options_kind: EngineOptionsKind::None,
+    kv_topologies: &[],
     features: EngineFeatures {
         supports_ddl_editor: true,
         supports_schema_sync: false,
@@ -870,6 +880,7 @@ pub(crate) const CLICKHOUSE_SPEC: EngineSpec = EngineSpec {
     }),
     server_extra_fields: CLICKHOUSE_EXTRA_FIELDS,
     options_kind: EngineOptionsKind::ClickHouse,
+    kv_topologies: &[],
     features: EngineFeatures {
         supports_ddl_editor: true,
         supports_schema_sync: false,
@@ -930,6 +941,7 @@ pub(crate) const REDSHIFT_SPEC: EngineSpec = EngineSpec {
     }),
     server_extra_fields: REDSHIFT_EXTRA_FIELDS,
     options_kind: EngineOptionsKind::Redshift,
+    kv_topologies: &[],
     // Redshift uses `REDSHIFT_EXTRA_FIELDS` / `EngineOptions::Redshift` (`aws_region`,
     // `aws_profile`, `cluster_id`, `workgroup`) for IAM credentials rather than RDS `AwsIamAuthConfig`.
     features: EngineFeatures {
@@ -989,6 +1001,7 @@ pub(crate) const DORIS_SPEC: EngineSpec = EngineSpec {
     }),
     server_extra_fields: &[],
     options_kind: EngineOptionsKind::None,
+    kv_topologies: &[],
     features: EngineFeatures {
         supports_ddl_editor: true,
         supports_schema_sync: false,
@@ -1035,6 +1048,7 @@ pub(crate) const STARROCKS_SPEC: EngineSpec = EngineSpec {
     }),
     server_extra_fields: &[],
     options_kind: EngineOptionsKind::None,
+    kv_topologies: &[],
     features: DORIS_SPEC.features,
 };
 
@@ -1078,6 +1092,7 @@ pub(crate) const QUESTDB_SPEC: EngineSpec = EngineSpec {
     }),
     server_extra_fields: &[],
     options_kind: EngineOptionsKind::None,
+    kv_topologies: &[],
     features: EngineFeatures {
         supports_ddl_editor: true,
         supports_schema_sync: false,
@@ -1159,6 +1174,7 @@ pub(crate) const TRINO_SPEC: EngineSpec = EngineSpec {
     sql: Some(TRINO_PRESTO_SQL),
     server_extra_fields: TRINO_PRESTO_EXTRA_FIELDS,
     options_kind: EngineOptionsKind::TrinoPresto,
+    kv_topologies: &[],
     features: TRINO_PRESTO_FEATURES,
 };
 
@@ -1182,6 +1198,7 @@ pub(crate) const PRESTO_SPEC: EngineSpec = EngineSpec {
     sql: Some(TRINO_PRESTO_SQL),
     server_extra_fields: TRINO_PRESTO_EXTRA_FIELDS,
     options_kind: EngineOptionsKind::TrinoPresto,
+    kv_topologies: &[],
     features: TRINO_PRESTO_FEATURES,
 };
 
@@ -1225,6 +1242,7 @@ pub(crate) const DRUID_SPEC: EngineSpec = EngineSpec {
     }),
     server_extra_fields: DRUID_EXTRA_FIELDS,
     options_kind: EngineOptionsKind::Druid,
+    kv_topologies: &[],
     features: EngineFeatures {
         supports_ddl_editor: false,
         supports_schema_sync: false,
@@ -1285,6 +1303,7 @@ pub(crate) const PINOT_SPEC: EngineSpec = EngineSpec {
     }),
     server_extra_fields: PINOT_EXTRA_FIELDS,
     options_kind: EngineOptionsKind::Pinot,
+    kv_topologies: &[],
     features: EngineFeatures {
         supports_ddl_editor: false,
         supports_schema_sync: false,
@@ -1570,6 +1589,7 @@ pub(crate) const SNOWFLAKE_SPEC: EngineSpec = EngineSpec {
     }),
     server_extra_fields: &[],
     options_kind: EngineOptionsKind::Snowflake,
+    kv_topologies: &[],
     features: EngineFeatures {
         supports_ddl_editor: true,
         supports_schema_sync: false,
@@ -1748,6 +1768,7 @@ pub(crate) const BIGQUERY_SPEC: EngineSpec = EngineSpec {
     }),
     server_extra_fields: &[],
     options_kind: EngineOptionsKind::BigQuery,
+    kv_topologies: &[],
     features: EngineFeatures {
         supports_ddl_editor: true,
         supports_schema_sync: false,
@@ -1937,6 +1958,7 @@ pub(crate) const DATABRICKS_SPEC: EngineSpec = EngineSpec {
     }),
     server_extra_fields: &[],
     options_kind: EngineOptionsKind::Databricks,
+    kv_topologies: &[],
     features: EngineFeatures {
         supports_ddl_editor: true,
         supports_schema_sync: false,
@@ -2146,6 +2168,7 @@ pub(crate) const ATHENA_SPEC: EngineSpec = EngineSpec {
     }),
     server_extra_fields: &[],
     options_kind: EngineOptionsKind::Athena,
+    kv_topologies: &[],
     features: EngineFeatures {
         supports_ddl_editor: true,
         supports_schema_sync: false,
@@ -2236,6 +2259,7 @@ pub(crate) const MONGODB_SPEC: EngineSpec = EngineSpec {
     sql: None,
     server_extra_fields: MONGODB_EXTRA_FIELDS,
     options_kind: EngineOptionsKind::MongoDb,
+    kv_topologies: &[],
     features: EngineFeatures {
         supports_explain: true,
         supports_explain_analyze: true,
@@ -2310,7 +2334,7 @@ pub(crate) const REDIS_SPEC: EngineSpec = EngineSpec {
     label: "Redis",
     short_badge: "RD",
     category: EngineCategory::DocumentKeyValue,
-    aliases: &["redis", "valkey", "kv"],
+    aliases: &["redis", "kv"],
     data_model: DataModel::KeyValue,
     classifier: ClassifierKind::RedisCli,
     form_kind: ConnectionFormKind::Server,
@@ -2324,6 +2348,7 @@ pub(crate) const REDIS_SPEC: EngineSpec = EngineSpec {
     sql: None,
     server_extra_fields: REDIS_EXTRA_FIELDS,
     options_kind: EngineOptionsKind::Redis,
+    kv_topologies: &[KvTopology::Standalone, KvTopology::Cluster, KvTopology::Sentinel],
     features: EngineFeatures {
         supports_sessions: true,
         supports_users_roles: true,
@@ -2334,12 +2359,43 @@ pub(crate) const REDIS_SPEC: EngineSpec = EngineSpec {
     },
 };
 
+pub(crate) const VALKEY_SPEC: EngineSpec = EngineSpec {
+    kind: EngineKind::Valkey,
+    label: "Valkey",
+    short_badge: "VK",
+    aliases: &["valkey"],
+    url_schemes: &["valkey", "valkeys"],
+    ..REDIS_SPEC
+};
+
+pub(crate) const KEYDB_SPEC: EngineSpec = EngineSpec {
+    kind: EngineKind::KeyDb,
+    label: "KeyDB",
+    short_badge: "KD",
+    aliases: &["keydb"],
+    url_schemes: &["keydb", "keydbs"],
+    // Its cluster fails the live tests: writes hang after a takeover (KeyDB 6.3.4).
+    kv_topologies: &[KvTopology::Standalone, KvTopology::Sentinel],
+    ..REDIS_SPEC
+};
+
+pub(crate) const DRAGONFLY_SPEC: EngineSpec = EngineSpec {
+    kind: EngineKind::Dragonfly,
+    label: "Dragonfly",
+    short_badge: "DF",
+    aliases: &["dragonfly"],
+    url_schemes: &["dragonfly", "dragonflys"],
+    kv_topologies: &[KvTopology::Standalone],
+    ..REDIS_SPEC
+};
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
 
     use crate::connection::EngineKind;
     use crate::driver::DataModel;
+    use crate::keyvalue::KvTopology;
     use crate::engine_spec::{
         BindParamStyle, ClassifierKind, ConnectionFormKind, DdlSyncGroup, DialectSupport,
         EmptyInsertSyntax, EngineCategory, FilterSyntax, HiddenRowId, IdentQuoteStyle,
@@ -2372,6 +2428,9 @@ mod tests {
                 EngineKind::Athena,
                 EngineKind::MongoDb,
                 EngineKind::Redis,
+                EngineKind::Valkey,
+                EngineKind::KeyDb,
+                EngineKind::Dragonfly,
             ]
         );
 
@@ -2400,7 +2459,10 @@ mod tests {
                 | EngineKind::Databricks
                 | EngineKind::Athena
                 | EngineKind::MongoDb
-                | EngineKind::Redis => covered += 1,
+                | EngineKind::Redis
+                | EngineKind::Valkey
+                | EngineKind::KeyDb
+                | EngineKind::Dragonfly => covered += 1,
             }
 
             let spec = engine.spec();
@@ -2430,7 +2492,7 @@ mod tests {
             );
         }
 
-        assert_eq!(covered, 21);
+        assert_eq!(covered, 24);
     }
 
     #[test]
@@ -2457,6 +2519,9 @@ mod tests {
             (EngineKind::Athena, "\"Athena\""),
             (EngineKind::MongoDb, "\"MongoDb\""),
             (EngineKind::Redis, "\"Redis\""),
+            (EngineKind::Valkey, "\"Valkey\""),
+            (EngineKind::KeyDb, "\"KeyDb\""),
+            (EngineKind::Dragonfly, "\"Dragonfly\""),
         ];
         for (engine, expected_json) in cases {
             let json = serde_json::to_string(&engine).unwrap();
@@ -2499,6 +2564,9 @@ mod tests {
             EngineKind::Pinot,
             EngineKind::MongoDb,
             EngineKind::Redis,
+            EngineKind::Valkey,
+            EngineKind::KeyDb,
+            EngineKind::Dragonfly,
         ] {
             let spec = engine.spec();
             assert!(!spec.uses_schema_namespace, "{engine:?}");
@@ -2567,6 +2635,9 @@ mod tests {
             EngineKind::Athena,
             EngineKind::MongoDb,
             EngineKind::Redis,
+            EngineKind::Valkey,
+            EngineKind::KeyDb,
+            EngineKind::Dragonfly,
         ] {
             assert_eq!(e.spec().release_status, ReleaseStatus::ReleaseComplete);
         }
@@ -2730,6 +2801,16 @@ mod tests {
         assert!(EngineKind::Redis.spec().features.supports_backup_restore);
         assert!(EngineKind::Redis.spec().features.supports_interactive_cli);
         assert!(!EngineKind::Redis.spec().features.supports_transfer);
+
+        // Only key-value engines have a topology. A connection without one is to a single server.
+        for &engine in EngineKind::ALL {
+            let spec = engine.spec();
+            assert_eq!(
+                spec.kv_topologies.first() == Some(&KvTopology::Standalone),
+                spec.data_model == DataModel::KeyValue,
+                "{engine:?}"
+            );
+        }
 
         // ClickHouse native_port extra field and SQLite file encryption flag
         assert_eq!(ch.options_kind, crate::engine_spec::EngineOptionsKind::ClickHouse);

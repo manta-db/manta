@@ -1,6 +1,8 @@
 //! Live Redis test. Run with:
 //! `MANTA_TEST_REDIS_URL=redis://127.0.0.1:6379 cargo test -p manta-drivers --test redis_live -- --ignored`
 //!
+//! `MANTA_TEST_REDIS_ENGINE=Valkey` (or `KeyDB` or `Dragonfly`) runs them for another engine.
+//!
 //! The Sentinel and Cluster tests need the servers of `docker/redis-compose.yml`, which says how to
 //! run them.
 
@@ -29,6 +31,13 @@ use tokio::net::{TcpListener, TcpStream};
 
 const DB: &str = "db1";
 
+/// The engine of every connection.
+fn engine() -> EngineKind {
+    let name = std::env::var("MANTA_TEST_REDIS_ENGINE").unwrap_or_else(|_| "Redis".into());
+    let mut engines = EngineKind::ALL.iter().copied();
+    engines.find(|engine| engine.spec().label == name).expect("MANTA_TEST_REDIS_ENGINE is no engine")
+}
+
 fn address() -> (String, u16) {
     let url = std::env::var("MANTA_TEST_REDIS_URL").expect("MANTA_TEST_REDIS_URL is not set");
     let (host, port) = url
@@ -44,7 +53,7 @@ async fn connect() -> RedisDriver {
 
 /// `user` is the name of an ACL user that needs no password.
 async fn connect_to((host, port): (String, u16), user: Option<&str>) -> RedisDriver {
-    let mut cfg = ConnectionConfig::new("redis-live", EngineKind::Redis, EnvTag::Local);
+    let mut cfg = ConnectionConfig::new("redis-live", engine(), EnvTag::Local);
     cfg.host = Some(host);
     cfg.port = Some(port);
     cfg.username = user.map(String::from);
@@ -76,6 +85,8 @@ enum Meanwhile {
     /// Another client runs this command.
     Run(String),
     Wait(Duration),
+    /// The connection ends as soon as the server has the command.
+    Disconnect,
 }
 
 /// A driver whose connections let `meanwhile` happen right before they send the command `before`.
@@ -89,7 +100,8 @@ async fn connect_with_rival(before: &str, meanwhile: Meanwhile) -> RedisDriver {
             let server = TcpStream::connect(address()).await.unwrap();
             let (mut from_client, mut to_client) = client.into_split();
             let (mut from_server, mut to_server) = server.into_split();
-            tokio::spawn(async move { tokio::io::copy(&mut from_server, &mut to_client).await });
+            let replies =
+                tokio::spawn(async move { tokio::io::copy(&mut from_server, &mut to_client).await });
             let (rival, before, meanwhile) = (rival.clone(), before.clone(), meanwhile.clone());
             tokio::spawn(async move {
                 let mut buffer = vec![0; 65536];
@@ -101,6 +113,13 @@ async fn connect_with_rival(before: &str, meanwhile: Meanwhile) -> RedisDriver {
                         match &meanwhile {
                             Meanwhile::Run(command) => drop(run(&rival, command).await),
                             Meanwhile::Wait(time) => tokio::time::sleep(*time).await,
+                            Meanwhile::Disconnect => {
+                                replies.abort();
+                                to_server.write_all(sent).await.unwrap();
+                                // Until the server has read it.
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                                return;
+                            }
                         }
                     }
                     if to_server.write_all(sent).await.is_err() {
@@ -218,6 +237,11 @@ async fn run(drv: &RedisDriver, command: &str) -> Vec<Vec<Value>> {
         .rows
 }
 
+async fn knows(drv: &RedisDriver, command: &str) -> bool {
+    // The reply of a server that does not know it is a single nil.
+    run(drv, &format!("COMMAND INFO {command}")).await.len() > 1
+}
+
 async fn one(drv: &RedisDriver, command: &str) -> Value {
     run(drv, command).await.remove(0).remove(0)
 }
@@ -225,7 +249,7 @@ async fn one(drv: &RedisDriver, command: &str) -> Value {
 /// Sets the fields `f<from>` to `f<to>`. The values are too long for a compact hash.
 async fn fill_hash(drv: &RedisDriver, key: &str, from: usize, to: usize) {
     let script = "for i = ARGV[1], ARGV[2] do \
-                  redis.call('HSET', KEYS[1], 'f' .. i, string.rep('x', 100)) end";
+                  redis.call('HSET', KEYS[1], string.format('f%d', i), string.rep('x', 100)) end";
     run_in_chunks(drv, script, key, from, to).await;
 }
 
@@ -295,13 +319,15 @@ async fn live_edits_do_not_lose_data() {
     // The table of this hash stays large for a while after the deletes. `HSCAN` then returns only
     // some of the 150 fields at first, and saving a value with only those would drop the rest.
     fill_hash(&drv, &sparse, 1, 200_000).await;
-    let delete = "for i = ARGV[1], ARGV[2] do redis.call('HDEL', KEYS[1], 'f' .. i) end";
+    let delete = "for i = ARGV[1], ARGV[2] do redis.call('HDEL', KEYS[1], string.format('f%d', i)) end";
     run_in_chunks(&drv, delete, &sparse, 151, 200_000).await;
     let first = drv.execute_read(DB, &format!("HSCAN {sparse} 0 COUNT 200"), None).await.unwrap();
     let Value::Json(first) = &first.rows[1][1] else {
         panic!("not an HSCAN reply: {first:?}");
     };
-    assert!(first.as_array().unwrap().len() < 300, "the hash is not sparse");
+    // Dragonfly returns the whole hash at once.
+    let is_whole = drv.kv_capabilities().await.unwrap().server_name == "Dragonfly";
+    assert!(first.as_array().unwrap().len() < 300 || is_whole, "the hash is not sparse");
     let page = PageRequest {
         object: sparse.clone(),
         limit: 10,
@@ -482,10 +508,12 @@ async fn live_scan_and_read_every_type() {
     assert_eq!(page[1].items, KvItems::String(KvBytes(vec![1])));
     assert_eq!(page[0].total_len, 3);
     assert!(matches!(page[0].ttl_ms, Some(1..=600_000)), "{:?}", page[0].ttl_ms);
-    assert!(page[0].encoding.is_some() && page[0].memory_bytes.is_some());
+    let encoding = drv.execute_read(DB, &format!("OBJECT ENCODING {}", binary.to_token()), None).await;
+    assert_eq!(page[0].encoding.is_some(), encoding.is_ok(), "{encoding:?}");
+    assert!(page[0].memory_bytes.is_some());
 
     if features.hash_field_ttl {
-        run(&drv, &format!("HPEXPIRE {prefix}:hash 600000 FIELDS 1 plain")).await;
+        run(&drv, &format!("HEXPIRE {prefix}:hash 600 FIELDS 1 plain")).await;
     }
     let page = read_all(&drv, &key("hash"), None, 0).await.remove(0);
     let KvItems::Hash(fields) = &page.items else {
@@ -651,7 +679,7 @@ async fn live_listed_prefixes_match_their_own_keys() {
 async fn live_list_edit_touches_one_item() {
     let drv = connect().await;
     let key = format!("{}:list", unique_prefix());
-    let script = "for i = ARGV[1], ARGV[2] do redis.call('RPUSH', KEYS[1], 'item' .. i) end";
+    let script = "for i = ARGV[1], ARGV[2] do redis.call('RPUSH', KEYS[1], string.format('item%d', i)) end";
     run_in_chunks(&drv, script, &key, 0, 9_999).await;
     run(&drv, &format!("PEXPIRE {key} 600000")).await;
     let ttl = timed_pttl(&drv, &key).await;
@@ -763,6 +791,26 @@ async fn live_a_change_during_the_save_is_a_conflict() {
 
 #[tokio::test]
 #[ignore = "needs a live Redis"]
+async fn live_a_save_whose_answer_is_lost_is_unknown_and_not_repeated() {
+    let drv = connect().await;
+    let key = format!("{}:list", unique_prefix());
+    for (before, saved) in [("MULTI", false), ("EXEC", true)] {
+        run(&drv, &format!("DEL {key}")).await;
+        run(&drv, &format!("RPUSH {key} a")).await;
+        let rival = connect_with_rival(before, Meanwhile::Disconnect).await;
+        let push = KvOp::ListPush { value: bytes("b"), front: false };
+        let err = apply(&rival, &key, Some(KvType::List), vec![push]).await.unwrap_err();
+        assert_eq!(err.to_string().contains(MAYBE_SAVED), saved, "{before}: {err}");
+        // Long enough for the server to run the command, and for a second attempt.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let length = Value::Int(1 + i64::from(saved));
+        assert_eq!(one(&drv, &format!("LLEN {key}")).await, length, "{before}");
+    }
+    run(&drv, &format!("DEL {key}")).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a live Redis"]
 async fn live_a_key_that_expires_during_the_save_stays_gone() {
     let drv = connect().await;
     let key = format!("{}:short", unique_prefix());
@@ -775,9 +823,14 @@ async fn live_a_key_that_expires_during_the_save_stays_gone() {
         assert_eq!(one(&drv, &format!("EXISTS {key}")).await, Value::Int(0), "{before}");
     }
     if drv.kv_capabilities().await.unwrap().hash_field_ttl {
+        let (expire, pause) = match knows(&drv, "HPEXPIRE").await {
+            true => ("HPEXPIRE", pause),
+            false => ("HEXPIRE", Duration::from_millis(2500)),
+        };
         for before in ["WATCH", "MULTI", "EXEC"] {
             run(&drv, &format!("HSET {key} f old g 1")).await;
-            run(&drv, &format!("HPEXPIRE {key} 300 FIELDS 1 f")).await;
+            let time = if expire == "HPEXPIRE" { 300 } else { 1 };
+            run(&drv, &format!("{expire} {key} {time} FIELDS 1 f")).await;
             let rival = connect_with_rival(before, Meanwhile::Wait(pause)).await;
             let edit = vec![set_field("f", Some("old"), "mine")];
             // The server may notice the expiry only after the save. Then the field keeps the few
@@ -952,13 +1005,14 @@ async fn live_hash_field_ttl_survives_edit() {
     }
     let key = format!("{}:fields", unique_prefix());
     run(&drv, &format!("HSET {key} a 1 b 2 c 3")).await;
-    run(&drv, &format!("HPEXPIRE {key} 600000 FIELDS 2 a c")).await;
+    run(&drv, &format!("HEXPIRE {key} 600 FIELDS 2 a c")).await;
     let ops = vec![set_field("a", Some("1"), "10"), set_field("b", Some("2"), "20")];
     let outcome = apply(&drv, &key, Some(KvType::Hash), ops).await;
     assert_eq!(outcome.unwrap(), KvApplyOutcome::Applied);
-    let ttls = column(&drv, &format!("HPTTL {key} FIELDS 3 a b c"), 1).await;
-    let ttls: Vec<i64> = ttls.iter().map(|ms| ms.parse().unwrap()).collect();
-    let kept = 500_000..=600_000;
+    let ttls = column(&drv, &format!("HTTL {key} FIELDS 3 a b c"), 1).await;
+    let ttls: Vec<i64> = ttls.iter().map(|secs| secs.parse().unwrap()).collect();
+    // Dragonfly says 601 for the 600 seconds that it was told.
+    let kept = 500..=601;
     assert!(kept.contains(&ttls[0]) && ttls[1] == -1 && kept.contains(&ttls[2]), "{ttls:?}");
     assert_eq!(column(&drv, &format!("HMGET {key} a b c"), 1).await, ["10", "20", "3"]);
     run(&drv, &format!("DEL {key}")).await;
@@ -1088,17 +1142,20 @@ async fn live_no_multi_permission_writes_nothing() {
     let key = format!("{}:hash", unique_prefix());
     run(&admin, &format!("HSET {key} a 1")).await;
     // Without `MULTI` the server would run each command by itself.
-    for forbidden in ["multi", "exec", "watch", "hset", "hpttl"] {
-        if forbidden == "hpttl" && !admin.kv_capabilities().await.unwrap().hash_field_ttl {
-            continue;
-        }
+    let mut commands = vec!["multi", "exec", "watch", "hset"];
+    if admin.kv_capabilities().await.unwrap().hash_field_ttl {
+        commands.push(if knows(&admin, "HPTTL").await { "hpttl" } else { "httl" });
+    }
+    for forbidden in commands {
         let res = as_user(&admin, &format!("-{forbidden}"), async |drv: RedisDriver| {
             let ops = vec![set_field("a", Some("1"), "2"), set_field("b", None, "3")];
             apply(&drv, &key, Some(KvType::Hash), ops).await
         })
         .await;
         let err = res.unwrap_err().to_string();
-        assert!(err.contains("NOPERM") && err.contains(&format!("'{forbidden}'")), "{err}");
+        // Dragonfly does not name the command.
+        let named = err.contains(&format!("'{forbidden}'")) || err.contains("has no ACL permissions");
+        assert!(err.contains("NOPERM") && named, "{err}");
         assert_eq!(run(&admin, &format!("HGETALL {key}")).await, [[text("a"), text("1")]]);
     }
     run(&admin, &format!("DEL {key}")).await;
@@ -1301,7 +1358,7 @@ async fn live_sentinel_failover() {
         return;
     }
     let nodes: Vec<String> = nodes.split(',').map(String::from).collect();
-    let mut cfg = ConnectionConfig::new("sentinel-live", EngineKind::Redis, EnvTag::Local);
+    let mut cfg = ConnectionConfig::new("sentinel-live", engine(), EnvTag::Local);
     // Nothing listens on the first one.
     cfg.host = Some("127.0.0.1".into());
     cfg.port = Some(1);
@@ -1351,7 +1408,7 @@ async fn live_sentinel_failover() {
         reply.is_ok_and(|r| format!("{:?}", r.rows).contains(&format!("{role:?}")))
     };
     let becomes_replica = async |server: &(String, u16)| {
-        let mut cfg = ConnectionConfig::new("redis-live", EngineKind::Redis, EnvTag::Local);
+        let mut cfg = ConnectionConfig::new("redis-live", engine(), EnvTag::Local);
         (cfg.host, cfg.port) = (Some(server.0.clone()), Some(server.1));
         eventually("the old primary is not demoted", async || {
             // It drops new clients too at the moment of the demotion.
@@ -1430,7 +1487,7 @@ async fn connect_to_cluster() -> Option<RedisDriver> {
         eprintln!("skipped: MANTA_TEST_REDIS_CLUSTER is not set");
         return None;
     }
-    let mut cfg = ConnectionConfig::new("cluster-live", EngineKind::Redis, EnvTag::Local);
+    let mut cfg = ConnectionConfig::new("cluster-live", engine(), EnvTag::Local);
     cfg.host = Some("127.0.0.1".into());
     cfg.port = Some(1);
     cfg.engine_options = Some(EngineOptions::Redis {

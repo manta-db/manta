@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ::redis::aio::MultiplexedConnection;
 use ::redis::{Cmd, Value as Reply, cmd, pipe};
-use manta_core::driver::{RowMutation, Value};
+use manta_core::driver::{DriverAdapter, RowMutation, Value};
 use manta_core::keyvalue::{
     KvApplyOutcome, KvBytes, KvDumpEntry, KvKeyChange, KvOp, KvRestoreOutcome, KvType,
     MAX_TTL_SECS, MAYBE_SAVED, partly_deleted,
@@ -13,7 +13,7 @@ use manta_core::keyvalue::{
 use manta_core::{MantaError, Result};
 
 use super::connect::{command, redis_error, run, server_message, write_error};
-use super::scan::{GONE, length_command, parse};
+use super::scan::{GONE, UNKNOWN_TYPE, length_command, parse};
 use super::{RedisDriver, missing_key};
 
 type Commands = Vec<Vec<KvBytes>>;
@@ -24,6 +24,10 @@ fn rejected(why: String) -> MantaError {
 
 fn word(text: &str) -> KvBytes {
     KvBytes(text.into())
+}
+
+fn unreadable(key: &KvBytes, why: &str) -> MantaError {
+    MantaError::Driver(format!("'{}' could not be read: {why}", key.display()))
 }
 
 /// The server's words, if it refused the command.
@@ -396,9 +400,8 @@ async fn check(
     }
     if !edited.is_empty() {
         // After `HGET`, to notice a field that expires in between.
-        reads.add_command(on_key("HPTTL")).arg("FIELDS").arg(edited.len());
-        for field in &edited {
-            reads.arg(&field.0);
+        for command in FIELD_TTL_COMMANDS {
+            reads.add_command(field_ttl_command(command, key, edited.iter().copied()));
         }
     }
     if let Some(to) = new_name {
@@ -444,17 +447,22 @@ async fn check(
     let mut commands = change.commands(&marker());
     let mut restored = Commands::new();
     if !edited.is_empty() {
-        for (field, ms) in edited.iter().zip(field_ttls(next())?) {
-            if ms == GONE {
+        // Dragonfly ends a time of n seconds during the second after it, and tells it as n + 1.
+        let (expire, extra, ttls) = match (field_ttls(next())?, field_ttls(next())?) {
+            (Some(ms), _) => ("HPEXPIRE", 0, ms),
+            (None, seconds) => ("HEXPIRE", 1, seconds.unwrap_or_default()),
+        };
+        for (field, ttl) in edited.iter().zip(ttls) {
+            if ttl == GONE {
                 return Ok(Err(format!("the field '{}' has expired", field.display())));
             }
-            if let Ok(ms) = u64::try_from(ms) {
-                let ms = word(&ms.max(1).to_string());
+            if let Ok(ttl) = u64::try_from(ttl) {
+                let ttl = word(&ttl.saturating_sub(extra).max(1).to_string());
                 let field = KvBytes::clone(field);
                 restored.push(vec![
-                    word("HPEXPIRE"),
+                    word(expire),
                     key.clone(),
-                    ms,
+                    ttl,
                     word("FIELDS"),
                     word("1"),
                     field,
@@ -493,15 +501,32 @@ async fn check(
     Ok(Ok(commands))
 }
 
-/// The reply to `HPTTL`. Servers before 7.4 do not know the command, and have no field TTLs.
-fn field_ttls(reply: Reply) -> Result<Vec<i64>> {
+/// Both are asked, because Dragonfly has field TTLs but knows only the second.
+pub(super) const FIELD_TTL_COMMANDS: [&str; 2] = ["HPTTL", "HTTL"];
+
+pub(super) fn field_ttl_command<'a>(
+    command: &str,
+    key: &KvBytes,
+    fields: impl ExactSizeIterator<Item = &'a KvBytes>,
+) -> Cmd {
+    let mut ttls = cmd(command);
+    ttls.arg(&key.0).arg("FIELDS").arg(fields.len());
+    for field in fields {
+        ttls.arg(&field.0);
+    }
+    ttls
+}
+
+/// The reply to one of [`FIELD_TTL_COMMANDS`], or `None` if the server does not know the command.
+/// Redis before 7.4 knows neither, and has no field TTLs.
+pub(super) fn field_ttls(reply: Reply) -> Result<Option<Vec<i64>>> {
     match &reply {
         Reply::ServerError(e)
             if e.details().is_some_and(|d| d.to_lowercase().starts_with("unknown command")) =>
         {
-            Ok(Vec::new())
+            Ok(None)
         }
-        _ => parse(reply),
+        _ => parse(reply).map(Some),
     }
 }
 
@@ -746,8 +771,11 @@ fn row_commands(row: &RowMutation, key: &KvBytes, state: &mut RowState) -> Resul
 }
 
 impl RedisDriver {
-    async fn commit(&self, conn: MultiplexedConnection, commands: &Commands) -> Result<bool> {
-        commit(conn, commands).await.map_err(|e| self.pool.after_demotion(e))
+    async fn commit(&self, conn: MultiplexedConnection, mut commands: Commands) -> Result<bool> {
+        for command in commands.iter_mut().filter(|command| command[0] == word("UNLINK")) {
+            command[0] = word(self.delete_command().await?);
+        }
+        commit(conn, &commands).await.map_err(|e| self.pool.after_demotion(e))
     }
 
     pub(super) async fn apply_change(
@@ -772,10 +800,12 @@ impl RedisDriver {
     async fn save_change(&self, db: u32, change: &KvKeyChange) -> Result<KvApplyOutcome> {
         let mut conn = self.pool.dedicated(db, &change.key).await?;
         let reason = match check(&mut conn, change).await? {
-            Ok(commands) if self.commit(conn, &commands).await? => {
-                return Ok(KvApplyOutcome::Applied);
+            Ok(commands) => {
+                if self.commit(conn, commands).await? {
+                    return Ok(KvApplyOutcome::Applied);
+                }
+                "the key was changed or has expired while it was being saved".into()
             }
-            Ok(_) => "the key was changed or has expired while it was being saved".into(),
             Err(reason) => reason,
         };
         Ok(KvApplyOutcome::Conflict { reason })
@@ -861,24 +891,29 @@ impl RedisDriver {
             changed += u64::from(!row.is_empty());
             commands.extend(row);
         }
-        if commands.is_empty() || self.commit(conn, &commands).await? {
+        if commands.is_empty() || self.commit(conn, commands).await? {
             return Ok(changed);
         }
         Err(MantaError::Driver(
-            "Redis transaction was aborted: another client changed one of the keys, or it has \
+            "The transaction was aborted: another client changed one of the keys, or it has \
              expired. Nothing was saved. Refresh and try again"
                 .into(),
         ))
+    }
+
+    async fn delete_command(&self) -> Result<&'static str> {
+        Ok(self.kv_capabilities().await?.delete_command())
     }
 
     pub(super) async fn delete_keys(&self, db: u32, keys: &[KvBytes]) -> Result<u64> {
         if keys.is_empty() {
             return Ok(0);
         }
+        let command = self.delete_command().await?;
         let mut pipe = pipe();
         pipe.ignore_errors();
         for key in keys {
-            pipe.cmd("UNLINK").arg(&key.0);
+            pipe.cmd(command).arg(&key.0);
         }
         let (mut deleted, mut failed) = (0, None::<(&KvBytes, String)>);
         for (key, reply) in keys.iter().zip(self.pool.write_pipe(db, &pipe).await?) {
@@ -905,6 +940,23 @@ impl RedisDriver {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
+        let mut types = pipe();
+        types.ignore_errors();
+        for key in keys {
+            types.cmd("TYPE").arg(&key.0);
+        }
+        for (key, reply) in keys.iter().zip(self.pool.read_pipe(db, &types).await?) {
+            let why = match refusal(&reply) {
+                Some(why) => why,
+                None if parse::<String>(reply)? == UNKNOWN_TYPE => {
+                    "the server does not say what type it has. Manta does not ask for its data, \
+                     because that can crash KeyDB"
+                        .into()
+                }
+                None => continue,
+            };
+            return Err(unreadable(key, &why));
+        }
         let mut pipe = pipe();
         pipe.ignore_errors();
         for key in keys {
@@ -920,10 +972,7 @@ impl RedisDriver {
                 let reply = replies.next().unwrap_or(Reply::Nil);
                 match refusal(&reply) {
                     None => Ok(reply),
-                    Some(why) => Err(MantaError::Driver(format!(
-                        "'{}' could not be read: {why}",
-                        key.display()
-                    ))),
+                    Some(why) => Err(unreadable(key, &why)),
                 }
             };
             let payload: Option<Vec<u8>> = parse(next()?)?;
@@ -998,6 +1047,7 @@ mod tests {
     use manta_core::{MantaError, Result};
 
     use crate::redis::RedisDriver;
+    use crate::redis::PROBED_COMMANDS;
     use crate::redis::mock::Mock;
     use crate::redis::tests::connect_mock;
 
@@ -1327,6 +1377,29 @@ mod tests {
             let commands: Vec<String> = mock.commands().iter().map(|c| c.join(" ")).collect();
             assert_eq!(commands.iter().find(|c| c.starts_with("HPEXPIRE")).map(|c| &**c), sent);
         }
+        // Dragonfly knows field TTLs only in seconds.
+        for (ttl, sent) in [
+            ("*1\r\n:5\r\n", Some("HEXPIRE user:2 4 FIELDS 1 f")),
+            ("*1\r\n:0\r\n", Some("HEXPIRE user:2 1 FIELDS 1 f")),
+            ("*1\r\n:-1\r\n", None),
+            ("-ERR unknown command `HTTL`\r\n", None),
+        ] {
+            let (drv, mock, _server) = connect_mock().await;
+            mock.script(move |c| {
+                let reply = match c[0].as_str() {
+                    "HGET" => "$3\r\nold\r\n",
+                    "HPTTL" => "-ERR unknown command `HPTTL`\r\n",
+                    "HTTL" => ttl,
+                    _ => return None,
+                };
+                Some((reply.into(), NO_DELAY))
+            });
+            let ops = vec![set_field(Some("old"))];
+            let outcome = apply(&drv, "user:2", Some(KvType::Hash), ops).await;
+            assert_eq!(outcome.unwrap(), KvApplyOutcome::Applied);
+            let commands: Vec<String> = mock.commands().iter().map(|c| c.join(" ")).collect();
+            assert_eq!(commands.iter().find(|c| c.contains("EXPIRE")).map(|c| &**c), sent);
+        }
         // The field expired after `HGET`. `HSET` would bring it back for good.
         let (drv, mock, _server) = connect_mock().await;
         answer_field(&mock, "*1\r\n:-2\r\n");
@@ -1361,6 +1434,29 @@ mod tests {
         assert_eq!(mock.times("UNLINK events"), 1);
     }
 
+    #[tokio::test]
+    async fn a_delete_uses_unlink_only_where_that_is_safe() {
+        let known = "*1\r\n$1\r\nx\r\n";
+        let probe = format!("COMMAND INFO {}", PROBED_COMMANDS.join(" "));
+        let keydb = format!("*6\r\n{}{known}", "*-1\r\n".repeat(5));
+        let other = format!("*6\r\n{}*-1\r\n", known.repeat(5));
+        for (reply, sent, not_sent) in [
+            (keydb.as_str(), "DEL", "UNLINK"),
+            ("-NOPERM no\r\n", "DEL", "UNLINK"),
+            (other.as_str(), "UNLINK", "DEL"),
+        ] {
+            let (drv, mock, _server) = connect_mock().await;
+            mock.answer_once(&probe, reply.trim_end());
+            assert_eq!(drv.kv_delete("db0", &[bytes("user:1")]).await.unwrap(), 1);
+            let outcome = apply(&drv, "user:2", Some(KvType::Hash), vec![KvOp::DeleteKey]).await;
+            assert_eq!(outcome.unwrap(), KvApplyOutcome::Applied);
+            for key in ["user:1", "user:2"] {
+                assert_eq!(mock.times(&format!("{sent} {key}")), 1, "{reply}");
+                assert_eq!(mock.times(&format!("{not_sent} {key}")), 0, "{reply}");
+            }
+        }
+    }
+
     /// `alive` has a TTL of 5 s, `forever` has none, `dying` expires after its `DUMP`.
     fn script_dump(mock: &Mock) {
         mock.script(|command| {
@@ -1382,6 +1478,25 @@ mod tests {
 
     fn entry(key: &str, expire_at_ms: Option<u64>) -> KvDumpEntry {
         KvDumpEntry { key: bytes(key), expire_at_ms, payload: b"x".to_vec() }
+    }
+
+    #[tokio::test]
+    async fn a_key_of_an_unknown_type_is_never_dumped_or_measured() {
+        let (drv, mock, _server) = connect_mock().await;
+        mock.insert("nested", "unknown", "");
+        let keys = ["user:1", "nested"].map(bytes);
+        let error = drv.kv_dump("db0", &keys).await.unwrap_err().to_string();
+        assert!(error.contains("'nested' could not be read") && error.contains("KeyDB"), "{error}");
+        let request = manta_core::keyvalue::KvReadRequest {
+            key: bytes("nested"),
+            cursor: None,
+            filter: None,
+            count: 10,
+        };
+        let page = drv.kv_read("db0", request).await.unwrap();
+        assert_eq!((page.kv_type, page.memory_bytes), (KvType::Other("unknown".into()), None));
+        let sent = mock.commands();
+        assert!(!sent.iter().any(|c| ["DUMP", "MEMORY"].contains(&c[0].as_str())), "{sent:?}");
     }
 
     #[tokio::test]

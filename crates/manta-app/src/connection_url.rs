@@ -4,6 +4,7 @@
 use std::fmt;
 
 use manta_core::connection::{ConnectionConfig, EngineKind, EngineOptions};
+use manta_core::driver::DataModel;
 use manta_core::engine_spec::{ConnectionFormKind, DdlSyncGroup, EngineOptionsKind};
 use manta_core::keyvalue::KvTopology;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
@@ -89,7 +90,7 @@ impl fmt::Display for UrlError {
             Self::Unsupported(scheme) => write!(
                 f,
                 "“{scheme}” URLs are not supported — PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, \
-                 ClickHouse, MSSQL, Redis and MongoDB URLs are supported"
+                 ClickHouse, MSSQL, Redis, Valkey, KeyDB, Dragonfly and MongoDB URLs are supported"
             ),
             Self::MissingPath => f.write_str("The SQLite URL has no file path"),
             Self::BadPort => f.write_str("Port must be 1-65535"),
@@ -240,6 +241,9 @@ pub fn parse_connection_url(text: &str) -> Result<UrlFill, UrlError> {
             | "databricks"
             | "athena"
             | "rediss"
+            | "valkeys"
+            | "keydbs"
+            | "dragonflys"
             | "mongodb+srv"
     );
     let mut ssh = UrlSshFill::default();
@@ -475,7 +479,7 @@ pub fn connection_url(form: &ConnectionForm) -> Option<String> {
     let scheme = if mongo_srv {
         "mongodb+srv"
     } else if is_redis_opts && form.tls_enabled {
-        "rediss"
+        form.engine.spec().url_schemes.last()?
     } else {
         url_scheme(form.engine)?
     };
@@ -590,7 +594,7 @@ pub fn copy_text(cfg: &ConnectionConfig) -> Option<String> {
 }
 
 /// Parses `text` as a URL for the form's `engine`. MySQL and MariaDB accept each other's
-/// scheme; the fill then carries `engine`.
+/// scheme, and so do the key-value engines; the fill then carries `engine`.
 pub fn parse_for_engine(text: &str, engine: EngineKind) -> Result<UrlFill, UrlError> {
     let mut fill = parse_connection_url(text)?;
     let is_mysql_family = |e: EngineKind| {
@@ -598,7 +602,9 @@ pub fn parse_for_engine(text: &str, engine: EngineKind) -> Result<UrlFill, UrlEr
             .sql
             .is_some_and(|s| s.ddl_sync_group == Some(DdlSyncGroup::MySql))
     };
-    if fill.engine != engine && !(is_mysql_family(fill.engine) && is_mysql_family(engine)) {
+    let is_key_value = |e: EngineKind| e.spec().data_model == DataModel::KeyValue;
+    let related = |family: &dyn Fn(EngineKind) -> bool| family(fill.engine) && family(engine);
+    if fill.engine != engine && !related(&is_mysql_family) && !related(&is_key_value) {
         return Err(UrlError::WrongEngine(engine));
     }
     fill.engine = engine;
@@ -734,6 +740,9 @@ mod tests {
             "ClickHouse",
             "MSSQL",
             "Redis",
+            "Valkey",
+            "KeyDB",
+            "Dragonfly",
             "MongoDB",
         ] {
             assert!(msg.contains(needle), "missing {needle} in: {msg}");
@@ -923,6 +932,41 @@ mod tests {
         form.name = "cache".into();
         let saved = form.to_config_and_secrets().unwrap().0;
         assert_eq!(copy_text(&saved).as_deref(), Some(&*url));
+    }
+
+    #[test]
+    fn redis_url_pasted_into_a_valkey_form_keeps_valkey() {
+        for (engine, scheme) in [
+            (EngineKind::Valkey, "valkey"),
+            (EngineKind::KeyDb, "keydb"),
+            (EngineKind::Dragonfly, "dragonfly"),
+        ] {
+            let mut form = ConnectionForm::new(engine);
+            for (pasted, copied) in [("redis://h:7000/2", ""), ("rediss://h:7000/2", "s")] {
+                form.apply_url(&parse_for_engine(pasted, engine).unwrap());
+                assert_eq!(form.engine, engine);
+                let url = format!("{scheme}{copied}://h:7000/2");
+                assert_eq!(connection_url(&form).as_deref(), Some(&*url));
+                let back = parse_for_engine(&url, EngineKind::Redis).unwrap();
+                assert_eq!((back.engine, back.tls), (EngineKind::Redis, form.tls_enabled));
+            }
+            assert!(parse_for_engine("mongodb://h", engine).is_err());
+        }
+    }
+
+    #[test]
+    fn a_cluster_url_in_a_form_without_clusters_is_kept_with_a_notice() {
+        let url = "redis://h:7000/0?topology=cluster&nodes=h2:7000";
+        let mut form = ConnectionForm::new(EngineKind::Dragonfly);
+        assert_eq!(form.topology_notice(), None);
+        form.apply_url(&parse_for_engine(url, EngineKind::Dragonfly).unwrap());
+        let notice = form.topology_notice().unwrap();
+        assert!(notice.starts_with("Cluster is not supported for this engine."), "{notice}");
+        let topology = &EngineKind::Dragonfly.spec().server_extra_fields[0];
+        assert!(form.shows_extra_field(topology));
+        form.choose("topology", "standalone");
+        assert!(!form.shows_extra_field(topology));
+        assert_eq!(form.topology_notice(), None);
     }
 
     #[test]

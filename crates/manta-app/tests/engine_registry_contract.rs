@@ -17,7 +17,7 @@ use manta_drivers::sql_util::quote_ident;
 #[test]
 fn engine_kind_all_covers_every_variant() {
     let mut seen = HashSet::new();
-    let mut counts = [0usize; 21];
+    let mut counts = [0usize; 24];
 
     for &engine in EngineKind::ALL {
         let slot = match engine {
@@ -42,6 +42,9 @@ fn engine_kind_all_covers_every_variant() {
             EngineKind::Athena => 18,
             EngineKind::MongoDb => 19,
             EngineKind::Redis => 20,
+            EngineKind::Valkey => 21,
+            EngineKind::KeyDb => 22,
+            EngineKind::Dragonfly => 23,
         };
         counts[slot] += 1;
         assert!(
@@ -82,7 +85,10 @@ fn spec_features_match_domain_dialect_resolvers() {
             | EngineKind::Databricks
             | EngineKind::Athena
             | EngineKind::MongoDb
-            | EngineKind::Redis => {}
+            | EngineKind::Redis
+            | EngineKind::Valkey
+            | EngineKind::KeyDb
+            | EngineKind::Dragonfly => {}
         }
 
         let spec = engine.spec();
@@ -209,6 +215,9 @@ fn release_complete_engines_have_zero_todo_dialects() {
         EngineKind::Athena,
         EngineKind::MongoDb,
         EngineKind::Redis,
+        EngineKind::Valkey,
+        EngineKind::KeyDb,
+        EngineKind::Dragonfly,
     ] {
         assert_eq!(
             expected_complete.spec().release_status,
@@ -239,7 +248,10 @@ fn release_complete_engines_have_zero_todo_dialects() {
             | EngineKind::Databricks
             | EngineKind::Athena
             | EngineKind::MongoDb
-            | EngineKind::Redis => {}
+            | EngineKind::Redis
+            | EngineKind::Valkey
+            | EngineKind::KeyDb
+            | EngineKind::Dragonfly => {}
         }
 
         if engine.spec().release_status != ReleaseStatus::ReleaseComplete {
@@ -305,7 +317,10 @@ fn every_engine_has_brand_form_skill_url_and_safe_classifier() {
             | EngineKind::Databricks
             | EngineKind::Athena
             | EngineKind::MongoDb
-            | EngineKind::Redis => {}
+            | EngineKind::Redis
+            | EngineKind::Valkey
+            | EngineKind::KeyDb
+            | EngineKind::Dragonfly => {}
         }
 
         let spec = engine.spec();

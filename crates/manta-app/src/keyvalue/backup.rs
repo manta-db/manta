@@ -258,14 +258,11 @@ pub(crate) async fn back_up(
         false => Ok(()),
     };
     stopped()?;
+    let server = driver.kv_capabilities().await.map_err(failed)?;
     let header = BackupHeader {
         format: FORMAT,
-        engine: driver.engine().spec().label.into(),
-        server_version: driver
-            .kv_capabilities()
-            .await
-            .map_err(failed)?
-            .server_version,
+        engine: server.server_name,
+        server_version: server.server_version,
         database: database.into(),
     };
     // Reading works without this answer.
@@ -751,12 +748,15 @@ async fn explain(driver: &dyn DriverAdapter, header: &BackupHeader, why: &str) -
             "{from}. Every node of the cluster must be of the same engine with the same or a newer \
              version."
         ),
-        capabilities => format!(
-            "{from}, and this server is {} {}. Use a server of the same engine with the same or a \
-             newer version.",
-            driver.engine().spec().label,
-            capabilities.map(|c| c.server_version).unwrap_or_default(),
-        ),
+        capabilities => {
+            let engine = || (driver.engine().spec().label.into(), String::new());
+            let (name, version) =
+                capabilities.map_or_else(|_| engine(), |c| (c.server_name, c.server_version));
+            format!(
+                "{from}, and this server is {name} {version}. Use a server of the same engine with \
+                 the same or a newer version."
+            )
+        }
     }
 }
 
@@ -1073,11 +1073,13 @@ mod tests {
                         true => KvTopology::Standalone,
                         false => KvTopology::Cluster,
                     },
+                    server_name: "Redis".into(),
                     server_version: "8.2.1".into(),
                     acl: true,
                     hash_field_ttl: true,
                     json: true,
                     memory_usage: true,
+                    unlink: true,
                 })
             })
         }

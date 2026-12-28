@@ -296,17 +296,22 @@ pub fn register_builtin_drivers(reg: &mut DriverRegistry, ssh: Arc<SshTunnelMana
     }
     #[cfg(feature = "redis")]
     {
-        let ssh = ssh.clone();
-        reg.register(
-            manta_core::connection::EngineKind::Redis,
-            Arc::new(move |(cfg, secrets)| {
-                let ssh = ssh.clone();
-                Box::pin(async move {
-                    let drv = redis::RedisDriver::connect(&cfg, &secrets, ssh).await?;
-                    Ok(Arc::new(drv) as Arc<dyn manta_core::driver::DriverAdapter>)
-                })
-            }),
-        );
+        use manta_core::connection::EngineKind;
+        for engine in
+            [EngineKind::Redis, EngineKind::Valkey, EngineKind::KeyDb, EngineKind::Dragonfly]
+        {
+            let ssh = ssh.clone();
+            reg.register(
+                engine,
+                Arc::new(move |(cfg, secrets)| {
+                    let ssh = ssh.clone();
+                    Box::pin(async move {
+                        let drv = redis::RedisDriver::connect(&cfg, &secrets, ssh).await?;
+                        Ok(Arc::new(drv) as Arc<dyn manta_core::driver::DriverAdapter>)
+                    })
+                }),
+            );
+        }
     }
     #[cfg(feature = "mongodb")]
     {

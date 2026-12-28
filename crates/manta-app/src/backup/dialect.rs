@@ -183,7 +183,9 @@ pub struct SnowCli;
 pub struct BigQueryCli;
 pub struct DatabricksCli;
 pub struct MongoCli;
-pub struct RedisCli;
+pub struct RedisCli {
+    tool: ToolKind,
+}
 
 pub static POSTGRES_CLI: PostgresCli = PostgresCli {
     default_user: "postgres",
@@ -218,7 +220,15 @@ pub static SNOW_CLI: SnowCli = SnowCli;
 pub static BIGQUERY_CLI: BigQueryCli = BigQueryCli;
 pub static DATABRICKS_CLI: DatabricksCli = DatabricksCli;
 pub static MONGO_CLI: MongoCli = MongoCli;
-pub static REDIS_CLI: RedisCli = RedisCli;
+pub static REDIS_CLI: RedisCli = RedisCli {
+    tool: ToolKind::RedisCli,
+};
+pub static VALKEY_CLI: RedisCli = RedisCli {
+    tool: ToolKind::ValkeyCli,
+};
+pub static KEYDB_CLI: RedisCli = RedisCli {
+    tool: ToolKind::KeyDbCli,
+};
 
 impl InteractiveCliDialect for PostgresCli {
     fn cli_tool(&self) -> ToolKind {
@@ -567,19 +577,19 @@ impl InteractiveCliDialect for MongoCli {
 
 impl InteractiveCliDialect for RedisCli {
     fn cli_tool(&self) -> ToolKind {
-        ToolKind::RedisCli
+        self.tool
     }
 
     fn display_name(&self) -> &'static str {
-        ToolKind::RedisCli.display_name_for(false)
+        self.tool.display_name_for(false)
     }
 
     fn install_hint(&self) -> &'static str {
-        ToolKind::RedisCli.install_hint_for(false)
+        self.tool.install_hint_for(false)
     }
 
     fn read_only_refusal(&self) -> Option<&'static str> {
-        Some("The Redis CLI has no read-only mode, so it is not available on a Read-Only connection.")
+        Some("This CLI has no read-only mode, so it is not available on a Read-Only connection.")
     }
 
     fn build_cli_command(&self, ctx: &mut CliCommandContext<'_>) -> Result<CommandSpec, String> {
@@ -1205,7 +1215,9 @@ pub fn backup_dialect(engine: EngineKind) -> DialectSupport<dyn BackupDialect> {
             "Amazon Athena is a serverless query engine over S3 and owns no local storage for client-side dumps",
         ),
         EngineKind::MongoDb => DialectSupport::Supported(&MONGO_BACKUP),
-        EngineKind::Redis => DialectSupport::Supported(&KEY_VALUE_BACKUP),
+        EngineKind::Redis | EngineKind::Valkey | EngineKind::KeyDb | EngineKind::Dragonfly => {
+            DialectSupport::Supported(&KEY_VALUE_BACKUP)
+        }
     }
 }
 
@@ -1237,7 +1249,10 @@ pub fn interactive_cli_dialect(engine: EngineKind) -> DialectSupport<dyn Interac
             "Amazon Athena is queried via AWS API and does not ship an interactive SQL shell CLI",
         ),
         EngineKind::MongoDb => DialectSupport::Supported(&MONGO_CLI),
-        EngineKind::Redis => DialectSupport::Supported(&REDIS_CLI),
+        // Dragonfly has no client of its own.
+        EngineKind::Redis | EngineKind::Dragonfly => DialectSupport::Supported(&REDIS_CLI),
+        EngineKind::Valkey => DialectSupport::Supported(&VALKEY_CLI),
+        EngineKind::KeyDb => DialectSupport::Supported(&KEYDB_CLI),
     }
 }
 
@@ -2644,6 +2659,21 @@ mod tests {
         assert_eq!(option(&spec, "--sni"), Some("db.internal"));
         assert_eq!(option(&spec, "--tls-expected-peer-name"), None);
         assert_eq!(option(&spec, "--cacert"), None);
+    }
+
+    #[test]
+    fn related_engines_prefer_their_own_cli() {
+        for (engine, binaries) in [
+            (EngineKind::Valkey, ["valkey-cli", "redis-cli"]),
+            (EngineKind::KeyDb, ["keydb-cli", "redis-cli"]),
+            (EngineKind::Dragonfly, ["redis-cli", "valkey-cli"]),
+        ] {
+            let cli = interactive_cli_dialect(engine).as_supported().unwrap();
+            assert_eq!(cli.cli_tool().binary_names_for(false), &binaries);
+            assert!(cli.display_name().starts_with(binaries[0]));
+            assert!(cli.install_hint().contains(binaries[0]));
+            assert!(cli.read_only_refusal().is_some());
+        }
     }
 
     #[test]

@@ -1673,7 +1673,7 @@ impl ConnectionFormView {
         };
         let control = match kind {
             CloudFieldKind::Select(values) => {
-                let offered = ConnectionForm::offered_values(id, values);
+                let offered = self.model.offered_values(id, values);
                 // An unoffered value selects nothing.
                 let selected = |i: usize, v: &str| v == value || (value.is_empty() && i == 0);
                 div().flex().child(segmented(p).children(offered.into_iter().enumerate().map(
