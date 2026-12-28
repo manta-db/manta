@@ -2,7 +2,7 @@
 
 ## [Next] - Unreleased
 
-A full workspace for Redis: browse and edit keys of every common type, without overwriting what someone else just changed.
+A full workspace for Redis: browse and edit keys of every common type, without overwriting what someone else just changed. And Manta itself now speaks 14 languages.
 
 ### New
 - **Redis keys open in their own tab.**
