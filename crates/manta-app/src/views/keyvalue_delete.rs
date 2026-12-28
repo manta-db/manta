@@ -261,12 +261,21 @@ impl KeyValueView {
 
     /// Reads again what a delete of many keys changed. Edits of the open key stay.
     pub fn keys_deleted(&mut self, delete: &PatternDelete, cx: &mut Context<Self>) {
-        let selected = self
-            .selected
-            .as_ref()
-            .is_some_and(|key| delete.matches(key));
         self.start_scan(cx);
-        if selected && !self.has_edits(cx) {
+        self.reload_if(|key| delete.matches(key), cx);
+    }
+
+    /// Another tab changed `keys`. `list`: also a name or a TTL, not only a value.
+    pub fn keys_changed(&mut self, keys: &[KvBytes], list: bool, cx: &mut Context<Self>) {
+        if list && self.scan.searches(keys) {
+            self.start_scan(cx);
+        }
+        self.reload_if(|key| keys.contains(key), cx);
+    }
+
+    /// Reads the value of the open key again if `changed`, unless it has edits.
+    fn reload_if(&mut self, changed: impl Fn(&KvBytes) -> bool, cx: &mut Context<Self>) {
+        if self.selected.as_ref().is_some_and(changed) && !self.has_edits(cx) {
             self.editor.update(cx, |editor, cx| editor.reload(cx));
         }
     }

@@ -3589,6 +3589,13 @@ impl Shell {
                         this.load_key_counts(&wk.connection_id, cx);
                         this.load_objects(wk.clone(), cx);
                     }
+                    KeyValueViewEvent::KeysChanged { keys, list } => {
+                        for ((key, tab), (view, _)) in &this.keyvalues {
+                            if *key == wk && *tab != id {
+                                view.update(cx, |view, cx| view.keys_changed(keys, *list, cx));
+                            }
+                        }
+                    }
                     KeyValueViewEvent::KeysDeleted(connection, delete) => {
                         this.show_deleted(&wk, connection, delete, cx);
                     }

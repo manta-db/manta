@@ -60,6 +60,9 @@ pub enum KeyValueViewEvent {
     /// The user selected another key. Not sent while the view starts or loads.
     SelectionChanged(Option<String>),
     KeyspaceChanged,
+    /// This tab changed these keys, so other tabs can show old values. `list`: also a name or a
+    /// TTL, not only a value.
+    KeysChanged { keys: Vec<KvBytes>, list: bool },
     /// A delete by pattern on this connection ended, so other tabs can show deleted keys.
     KeysDeleted(Box<ConnectionConfig>, PatternDelete),
 }
@@ -475,13 +478,20 @@ impl KeyValueView {
                     cx.emit(KeyValueViewEvent::KeyspaceChanged);
                 }
             }
-            // The save has read the value again.
-            KeyValueEditorEvent::Saved if self.dialogs.waiting() == Some(&Leave::Refresh) => {
-                self.dialogs.take_waiting();
+            KeyValueEditorEvent::Saved => {
+                if let Some(key) = self.selected.clone() {
+                    // A key without its last element is gone, see `Gone`.
+                    let list = self.scan.list.get(&key).is_none();
+                    cx.emit(KeyValueViewEvent::KeysChanged { keys: vec![key], list });
+                }
+                // The save has read the value again.
+                if self.dialogs.waiting() == Some(&Leave::Refresh) {
+                    self.dialogs.take_waiting();
+                } else {
+                    self.go_on(window, cx);
+                }
             }
-            KeyValueEditorEvent::Saved | KeyValueEditorEvent::NothingToSave => {
-                self.go_on(window, cx);
-            }
+            KeyValueEditorEvent::NothingToSave => self.go_on(window, cx),
             KeyValueEditorEvent::NotSaved => self.stop_leaving(cx),
         }
         cx.notify();

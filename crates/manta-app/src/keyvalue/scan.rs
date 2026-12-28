@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use manta_core::keyvalue::{KvBytes, KvScanPage, KvScanRequest, KvType};
 
+use super::Glob;
 use super::keys::KeyList;
 
 /// New keys that a scan looks for before it pauses.
@@ -251,6 +252,12 @@ impl KeyScan {
         }
     }
 
+    /// Whether the list has, or could have, one of `keys`.
+    pub fn searches(&self, keys: &[KvBytes]) -> bool {
+        let glob = Glob::new(&self.pattern);
+        keys.iter().any(|key| glob.matches(&key.0))
+    }
+
     /// The user has changed a key of the list. The page that is on its way may be older, so it does
     /// not count: a [`Self::request`] must follow.
     pub fn key_changed(&mut self, now: Instant) {
@@ -324,6 +331,16 @@ mod tests {
     }
 
     const FROM_THE_START: Option<(Option<String>, usize)> = Some((None, 500));
+
+    #[test]
+    fn a_change_of_other_keys_needs_no_new_scan() {
+        let mut scan = KeyScan::new(":".into());
+        scan.start("user:*".into(), None);
+        let key = |name: &str| KvBytes(name.into());
+        assert!(!scan.searches(&[]));
+        assert!(!scan.searches(&[key("job:1"), key("a:user:1")]));
+        assert!(scan.searches(&[key("job:1"), key("user:1")]), "the new name");
+    }
 
     #[test]
     fn a_refresh_keeps_the_keys_until_its_first_page() {

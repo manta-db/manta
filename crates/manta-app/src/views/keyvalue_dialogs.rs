@@ -657,6 +657,8 @@ impl KeyValueView {
             _ => None,
         });
         let key = change.key;
+        let changed = std::iter::once(key.clone()).chain(to.clone()).collect();
+        cx.emit(KeyValueViewEvent::KeysChanged { keys: changed, list: true });
         let was_selected = self.selected.as_ref() == Some(&key);
         let known = self.key_info(&key, cx).filter(|_| !is_new);
         let known = known.and_then(|info| info.ttl_ms);
