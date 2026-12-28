@@ -23,7 +23,8 @@ A full workspace for Redis: browse and edit keys of every common type, without o
 - **Valkey, KeyDB and Dragonfly.** Each is an engine of its own now, with keys, editing, dashboard, backup and restore, and the CLI. Dragonfly has no memory doctor, AOF rewrite, time of the last save or key encoding, so Manta does not show them there. Valkey also has Sentinel and Cluster, and KeyDB has Sentinel. A Redis connection to one of these servers keeps working as it is. You can paste a `redis://` URL into their forms.
 
 ### Changed
-- An older Manta cannot open its list of connections after you add a Valkey, KeyDB or Dragonfly connection, until you update it. It does not change the list.
+- An older Manta cannot open its list of connections until you update it, if the list has a Valkey, KeyDB or Dragonfly connection, or a Redis connection with Cluster, Sentinel or its own key separator. It does not change the list.
+- An older Manta cannot read your open tabs if one of them is a key tab. It renames `workspace.json` to `workspace.json.bad` and starts without your tabs and query drafts.
 - The copied URL of a Redis connection with TLS starts with `rediss://`.
 - Redis commands that block or change the session, such as BLPOP, MULTI and SELECT, are now refused in the query editor as well as for agents. Use the database CLI tab for them.
 
