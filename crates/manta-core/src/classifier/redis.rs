@@ -100,6 +100,11 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
 ];
 
 const SESSION_SWITCH_COMMANDS: &[&str] = &[
+    // A replica or another node of a cluster sends these. After them the replies are no replies.
+    "SYNC",
+    "PSYNC",
+    "REPLCONF",
+    "ASKING",
     "SELECT",
     "AUTH",
     "HELLO",
@@ -688,6 +693,10 @@ mod tests {
             "XREADGROUP BLOCK 1500 GROUP g c STREAMS k >",
             "XREADGROUP COUNT 1 BLOCK 1500 GROUP g c STREAMS k >",
             "script debug yes",
+            "SYNC",
+            "psync ? -1",
+            "REPLCONF listening-port 1",
+            "ASKING",
             "WAIT 1 0",
             "WAITAOF 1 0 0",
         ] {
@@ -808,6 +817,10 @@ mod tests {
             "SCRIPT DEBUG YES",
             "XREADGROUP GROUP g c BLOCK 0 STREAMS s >",
             "SELECT 1",
+            "SYNC",
+            "PSYNC ? -1",
+            "REPLCONF ACK 0",
+            "ASKING",
         ] {
             assert!(blocked(cmd), "{cmd}");
             assert_eq!(classify_redis(cmd).kind, StatementKind::SessionSwitch, "{cmd}");
