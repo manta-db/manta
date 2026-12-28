@@ -64,6 +64,8 @@ struct SlotMap {
     /// Of the newest primary in it. Each takeover gets a higher one.
     epoch: u64,
     ranges: Vec<(u16, u16, Node)>,
+    /// The IDs of all nodes that `CLUSTER SLOTS` tells, with the replicas.
+    known: BTreeSet<String>,
 }
 
 impl SlotMap {
@@ -71,7 +73,7 @@ impl SlotMap {
     fn parse(reply: Value, asked: &Address) -> Result<Self> {
         let unexpected = || MantaError::Driver("the reply to CLUSTER SLOTS is unexpected".into());
         let Value::Array(ranges) = reply else { return Err(unexpected()) };
-        let mut map = Vec::new();
+        let (mut map, mut known) = (Vec::new(), BTreeSet::new());
         for range in ranges {
             let Value::Array(parts) = range else { return Err(unexpected()) };
             let mut parts = parts.into_iter();
@@ -87,11 +89,18 @@ impl SlotMap {
             let port = node.next().and_then(|port| from_redis_value(port).ok());
             let host = known_host(host.as_deref().unwrap_or_default(), asked);
             let address = (host, port.ok_or_else(unexpected)?);
-            let id = node.next().and_then(|id| from_redis_value(id).ok()).unwrap_or_default();
+            let id: String =
+                node.next().and_then(|id| from_redis_value(id).ok()).unwrap_or_default();
+            known.insert(id.clone());
+            known.extend(parts.filter_map(|replica| match replica {
+                Value::Array(replica) => from_redis_value(replica.into_iter().nth(2)?).ok(),
+                _ => None,
+            }));
             map.push((from, to, Node { address, id }));
         }
         map.sort();
-        Ok(Self { epoch: 0, ranges: map })
+        known.remove("");
+        Ok(Self { epoch: 0, ranges: map, known })
     }
 
     fn owner(&self, slot: u16) -> Option<&Address> {
@@ -115,11 +124,11 @@ impl SlotMap {
         self.ranges.iter().map(|(.., node)| &*node.id).collect()
     }
 
-    /// The same for all nodes that agree, also if they announce no host.
-    fn digest(&self) -> u64 {
+    /// Changes when the slots of the primary `id` do.
+    fn digest(&self, id: &str) -> u64 {
         let mut hasher = DefaultHasher::new();
-        for (from, to, node) in &self.ranges {
-            (from, to, &node.id).hash(&mut hasher);
+        for (from, to, _) in self.ranges.iter().filter(|(.., node)| node.id == id) {
+            (from, to).hash(&mut hasher);
         }
         hasher.finish()
     }
@@ -170,18 +179,41 @@ fn parse_nodes(text: &str) -> Vec<NodeLine> {
 
 /// What one node says about the cluster.
 struct View {
+    /// The node that was asked.
+    address: Address,
     map: SlotMap,
-    nodes: Vec<NodeLine>,
+    /// The reply to `CLUSTER NODES`, or why the node refused it. The slots alone are enough for
+    /// commands with a key.
+    nodes: std::result::Result<Vec<NodeLine>, String>,
 }
 
 impl View {
+    fn lines(&self) -> impl Iterator<Item = &NodeLine> {
+        self.nodes.iter().flatten()
+    }
+
     fn is_of(&self, id: &str) -> bool {
-        self.nodes.iter().any(|node| node.is_me && node.id == id)
+        self.lines().any(|node| node.is_me && node.id == id)
     }
 
     /// The nodes that keys of the one that was asked are moving to.
     fn moving_to(&self) -> impl Iterator<Item = &String> {
-        self.nodes.iter().flat_map(|node| &node.moving_to)
+        self.lines().flat_map(|node| &node.moving_to)
+    }
+
+    /// The IDs of all nodes that it tells.
+    fn ids(&self) -> BTreeSet<&String> {
+        self.map.known.iter().chain(self.lines().map(|node| &node.id)).collect()
+    }
+
+    /// Whether it is about the cluster of `map`: it tells a node of it, or a primary of `map` gave
+    /// it. Nodes get new IDs when somebody sets up the cluster again.
+    fn is_about(&self, map: &SlotMap) -> bool {
+        self.knows(map) || map.addresses().contains(&self.address)
+    }
+
+    fn knows(&self, map: &SlotMap) -> bool {
+        self.ids().iter().any(|id| map.known.contains(*id))
     }
 }
 
@@ -190,18 +222,74 @@ impl View {
 struct Views {
     answers: Vec<View>,
     failed: Vec<(Address, MantaError)>,
+    /// Nodes that belong to another cluster than the one that is open. The settings can name them,
+    /// or they got the address of an old node.
+    foreign: Vec<Address>,
 }
 
 impl Views {
-    /// Fails if no node answered.
+    /// Keeps only the answers about the cluster of `map` in `answers`.
+    fn sort_out(&mut self, map: &SlotMap) {
+        // Views of the same cluster tell the same nodes.
+        let mut clusters: Vec<Vec<View>> = Vec::new();
+        for view in self.answers.drain(..) {
+            let ids = view.ids();
+            let same = |other: &View| !other.ids().is_disjoint(&ids);
+            let (joined, others): (Vec<_>, Vec<_>) =
+                clusters.into_iter().partition(|cluster| cluster.iter().any(same));
+            clusters = others;
+            let mut joined: Vec<View> = joined.into_iter().flatten().collect();
+            joined.push(view);
+            clusters.push(joined);
+        }
+        // An address can belong to another cluster by now, so the IDs count first.
+        let addresses = map.addresses();
+        let score = |cluster: &Vec<View>| {
+            let ids: BTreeSet<&String> = cluster.iter().flat_map(View::ids).collect();
+            (
+                map.known.iter().filter(|id| ids.contains(id)).count(),
+                cluster.iter().filter(|view| addresses.contains(&view.address)).count(),
+            )
+        };
+        let best = clusters.iter().map(score).max().filter(|best| *best != (0, 0));
+        // With two that fit equally well, nobody knows which one was open.
+        let sure = clusters.iter().filter(|cluster| Some(score(cluster)) == best).count() == 1;
+        for cluster in clusters {
+            match sure && Some(score(&cluster)) == best {
+                true => self.answers = cluster,
+                false => self.foreign.extend(cluster.into_iter().map(|view| view.address)),
+            }
+        }
+        self.answers.sort_by_key(|view| Reverse(view.map.epoch));
+    }
+
+    /// Fails if no node of the cluster answered.
     fn newest(&mut self) -> Result<&View> {
         // The other nodes know no other password.
         let login = self.failed.iter().position(|(_, e)| matches!(e, MantaError::Auth(_)));
         match self.answers.first() {
             Some(view) => Ok(view),
+            None if let Some(foreign) = self.foreign.first() => {
+                let mut why = vec![
+                    of_another_cluster(foreign),
+                    "No node of the cluster that is open answered. Check the nodes in the \
+                     connection settings, then connect again"
+                        .into(),
+                ];
+                why.extend(self.failed.drain(..).map(|(_, e)| error_text(e)));
+                Err(MantaError::Connection(why.join(". ")))
+            }
             None if let Some(i) = login => Err(self.failed.remove(i).1),
             None => Err(no_map(self.failed.drain(..).map(|(_, e)| error_text(e)).collect())),
         }
+    }
+
+    /// Fails if a node does not tell enough to know which slots are moving, or who took over.
+    fn all_tell_nodes(&self) -> Result<()> {
+        self.answers.iter().try_for_each(|view| match &view.nodes {
+            Ok(_) => Ok(()),
+            Err(why) => Err(needs_nodes(&view.address, why)),
+        })
     }
 
     fn of(&self, id: &str) -> Option<&View> {
@@ -211,6 +299,7 @@ impl Views {
     /// Fails unless each primary has answered and all agree who the primaries are. Otherwise a
     /// command for every primary could miss one.
     fn agree(&self) -> Result<()> {
+        self.all_tell_nodes()?;
         let Some(newest) = self.answers.first() else { return Ok(()) };
         let refuse = |why: String| Err(MantaError::Connection(why));
         let primaries = newest.map.primaries();
@@ -241,7 +330,7 @@ impl Views {
             if view.moving_to().any(|to| !ids.contains(&**to)) {
                 return refuse(NEW_NODE.into());
             }
-            let fails = |p: &&Node| view.nodes.iter().any(|node| node.fails && node.id == p.id);
+            let fails = |p: &&Node| view.lines().any(|node| node.fails && node.id == p.id);
             let lost = primaries.iter().find(fails);
             if let Some(lost) = lost {
                 let lost = name(&lost.address);
@@ -253,6 +342,17 @@ impl Views {
         }
         Ok(())
     }
+}
+
+fn of_another_cluster(node: &Address) -> String {
+    format!("{} belongs to another cluster than the one that is open", name(node))
+}
+
+fn needs_nodes(node: &Address, why: &str) -> MantaError {
+    MantaError::Connection(format!(
+        "Manta needs the right to run `CLUSTER NODES` for this, but {} refused it: {why}",
+        name(node)
+    ))
 }
 
 const NEW_NODE: &str = "the cluster is moving keys to a node that has no slots yet. Try again in a \
@@ -405,11 +505,11 @@ fn in_another_slot(name: &KvBytes, n: u32) -> KvBytes {
 pub(super) struct ClusterCursor {
     /// The ID of a primary.
     pub node: String,
+    /// See [`SlotMap::digest`]. Of `node` when the scan began.
+    pub slots: u64,
     pub cursor: u64,
-    /// The IDs of the primaries that come after `node`.
-    pub remaining: Vec<String>,
-    /// Of the slot map when the scan began.
-    pub map_hash: u64,
+    /// The primaries that come after `node`, with their slots.
+    pub remaining: Vec<(String, u64)>,
 }
 
 impl ClusterCursor {
@@ -564,12 +664,14 @@ impl Cluster {
     }
 
     /// What the primaries say about the cluster now, and those that they name. The nodes of the
-    /// settings are asked too if no other answers, or for `everyone`.
+    /// settings are asked too if no other answers, or for `everyone`. They can belong to another
+    /// cluster, so nothing is asked of the nodes that such a one names.
     async fn look(&self, everyone: bool) -> Views {
         let deadline = tokio::time::Instant::now() + self.connector.limits.total;
-        let mut views = Views { answers: Vec::new(), failed: Vec::new() };
+        let mut views = Views { answers: Vec::new(), failed: Vec::new(), foreign: Vec::new() };
         let mut asked = HashSet::new();
-        let mut next = self.map().addresses();
+        let map = self.map();
+        let mut next = map.addresses();
         if everyone {
             next.extend(self.connector.seeds());
         }
@@ -588,12 +690,13 @@ impl Cluster {
                     Err(e) => views.failed.push((node, e)),
                 }
             }
-            next = views.answers.iter().flat_map(|view| view.map.addresses()).collect();
-            if views.answers.is_empty() {
+            let ours = views.answers.iter().filter(|view| view.is_about(&map));
+            next = ours.flat_map(|view| view.map.addresses()).collect();
+            if next.is_empty() {
                 next = self.connector.seeds();
             }
         }
-        views.answers.sort_by_key(|view| Reverse(view.map.epoch));
+        views.sort_out(&map);
         views
     }
 
@@ -601,6 +704,12 @@ impl Cluster {
     /// for every primary could miss one.
     async fn views(&self, agreed: bool) -> Result<Views> {
         let mut views = self.look(agreed).await;
+        if agreed && !views.answers.is_empty() && let Some(foreign) = views.foreign.first() {
+            let why = of_another_cluster(foreign);
+            return Err(MantaError::Connection(format!(
+                "{why}. Check the nodes in the connection settings"
+            )));
+        }
         let epoch = views.newest()?.map.epoch;
         // Without the newer nodes, those that are cut off would seem to be right.
         let agreed = agreed || epoch < self.map().epoch;
@@ -617,10 +726,11 @@ impl Cluster {
             let deadline = tokio::time::Instant::now() + self.connector.limits.total;
             let server = self.server(&node);
             let view = view_from(&self.connector, &server, &node, deadline).await;
-            if let Ok(View { map, .. }) = view
-                && map.epoch >= self.map().epoch
+            if let Ok(view) = view
+                && view.map.epoch >= self.map().epoch
+                && view.knows(&self.map())
             {
-                self.keep(map, false);
+                self.keep(view.map, false);
                 return Ok(self.map());
             }
         }
@@ -1062,7 +1172,9 @@ impl Cluster {
     /// same when slots move between primaries.
     pub async fn takeovers(&self) -> Result<String> {
         let mut seen = self.seen.lock().await;
-        let nodes = self.views(false).await?.answers.remove(0).nodes;
+        let mut views = self.views(false).await?;
+        views.all_tell_nodes()?;
+        let nodes = views.answers.remove(0).nodes.unwrap_or_default();
         if replica_took_over(&seen.nodes, &nodes) {
             seen.takeovers += 1;
         }
@@ -1075,6 +1187,7 @@ impl Cluster {
     /// do not answer come last, so that the keys of the others are found first.
     async fn first_cursor(&self) -> Result<ClusterCursor> {
         let mut views = self.views(false).await?;
+        views.all_tell_nodes()?;
         let map = views.newest()?.map.clone();
         let (mut left, mut silent) = (Vec::new(), Vec::new());
         for Node { id, .. } in map.primaries() {
@@ -1096,11 +1209,17 @@ impl Cluster {
                         .into(),
                 ));
             };
-            order.push(left.remove(next).0);
+            let (id, view) = left.remove(next);
+            // The node itself knows best which slots it has.
+            let slots = view.map.digest(&id);
+            order.push((id, slots));
         }
-        order.extend(silent);
-        let node = order.remove(0);
-        Ok(ClusterCursor { node, cursor: 0, remaining: order, map_hash: map.digest() })
+        order.extend(silent.into_iter().map(|id| {
+            let slots = map.digest(&id);
+            (id, slots)
+        }));
+        let (node, slots) = order.remove(0);
+        Ok(ClusterCursor { node, slots, cursor: 0, remaining: order })
     }
 
     /// One page of a scan of every primary, one after the other.
@@ -1137,7 +1256,10 @@ impl Cluster {
                     Err(e @ MantaError::Connection(_)) => {
                         // Its replica may have taken over.
                         let map = self.fetch(None).await;
-                        return match map.is_ok_and(|map| map.digest() != position.map_hash) {
+                        let differs = |map: Arc<SlotMap>| {
+                            map.digest(&position.node) != position.slots
+                        };
+                        return match map.is_ok_and(differs) {
                             true => Ok(restart()),
                             false => Err(e),
                         };
@@ -1159,8 +1281,12 @@ impl Cluster {
             // node knows of the move before the others do.
             let deadline = tokio::time::Instant::now() + self.connector.limits.total;
             let view = view_from(&self.connector, &self.server(&node), &node, deadline).await?;
-            let missed = |to: &String| !position.remaining.contains(to);
-            if view.map.digest() != position.map_hash
+            if let Err(why) = &view.nodes {
+                return Err(needs_nodes(&node, why));
+            }
+            let missed = |to: &String| !position.remaining.iter().any(|(id, _)| id == to);
+            // What moves between other nodes shows when they are scanned.
+            if view.map.digest(&position.node) != position.slots
                 || position.cursor == 0 && view.moving_to().any(missed)
             {
                 return Ok(restart());
@@ -1169,7 +1295,7 @@ impl Cluster {
                 if position.remaining.is_empty() {
                     break true;
                 }
-                position.node = position.remaining.remove(0);
+                (position.node, position.slots) = position.remaining.remove(0);
             }
             if page.keys.len() >= req.target || start.elapsed() >= TIME_BUDGET {
                 break false;
@@ -1197,7 +1323,14 @@ async fn view_from(
         // A move that ends between the two replies is in the second one.
         let nodes = server.read(0, cmd("CLUSTER").arg("NODES")).await;
         let slots = server.read(0, cmd("CLUSTER").arg("SLOTS")).await?;
-        Ok((nodes?, slots))
+        let nodes = match nodes.map_err(|e| connector.hide_password(e)) {
+            Err(e @ MantaError::Connection(_)) => return Err(e),
+            Err(e) => Err(error_text(e)),
+            Ok(nodes) => Ok(parse_nodes(&from_redis_value::<String>(nodes).map_err(|_| {
+                MantaError::Driver("the reply to CLUSTER NODES is unexpected".into())
+            })?)),
+        };
+        Ok((nodes, slots))
     };
     let reply = within(connector.limits.sentinel.min(left), &addr, ask).await;
     let (nodes, slots) = match reply.map_err(|e| connector.hide_password(e)) {
@@ -1215,13 +1348,10 @@ async fn view_from(
         let why = format!("{addr}: the node knows no slots. It may not have joined the cluster");
         return Err(MantaError::Driver(why));
     }
-    let nodes: String = from_redis_value(nodes)
-        .map_err(|_| MantaError::Driver("the reply to CLUSTER NODES is unexpected".into()))?;
-    let nodes = parse_nodes(&nodes);
     // A node without slots can have a higher epoch and leave the cluster.
-    let serving = nodes.iter().filter(|node| !node.slots.is_empty());
+    let serving = nodes.iter().flatten().filter(|node| !node.slots.is_empty());
     map.epoch = serving.map(|node| node.epoch).max().unwrap_or(0);
-    Ok(View { map, nodes })
+    Ok(View { address: node.clone(), map, nodes })
 }
 
 fn no_map(failures: Vec<String>) -> MantaError {
@@ -1622,9 +1752,9 @@ mod tests {
     fn cursor_round_trip() {
         let cursor = ClusterCursor {
             node: "::1:7000".into(),
+            slots: 7,
             cursor: u64::MAX,
-            remaining: vec!["h2:7001".into(), "h3:7002".into()],
-            map_hash: 7,
+            remaining: vec![("h2:7001".into(), 0), ("h3:7002".into(), u64::MAX)],
         };
         assert_eq!(ClusterCursor::decode(&cursor.encode()).unwrap(), cursor);
         for text in ["", "17", "17@h:1", "{}"] {
@@ -2051,9 +2181,9 @@ mod tests {
         let page = drv.kv_scan("db0", all(None, 1)).await.unwrap();
         assert!(page.next_cursor.is_some() && !page.restart);
         // A new replica changes nothing.
-        nodes.change(|nodes| nodes[2].replica_of = Some(nodes[0].port));
+        nodes.change(|nodes| nodes[2].replica_of = Some(nodes[1].port));
         assert!(!drv.kv_scan("db0", all(page.next_cursor.clone(), 1)).await.unwrap().restart);
-        nodes.fail_over(0, 2);
+        nodes.fail_over(1, 2);
         let page = drv.kv_scan("db0", all(page.next_cursor, 1)).await.unwrap();
         assert!(page.restart && page.keys.is_empty() && page.next_cursor.is_none(), "{page:?}");
 
@@ -2062,12 +2192,12 @@ mod tests {
         let view = nodes.view.clone();
         let mut scans = 0;
         let scan = scan_reply(0, &[key_in(1, 2).as_bytes()]);
-        nodes.mocks[1].script(move |c| {
+        nodes.mocks[2].script(move |c| {
             (c[0] == "SCAN").then(|| {
                 scans += 1;
                 if scans == 1 {
-                    let slots = std::mem::take(&mut view.lock().unwrap()[2].slots);
-                    view.lock().unwrap()[1].slots.extend(slots);
+                    let slots = std::mem::take(&mut view.lock().unwrap()[0].slots);
+                    view.lock().unwrap()[2].slots.extend(slots);
                 }
                 (scan.clone(), NO_DELAY)
             })
@@ -2514,6 +2644,195 @@ mod tests {
         let ran = format!("`FLUSHDB` ran on 127.0.0.1:{}", nodes.ports[0]);
         assert!(error.contains(&ran) && error.contains(MAYBE_SAVED), "{error}");
         assert_eq!((nodes.sent(0, "FLUSHDB"), nodes.sent(1, "FLUSHDB")), (1, 0));
+    }
+
+    /// Two clusters of two nodes. The settings of the first name a node of the second, whose
+    /// epochs are higher.
+    async fn with_a_foreign_seed() -> (Nodes, Nodes, RedisDriver) {
+        let (ours, other) = (Nodes::new(2, 0).await, Nodes::new(2, 0).await);
+        other.change(|nodes| nodes.iter_mut().for_each(|node| node.epoch += 50));
+        for nodes in [&ours, &other] {
+            nodes.mocks[0].insert(&key_in(0, 2), "string", "1");
+        }
+        let seeds = [ours.ports[0], ours.ports[1], other.ports[0]];
+        let drv = connect(&seeds).await.unwrap();
+        (ours, other, drv)
+    }
+
+    /// Everything that `nodes` were asked, except about the cluster.
+    fn used(nodes: &Nodes) -> Vec<Vec<String>> {
+        let own = |c: &Vec<String>| {
+            c[0] != "CLUSTER" && c[..].get(1).is_none_or(|word| word != "SETNAME")
+        };
+        nodes.mocks.iter().flat_map(|mock| mock.commands()).filter(own).collect()
+    }
+
+    /// `node` is gone, together with the connections to it.
+    async fn stop(nodes: &Nodes, drv: &RedisDriver, node: usize) {
+        let Pool::Cluster(cluster) = &drv.pool else { panic!() };
+        nodes.listeners[node].abort();
+        nodes.mocks[node].hang_up_after("PING");
+        let address = ("127.0.0.1".to_string(), nodes.ports[node]);
+        let _ = cluster.on(&address, &cmd("PING"), false).await;
+        while cluster.on(&address, &cmd("PING"), false).await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_node_of_another_cluster_gets_no_change() {
+        for command in ["FLUSHDB", "ACL SETUSER bob off", "CONFIG SET maxmemory 1"] {
+            let (ours, other, drv) = with_a_foreign_seed().await;
+            let before = used(&ours).len();
+            let result = drv.execute_write("db0", command).await;
+            assert_eq!(used(&other), Vec::<Vec<String>>::new(), "{command}: {result:?}");
+            assert_eq!(used(&ours).len(), before);
+            let error = result.unwrap_err().to_string();
+            let seed = format!("127.0.0.1:{} belongs to another cluster", other.ports[0]);
+            assert!(error.contains("nothing was written") && error.contains(&seed), "{error}");
+            // The rest goes on in the cluster that is open.
+            let page = drv.kv_scan("db0", all(None, 100)).await.unwrap();
+            assert_eq!(found(&page), [key_in(0, 2)]);
+            let set = format!("SET {} 1", key_in(1, 2));
+            drv.execute_write("db0", &set).await.unwrap();
+            assert_eq!((ours.sent(1, &set), used(&other).len()), (1, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restore_asks_no_node_of_another_cluster() {
+        let (_ours, other, drv) = with_a_foreign_seed().await;
+        let names = drv.kv_names_everywhere("db0", bytes("a")).await;
+        let error = names.unwrap_err().to_string();
+        assert!(error.contains(&format!("{} belongs to another", other.ports[0])), "{error}");
+    }
+
+    #[tokio::test]
+    async fn another_cluster_does_not_replace_one_that_is_gone() {
+        let (ours, other, drv) = with_a_foreign_seed().await;
+        let before = drv.kv_primary("db0").await.unwrap();
+        stop(&ours, &drv, 0).await;
+        stop(&ours, &drv, 1).await;
+        let get = format!("GET {}", key_in(0, 2));
+        assert!(drv.execute_read("db0", &get, None).await.is_err());
+        for error in [
+            drv.kv_scan("db0", all(None, 100)).await.map(drop).unwrap_err(),
+            drv.kv_primary("db0").await.map(drop).unwrap_err(),
+            drv.execute_write("db0", "FLUSHDB").await.map(drop).unwrap_err(),
+            drv.execute_read("db0", "DBSIZE", None).await.map(drop).unwrap_err(),
+        ] {
+            let error = error.to_string();
+            let seed = format!("127.0.0.1:{} belongs to another cluster", other.ports[0]);
+            assert!(error.contains(&seed) && error.contains("onnect again"), "{error}");
+        }
+        assert!(drv.execute_read("db0", &get, None).await.is_err());
+        assert_eq!((used(&other).len(), before), (0, Some("0".into())));
+        assert_eq!(other.mocks[1].connections(), 0);
+    }
+
+    /// The nodes themselves have new IDs, so this is not another cluster.
+    #[tokio::test]
+    async fn a_cluster_that_is_set_up_again_is_used() {
+        for foreign in [false, true] {
+            let (ours, other, _) = with_a_foreign_seed().await;
+            let mut seeds = ours.ports.clone();
+            seeds.extend(foreign.then_some(other.ports[0]));
+            let drv = connect(&seeds).await.unwrap();
+            ours.mocks.iter().for_each(|mock| mock.begin_ids_with("new"));
+            let flushed = drv.execute_write("db0", "FLUSHDB").await;
+            assert_eq!(flushed.is_ok(), !foreign, "{flushed:?}");
+            assert_eq!(ours.mocks[0].holds(&key_in(0, 2)), foreign);
+            let page = drv.kv_scan("db0", all(None, 100)).await.unwrap();
+            assert_eq!(found(&page).len(), usize::from(foreign));
+            assert_eq!(used(&other).len(), 0);
+        }
+        // Another cluster at one of the addresses, while the rest is as before.
+        let nodes = Nodes::new(3, 0).await;
+        let drv = nodes.connect().await;
+        nodes.stay_behind(2);
+        nodes.mocks[2].begin_ids_with("new");
+        let error = error_of(&drv, "FLUSHDB").await;
+        let moved = format!("127.0.0.1:{} belongs to another cluster", nodes.ports[2]);
+        assert!(error.contains(&moved) && error.contains("nothing was written"), "{error}");
+    }
+
+    #[test]
+    fn a_node_that_changed_its_cluster_does_not_take_the_others_along() {
+        let node = |port: u16| ("h".to_string(), port);
+        let map = |ids: &[&str]| SlotMap {
+            epoch: ids.len() as u64,
+            ranges: Vec::from_iter(ids.iter().zip(1..).map(|(id, port)| {
+                (port, port, Node { address: node(port), id: id.to_string() })
+            })),
+            known: ids.iter().map(|id| id.to_string()).collect(),
+        };
+        // The node keeps its ID after a soft reset. The epoch of the larger cluster is higher.
+        for (open, views, ours) in [
+            (&["a", "b", "c"][..], [(1, &["a", "b"][..]), (3, &["c", "x", "y", "z"])], &[1][..]),
+            (&["a", "b"], [(1, &["a"]), (2, &["b", "x"])], &[]),
+            (&["a", "b"], [(1, &["x"]), (9, &["y", "z"])], &[1]),
+            (&["a", "b"], [(8, &["x"]), (9, &["y", "z"])], &[]),
+            (&["a", "b"], [(8, &["b", "c"]), (9, &["c", "d"])], &[8, 9]),
+        ] {
+            let view = |(port, ids)| super::View {
+                address: node(port),
+                map: map(ids),
+                nodes: Ok(Vec::new()),
+            };
+            let answers = views.into_iter().map(view).collect();
+            let mut views = Views { answers, failed: Vec::new(), foreign: Vec::new() };
+            views.sort_out(&map(open));
+            let mut found: Vec<u16> = views.answers.iter().map(|view| view.address.1).collect();
+            found.sort();
+            assert_eq!((&found[..], found.len() + views.foreign.len()), (ours, 2), "{open:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_move_elsewhere_does_not_restart_a_scan() {
+        let nodes = Nodes::new(3, 0).await;
+        let drv = nodes.connect().await;
+        for (part, mock) in nodes.mocks.iter().enumerate() {
+            mock.insert(&key_in(part, 3), "string", "1");
+        }
+        // The first node has not heard of the move between the others.
+        nodes.stay_behind(0);
+        nodes.change(|nodes| {
+            nodes[1].slots = vec![(5461, 10000)];
+            nodes[2].slots = vec![(10001, 16383)];
+            nodes[2].epoch = 9;
+        });
+        let page = drv.kv_scan("db0", all(None, 100)).await.unwrap();
+        assert_eq!((found(&page).len(), page.restart), (3, false));
+    }
+
+    #[tokio::test]
+    async fn a_user_who_may_not_read_the_nodes_can_still_use_keys() {
+        let nodes = Nodes::new(2, 0).await;
+        for mock in &nodes.mocks {
+            let refusal = "-NOPERM User x has no permissions to run the 'cluster|nodes' command";
+            always(mock, "CLUSTER NODES".into(), refusal.into());
+        }
+        let drv = nodes.connect().await;
+        let key = key_in(1, 2);
+        drv.execute_write("db0", &format!("SET {key} 1")).await.unwrap();
+        // After a move as well.
+        nodes.change(|nodes| {
+            let slots = std::mem::take(&mut nodes[1].slots);
+            nodes[0].slots.extend(slots);
+        });
+        drv.execute_write("db0", &format!("SET {key} 2")).await.unwrap();
+        assert!(nodes.mocks[0].holds(&key));
+        assert_eq!(rows(&drv.execute_read("db0", "DBSIZE", None).await.unwrap()), ["1"]);
+        for error in [
+            drv.kv_scan("db0", all(None, 100)).await.map(drop).unwrap_err(),
+            drv.kv_primary("db0").await.map(drop).unwrap_err(),
+            drv.execute_write("db0", "FLUSHDB").await.map(drop).unwrap_err(),
+            drv.kv_names_everywhere("db0", bytes("a")).await.map(drop).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("'cluster|nodes'"), "{error}");
+        }
+        assert_eq!(nodes.sent(0, "FLUSHDB"), 0);
     }
 
     #[tokio::test]

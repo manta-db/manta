@@ -71,6 +71,8 @@ pub(super) struct Mock {
     /// The host of every node in `CLUSTER SLOTS` and `MOVED`, if it is not the address that
     /// `CLUSTER NODES` tells.
     endpoint: Arc<Mutex<Option<&'static str>>>,
+    /// What the IDs of all nodes begin with, if not with `id`. The port follows.
+    ids: Arc<Mutex<Option<&'static str>>>,
     /// Every key is refused, as a node does that does not reach most of the others.
     down: Arc<AtomicBool>,
     connections: Arc<AtomicUsize>,
@@ -119,6 +121,11 @@ impl Mock {
         *self.endpoint.lock().unwrap() = Some(host);
     }
 
+    /// The nodes get other IDs, as when somebody sets up the cluster again.
+    pub fn begin_ids_with(&self, start: &'static str) {
+        *self.ids.lock().unwrap() = Some(start);
+    }
+
     pub fn refuse_every_key(&self) {
         self.down.store(true, Ordering::SeqCst);
     }
@@ -136,6 +143,7 @@ impl Mock {
         let (port, view) = self.cluster.lock().unwrap().clone()?;
         let nodes = view.lock().unwrap();
         let host = self.endpoint.lock().unwrap().unwrap_or("127.0.0.1");
+        let id = self.ids.lock().unwrap().unwrap_or("id");
         let args: Vec<KvBytes> = args.iter().cloned().map(KvBytes).collect();
         let word = |i: usize| args.get(i).map(|a| a.display().to_uppercase()).unwrap_or_default();
         match (word(0).as_str(), word(1).as_str()) {
@@ -149,7 +157,7 @@ impl Mock {
                             array(&[
                                 bulk(host.as_bytes()),
                                 format!(":{}\r\n", node.port).into_bytes(),
-                                bulk(format!("id{}", node.port).as_bytes()),
+                                bulk(format!("{id}{}", node.port).as_bytes()),
                             ]),
                         ]));
                     }
@@ -159,17 +167,18 @@ impl Mock {
             ("CLUSTER", "NODES") => {
                 let line = |node: &MockNode| {
                     let role = match node.replica_of {
-                        Some(of) => format!("slave id{of}"),
+                        Some(of) => format!("slave {id}{of}"),
                         None => "master -".into(),
                     };
                     let myself = if node.port == port { "myself," } else { "" };
                     let mut line = format!(
-                        "id{0} 127.0.0.1:{0}@1 {myself}{role} 0 0 {1} connected",
+                        "{id}{0} 127.0.0.1:{0}@1 {myself}{role} 0 0 {1} connected",
                         node.port, node.epoch
                     );
                     node.slots.iter().for_each(|(a, b)| line += &format!(" {a}-{b}"));
                     if node.port == port {
-                        node.moving.iter().for_each(|(s, to)| line += &format!(" [{s}->-id{to}]"));
+                        let moving = node.moving.iter();
+                        moving.for_each(|(s, to)| line += &format!(" [{s}->-{id}{to}]"));
                     }
                     line + "\n"
                 };
