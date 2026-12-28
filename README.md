@@ -1,17 +1,34 @@
-# manta
-
 <p align="center">
   <a href="https://mantadb.dev">
     <img src="crates/manta-app/assets/logo/desktop/manta-128.png" alt="manta" width="100" />
   </a>
 </p>
 
+<h1 align="center">manta</h1>
+
 <p align="center">
   <strong>the native database workspace where coding agents work on your data — and every write waits for you.</strong>
 </p>
 
 <p align="center">
-  <a href="https://mantadb.dev">website</a> · <a href="#features">features</a> · <a href="#install">install</a> · <a href="#agent-cli--mcp">cli &amp; mcp</a> · <a href="#build">build</a> · <a href="#development">development</a> · <a href="#security">security</a> · <a href="#license">license</a>
+  <b>English</b> ·
+  <a href="readme/README.vi.md">Tiếng Việt</a> ·
+  <a href="readme/README.zh-CN.md">简体中文</a> ·
+  <a href="readme/README.zh-TW.md">繁體中文</a> ·
+  <a href="readme/README.ja.md">日本語</a> ·
+  <a href="readme/README.ko.md">한국어</a> ·
+  <a href="readme/README.es.md">Español</a> ·
+  <a href="readme/README.pt-BR.md">Português (Brasil)</a> ·
+  <a href="readme/README.fr.md">Français</a> ·
+  <a href="readme/README.de.md">Deutsch</a> ·
+  <a href="readme/README.ru.md">Русский</a> ·
+  <a href="readme/README.uk.md">Українська</a> ·
+  <a href="readme/README.tr.md">Türkçe</a> ·
+  <a href="readme/README.ar.md">العربية</a>
+</p>
+
+<p align="center">
+  <a href="https://mantadb.dev">website</a> · <a href="https://youtu.be/uKCyaUEapDQ">demo</a> · <a href="#features">features</a> · <a href="#install">install</a> · <a href="#agent-cli--mcp">cli &amp; mcp</a> · <a href="#shortcuts">shortcuts</a> · <a href="#docs">docs</a> · <a href="#build">build</a> · <a href="#license">license</a>
 </p>
 
 <p align="center">
@@ -22,22 +39,67 @@
   <a href="https://github.com/manta-db/manta/releases"><img src="https://img.shields.io/github/downloads/manta-db/manta/total?label=downloads&labelColor=333333&color=666666" alt="Total downloads" /></a>
   <img src="https://img.shields.io/badge/platform-linux%20%7C%20macos%20%7C%20windows-666666?labelColor=333333" alt="Platforms: Linux, macOS, Windows" />
   <a href="https://github.com/manta-db/manta/stargazers"><img src="https://img.shields.io/github/stars/manta-db/manta?labelColor=333333&color=666666&logo=github" alt="GitHub stars" /></a>
+  <a href="https://www.youtube.com/@mantadbstudio"><img src="https://img.shields.io/badge/youtube-%40mantadbstudio-666666?labelColor=333333&logo=youtube&logoColor=white" alt="YouTube @mantadbstudio" /></a>
 </p>
 
+<p align="center">
+  <a href="https://youtu.be/uKCyaUEapDQ">
+    <img src="https://img.youtube.com/vi/uKCyaUEapDQ/maxresdefault.jpg" alt="Manta — Native Rust Database Workspace Demo (5.4M Rows, 35.5 MB RAM, Safe AI Agents)" width="820" />
+  </a>
+  <br />
+  <sub>
+    Watch demo on YouTube: <a href="https://youtu.be/uKCyaUEapDQ">English (38s)</a> · <a href="https://youtu.be/Ch4ezbQFWNo">Tiếng Việt (38s)</a> · <a href="https://youtube.com/shorts/FH8NaqZt39U">Shorts EN</a> · <a href="https://youtube.com/shorts/MYWlu8-_YF4">Shorts VI</a>
+  </sub>
+</p>
 
-https://github.com/user-attachments/assets/b93e97b4-999a-4017-bbec-9131d8ddd15d
+manta is a desktop client for 24 database engines, built in Rust with GPUI. coding agents run in tabs beside your tables and reach your database through the `manta` cli or the built-in `manta mcp` server. you decide what they may write.
 
+## reads run, writes wait
 
----
+| connection policy | agent reads | agent writes |
+|---|---|---|
+| `read-only` | run at once | blocked |
+| `approval-required` (default) | run at once | **wait until you accept or reject them** |
+| `auto-approve` | run at once | run without asking |
+
+manta classifies every agent statement, in SQL, MongoDB MQL or Redis commands, before it reaches the driver. reads run inside engine-enforced read-only guards. a statement manta cannot classify counts as a write, and one that would change the session is refused. each connection also has its own agent query timeout.
 
 ## features
 
-- **reads run, writes wait** — agents reach your database only through the `manta` cli or built-in `manta mcp` stdio server over native local IPC (Unix domain sockets on Linux/macOS, owner-restricted Named Pipes on Windows). every statement across SQL, MongoDB MQL, and Redis CLI is classified before it reaches the driver: reads execute immediately inside engine-enforced read-only guards, dangerous functions are blocked, and mutations pause in an approval drawer with a stated reason and optional preview until you accept or reject them.
-- **one policy per connection** — configure each connection as `read-only`, `approval-required` (default), or `auto-approve`, with per-connection agent query timeouts and production guards.
-- **ten built-in coding agents + external mcp** — launch Claude Code, Codex, Gemini CLI, OpenCode, Antigravity (`agy`), Cursor Agent, Aider, Goose, Devin, Pi, or custom CLI profiles right beside your tables. manta injects engine-tailored instructions and ephemeral MCP configuration without touching your Git repository, tracks live agent state (`working`, `needs you`, `done`, `idle`), resumes sessions across restarts, isolates multiple provider accounts with usage/quota meters, and exposes a workspace-wide `manta mcp` server for external MCP clients.
-- **24 engines, encrypted connections** — SQLite (local, optional SQLCipher, and remote SQLite over SSH), PostgreSQL, MySQL, MariaDB, Microsoft SQL Server, MongoDB, Redis, Valkey, KeyDB, Dragonfly, and 14 analytics engines from DuckDB and ClickHouse to Snowflake, BigQuery, Databricks SQL, and Athena. includes browser sign-in for cloud warehouses, SSH tunnels (host-key checks, jump hosts, SSH agent, custom commands), SOCKS5 proxies, TLS & client certificates, Cloud SQL & Cloudflare tunnels, AWS IAM RDS auth & discovery, OS keyring secrets, credential profiles, encrypted `.manta` connection bundles, and importers for TablePlus, DBeaver, DataGrip, Sequel Ace, Navicat, and Beekeeper Studio.
-- **complete database workspace** — split-pane layout with persistent sessions, unified schema tree, SQL editor (context-aware autocomplete, comment-preserving formatter, `:parameters`, Vim mode, multi-statement scripts, Git-aware SQL folders, saved queries, inline AI SQL actions), fast editable data grid with foreign-key peeking and **data rewind** (7-day encrypted pre-commit row snapshots), charts & spatial maps, offline data file analysis (CSV/TSV/JSON/XLSX via DuckDB), visual `EXPLAIN` & plan comparison, local query insights, structure editor with staged DDL preview, ER diagrams (SVG/PNG/Mermaid), schema & row compare/sync, cross-engine data transfer, backup & restore, and a live server dashboard.
-- **native rust + gpui, no electron** — GPU-rendered desktop app with 14 built-in themes, VS Code theme import, command palette, customizable keyboard chords, and `manta://` deep links.
+<table>
+<tr>
+<td colspan="2" valign="top"><img src="docs/images/agent-approval.webp" width="100%" alt="An agent tab beside a payments table. The agent asks to create an index on a production database, and the approval drawer shows the SQL, a preview and the buttons Reject, Edit and Approve"><br><b>approval drawer</b>: an agent's write waits here with its reason and an optional preview. accept it, edit it first, or reject it.</td>
+</tr>
+<tr>
+<td width="50%" valign="top"><img src="docs/images/data-grid.webp" width="100%" alt="The data grid showing the first rows of an orders table with 1,000,000 rows"><br><b>data grid</b>: browse and edit tables and peek at foreign keys. <b>data rewind</b> <code>Pro</code> keeps encrypted snapshots of the rows you change for 7 days, so you can restore them.</td>
+<td width="50%" valign="top"><img src="docs/images/sql-editor.webp" width="100%" alt="The SQL editor with a long analytics query and its 144 result rows below"><br><b>sql editor</b>: context-aware autocomplete, a formatter that keeps your comments, <code>:parameters</code>, Vim mode, saved queries, Git-aware SQL folders and inline AI actions.</td>
+</tr>
+<tr>
+<td width="50%" valign="top"><img src="docs/images/explain.webp" width="100%" alt="A query with its execution plan drawn as a diagram, with the time and row count of each step"><br><b>visual explain</b>: read a plan as a diagram, a tree or raw output, and compare it with an earlier run.</td>
+<td width="50%" valign="top"><img src="docs/images/er-diagram.webp" width="100%" alt="An ER diagram of eight tables with lines between their primary and foreign keys"><br><b>er diagrams</b>: see how tables connect, arrange them, and export the diagram as SVG, PNG or Mermaid.</td>
+</tr>
+<tr>
+<td width="50%" valign="top"><img src="docs/images/server-dashboard.webp" width="100%" alt="The server dashboard listing PostgreSQL sessions with Cancel and Kill buttons"><br><b>server dashboard</b>: follow live sessions and server metrics, and cancel or kill a session.</td>
+<td width="50%" valign="top"><img src="docs/images/command-palette.webp" width="100%" alt="The command palette open over the workspace, listing actions and coding agents"><br><b>command palette</b>: find tables, queries, agents and actions with <kbd>Ctrl</kbd>+<kbd>K</kbd>.</td>
+</tr>
+</table>
+
+<table>
+<tr>
+<td width="50%" valign="top"><b>ten built-in coding agents</b><br>each agent starts with instructions for your engine and a temporary MCP setup, without touching your Git repository. manta shows its live state (<code>working</code>, <code>needs you</code>, <code>done</code>, <code>idle</code>), resumes sessions after a restart, and keeps several provider accounts apart with usage meters.</td>
+<td width="50%" valign="top"><b>encrypted connections</b><br>SSH tunnels with host-key checks and jump hosts, SOCKS5 proxies, TLS and client certificates, Cloud SQL and Cloudflare tunnels, AWS IAM for RDS, and browser sign-in for cloud warehouses. secrets stay in the OS keyring. import connections from TablePlus, DBeaver, DataGrip, Sequel Ace, Navicat and Beekeeper Studio.</td>
+</tr>
+<tr>
+<td width="50%" valign="top"><b>schema tools</b><br>change table structure and preview the DDL before it runs. compare and sync schemas or rows between databases. <code>Pro</code></td>
+<td width="50%" valign="top"><b>data movement</b><br>copy tables between engines, import and export files, and back up and restore databases. open CSV, TSV, JSON and XLSX files without a connection.</td>
+</tr>
+<tr>
+<td width="50%" valign="top"><b>charts, maps and insights</b><br>show query results as charts or on a map, and get insights from your local query history. <code>Pro</code></td>
+<td width="50%" valign="top"><b>fast & lightweight native rust + gpui</b><br>GPU-rendered, with instant startup and ~35.5 MB RAM measured on Linux Vulkan. 14 built-in themes, VS Code theme import, split panes, customizable shortcuts and <code>manta://</code> deep links.</td>
+</tr>
+</table>
+
+features marked `Pro` need a [Manta Pro](https://mantadb.dev/pricing) license. the full list: Data Rewind, Compare & Sync, Query Insights, Encrypted export, Linked Connection Folders. everything else is free.
 
 ### supported engines
 
@@ -51,9 +113,13 @@ https://github.com/user-attachments/assets/b93e97b4-999a-4017-bbec-9131d8ddd15d
 
 Claude Code · Codex · Gemini CLI · OpenCode · Antigravity · Cursor Agent · Aider · Goose · Devin · Pi · custom CLI profiles
 
----
-
 ## install
+
+| system | requirements |
+|---|---|
+| Linux | `x86_64` or `aarch64`, glibc 2.35+ (Ubuntu 22.04, Debian 12, Fedora 36, RHEL 10 or newer), a desktop session and a working Vulkan driver |
+| macOS | macOS 13.0+, Apple Silicon (`arm64`) or Intel (`x86_64`) |
+| Windows | x64 Windows 10 1803 or newer |
 
 ### linux and macos
 
@@ -61,13 +127,11 @@ Claude Code · Codex · Gemini CLI · OpenCode · Antigravity · Cursor Agent ·
 curl -fsSL https://github.com/manta-db/manta/releases/latest/download/install.sh | sh
 ```
 
-linux builds target `x86_64` and `aarch64`, need glibc 2.35+ (Ubuntu 22.04, Debian 12, Fedora 36, RHEL 10 or newer) and require a desktop session with a working Vulkan driver. macOS builds ship for Apple Silicon (`arm64`) and Intel (`x86_64`) on macOS 13.0+.
-
 the installer places `manta-app` and the `manta` cli in `~/.local/bin` (add it to your `PATH` if prompted). on Linux the app installs to `~/.local/share/manta` with a desktop launcher; on macOS to `~/Applications/Manta.app`. run the script again to update.
 
 ### windows
 
-run in PowerShell on x64 Windows 10 1803 or newer:
+run in PowerShell:
 
 ```powershell
 irm https://github.com/manta-db/manta/releases/latest/download/install.ps1 | iex
@@ -92,9 +156,8 @@ download installers and portable archives from [GitHub Releases](https://github.
 
 every package bundles `manta-app` and `manta` side by side, with `SHA256SUMS.txt` and a signed `manifest.json` attached to each release.
 
-> **note:** official macOS release `.dmg` builds are Developer ID signed and notarized. Windows binaries are not yet Authenticode-signed.
-
----
+> [!NOTE]
+> macOS `.dmg` builds are not notarized yet, so macOS blocks the first open: go to **System Settings → Privacy & Security → Open Anyway**. The install command above skips this step. Windows binaries are not yet Authenticode-signed.
 
 ## agent cli & mcp
 
@@ -118,11 +181,33 @@ manta mcp [--socket <path>] [--token <token>]
 ```
 
 - `manta query` accepts read statements only; writes and dangerous functions are rejected before hitting the driver.
-- `manta mutate` submits a write request to the approval drawer and returns an approval id; the agent waits with `manta wait` for the user's decision.
-- `manta mcp` runs a stdio JSON-RPC 2.0 MCP server (protocol `2025-03-26` / `2024-11-05`) backed by the same bridge and approval gate. enable workspace MCP in **Settings → MCP** to connect external clients with ready-to-paste config snippets.
+- `manta mutate` submits a write request to the approval drawer and returns an approval id; the agent waits with `manta wait` for your decision.
+- `manta mcp` runs a stdio JSON-RPC 2.0 MCP server (protocol `2025-03-26` / `2024-11-05`) with the same approval gate. turn on workspace MCP in **Settings → MCP** to connect external clients with ready-to-paste config snippets.
 - every command accepts `--json`. exit codes: `0` ok/executed, `1` error or blocked, `2` rejected, `3` pending, `4` expired or cancelled.
 
----
+## shortcuts
+
+| action | Linux / Windows | macOS |
+|---|---|---|
+| command palette | <kbd>Ctrl</kbd>+<kbd>K</kbd> | <kbd>Ctrl</kbd>+<kbd>K</kbd> |
+| new query | <kbd>Ctrl</kbd>+<kbd>N</kbd> | <kbd>Ctrl</kbd>+<kbd>N</kbd> |
+| run query | <kbd>Ctrl</kbd>+<kbd>Enter</kbd> | <kbd>Cmd</kbd>+<kbd>Enter</kbd> |
+| explain query | <kbd>Ctrl</kbd>+<kbd>E</kbd> | <kbd>Cmd</kbd>+<kbd>E</kbd> |
+| format query | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd> | <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd> |
+| open approvals | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd> | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd> |
+| split right | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd> | <kbd>Cmd</kbd>+<kbd>D</kbd> |
+| next / previous tab | <kbd>Ctrl</kbd>+<kbd>Tab</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Tab</kbd> | <kbd>Ctrl</kbd>+<kbd>Tab</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Tab</kbd> |
+| show all shortcuts | <kbd>Ctrl</kbd>+<kbd>/</kbd> | <kbd>Cmd</kbd>+<kbd>/</kbd> |
+
+## docs
+
+| document | what it covers |
+|---|---|
+| [`docs/README.md`](docs/README.md) | technical notes for every feature |
+| [`agent-bridge-cli-mcp.md`](docs/features/agent-bridge-cli-mcp.md) | the local bridge, cli commands and MCP server |
+| [`approval-and-classifier.md`](docs/features/approval-and-classifier.md) | how statements are classified and approved |
+| [`drivers.md`](docs/features/drivers.md) | the 24 engine drivers and how to add one |
+| [`CHANGELOG.md`](CHANGELOG.md) | what changed in each release |
 
 ## build
 
@@ -136,7 +221,7 @@ sudo apt install build-essential pkg-config \
 
 on macOS install Xcode Command Line Tools (`xcode-select --install`); on Windows install the Visual Studio C++ Build Tools.
 
-build the desktop app and cli together so `manta` sits next to `manta-app`:
+build the desktop app and cli together so `manta` sits next to `manta-app`. without it, agent tabs show a warning and cannot reach the database.
 
 ```bash
 git clone https://github.com/manta-db/manta
@@ -145,64 +230,17 @@ cargo build -p manta-app -p manta-cli
 target/debug/manta-app
 ```
 
-agents launched from the app look for `manta` beside `manta-app`; without it, agent tabs show a warning and cannot reach the database.
-
-<details>
-<summary>linux desktop entry &amp; build notes</summary>
-
-### desktop entry
-
-packaged Linux builds (`.deb`, `.rpm`, `.pkg.tar.zst`) install the desktop entry and icons automatically. source builds create `~/.local/share/applications/manta.desktop` and a 256px icon on first launch pointing `Exec=` at the binary you ran, unless a system-wide `manta.desktop` already exists. to install every icon size manually so launchers, docks, and Wayland match app id `manta`:
-
-```bash
-for s in 16 24 32 48 64 128 256 512; do
-  install -Dm644 crates/manta-app/assets/logo/desktop/manta-$s.png \
-    ~/.local/share/icons/hicolor/${s}x${s}/apps/manta.png
-done
-install -Dm644 crates/manta-app/assets/logo/manta.desktop ~/.local/share/applications/manta.desktop
-```
-
-`Exec=manta-app` expects the binary on `PATH`; edit the entry otherwise.
-
-### notes
-
-- **vendored XIM crates** — `vendor/xim-ctext` and `vendor/zed-xim` are patched copies wired via `[patch.crates-io]`. they fix Vietnamese `đ` showing as `ð`, accent and CJK decoding, and a crash on malformed IME input under X11; see [`vendor/PATCHES.md`](vendor/PATCHES.md).
-- **sqlcipher** — encrypted SQLite databases use the `sqlcipher` feature of `manta-drivers` instead of the default `sqlite` feature (mutually exclusive; builds vendored OpenSSL, which requires `perl`):
-  ```bash
-  cargo build -p manta-drivers --no-default-features \
-    --features sqlcipher,postgres,redshift,questdb,mysql,doris,starrocks,duckdb,clickhouse,trino,presto,druid,pinot,snowflake,bigquery,databricks,athena,mssql,redis,mongodb
-  ```
-  to build the app with SQLCipher, switch that dependency feature in `crates/manta-app/Cargo.toml`.
-
-</details>
-
----
+for desktop icons, SQLCipher and the vendored crates, see [build and packaging](docs/features/build-and-packaging.md).
 
 ## development
 
 bug reports, docs improvements, and pull requests are welcome — read [`CONTRIBUTING.md`](CONTRIBUTING.md) and open an issue before starting a large change.
 
-- **technical docs** — per-feature architecture and module notes live in [`docs/README.md`](docs/README.md).
-- **release history** — see [`CHANGELOG.md`](CHANGELOG.md).
-- **ai coding agents** — if you are an AI agent working on this repository, read [`CLAUDE.md`](CLAUDE.md) and [`.agents/rules/engines.md`](.agents/rules/engines.md) before making changes.
-
-test one crate at a time (a workspace-wide `cargo test` requires significant disk space):
-
-```bash
-cargo test -p manta-core
-cargo test -p manta-bridge
-cargo test -p manta-cli
-cargo test -p manta-drivers
-cargo test -p manta-app
-```
-
----
+if you are an AI agent working on this repository, read [`CLAUDE.md`](CLAUDE.md) and [`.agents/rules/engines.md`](.agents/rules/engines.md) before making changes.
 
 ## security
 
 manta treats the local bridge (`manta-bridge`) and statement classifier as a security boundary between AI agents and your databases. to report a security vulnerability privately, see [`SECURITY.md`](SECURITY.md).
-
----
 
 ## license
 
