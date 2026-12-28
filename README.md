@@ -249,6 +249,24 @@ if you are an AI agent working on this repository, read [`CLAUDE.md`](CLAUDE.md)
 
 manta treats the local bridge (`manta-bridge`) and statement classifier as a security boundary between AI agents and your databases. to report a security vulnerability privately, see [`SECURITY.md`](SECURITY.md).
 
+## Code signing policy
+
+the Windows binaries are not signed yet. manta is applying to the SignPath Foundation program for open-source projects. once accepted, this applies to every signed release:
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+- committers and reviewers: [hashcott](https://github.com/hashcott)
+- approvers: [hashcott](https://github.com/hashcott)
+
+### privacy
+
+manta connects to the databases, tunnels and sign-in services you configure. it also makes these requests itself:
+
+- **updates**: release builds ask GitHub for new versions at startup and every 6 hours. turn this off in **Settings → Updates**. GitHub's [privacy statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement) applies.
+- **Manta Pro**: only if you activate a license key, manta sends the key, a hashed device id, the device name, the operating system and the app version to `billing.mantadb.dev`. it checks the license again about every 24 hours.
+
+coding agents you start in manta are separate programs. they send data to their own providers under those providers' privacy policies.
+
 ## license
 
 Manta is free and open-source software, licensed under the [GNU Affero General Public License v3.0 or later](LICENSE) (`AGPL-3.0-or-later`).
