@@ -25,7 +25,7 @@ use manta_core::keyvalue::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{check_primary, key_count, wait_for_cluster};
+use super::{Restarts, check_primary, key_count};
 use crate::backup::{BackupError, BackupProgress, RestoreOptions, sibling_temp_path};
 use crate::grid::thousands;
 
@@ -278,10 +278,14 @@ pub(crate) async fn back_up(
     let (mut names, mut cursor, mut more) = (Vec::<KvBytes>::new(), None, true);
     let mut size = FIRST_BATCH;
     let mut too_large = TooLarge::default();
-    let mut restarts = 0;
+    let mut restarts = Restarts::default();
+    let mut server = 0;
     loop {
         while more && names.len() < size {
             stopped()?;
+            if cursor.is_none() {
+                server = driver.kv_server_changes(database);
+            }
             let request = KvScanRequest {
                 pattern: KvBytes(b"*".to_vec()),
                 type_filter: None,
@@ -296,15 +300,29 @@ pub(crate) async fn back_up(
             names.extend(keys.filter(|key| seen.insert(key.clone())));
             cursor = page.next_cursor;
             more = cursor.is_some() || page.restart;
-            restarts = if page.restart { restarts + 1 } else { 0 };
-            wait_for_cluster(restarts, || cancel.load(Ordering::Relaxed)).await;
+            let stop = || cancel.load(Ordering::Relaxed);
+            restarts.after_page(page.restart, stop).await.map_err(failed)?;
         }
         if names.is_empty() {
-            break;
+            if driver.kv_server_changes(database) == server {
+                break;
+            }
+            // The last values came from another process, which may lack some of the keys.
+            more = true;
+            let stop = || cancel.load(Ordering::Relaxed);
+            restarts.after_page(true, stop).await.map_err(failed)?;
+            continue;
         }
         stopped()?;
         let batch: Vec<KvBytes> = names.drain(..size.min(names.len())).collect();
         let entries = driver.kv_dump(database, &batch).await.map_err(failed)?;
+        // A later scan may find the others at the process that has them.
+        if entries.len() < batch.len() {
+            let found: HashSet<&KvBytes> = entries.iter().map(|entry| &entry.key).collect();
+            for key in batch.iter().filter(|key| !found.contains(key)) {
+                seen.remove(key);
+            }
+        }
         size = next_batch(size, payload_bytes(&entries));
         count(progress, &entries);
         too_large.add(&entries);
@@ -1022,6 +1040,8 @@ mod tests {
         refuses_time: bool,
         /// The answers to `kv_primary`, one by one. The last one stays.
         primaries: Mutex<Vec<&'static str>>,
+        /// How often another process answered than before.
+        changes: AtomicU64,
         /// The primaries, if this is a cluster. Without a port, one cannot be reached.
         nodes: Vec<&'static str>,
     }
@@ -1125,6 +1145,9 @@ mod tests {
                 now => Ok(now.map(String::from)),
             };
             Box::pin(async { now })
+        }
+        fn kv_server_changes(&self, _: &str) -> u64 {
+            self.changes.load(Ordering::SeqCst)
         }
         fn kv_scan<'a, 'b, 'c>(&'a self, _: &'b str, req: KvScanRequest) -> Answer<'c, KvScanPage>
         where
@@ -1461,6 +1484,25 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), 4);
+    }
+
+    /// A process that lacks a key leaves it out. Later, the one that has it answers again.
+    #[tokio::test]
+    async fn keys_that_another_process_lacked_are_looked_for_again() {
+        let folder = Folder::new();
+        let server = Server::many(1_000);
+        folder.backup(&server).await.unwrap();
+        let dumps = server.dumps.lock().unwrap().len();
+        for lost in [1, dumps] {
+            let mut server = Server::many(1_000);
+            server.on_dump = Some(Box::new(move |server, _| {
+                (server.dumps.lock().unwrap().len() == lost).then(|| {
+                    server.changes.fetch_add(1, Ordering::SeqCst);
+                    Ok(Vec::new())
+                })
+            }));
+            assert_eq!(folder.backup(&server).await.unwrap(), 1_000);
+        }
     }
 
     #[tokio::test]

@@ -10,7 +10,8 @@ use super::keys::KeyList;
 const SCAN_KEYS: usize = 500;
 /// A click this soon after the end of a scan was meant for Stop.
 const LATE_CLICK: Duration = Duration::from_millis(500);
-/// How often a scan starts again because the slots of the cluster changed.
+/// How often a scan starts again because another server may have answered, or the
+/// slots of the cluster changed.
 const MAX_RESTARTS: usize = 5;
 
 /// What a click on the Scan/Stop button does.
@@ -53,7 +54,7 @@ pub struct KeyScan {
     waiting: bool,
     /// The last scan was stopped.
     stopped: bool,
-    /// How often this scan started again because the cluster changed.
+    /// How often this scan started again by itself.
     restarts: usize,
 }
 
@@ -82,10 +83,10 @@ impl KeyScan {
     pub fn notice(&self) -> Option<&'static str> {
         match self.running {
             _ if self.restarts == 0 => None,
-            true => Some("The cluster changed. Scanning again."),
+            true => Some("The server may have changed. Scanning again."),
             // The list is still the one from before.
             false if self.refresh => None,
-            false => Some("The cluster changed. The keys were scanned again."),
+            false => Some("The server may have changed. The keys were scanned again."),
         }
     }
 
@@ -222,8 +223,9 @@ impl KeyScan {
             if self.restarts == MAX_RESTARTS {
                 self.restarts = 0;
                 self.error = Some(
-                    "The cluster keeps moving slots between its nodes, so a scan could miss keys. \
-                     Try again when the move has ended."
+                    "The scan had to start again too often, because the server restarts or \
+                     changes, or its cluster moves slots between the nodes. Try again when that \
+                     has ended."
                         .into(),
                 );
                 self.end(now);
@@ -352,7 +354,7 @@ mod tests {
         assert_eq!(scan.notice(), None);
 
         assert_eq!(answer(&mut scan, Ok(changed())), Loaded::Restarted);
-        assert_eq!(scan.notice(), Some("The cluster changed. Scanning again."));
+        assert_eq!(scan.notice(), Some("The server may have changed. Scanning again."));
         assert_eq!(scan.list.status().loaded, 3_000, "the keys stay until the first page");
         let (ticket, request) = scan.request().unwrap();
         assert_eq!((request.cursor, request.type_filter), (None, Some(KvType::String)));
@@ -370,7 +372,7 @@ mod tests {
             assert_eq!(answer(&mut scan, Ok(changed())), Loaded::Restarted);
         }
         assert_eq!(answer(&mut scan, Ok(changed())), Loaded::Nothing);
-        assert!(!scan.running() && scan.error.as_ref().unwrap().contains("keeps moving slots"));
+        assert!(!scan.running() && scan.error.as_ref().unwrap().contains("start again too often"));
         assert_eq!(scan.list.status().loaded, 5_500);
         scan.retry();
         assert_eq!(asks(&mut scan), FROM_THE_START);

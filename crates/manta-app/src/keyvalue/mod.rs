@@ -141,7 +141,9 @@ pub async fn delete_matching(
 ) -> Result<u64> {
     let mut deleted = 0;
     let mut cursor = None;
-    let mut restarts = 0;
+    let mut restarts = Restarts::default();
+    // Before the first scan, and before each that starts again.
+    let mut server = driver.kv_server_changes(database);
     let mut stopped = move |deleted| {
         progress(deleted);
         stop.load(Ordering::SeqCst)
@@ -181,25 +183,60 @@ pub async fn delete_matching(
             }
         }
         cursor = page.next_cursor;
-        if cursor.is_none() && !page.restart {
+        // Another process may have got the last deletes, and can still have keys that match.
+        let ended = cursor.is_none() && !page.restart;
+        if ended && driver.kv_server_changes(database) == server {
             stopped(deleted);
             return Ok(deleted);
         }
-        restarts = if page.restart { restarts + 1 } else { 0 };
-        wait_for_cluster(restarts, || stopped(deleted)).await;
+        if let Err(error) = restarts.after_page(page.restart || ended, || stopped(deleted)).await {
+            stopped(deleted);
+            return Err(error);
+        }
+        if cursor.is_none() {
+            server = driver.kv_server_changes(database);
+        }
     }
 }
 
-/// Waits after the scan of a cluster had to start again `restarts` times in a row, longer each
-/// time, because a slot can move for minutes. Ends when `stopped`.
-pub(crate) async fn wait_for_cluster(restarts: u32, mut stopped: impl FnMut() -> bool) {
-    const STEP: Duration = Duration::from_millis(50);
-    let steps = if restarts == 0 { 0 } else { (1 << restarts.min(5)).min(20) };
-    for _ in 0..steps {
-        if stopped() {
-            return;
+/// How often the scan of a job had to start again.
+#[derive(Default)]
+pub(crate) struct Restarts {
+    in_a_row: u32,
+    all: u32,
+}
+
+impl Restarts {
+    /// An address can spread its connections over servers with other keys, so that no scan ever ends.
+    const MOST: u32 = 200;
+
+    /// Call it after each page. If the scan must start again, it waits, longer each time in a row,
+    /// because a slot of a cluster can move for minutes. Ends when `stopped`. Fails after too many.
+    pub(crate) async fn after_page(
+        &mut self,
+        restart: bool,
+        mut stopped: impl FnMut() -> bool,
+    ) -> Result<()> {
+        const STEP: Duration = Duration::from_millis(50);
+        if !restart {
+            self.in_a_row = 0;
+            return Ok(());
         }
-        tokio::time::sleep(STEP).await;
+        (self.in_a_row, self.all) = (self.in_a_row + 1, self.all + 1);
+        if self.all > Self::MOST {
+            return Err(MantaError::Connection(
+                "the scan had to start again too often, because the server restarts or changes, or \
+                 its cluster moves slots between the nodes. Try again when that has ended"
+                    .into(),
+            ));
+        }
+        for _ in 0..(1 << self.in_a_row.min(5)).min(20) {
+            if stopped() {
+                break;
+            }
+            tokio::time::sleep(STEP).await;
+        }
+        Ok(())
     }
 }
 
@@ -718,6 +755,8 @@ mod tests {
         moves_after: Option<usize>,
         /// Whether no Sentinel answers.
         no_primary: bool,
+        /// After how many scans another process answers.
+        restarts_after: Option<usize>,
     }
 
     type Answer<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
@@ -741,6 +780,7 @@ mod tests {
                 fails: None,
                 moves_after: None,
                 no_primary: false,
+                restarts_after: None,
             }
         }
 
@@ -785,6 +825,10 @@ mod tests {
                 false => Ok(now),
             };
             Box::pin(async { answer })
+        }
+        fn kv_server_changes(&self, _: &str) -> u64 {
+            let scans = self.cursors.lock().unwrap().len();
+            self.restarts_after.is_some_and(|after| scans >= after).into()
         }
         fn kv_scan<'a, 'b, 'c>(&'a self, database: &'b str, req: KvScanRequest) -> Answer<'c, KvScanPage>
         where
@@ -915,19 +959,38 @@ mod tests {
         assert_eq!(*driver.cursors.lock().unwrap(), [None, None]);
     }
 
+    /// The names came from one process, and the delete went to another, which can have more keys.
+    #[tokio::test]
+    async fn delete_matching_looks_again_if_another_process_got_the_last_delete() {
+        let mut driver = Pages::new(&[&["k1"], &["k2"]]);
+        driver.pages[0].next_cursor = None;
+        driver.restarts_after = Some(1);
+        assert_eq!(driver.run(|_| false).await.0.unwrap(), 2);
+        assert_eq!(*driver.cursors.lock().unwrap(), [None, None]);
+    }
+
     #[tokio::test]
     async fn a_scan_that_starts_again_waits_longer_each_time() {
-        let waits = async |restarts, stopped| {
+        let waits = async |before, restart, stopped| {
             let started = std::time::Instant::now();
-            wait_for_cluster(restarts, || stopped).await;
+            let mut restarts = Restarts { in_a_row: before, all: before };
+            restarts.after_page(restart, || stopped).await.unwrap();
             started.elapsed()
         };
         let short = Duration::from_millis(40);
-        assert!(waits(0, false).await < short);
-        let (first, second) = (waits(1, false).await, waits(2, false).await);
+        assert!(waits(1, false, false).await < short);
+        let (first, second) = (waits(0, true, false).await, waits(1, true, false).await);
         assert!(first >= 2 * short && second >= first + short, "{first:?} {second:?}");
-        assert!(waits(30, false).await >= Duration::from_secs(1));
-        assert!(waits(30, true).await < short);
+        assert!(waits(29, true, false).await >= Duration::from_secs(1));
+        assert!(waits(29, true, true).await < short);
+        // Good pages in between do not count as an end.
+        let mut restarts = Restarts::default();
+        for _ in 0..Restarts::MOST {
+            restarts.after_page(true, || true).await.unwrap();
+            restarts.after_page(false, || true).await.unwrap();
+        }
+        let error = restarts.after_page(true, || true).await.unwrap_err().to_string();
+        assert!(error.contains("too often"), "{error}");
     }
 
     #[tokio::test]
