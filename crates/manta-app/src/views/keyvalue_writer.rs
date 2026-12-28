@@ -7,10 +7,11 @@ use std::time::Instant;
 use gpui_kit::*;
 use manta_app::history::{NewRun, Outcome, Source};
 use manta_app::keyvalue::staged::refusal;
-use manta_app::keyvalue::{DeleteEnd, DeleteJob, DeleteResult, flush_history, run_delete};
+use manta_app::keyvalue::{
+    DeleteEnd, DeleteJob, DeleteResult, driver_for, flush_history, run_delete,
+};
 use manta_app::state::now_ms;
 use manta_core::connection::ConnectionConfig;
-use manta_core::driver::DriverProvider as _;
 use manta_core::keyvalue::{KvApplyOutcome, KvKeyChange, MAYBE_SAVED};
 use manta_drivers::manager::ConnectionManager;
 use manta_drivers::store::ConnectionStore;
@@ -99,14 +100,14 @@ impl Writer {
         let (connection, database) = (edited.clone(), self.database.clone());
         let (matching, shared) = (pattern.clone(), job.clone());
         let delete = async move {
-            match manager.driver(&connection.id).await {
+            match driver_for(&manager, &connection).await {
                 Ok(driver) => {
                     let check = || check(&store, &connection, true);
                     run_delete(&*driver, &database, &matching, &shared, check).await
                 }
                 Err(error) => DeleteResult {
                     deleted: 0,
-                    end: DeleteEnd::Failed(error.to_string()),
+                    end: DeleteEnd::Failed(error),
                 },
             }
         };
@@ -142,10 +143,7 @@ impl Writer {
         let (connection, database) = (edited.clone(), self.database.clone());
         let name = database.clone();
         let flush = async move {
-            let driver = manager
-                .driver(&connection.id)
-                .await
-                .map_err(|e| e.to_string())?;
+            let driver = driver_for(&manager, &connection).await?;
             check(&store, &connection, true).map_err(|why| format!("{why} No key was deleted."))?;
             let result = driver.execute_write(&database, "FLUSHDB ASYNC").await;
             result.map(|_| ()).map_err(|e| e.to_string())
@@ -236,10 +234,7 @@ async fn send(
     change: KvKeyChange,
     summary: Arc<OnceLock<String>>,
 ) -> Result<KvApplyOutcome, String> {
-    let driver = manager
-        .driver(&edited.id)
-        .await
-        .map_err(|e| e.to_string())?;
+    let driver = driver_for(&manager, &edited).await?;
     check(&store, &edited, false).map_err(|why| format!("{why} Nothing was saved."))?;
     let outcome = driver
         .kv_apply(&database, change.clone())

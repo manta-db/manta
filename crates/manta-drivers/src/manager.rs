@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -23,6 +23,8 @@ const RETIRE_POLL: Duration = Duration::from_millis(200);
 #[derive(Default)]
 struct SlotInner {
     cell: OnceCell<Arc<dyn DriverAdapter>>,
+    /// The saved settings that the driver was opened with.
+    settings: OnceLock<ConnectionConfig>,
     /// Set (under the slots lock) by `retire`, whose task then owns closing the driver.
     retired: AtomicBool,
 }
@@ -187,6 +189,18 @@ impl ConnectionManager {
         self.slots().get(id).is_some_and(|s| s.cell.initialized())
     }
 
+    /// The driver for `id`, and the saved settings that it was opened with. The store has others
+    /// if something changed them and did not retire the driver.
+    pub async fn driver_and_settings(
+        &self,
+        id: &str,
+    ) -> Result<(Arc<dyn DriverAdapter>, ConnectionConfig)> {
+        let slot = self.slot(id)?;
+        let driver = self.open(id, &slot).await?;
+        let settings = slot.settings.get().expect("an open driver has settings");
+        Ok((driver, settings.clone()))
+    }
+
     /// Drops the cached driver for `id` (if any) and closes it.
     pub async fn disconnect(&self, id: &str) -> Result<()> {
         let slot = self.slots().remove(id);
@@ -249,31 +263,43 @@ impl DriverProvider for ConnectionManager {
     }
 
     async fn driver(&self, connection_id: &str) -> Result<Arc<dyn DriverAdapter>> {
-        let slot = {
-            let maint = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-            if maint.contains(connection_id) {
-                return Err(MantaError::Connection(
-                    "Connection is temporarily unavailable during restore".into(),
-                ));
-            }
-            self.slots()
-                .entry(connection_id.to_string())
-                .or_default()
-                .clone()
-        };
+        let slot = self.slot(connection_id)?;
+        self.open(connection_id, &slot).await
+    }
+}
+
+impl ConnectionManager {
+    fn slot(&self, connection_id: &str) -> Result<Slot> {
+        let maint = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
+        if maint.contains(connection_id) {
+            return Err(MantaError::Connection(
+                "Connection is temporarily unavailable during restore".into(),
+            ));
+        }
+        Ok(self
+            .slots()
+            .entry(connection_id.to_string())
+            .or_default()
+            .clone())
+    }
+
+    /// The driver of `slot`, which is opened if it is not yet.
+    async fn open(&self, connection_id: &str, slot: &Slot) -> Result<Arc<dyn DriverAdapter>> {
         let init = slot
             .cell
             .get_or_try_init(|| async {
                 let store = self.store.clone();
                 let id = connection_id.to_string();
                 // The store may hit the OS keyring, which blocks.
-                let (cfg, secrets) = tokio::task::spawn_blocking(move || {
+                let (saved, (cfg, secrets)) = tokio::task::spawn_blocking(move || {
                     let cfg = store.get(&id)?.ok_or_else(|| {
                         MantaError::Connection(format!("unknown connection: {id}"))
                     })?;
                     let secrets = store.resolve_secrets(&id)?;
                     let profiles_path = default_profiles_path();
+                    let saved = cfg.clone();
                     resolve_effective_connection(cfg, secrets, profiles_path.as_deref())
+                        .map(|effective| (saved, effective))
                 })
                 .await
                 .map_err(|e| MantaError::Connection(format!("config load failed: {e}")))??;
@@ -296,7 +322,10 @@ impl DriverProvider for ConnectionManager {
                 let ctx = ConnectContext {
                     token_persist: Some(token_persist),
                 };
-                self.registry.connect_with_context(cfg, secrets, ctx).await
+                let driver = self.registry.connect_with_context(cfg, secrets, ctx).await?;
+                // A try that failed left none, and only one try can end well.
+                let _ = slot.settings.set(saved);
+                Ok(driver)
             })
             .await;
         match init {
@@ -306,7 +335,7 @@ impl DriverProvider for ConnectionManager {
                     let slots = self.slots();
                     let current = slots
                         .get(connection_id)
-                        .is_some_and(|s| Arc::ptr_eq(s, &slot));
+                        .is_some_and(|s| Arc::ptr_eq(s, slot));
                     (current, slot.retired.load(Ordering::Relaxed))
                 };
                 // After `retire`, this call predates it: use the old driver; the retire task
@@ -325,7 +354,7 @@ impl DriverProvider for ConnectionManager {
                 // (map + this call = 2 refs); a waiter may be retrying the init.
                 let mut slots = self.slots();
                 if slots.get(connection_id).is_some_and(|s| {
-                    Arc::ptr_eq(s, &slot) && !s.cell.initialized() && Arc::strong_count(s) == 2
+                    Arc::ptr_eq(s, slot) && !s.cell.initialized() && Arc::strong_count(s) == 2
                 }) {
                     slots.remove(connection_id);
                 }

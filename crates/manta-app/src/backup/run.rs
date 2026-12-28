@@ -16,7 +16,7 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use manta_core::connection::{
     AccessMode, ConnectionConfig, ResolvedSecrets, WorktreeKey,
 };
-use manta_core::driver::{DriverAdapter, DriverProvider as _};
+use manta_core::driver::DriverAdapter;
 use manta_drivers::manager::ConnectionManager;
 use manta_drivers::ssh::{ActiveTunnel, SshTunnelManager};
 use manta_drivers::store::ConnectionStore;
@@ -34,6 +34,7 @@ use super::{
 };
 use crate::form::default_port;
 use crate::keyvalue::backup::{back_up, restore_end, restore_while};
+use crate::keyvalue::driver_for;
 use crate::keyvalue::staged::refusal;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -131,8 +132,7 @@ async fn load_config_and_secrets(
 }
 
 async fn key_value_driver(ctx: &BackupContext) -> Result<Arc<dyn DriverAdapter>, BackupError> {
-    let driver = ctx.manager.driver(&ctx.worktree.connection_id).await;
-    driver.map_err(|e| BackupError::SshOrAuth(e.to_string()))
+    driver_for(&ctx.manager, &ctx.connection).await.map_err(BackupError::SshOrAuth)
 }
 
 /// Runs a database backup for `ctx.worktree` to `output_path`.

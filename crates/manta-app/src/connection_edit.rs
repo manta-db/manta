@@ -46,7 +46,9 @@ pub fn classify_change(
             || old.env_tag != new.env_tag
             || old.access_mode != new.access_mode
             || old.agent_query_timeout_secs != new.agent_query_timeout_secs,
-        details: old.host != new.host
+        // Only an import can change the engine.
+        details: old.engine != new.engine
+            || old.host != new.host
             || old.port != new.port
             || old.username != new.username
             || old.default_database != new.default_database
@@ -66,6 +68,22 @@ pub fn classify_change(
             && old.access_mode != AccessMode::ReadOnly,
         repo_path: old.project_repo_path != new.project_repo_path,
     }
+}
+
+/// The connections of `old` that are saved with other settings in `new`: before, now and what
+/// changed. `overwritten` has the ids whose secrets may be others, which the lists do not tell.
+pub fn changed_connections(
+    old: &[ConnectionConfig],
+    new: &[ConnectionConfig],
+    overwritten: &[String],
+) -> Vec<(ConnectionConfig, ConnectionConfig, ConnectionChange)> {
+    old.iter()
+        .filter_map(|old| {
+            let new = new.iter().find(|new| new.id == old.id)?;
+            let change = classify_change(old, new, overwritten.contains(&new.id));
+            (change != ConnectionChange::default()).then(|| (old.clone(), new.clone(), change))
+        })
+        .collect()
 }
 
 /// Note on pending approvals rejected when a connection becomes read-only.
@@ -233,6 +251,32 @@ mod tests {
         let mut new = base.clone();
         change(&mut new);
         classify_change(base, &new, false)
+    }
+
+    #[test]
+    fn a_reload_finds_the_connections_with_other_settings() {
+        let named = |id: &str| ConnectionConfig { id: id.into(), ..sample_cfg() };
+        let old = ["same", "moved", "password", "renamed", "sorted", "deleted"].map(named);
+        let mut new = old[..5].to_vec();
+        new[1].host = Some("other".into());
+        new[3].name = "new name".into();
+        (new[4].favorite, new[4].group) = (true, Some("team".into()));
+        // Written by the driver when it got its first tokens.
+        new[4].secret_ref = Some("ref".into());
+        new.push(named("added"));
+        new.reverse();
+
+        let overwritten = ["password".to_string(), "added".into()];
+        let found = changed_connections(&old, &new, &overwritten);
+        let details = ConnectionChange { details: true, ..Default::default() };
+        let scope = ConnectionChange { scope: true, ..Default::default() };
+        let ids: Vec<_> = found.iter().map(|(old, _, change)| (&*old.id, *change)).collect();
+        assert_eq!(ids, [("moved", details), ("password", details), ("renamed", scope)]);
+        assert_eq!((&found[0].0, &found[0].1), (&old[1], &new[4]));
+
+        let mut engine = old[0].clone();
+        engine.engine = EngineKind::Redis;
+        assert!(classify_change(&old[0], &engine, false).details);
     }
 
     #[test]

@@ -1,14 +1,17 @@
 //! GPUI-free models of the key-value screen.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use manta_core::connection::EnvTag;
+use manta_core::connection::{ConnectionConfig, EnvTag};
 use manta_core::driver::{DriverAdapter, QueryResult, Value};
 use manta_core::keyvalue::{KvBytes, KvScanRequest, KvType, MAYBE_SAVED, deleted_despite};
 use manta_core::{MantaError, Result};
+use manta_drivers::manager::ConnectionManager;
 
+use crate::connection_edit::classify_change;
 use crate::grid::thousands;
 
 pub mod action;
@@ -19,6 +22,23 @@ pub mod keys;
 pub mod scan;
 pub mod staged;
 pub mod value;
+
+/// The driver for what the user asked for on `edited`. One that was opened with other settings
+/// leads to another server: something changed the saved connection and the app did not notice.
+pub async fn driver_for(
+    manager: &ConnectionManager,
+    edited: &ConnectionConfig,
+) -> std::result::Result<Arc<dyn DriverAdapter>, String> {
+    let opened = manager.driver_and_settings(&edited.id).await;
+    let (driver, settings) = opened.map_err(|e| e.to_string())?;
+    if classify_change(&settings, edited, false).details {
+        manager.retire(&edited.id);
+        return Err("The connection was open with other settings, so nothing was sent. It is \
+                    closed now. Refresh, then try again."
+            .into());
+    }
+    Ok(driver)
+}
 
 /// The type as the user reads it.
 pub fn type_name(kv_type: &KvType) -> &str {
@@ -515,8 +535,12 @@ mod tests {
     use manta_core::MantaError;
     use manta_core::classifier::redis::parse_cli_tokens;
     use manta_core::connection::EngineKind;
-    use manta_core::driver::{CellEdit, DriverCapabilities, PageRequest, SchemaSummary};
+    use manta_core::driver::{
+        CellEdit, DriverCapabilities, DriverRegistry, PageRequest, SchemaSummary,
+    };
     use manta_core::keyvalue::{KvKeyInfo, KvScanPage, partly_deleted};
+    use manta_drivers::ssh::SshTunnelManager;
+    use manta_drivers::store::{ConnectionStore, InMemorySecretStore};
 
     use super::keys::{KeyList, KeyRow};
     use super::*;
@@ -742,6 +766,38 @@ mod tests {
             kv_type: KvType::String,
             ttl_ms: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_driver_that_was_opened_with_other_settings_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ConnectionStore::new(
+            dir.path().join("connections.json"),
+            Arc::new(InMemorySecretStore::default()),
+        ));
+        let mut first = ConnectionConfig::new("c", EngineKind::Sqlite, EnvTag::Local);
+        first.file_path = Some(dir.path().join("a.db"));
+        store.save(first.clone(), Default::default()).unwrap();
+        let mut registry = DriverRegistry::new();
+        let ssh = Arc::new(SshTunnelManager::with_default_paths(dir.path()));
+        manta_drivers::register_builtin_drivers(&mut registry, ssh);
+        let manager = ConnectionManager::new(registry, store.clone());
+        let old = driver_for(&manager, &first).await.unwrap();
+
+        // The file of the store changes, and nothing tells the manager.
+        let mut second = first.clone();
+        second.file_path = Some(dir.path().join("b.db"));
+        second.name = "renamed".into();
+        store.save(second.clone(), Default::default()).unwrap();
+        // The caller compares with the store.
+        assert!(Arc::ptr_eq(&driver_for(&manager, &first).await.unwrap(), &old));
+        let error = driver_for(&manager, &second).await.err().unwrap();
+        assert!(error.contains("nothing was sent"), "{error}");
+        let new = driver_for(&manager, &second).await.unwrap();
+        assert!(!Arc::ptr_eq(&new, &old));
+        // A new name leads to the same server.
+        assert!(driver_for(&manager, &ConnectionConfig { name: "x".into(), ..second }).await.is_ok());
+        assert!(driver_for(&manager, &first).await.is_err());
     }
 
     /// Answers each scan with the next page, and remembers what was asked and deleted.

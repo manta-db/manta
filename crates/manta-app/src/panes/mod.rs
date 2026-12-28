@@ -28,7 +28,7 @@ use manta_app::agent_status::{AgentState, StatusTracker};
 use manta_app::compare::EndpointSpec;
 use manta_app::connection_edit::{
     ApplyStep, ConnectionChange, DELETED_NOTE, DeleteImpact, DeleteOutcome, apply_steps,
-    classify_change, delete_outcome,
+    changed_connections, classify_change, delete_outcome,
 };
 use manta_app::connection_org::{
     ConnectionFilter, GroupBy, GroupError, GroupOrder, SectionView, SortBy,
@@ -2015,6 +2015,12 @@ impl Shell {
     }
 
     pub(crate) fn reload_connections(&mut self, cx: &mut Context<Self>) {
+        self.reload_overwritten(Vec::new(), cx);
+    }
+
+    /// Reads the saved connections again. One with other settings is treated like an edit in the
+    /// form. `overwritten`: the ids whose secrets may be others too.
+    fn reload_overwritten(&mut self, overwritten: Vec<String>, cx: &mut Context<Self>) {
         let store = self.services.store.clone();
         let job = self
             .services
@@ -2029,7 +2035,11 @@ impl Shell {
                     (list, groups)
                 })
             });
-        Self::on_done(cx, job, |shell, result, cx| {
+        Self::on_done(cx, job, move |shell, result, cx| {
+            let changed = match (&shell.connections, &result) {
+                (Loadable::Ready(old), Ok((new, _))) => changed_connections(old, new, &overwritten),
+                _ => Vec::new(),
+            };
             // Only a list that loaded proves a saved worktree's connection is gone.
             if let Ok((list, _)) = &result
                 && let Some(ids) = first_prune_ids(
@@ -2058,6 +2068,9 @@ impl Shell {
             shell.tables.retain(|(key, _), _| {
                 connection_data_model(connections, &key.connection_id) != DataModel::KeyValue
             });
+            for (old, new, change) in &changed {
+                shell.apply_connection_change(old, new, *change, cx);
+            }
             shell.sync_history_names(cx);
             shell.sync_mcp_workspace_connections(cx);
             shell.sync_compare_connections(cx);
@@ -7293,12 +7306,12 @@ impl Shell {
                 ConnectionImportEvent::Imported(saved) => {
                     shell.close_import_connections_dialog(window, cx);
                     let first_id = saved.first().map(|c| c.id.clone());
-                    if let Loadable::Ready(list) = &mut shell.connections {
-                        for cfg in saved {
-                            match list.iter_mut().find(|c| c.id == cfg.id) {
-                                Some(slot) => *slot = cfg.clone(),
-                                None => list.push(cfg.clone()),
-                            }
+                    for cfg in saved {
+                        if let Some(old) = shell.connection(&cfg.id).cloned() {
+                            let change = classify_change(&old, cfg, true);
+                            shell.apply_connection_change(&old, cfg, change, cx);
+                        } else if let Loadable::Ready(list) = &mut shell.connections {
+                            list.push(cfg.clone());
                         }
                     }
                     if let Some(id) = first_id {
@@ -7900,10 +7913,13 @@ impl Shell {
                     for folder in folders {
                         if let Ok(rep) =
                             manta_app::manta_bundle::sync_linked_connection_folder(&folder, &store)
-                            && (rep.added > 0 || rep.updated > 0)
+                            && rep.added == 0
+                            && rep.updated == 0
                         {
-                            any = true;
+                            continue;
                         }
+                        // Also after an error: the connections before it are saved.
+                        any = true;
                     }
                     any
                 })
@@ -7947,8 +7963,8 @@ impl Shell {
         let dlg = cx.new(|cx| MantaBundleDialog::new(store, conns, window, cx));
         let sub = cx.subscribe_in(&dlg, window, |this, _, event: &MantaBundleEvent, window, cx| {
             match event {
-                MantaBundleEvent::ConnectionsChanged => {
-                    this.reload_connections(cx);
+                MantaBundleEvent::ConnectionsChanged(overwritten) => {
+                    this.reload_overwritten(overwritten.clone(), cx);
                 }
                 MantaBundleEvent::Closed => {
                     this.close_manta_bundle_dialog(window, cx);
