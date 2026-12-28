@@ -1,10 +1,10 @@
-# Redis Sentinel (one primary, one replica, three Sentinels) and a Redis Cluster of three primaries,
-# for the live tests and for trying the app.
+# Redis Sentinel (one primary, one replica, three Sentinels) and a Redis Cluster of three primaries
+# and a replica of the first one, for the live tests and for trying the app.
 #
 # Start:   docker compose -f crates/manta-drivers/tests/docker/redis-compose.yml up -d --wait
 # Test:    MANTA_TEST_REDIS_SENTINEL=127.0.0.1:26379,127.0.0.1:26380,127.0.0.1:26381 \
 #          MANTA_TEST_REDIS_CLUSTER=127.0.0.1:17000,127.0.0.1:17001,127.0.0.1:17002 \
-#          cargo test -p manta-drivers --test redis_live -- --ignored sentinel
+#          cargo test -p manta-drivers --test redis_live -- --ignored sentinel cluster
 # Remove:  docker compose -f crates/manta-drivers/tests/docker/redis-compose.yml down -v
 #
 # The master name is `mymaster`. The servers have no password.
@@ -26,7 +26,7 @@ services:
     ports:
       - 127.0.0.1:16431-16432:16431-16432
       - 127.0.0.1:26379-26381:26379-26381
-      - 127.0.0.1:17000-17002:17000-17002
+      - 127.0.0.1:17000-17003:17000-17003
 
   primary:
     <<: *redis
@@ -76,13 +76,15 @@ services:
   node-1: &node
     <<: *redis
     environment: { PORT: 17000 }
-    # Redis 8.12 asks for this last option without TLS. The bus ports are not published.
+    # A shard votes for a takeover only once in two node timeouts.
+    # Redis 8.12 asks for the last option without TLS. The bus ports are not published.
     command:
       - sh
       - -c
       - >-
         exec redis-server --port $$PORT --cluster-enabled yes --cluster-announce-ip 127.0.0.1
-        --protected-mode no --save "" --cluster-bus-port-protected-mode no
+        --cluster-node-timeout 5000 --protected-mode no --save ""
+        --cluster-bus-port-protected-mode no
     healthcheck:
       <<: *healthy
       test: redis-cli -p $$PORT ping
@@ -95,6 +97,10 @@ services:
     <<: *node
     environment: { PORT: 17002 }
 
+  node-4:
+    <<: *node
+    environment: { PORT: 17003 }
+
   # Gives the slots to the nodes, and stays so that `up --wait` can wait for it.
   cluster:
     <<: *redis
@@ -102,14 +108,19 @@ services:
       node-1: { condition: service_healthy }
       node-2: { condition: service_healthy }
       node-3: { condition: service_healthy }
+      node-4: { condition: service_healthy }
     init: true
     command:
       - sh
       - -c
       - |
-        redis-cli -p 17000 cluster info | grep -q cluster_state:ok ||
+        redis-cli -p 17000 cluster info | grep -q cluster_state:ok || {
           redis-cli --cluster create 127.0.0.1:17000 127.0.0.1:17001 127.0.0.1:17002 --cluster-yes
+          until redis-cli --cluster check 127.0.0.1:17000; do sleep 1; done
+          redis-cli --cluster add-node 127.0.0.1:17003 127.0.0.1:17000 --cluster-slave \
+            --cluster-master-id "$$(redis-cli -p 17000 cluster myid)"
+        }
         exec sleep infinity
     healthcheck:
       <<: *healthy
-      test: redis-cli -p 17000 cluster info | grep -q cluster_state:ok
+      test: redis-cli -p 17000 cluster slots | grep -q 17003

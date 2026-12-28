@@ -1,5 +1,5 @@
 //! Connections to one Redis server, which Sentinel may choose: dialing, one shared connection per
-//! database, and retries.
+//! database, and retries. In a cluster, [`super::cluster`] has one [`Server`] for each node.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -22,6 +22,7 @@ use tokio::task::{AbortHandle, Id};
 use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 
+use super::cluster::Cluster;
 use crate::ssh::{ActiveTunnel, SshTunnelManager};
 use crate::tls::build_rustls_config;
 
@@ -47,19 +48,19 @@ const SENTINEL_LOGIN: &str = "Sign in to the Sentinels with the same user and pa
 /// What a server that closes a new connection answers to its first command.
 const CLOSING_REFUSALS: [&str; 2] = ["ERR max number of clients reached", "DENIED "];
 
-/// How long the search for the primary may take.
-struct Limits {
-    /// For the whole exchange with one Sentinel.
-    sentinel: Duration,
-    /// For the connection to a server that Sentinel named.
-    primary: Duration,
+/// How long the search for the primary, or for the nodes of a cluster, may take.
+pub(super) struct Limits {
+    /// For the whole exchange with one Sentinel, or with one node that is asked for the slot map.
+    pub sentinel: Duration,
+    /// For the connection to a server that Sentinel or the slot map named.
+    pub primary: Duration,
     /// For everything. The full error must come before `manager::TEST_TIMEOUT`.
-    total: Duration,
+    pub total: Duration,
     /// All Sentinels are asked again only if the first round took less than this.
     first_round: Duration,
 }
 
-const LIMITS: Limits = Limits {
+pub(super) const LIMITS: Limits = Limits {
     sentinel: Duration::from_secs(5),
     primary: Duration::from_secs(10),
     total: Duration::from_secs(17),
@@ -73,10 +74,10 @@ pub(super) struct Connector {
     tunnel: Option<ActiveTunnel>,
     /// The tasks that drive the open connections.
     drivers: Mutex<Vec<AbortHandle>>,
-    limits: Limits,
+    pub(super) limits: Limits,
 }
 
-type Address = (String, u16);
+pub(super) type Address = (String, u16);
 
 /// The address of the primary that Sentinel named last. Always `None` without Sentinel.
 pub(super) type Primary = Arc<Mutex<Option<Address>>>;
@@ -108,8 +109,24 @@ impl Connector {
         Ok(connector)
     }
 
+    /// The same settings for another server, without Sentinel, a cluster or a tunnel.
+    pub fn for_node(&self, (host, port): &Address) -> Self {
+        let mut cfg = self.cfg.clone();
+        (cfg.host, cfg.port, cfg.engine_options) = (Some(host.clone()), Some(*port), None);
+        Self {
+            cfg,
+            secrets: self.secrets.clone(),
+            tunnel: None,
+            drivers: Mutex::default(),
+            limits: LIMITS,
+        }
+    }
+
     /// Refuses settings that cannot work.
-    fn without_tunnel(cfg: &ConnectionConfig, secrets: &ResolvedSecrets) -> Result<Self> {
+    pub(super) fn without_tunnel(
+        cfg: &ConnectionConfig,
+        secrets: &ResolvedSecrets,
+    ) -> Result<Self> {
         if let Some(why) = cfg.kv_topology().unsupported() {
             return Err(MantaError::Unsupported(why.into()));
         }
@@ -123,6 +140,10 @@ impl Connector {
             drivers: Mutex::default(),
             limits: LIMITS,
         })
+    }
+
+    pub fn uses_cluster(&self) -> bool {
+        self.cfg.kv_topology() == KvTopology::Cluster
     }
 
     fn uses_sentinel(&self) -> bool {
@@ -153,7 +174,7 @@ impl Connector {
             let mut unknown = false;
             // The servers that were named, and why each cannot be used.
             let mut unusable: HashMap<Address, String> = HashMap::new();
-            for sentinel in self.sentinels() {
+            for sentinel in self.seeds() {
                 let why = match self.ask(&sentinel, deadline).await {
                     Err(e) => error_text(e),
                     Ok(None) => {
@@ -192,10 +213,11 @@ impl Connector {
         }
     }
 
-    fn sentinels(&self) -> Vec<Address> {
+    /// The addresses in the settings: Sentinels, or nodes of a cluster.
+    pub fn seeds(&self) -> Vec<Address> {
         let mut nodes = vec![first_node(&self.cfg)];
         if let Some(EngineOptions::Redis { extra_nodes, .. }) = &self.cfg.engine_options {
-            let port = KvTopology::Sentinel.default_port();
+            let port = self.cfg.kv_topology().default_port();
             // A variable without a value cannot be parsed. Connecting to it fails and names it.
             let parse = |node: &String| parse_node(node, port).unwrap_or((node.clone(), port));
             nodes.extend(extra_nodes.iter().map(parse));
@@ -277,7 +299,7 @@ impl Connector {
     /// one if that one is gone. `None` if the first that answers names another server.
     async fn confirm(&self, named: &Named) -> Result<Option<Address>> {
         let deadline = Instant::now() + self.limits.total;
-        let others = self.sentinels().into_iter().filter(|s| *s != named.sentinel);
+        let others = self.seeds().into_iter().filter(|s| *s != named.sentinel);
         let mut failures = Vec::new();
         for sentinel in std::iter::once(named.sentinel.clone()).chain(others) {
             let why = match self.ask(&sentinel, deadline).await {
@@ -361,22 +383,28 @@ impl Connector {
     }
 }
 
-/// The address of the primary that Sentinel names for `cfg`, for clients other than the driver.
+/// The address for clients other than the driver: the primary that Sentinel names for `cfg`, or the
+/// first node of a cluster that answers.
 pub async fn resolve_primary(
     cfg: &ConnectionConfig,
     secrets: &ResolvedSecrets,
 ) -> Result<(String, u16)> {
-    Ok(Connector::without_tunnel(cfg, secrets)?.open_primary(0).await?.0)
+    let connector = Connector::without_tunnel(cfg, secrets)?;
+    if connector.uses_cluster() {
+        return Cluster::first_node(&connector).await;
+    }
+    Ok(connector.open_primary(0).await?.0)
 }
 
-/// One shared connection per database, opened on first use.
-pub(super) struct Pool {
+/// One server, or the primary that Sentinel names: one shared connection per database, opened on
+/// first use.
+pub(super) struct Server {
     connector: Connector,
     shared: Mutex<HashMap<u32, Driven>>,
     pub(super) primary: Primary,
 }
 
-/// Takes a connection out of [`Pool::shared`] when dropped while `armed`. Callers that already
+/// Takes a connection out of [`Server::shared`] when dropped while `armed`. Callers that already
 /// use the connection keep it.
 struct Forget<'a> {
     shared: &'a Mutex<HashMap<u32, Driven>>,
@@ -397,7 +425,7 @@ impl Drop for Forget<'_> {
     }
 }
 
-impl Pool {
+impl Server {
     pub fn new(connector: Connector) -> Self {
         Self {
             connector,
@@ -484,7 +512,6 @@ impl Pool {
         lock(&self.shared).get(&db).filter(|c| !c.driver.is_finished()).cloned()
     }
 
-    #[cfg(test)]
     pub fn is_connected(&self, db: u32) -> bool {
         self.live(db).is_some()
     }
@@ -616,7 +643,7 @@ pub(super) fn other_server() -> MantaError {
     )
 }
 
-async fn within<T>(
+pub(super) async fn within<T>(
     limit: Duration,
     addr: &str,
     connect: impl Future<Output = Result<T>>,
@@ -627,7 +654,7 @@ async fn within<T>(
 }
 
 /// The message without the kind of error in front.
-fn error_text(e: MantaError) -> String {
+pub(super) fn error_text(e: MantaError) -> String {
     match e {
         MantaError::Connection(m) | MantaError::Auth(m) | MantaError::Driver(m) => m,
         e => e.to_string(),
@@ -762,7 +789,7 @@ mod tests {
 
     use super::*;
     use crate::redis::RedisDriver;
-    use crate::redis::mock::{Mock, scan_reply, spawn_mock_redis};
+    use crate::redis::mock::{Mock, closed_port, scan_reply, spawn_mock_redis};
     use crate::redis::tests::connect_with;
 
     #[cfg(unix)]
@@ -801,11 +828,6 @@ mod tests {
         let (own_port, sentinel, _) = spawn_mock_redis().await;
         name_primary(&sentinel, "127.0.0.1", port);
         (own_port, sentinel)
-    }
-
-    async fn closed_port() -> u16 {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        listener.local_addr().unwrap().port()
     }
 
     fn sentinel_options(others: &[u16], uses_auth: bool) -> EngineOptions {
@@ -1369,8 +1391,8 @@ mod tests {
         own_port
     }
 
-    #[tokio::test]
-    async fn the_certificate_must_fit_the_address_that_sentinel_gave() {
+    /// A certificate authority, and a server certificate for `localhost` that it signed.
+    fn localhost_tls() -> (tempfile::NamedTempFile, tokio_rustls::TlsAcceptor) {
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
             .unwrap()
@@ -1388,8 +1410,54 @@ mod tests {
                 rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
             )
             .unwrap();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+        (ca, tokio_rustls::TlsAcceptor::from(Arc::new(tls)))
+    }
 
+    #[tokio::test]
+    async fn a_cluster_checks_the_certificate_of_every_node() {
+        let (ca, acceptor) = localhost_tls();
+        let (other_ca, _) = localhost_tls();
+        let (first, first_mock, _) = spawn_mock_redis().await;
+        let (second, second_mock, _) = spawn_mock_redis().await;
+        let ports = [tls_for(first, acceptor.clone()).await, tls_for(second, acceptor).await];
+        let slots = |host: &str| {
+            let range = |from, to, port| {
+                format!("*3\r\n:{from}\r\n:{to}\r\n*2\r\n{}:{port}\r\n", bulk(host))
+            };
+            format!("*2\r\n{}{}", range(0, 8191, ports[0]), range(8192, 16383, ports[1]))
+        };
+        always(&first_mock, "CLUSTER", slots("localhost"));
+        always(&second_mock, "CLUSTER", slots("localhost"));
+        let connect = async |ca: &tempfile::NamedTempFile| {
+            let mut cfg = ConnectionConfig::new("c", EngineKind::Redis, EnvTag::Local);
+            cfg.host = Some("localhost".into());
+            cfg.port = Some(ports[0]);
+            cfg.engine_options =
+                Some(serde_json::from_str(r#"{"kind":"redis","topology":"cluster"}"#).unwrap());
+            cfg.tls.enabled = true;
+            cfg.tls.ca_cert_path = Some(ca.path().into());
+            let ssh = SshTunnelManager::new(Vec::new(), std::env::temp_dir().join("manta-kh"));
+            RedisDriver::connect(&cfg, &ResolvedSecrets::default(), Arc::new(ssh)).await
+        };
+        let drv = connect(&ca).await.unwrap();
+        // `bar` has slot 5061, and `foo` has slot 12182.
+        for (key, mock) in [("bar", &first_mock), ("foo", &second_mock)] {
+            drv.execute_write("db0", &format!("SET {key} 1")).await.unwrap();
+            assert_eq!(mock.value(key), "1");
+        }
+        let error = connect(&other_ca).await.err().unwrap().to_string();
+        assert!(error.contains("TLS handshake failed"), "{error}");
+        // The certificate is right for the first node, and wrong for the address that it announces.
+        always(&first_mock, "CLUSTER", slots("127.0.0.1"));
+        let error = connect(&ca).await.err().unwrap().to_string();
+        for text in ["TLS handshake failed", &format!("127.0.0.1:{}", ports[1])] {
+            assert!(error.contains(text), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_certificate_must_fit_the_address_that_sentinel_gave() {
+        let (ca, acceptor) = localhost_tls();
         let (server_port, _server, _) = spawn_mock_redis().await;
         let (sentinel_port, sentinel, _) = spawn_mock_redis().await;
         let server_port = tls_for(server_port, acceptor.clone()).await;

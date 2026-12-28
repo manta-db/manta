@@ -4165,7 +4165,8 @@ mod tests {
     fn redis_shows_the_fields_of_its_topology() {
         let spec = EngineKind::Redis.spec();
         let sentinel = ["extra_nodes", "sentinel_master", "sentinel_uses_auth"].as_slice();
-        for (topology, fields) in [("standalone", &[][..]), ("cluster", &[]), ("sentinel", sentinel)]
+        for (topology, fields) in
+            [("standalone", &[][..]), ("cluster", &["extra_nodes"]), ("sentinel", sentinel)]
         {
             let form = redis_form(&[("topology", topology)]);
             let shown = spec.server_extra_fields.iter().filter(|f| form.shows_extra_field(f));
@@ -4174,14 +4175,14 @@ mod tests {
                 [&["topology"], fields, &["key_separator"]].concat(),
                 "{topology}"
             );
-            let notice = form.topology_notice();
-            assert_eq!(notice.is_some(), topology == "cluster", "{notice:?}");
+            assert_eq!(form.topology_notice(), None);
         }
         let CloudFieldKind::Select(values) = spec.server_extra_fields[0].kind else {
             panic!("the topology is not a choice");
         };
         let offered = ConnectionForm::offered_values("topology", values);
-        assert_eq!(offered, [("standalone", "Standalone"), ("sentinel", "Sentinel")]);
+        let all = [("standalone", "Standalone"), ("cluster", "Cluster"), ("sentinel", "Sentinel")];
+        assert_eq!(offered, all);
         let mongo = ConnectionForm::new(EngineKind::MongoDb);
         let fields = EngineKind::MongoDb.spec().server_extra_fields;
         assert!(fields.iter().all(|f| mongo.shows_extra_field(f)));

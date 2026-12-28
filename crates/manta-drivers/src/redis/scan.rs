@@ -12,16 +12,17 @@ use manta_core::keyvalue::{
 use manta_core::{MantaError, Result};
 use tokio::sync::mpsc::Sender;
 
+use super::cluster::{Cluster, Pool, only_db_0};
 use super::connect::{Primary, lock, other_server, redis_error};
 use super::reply::{bytes_cell, json, object};
 use super::{COLLECTION_ITEM_CAP, RedisDriver, missing_key};
 
 /// `SCAN` looks at this many keys at first.
-const SCAN_COUNT: usize = 500;
+pub(super) const SCAN_COUNT: usize = 500;
 /// `COUNT` doubles up to this while rounds find fewer than [`FEW_MATCHES`] items.
 const MAX_SCAN_COUNT: usize = 10_000;
 const FEW_MATCHES: usize = 50;
-const TIME_BUDGET: Duration = Duration::from_secs(1);
+pub(super) const TIME_BUDGET: Duration = Duration::from_secs(1);
 /// The longest JSON text that is opened.
 const MAX_JSON_TEXT: u64 = 10 * 1024 * 1024;
 /// A document that needs more memory on the server is refused without loading it. The text can be
@@ -36,14 +37,57 @@ const WHOLE_COUNT: usize = 1000;
 
 type Pair = (Vec<u8>, Vec<u8>);
 
+/// Who answers the commands of a cursor, which means nothing on another server.
+pub(super) enum Place<'a> {
+    /// The primary that Sentinel named last, if there is one.
+    Primary(&'a Primary),
+    /// The node of a cluster that serves this key.
+    Owner(&'a Cluster, &'a KvBytes),
+    /// The caller sends every command to the same server.
+    Fixed,
+}
+
+impl Place<'_> {
+    fn server(&self) -> Option<String> {
+        match self {
+            Self::Primary(primary) => server_name(primary),
+            Self::Owner(cluster, key) => cluster.owner_name(key),
+            Self::Fixed => None,
+        }
+    }
+
+    fn has_changed(&self) -> MantaError {
+        match self {
+            Self::Primary(_) | Self::Fixed => other_server(),
+            Self::Owner(..) => MantaError::Connection(
+                "the cluster moved this key to another node, so reading it cannot go on. Refresh \
+                 to start again"
+                    .into(),
+            ),
+        }
+    }
+}
+
+/// What one round of a scan found.
+#[derive(Default)]
+pub(super) struct Names {
+    pub keys: Vec<KvBytes>,
+    /// Where the next round goes on.
+    pub next: Option<String>,
+    /// How many keys the server looked at.
+    pub examined: u64,
+    /// The slots of the cluster changed. The scan must start again, because it could miss keys.
+    pub restart: bool,
+}
+
 /// A position on the server and the size of the next step.
-struct Cursor {
-    at: u64,
-    count: usize,
+pub(super) struct Cursor<'a> {
+    pub at: u64,
+    pub count: usize,
     /// Names already returned: a `SCAN` command may repeat one.
     seen: HashSet<Vec<u8>>,
     /// Where the commands go, and where they went when the scan began.
-    primary: Primary,
+    place: Place<'a>,
     server: Option<String>,
     /// Whether nothing was scanned yet.
     fresh: bool,
@@ -53,14 +97,14 @@ fn server_name(primary: &Primary) -> Option<String> {
     lock(primary).as_ref().map(|(host, port)| format!("{host}:{port}"))
 }
 
-impl Cursor {
-    fn new(cursor: Option<&str>, count: usize, primary: &Primary) -> Result<Self> {
-        let server = server_name(primary);
+impl<'a> Cursor<'a> {
+    pub fn new(cursor: Option<&str>, count: usize, place: Place<'a>) -> Result<Self> {
+        let server = place.server();
         let fresh = cursor.is_none();
         let mut at = cursor.unwrap_or("0");
         if let Some((position, began_at)) = at.split_once('@') {
             if server.as_deref() != Some(began_at) {
-                return Err(other_server());
+                return Err(place.has_changed());
             }
             at = position;
         }
@@ -73,7 +117,7 @@ impl Cursor {
             })?,
             count,
             seen: HashSet::new(),
-            primary: primary.clone(),
+            place,
             server,
             fresh,
         })
@@ -82,7 +126,7 @@ impl Cursor {
     /// Whether the first command has to be sent again, because another server became the primary
     /// meanwhile. The reply may come from the old one.
     fn begins_again(&mut self) -> bool {
-        let now = server_name(&self.primary);
+        let now = self.place.server();
         let again = self.fresh && self.server != now;
         if again {
             self.server = now;
@@ -98,6 +142,16 @@ impl Cursor {
         }
     }
 
+    /// The `SCAN` for the next names that `req` asks for.
+    pub fn scan_command(&self, req: &KvScanRequest) -> Cmd {
+        let mut scan = cmd("SCAN");
+        self.scan_args(&mut scan, Some(&req.pattern.0));
+        if let Some(kv_type) = &req.type_filter {
+            scan.arg("TYPE").arg(kv_type.as_redis());
+        }
+        scan
+    }
+
     /// Adds the arguments after the name and key of a `SCAN`, `HSCAN`, `SSCAN` or `ZSCAN`.
     fn scan_args(&self, cmd: &mut Cmd, pattern: Option<&[u8]>) {
         cmd.arg(self.at);
@@ -108,17 +162,22 @@ impl Cursor {
     }
 
     /// The new items in the reply to such a command. Moves to the next round.
-    fn scanned<T: FromRedisValue>(
+    pub fn scanned<T: FromRedisValue>(
         &mut self,
         reply: Reply,
         name: impl Fn(&T) -> &Vec<u8>,
     ) -> Result<Vec<T>> {
-        let now = server_name(&self.primary);
-        if self.server.is_some() && self.server != now {
-            return Err(other_server());
+        let now = self.place.server();
+        let changed = self.server.is_some() && self.server != now;
+        if changed && !matches!(self.place, Place::Owner(..) if self.fresh) {
+            return Err(self.place.has_changed());
+        }
+        let (next, mut items): (u64, Vec<T>) = parse(reply)?;
+        // A whole collection in one reply is right, whichever node of the cluster sent it.
+        if changed && next != 0 {
+            return Err(self.place.has_changed());
         }
         (self.server, self.fresh) = (now, false);
-        let (next, mut items): (u64, Vec<T>) = parse(reply)?;
         self.at = next;
         if items.len() < FEW_MATCHES && self.count < MAX_SCAN_COUNT {
             self.count = (self.count * 2).min(MAX_SCAN_COUNT);
@@ -132,7 +191,7 @@ impl Cursor {
 struct Loader<'a> {
     key: &'a KvBytes,
     filter: Option<&'a str>,
-    cursor: Cursor,
+    cursor: Cursor<'a>,
     /// The last stream entry that was read.
     last_id: Option<String>,
     items: KvItems,
@@ -148,7 +207,7 @@ impl<'a> Loader<'a> {
         cursor: Option<&str>,
         filter: Option<&'a str>,
         count: usize,
-        primary: &Primary,
+        pool: &'a Pool,
     ) -> Result<Self> {
         let (items, usual) = match kv_type {
             KvType::String => (KvItems::String(KvBytes(Vec::new())), 1024 * 1024),
@@ -167,7 +226,7 @@ impl<'a> Loader<'a> {
             cursor: Cursor::new(
                 cursor.filter(|_| !is_stream),
                 if count == 0 { usual } else { count },
-                primary,
+                pool.place(Some(key)),
             )?,
             last_id: cursor.filter(|_| is_stream).map(String::from),
             items,
@@ -392,24 +451,32 @@ fn grid_cell(items: KvItems, cap: usize) -> Value {
     }
 }
 
+/// How often a list or an export starts again because the slots of a cluster changed.
+const MAX_RESTARTS: usize = 3;
+
+fn cluster_changed() -> MantaError {
+    MantaError::Connection(
+        "the cluster moved slots to other nodes, so this scan could miss keys. Start again when \
+         the move has ended"
+            .into(),
+    )
+}
+
 impl RedisDriver {
-    /// The names of at least `req.target` keys, unless the scan ends or its time is up. Also
-    /// returns the next cursor and how many keys the server looked at.
+    /// The names of at least `req.target` keys, unless the scan ends or its time is up.
     pub(super) async fn scan_names(
         &self,
         db: u32,
         req: &KvScanRequest,
-    ) -> Result<(Vec<KvBytes>, Option<String>, u64)> {
+    ) -> Result<Names> {
+        if let Pool::Cluster(cluster) = &self.pool {
+            return only_db_0(db, cluster)?.scan_names(req).await;
+        }
         let start = Instant::now();
-        let mut cursor = Cursor::new(req.cursor.as_deref(), SCAN_COUNT, &self.pool.primary)?;
+        let mut cursor = Cursor::new(req.cursor.as_deref(), SCAN_COUNT, self.pool.place(None))?;
         let (mut keys, mut examined) = (Vec::new(), 0);
         loop {
-            let mut scan = cmd("SCAN");
-            cursor.scan_args(&mut scan, Some(&req.pattern.0));
-            if let Some(kv_type) = &req.type_filter {
-                scan.arg("TYPE").arg(kv_type.as_redis());
-            }
-            let reply = self.pool.read(db, &scan).await?;
+            let reply = self.pool.read(db, &cursor.scan_command(req)).await?;
             if cursor.begins_again() {
                 continue;
             }
@@ -417,14 +484,47 @@ impl RedisDriver {
             keys.extend(cursor.scanned(reply, |key| key)?.into_iter().map(KvBytes));
             if cursor.at == 0 || keys.len() >= req.target || start.elapsed() >= TIME_BUDGET {
                 let next = (cursor.at != 0).then(|| cursor.text());
-                return Ok((keys, next, examined));
+                return Ok(Names { keys, next, examined, restart: false });
+            }
+        }
+    }
+
+    /// Every name that matches, up to `limit`, or a few more. A scan that must start again does so.
+    pub(super) async fn all_names(
+        &self,
+        db: u32,
+        pattern: &str,
+        limit: usize,
+    ) -> Result<Vec<KvBytes>> {
+        let mut req = KvScanRequest {
+            pattern: KvBytes(pattern.into()),
+            type_filter: None,
+            cursor: None,
+            target: limit,
+        };
+        let (mut keys, mut restarts) = (Vec::new(), 0);
+        loop {
+            let names = self.scan_names(db, &req).await?;
+            if names.restart {
+                restarts += 1;
+                if restarts > MAX_RESTARTS {
+                    return Err(cluster_changed());
+                }
+                keys.clear();
+                req.cursor = None;
+                continue;
+            }
+            keys.extend(names.keys);
+            req.cursor = names.next;
+            if req.cursor.is_none() || keys.len() >= limit {
+                return Ok(keys);
             }
         }
     }
 
     /// Type and TTL of `keys`, without the keys that are gone, and the size of the database if the
-    /// user may see it. With `strict`, a key that the user may not read is an error. Otherwise its
-    /// type is `unknown`.
+    /// user may see it. For a cluster, the size is always `None`. With `strict`, a key that the user
+    /// may not read is an error. Otherwise its type is `unknown`.
     pub(super) async fn describe(
         &self,
         db: u32,
@@ -432,12 +532,19 @@ impl RedisDriver {
         strict: bool,
     ) -> Result<(Vec<KvKeyInfo>, Option<u64>)> {
         let mut pipe = pipe();
-        pipe.ignore_errors().cmd("DBSIZE");
+        pipe.ignore_errors();
+        let has_size = matches!(self.pool, Pool::One(_));
+        if has_size {
+            pipe.cmd("DBSIZE");
+        } else if keys.is_empty() {
+            return Ok((Vec::new(), None));
+        }
         for key in &keys {
             pipe.cmd("TYPE").arg(&key.0).cmd("PTTL").arg(&key.0);
         }
         let mut replies = self.pool.read_pipe(db, &pipe).await?.into_iter();
-        let total = replies.next().filter(|r| !is_forbidden(r)).map(parse).transpose()?;
+        let size = if has_size { replies.next() } else { None };
+        let total = size.filter(|r| !is_forbidden(r)).map(parse).transpose()?;
         let mut next = || replies.next().filter(|reply| strict || !is_forbidden(reply));
         let mut found = Vec::new();
         for key in keys {
@@ -471,14 +578,17 @@ impl RedisDriver {
     }
 
     pub(super) async fn scan_page(&self, db: u32, req: &KvScanRequest) -> Result<KvScanPage> {
-        let (keys, next_cursor, examined) = self.scan_names(db, req).await?;
-        let (keys, total) = self.describe(db, keys, false).await?;
+        let Names { keys, next: next_cursor, examined, restart } = self.scan_names(db, req).await?;
+        let (keys, mut total) = self.describe(db, keys, false).await?;
+        if let Pool::Cluster(cluster) = &self.pool {
+            total = cluster.key_count().await;
+        }
         Ok(KvScanPage {
             keys,
             next_cursor,
             examined: examined.min(total.unwrap_or(examined)),
             total_keys: total.unwrap_or(0),
-            restart: false,
+            restart,
         })
     }
 
@@ -501,7 +611,7 @@ impl RedisDriver {
             req.cursor.as_deref(),
             req.filter.as_deref(),
             req.count,
-            &self.pool.primary,
+            &self.pool,
         )?;
         let target = loader.cursor.count;
         let page = loader.command();
@@ -626,7 +736,7 @@ impl RedisDriver {
         pipe.ignore_errors();
         let mut reads = Vec::new();
         for info in keys {
-            let loader = Loader::new(&info.key, &info.kv_type, None, None, count, &self.pool.primary)?;
+            let loader = Loader::new(&info.key, &info.kv_type, None, None, count, &self.pool)?;
             let replies = match (&info.kv_type, loader.command()) {
                 (KvType::String, _) => {
                     pipe.cmd("GET").arg(&info.key.0);
@@ -715,18 +825,33 @@ impl RedisDriver {
             cursor: None,
             target: SCAN_COUNT,
         };
-        let (mut sent, mut server) = (0, None);
+        // A cluster tells only whether a replica took over since the last question.
+        let mut server = match self.pool {
+            Pool::Cluster(_) => self.pool.current_primary(db).await?,
+            Pool::One(_) => None,
+        };
+        let (mut sent, mut restarts) = (0, 0);
         loop {
             let scan = async {
-                let (names, next, _) = self.scan_names(db, &req).await?;
+                let names = self.scan_names(db, &req).await?;
                 // Before `describe`, which leaves out the keys that a new primary lacks.
-                let named_by = server_name(&self.pool.primary);
-                Ok::<_, MantaError>((self.describe(db, names, true).await?.0, next, named_by))
+                let named_by = self.pool.place(None).server();
+                let keys = self.describe(db, names.keys, true).await?.0;
+                Ok::<_, MantaError>((keys, names.next, names.restart, named_by))
             };
-            let (keys, next, named_by) = tokio::select! {
+            let (keys, next, restart, named_by) = tokio::select! {
                 _ = tx.closed() => return Ok(sent),
                 page = scan => page?,
             };
+            if restart {
+                restarts += 1;
+                // The rows that were sent cannot be taken back.
+                if sent > 0 || restarts > MAX_RESTARTS {
+                    return Err(cluster_changed());
+                }
+                req.cursor = None;
+                continue;
+            }
             server = server.or(named_by);
             for keys in keys.chunks(batch.clamp(1, VALUE_BATCH)) {
                 let rows = tokio::select! {
@@ -742,7 +867,11 @@ impl RedisDriver {
             req.cursor = next;
             // Without a cursor, no later scan notices that the last values came from a new primary,
             // which may lack some of the keys.
-            if server != server_name(&self.pool.primary) {
+            let now = match self.pool {
+                Pool::Cluster(_) => self.pool.current_primary(db).await?,
+                Pool::One(_) => self.pool.place(None).server(),
+            };
+            if server != now {
                 return Err(other_server());
             }
             if req.cursor.is_none() {

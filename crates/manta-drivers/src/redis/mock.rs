@@ -5,6 +5,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ::redis::cluster_routing::Slot;
+use manta_core::classifier::redis::{FirstKey, first_key};
+use manta_core::keyvalue::KvBytes;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -15,6 +18,29 @@ type CommandLog = Arc<Mutex<Vec<(u32, Vec<String>)>>>;
 
 /// Returns the reply to a command and how long to hold it back, or `None` for the usual reply.
 type Script = Box<dyn FnMut(&[String]) -> Option<(Vec<u8>, Duration)> + Send>;
+
+/// A port that refuses every connection. It stays taken, so that no other test listens on it.
+pub(super) async fn closed_port() -> u16 {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    std::mem::forget(socket);
+    port
+}
+
+/// The nodes of a cluster, as `CLUSTER NODES` tells them.
+#[derive(Debug, Clone)]
+pub(super) struct MockNode {
+    pub port: u16,
+    pub replica_of: Option<u16>,
+    pub epoch: u64,
+    pub slots: Vec<(u16, u16)>,
+    /// The slots of [`Self::slots`] that are moving, and the port of the new node.
+    pub moving: Vec<(u16, u16)>,
+}
+
+/// What a node believes about the cluster. Nodes can share it.
+pub(super) type View = Arc<Mutex<Vec<MockNode>>>;
 
 pub(super) const HASH: &str = "5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8";
 
@@ -40,6 +66,8 @@ pub(super) struct Mock {
     script: Arc<Mutex<Option<Script>>>,
     /// No `TYPE` or `PTTL` is answered before a connection has sent this many of them.
     metadata_batch: Arc<AtomicUsize>,
+    /// The own port and the view of a node in cluster mode.
+    cluster: Arc<Mutex<Option<(u16, View)>>>,
     connections: Arc<AtomicUsize>,
     open_connections: Arc<AtomicUsize>,
 }
@@ -76,6 +104,89 @@ impl Mock {
         reply: impl FnMut(&[String]) -> Option<(Vec<u8>, Duration)> + Send + 'static,
     ) {
         *self.script.lock().unwrap() = Some(Box::new(reply));
+    }
+
+    pub fn join(&self, port: u16, view: &View) {
+        *self.cluster.lock().unwrap() = Some((port, view.clone()));
+    }
+
+    pub fn holds(&self, key: &str) -> bool {
+        self.store.lock().unwrap().contains_key(key)
+    }
+
+    pub fn clear(&self) {
+        self.store.lock().unwrap().clear();
+    }
+
+    /// The reply of a node in cluster mode, if it does not run the command as a single server does.
+    fn cluster_reply(&self, args: &[Vec<u8>], asking: bool) -> Option<Vec<u8>> {
+        let (port, view) = self.cluster.lock().unwrap().clone()?;
+        let nodes = view.lock().unwrap();
+        let args: Vec<KvBytes> = args.iter().cloned().map(KvBytes).collect();
+        let word = |i: usize| args.get(i).map(|a| a.display().to_uppercase()).unwrap_or_default();
+        match (word(0).as_str(), word(1).as_str()) {
+            ("CLUSTER", "SLOTS") => {
+                let mut ranges = Vec::new();
+                for node in nodes.iter() {
+                    for (from, to) in &node.slots {
+                        ranges.push(array(&[
+                            format!(":{from}\r\n").into_bytes(),
+                            format!(":{to}\r\n").into_bytes(),
+                            array(&[
+                                bulk(b"127.0.0.1"),
+                                format!(":{}\r\n", node.port).into_bytes(),
+                                bulk(b"id"),
+                            ]),
+                        ]));
+                    }
+                }
+                return Some(array(&ranges));
+            }
+            ("CLUSTER", "NODES") => {
+                let line = |node: &MockNode| {
+                    let role = match node.replica_of {
+                        Some(of) => format!("slave id{of}"),
+                        None => "master -".into(),
+                    };
+                    let myself = if node.port == port { "myself," } else { "" };
+                    let mut line = format!(
+                        "id{0} 127.0.0.1:{0}@1 {myself}{role} 0 0 {1} connected",
+                        node.port, node.epoch
+                    );
+                    node.slots.iter().for_each(|(a, b)| line += &format!(" {a}-{b}"));
+                    if node.port == port {
+                        node.moving.iter().for_each(|(s, to)| line += &format!(" [{s}->-id{to}]"));
+                    }
+                    line + "\n"
+                };
+                return Some(bulk(nodes.iter().map(line).collect::<String>().as_bytes()));
+            }
+            ("ASKING", _) => return Some(b"+OK\r\n".to_vec()),
+            _ => {}
+        }
+        let slot = |key: &KvBytes| Slot::for_key(&key.0);
+        let first = match word(0).as_str() {
+            "WATCH" => 1,
+            _ => match first_key(&args) {
+                FirstKey::At(i) => i,
+                _ => return None,
+            },
+        };
+        let first = slot(&args[first]);
+        let several = matches!(word(0).as_str(), "WATCH" | "MGET" | "DEL" | "RENAMENX");
+        if several && args[1..].iter().any(|key| slot(key) != first) {
+            let refusal = &b"-CROSSSLOT Keys in request don't hash to the same slot\r\n"[..];
+            return Some(refusal.to_vec());
+        }
+        let number = (0..).find(|n| Slot::new(*n) == Some(first)).unwrap();
+        let serves = |node: &&MockNode| node.slots.iter().any(|(a, b)| (*a..=*b).contains(&number));
+        match nodes.iter().find(serves) {
+            Some(node) if node.port == port || asking => None,
+            Some(node) => {
+                Some(format!("-MOVED {number} 127.0.0.1:{}\r\n", node.port).into_bytes())
+            }
+            None => Some(b"-CLUSTERDOWN Hash slot not served\r\n".to_vec()),
+        }
     }
 
     pub fn hold_metadata_until(&self, commands: usize) {
@@ -161,6 +272,10 @@ fn mock_reply(store: &mut Store, db: u32, toks: &[String]) -> Vec<u8> {
     let number = |i: usize| toks.get(i).and_then(|s| s.parse::<i64>().ok()).unwrap_or(-1);
     match cmd.as_str() {
         "PING" => b"+PONG\r\n".to_vec(),
+        "FLUSHDB" => {
+            store.clear();
+            b"+OK\r\n".to_vec()
+        }
         "ROLE" => array(&[bulk(b"master"), b":0\r\n".to_vec(), array(&[])]),
         "AUTH" if toks.last().is_some_and(|p| p == "wrong") => {
             b"-WRONGPASS invalid username-password pair or user is disabled.\r\n".to_vec()
@@ -369,10 +484,12 @@ async fn serve(server: Mock, sock: TcpStream, number: usize) {
     let mut queue: Option<(Vec<Vec<String>>, bool)> = None;
     // Replies to `TYPE` and `PTTL` that wait for `metadata_batch`, and their number.
     let mut held = (Vec::new(), 0);
+    let mut asking = false;
     let mut reader = BufReader::new(sock);
     while let Some(args) = read_command(&mut reader).await {
         let toks: Vec<String> =
             args.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+        let from_cluster = server.cluster_reply(&args, std::mem::take(&mut asking));
         server.raw.lock().unwrap().push(args);
         let cmd = toks.first().map(|s| s.to_ascii_uppercase()).unwrap_or_default();
         {
@@ -380,6 +497,7 @@ async fn serve(server: Mock, sock: TcpStream, number: usize) {
             log.push((db, toks.clone()));
             server.senders.lock().unwrap().push(number);
         }
+        asking = cmd == "ASKING";
         if cmd == "SELECT" {
             db = toks.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
         }
@@ -388,6 +506,12 @@ async fn serve(server: Mock, sock: TcpStream, number: usize) {
         let scripted = server.script.lock().unwrap().as_mut().and_then(|script| script(&toks));
         if let Some((reply, delay)) = scripted {
             tokio::time::sleep(delay).await;
+            answer = Some(reply);
+        }
+        if answer.is_none() && let Some(reply) = from_cluster {
+            if let Some((_, aborted)) = queue.as_mut() {
+                *aborted = true;
+            }
             answer = Some(reply);
         }
         let mut reply: Vec<u8> = match (cmd.as_str(), queue.as_mut()) {

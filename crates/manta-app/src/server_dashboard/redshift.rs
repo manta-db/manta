@@ -152,6 +152,7 @@ impl DashboardDialect for RedshiftDashboard {
                     query: i_query.map(|i| val_str(row, i)).unwrap_or_default(),
                     is_self: i_self.is_some_and(|i| val_bool(row, i)),
                     is_active,
+                    node: None,
                 })
             })
             .collect()

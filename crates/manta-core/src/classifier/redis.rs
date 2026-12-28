@@ -229,6 +229,85 @@ pub const DDL_ADMIN_COMMANDS: &[&str] = &[
     "MODULE",
 ];
 
+/// Commands without a key, besides [`DDL_ADMIN_COMMANDS`].
+const KEYLESS_COMMANDS: &[&str] = &[
+    "PING",
+    "ECHO",
+    "DBSIZE",
+    "KEYS",
+    "SCAN",
+    "RANDOMKEY",
+    "INFO",
+    "TIME",
+    "ROLE",
+    "LASTSAVE",
+    "LOLWUT",
+    "PUBLISH",
+    "CONFIG",
+    "LATENCY",
+    "CLIENT",
+    "SLOWLOG",
+    "COMMAND",
+    "ACL",
+    "PUBSUB",
+    "FUNCTION",
+    "SCRIPT",
+];
+
+/// The first key of a typed command. In Redis Cluster, it decides which node gets the command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstKey {
+    /// Its index in the arguments.
+    At(usize),
+    /// The command has none.
+    None,
+    /// An argument before it is missing or wrong, so every server refuses the command.
+    Incomplete,
+    /// The classifier does not know the command.
+    Unknown,
+}
+
+/// Finds the first key of a command, whose name is the first of `args`.
+pub fn first_key(args: &[KvBytes]) -> FirstKey {
+    let word = |i: usize| args.get(i).map_or(String::new(), |a| a.display().to_ascii_uppercase());
+    let at = |i: usize| if i < args.len() { FirstKey::At(i) } else { FirstKey::Incomplete };
+    // The number at `i` says how many keys follow.
+    let counted = |i: usize, without: FirstKey| {
+        match args.get(i).and_then(|n| n.as_utf8()?.parse::<u64>().ok()) {
+            Some(0) => without,
+            Some(_) => at(i + 1),
+            None => FirstKey::Incomplete,
+        }
+    };
+    let tokens: Vec<String> = args.iter().take(3).map(KvBytes::display).collect();
+    if classify_tokens(&tokens).kind == StatementKind::Unknown {
+        return FirstKey::Unknown;
+    }
+    match (word(0).as_str(), word(1).as_str()) {
+        ("EVAL" | "EVALSHA" | "FCALL", _) => counted(2, FirstKey::None),
+        ("LMPOP" | "ZMPOP" | "SINTERCARD" | "ZDIFF" | "ZINTER" | "ZINTERCARD" | "ZUNION", _) => {
+            counted(1, FirstKey::Incomplete)
+        }
+        ("XREAD" | "XREADGROUP", _) => {
+            let mut i = 1;
+            while i < args.len() && word(i) != "STREAMS" {
+                // `GROUP <group> <consumer>`: the names may spell `STREAMS`.
+                i += if word(i) == "GROUP" { 3 } else { 1 };
+            }
+            at(i + 1)
+        }
+        ("BITOP" | "OBJECT" | "XINFO" | "XGROUP", _)
+        | ("MEMORY", "USAGE")
+        | ("CLUSTER", "KEYSLOT") => at(2),
+        ("MEMORY", _) => FirstKey::None,
+        (name, _) if KEYLESS_COMMANDS.contains(&name) || DDL_ADMIN_COMMANDS.contains(&name) => {
+            FirstKey::None
+        }
+        // Also the channel of `SPUBLISH`, which has a slot like a key.
+        _ => at(1),
+    }
+}
+
 /// [`parse_cli_args`] as text, for classification and display only. An argument that is not valid
 /// UTF-8 comes back in its [`KvBytes::display`] form, so never send these to the server.
 pub fn parse_cli_tokens(input: &str) -> Result<Vec<String>> {
@@ -717,6 +796,46 @@ mod tests {
         ] {
             assert!(blocked(cmd), "{cmd}");
             assert_eq!(classify_redis(cmd).kind, StatementKind::SessionSwitch, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn first_key_of_each_shape_of_command() {
+        for (line, expected) in [
+            ("get k", FirstKey::At(1)),
+            ("DEL a b", FirstKey::At(1)),
+            ("SORT k STORE d", FirstKey::At(1)),
+            ("ZDIFFSTORE d 2 a b", FirstKey::At(1)),
+            ("SPUBLISH ch m", FirstKey::At(1)),
+            ("eval s 2 a b", FirstKey::At(3)),
+            ("FCALL f 0 x", FirstKey::None),
+            ("EVAL s -1 a", FirstKey::Incomplete),
+            ("EVAL s 1", FirstKey::Incomplete),
+            ("ZINTER 2 a b", FirstKey::At(2)),
+            ("ZINTER 0 a", FirstKey::Incomplete),
+            ("LMPOP 1 k LEFT", FirstKey::At(2)),
+            ("XREAD COUNT 1 streams a b 0 0", FirstKey::At(4)),
+            ("XREADGROUP GROUP streams STREAMS COUNT 1 STREAMS a >", FirstKey::At(7)),
+            ("XREAD COUNT 1", FirstKey::Incomplete),
+            ("BITOP AND d a", FirstKey::At(2)),
+            ("OBJECT encoding k", FirstKey::At(2)),
+            ("OBJECT HELP", FirstKey::Incomplete),
+            ("XINFO STREAM k", FirstKey::At(2)),
+            ("XGROUP CREATE k g $", FirstKey::At(2)),
+            ("MEMORY usage k", FirstKey::At(2)),
+            ("MEMORY DOCTOR", FirstKey::None),
+            ("CLUSTER KEYSLOT k", FirstKey::At(2)),
+            ("CLUSTER NODES", FirstKey::None),
+            ("DBSIZE", FirstKey::None),
+            ("FLUSHALL", FirstKey::None),
+            ("PUBLISH ch m", FirstKey::None),
+            ("GET", FirstKey::Incomplete),
+            ("FOO k", FirstKey::Unknown),
+            ("DEBUG OBJECT k", FirstKey::Unknown),
+            ("ACL FOO", FirstKey::Unknown),
+            ("", FirstKey::Unknown),
+        ] {
+            assert_eq!(first_key(&parse_cli_args(line).unwrap()), expected, "{line}");
         }
     }
 

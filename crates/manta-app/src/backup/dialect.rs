@@ -2529,6 +2529,25 @@ mod tests {
     }
 
     #[test]
+    fn redis_cli_follows_the_slots_only_in_a_cluster() {
+        use manta_core::connection::EngineOptions;
+        use manta_core::keyvalue::KvTopology;
+        for topology in [KvTopology::Standalone, KvTopology::Cluster, KvTopology::Sentinel] {
+            let mut cfg = redis_cfg();
+            cfg.engine_options = Some(EngineOptions::Redis {
+                topology,
+                extra_nodes: Vec::new(),
+                sentinel_master: None,
+                sentinel_uses_auth: false,
+                key_separator: None,
+            });
+            let spec = plain_redis_cli(&cfg, None).unwrap();
+            let follows = spec.args.iter().any(|arg| arg == "-c");
+            assert_eq!(follows, topology == KvTopology::Cluster, "{topology:?}");
+        }
+    }
+
+    #[test]
     fn redis_cli_connects_like_the_driver() {
         let mut cfg = redis_cfg();
         cfg.username = Some("bob".into());

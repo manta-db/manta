@@ -817,7 +817,8 @@ mod tests {
 
     use manta_core::classifier::StatementKind;
     use manta_core::classifier::redis::{
-        DDL_ADMIN_COMMANDS, READ_ONLY_COMMANDS, WRITE_COMMANDS, classify_redis, parse_cli_args,
+        DDL_ADMIN_COMMANDS, FirstKey, READ_ONLY_COMMANDS, WRITE_COMMANDS, classify_redis,
+        first_key, parse_cli_args,
     };
 
     use super::*;
@@ -965,6 +966,78 @@ mod tests {
                 "{line}: {kind:?}"
             );
         }
+    }
+
+    /// In Redis Cluster, the first key decides which node gets the command.
+    #[test]
+    fn the_first_key_is_where_the_syntax_has_it() {
+        for command in REDIS_COMMANDS {
+            let line = example(command);
+            let args = parse_cli_args(&line).unwrap();
+            let key = redis_tokens(&line).iter().position(|(_, token)| *token == RedisToken::Key);
+            let expected = match command.name {
+                "SPUBLISH" => FirstKey::At(1),
+                // The `HELP` stands where the others have a key.
+                "OBJECT HELP" => FirstKey::Incomplete,
+                // The example says that one key follows, but the keys are optional.
+                "EVAL" | "EVALSHA" | "FCALL" => FirstKey::Incomplete,
+                _ => key.map_or(FirstKey::None, FirstKey::At),
+            };
+            assert_eq!(first_key(&args), expected, "{line}");
+        }
+        for line in ["EVAL script 1 k", "EVALSHA sha1 2 k l", "FCALL function 1 k"] {
+            assert_eq!(first_key(&parse_cli_args(line).unwrap()), FirstKey::At(3), "{line}");
+        }
+    }
+
+    /// Asks the server where it sees the keys. It runs none of the commands.
+    #[tokio::test]
+    #[ignore = "needs MANTA_TEST_REDIS_URL"]
+    async fn live_the_server_finds_the_same_first_key() {
+        use manta_core::connection::{ConnectionConfig, EngineKind, EnvTag, ResolvedSecrets};
+        use manta_core::driver::{DriverAdapter as _, Value};
+
+        let url = std::env::var("MANTA_TEST_REDIS_URL").expect("MANTA_TEST_REDIS_URL is not set");
+        let (host, port) = url.trim_start_matches("redis://").rsplit_once(':').unwrap();
+        let mut cfg = ConnectionConfig::new("live", EngineKind::Redis, EnvTag::Local);
+        (cfg.host, cfg.port) = (Some(host.into()), Some(port.parse().unwrap()));
+        let known_hosts = std::env::temp_dir().join("manta-redis-live-kh");
+        let ssh = manta_drivers::ssh::SshTunnelManager::new(Vec::new(), known_hosts);
+        let secrets = ResolvedSecrets::default();
+        let driver =
+            manta_drivers::redis::RedisDriver::connect(&cfg, &secrets, std::sync::Arc::new(ssh));
+        let driver = driver.await.unwrap();
+
+        let (mut same, mut wrong, mut unknown) = (0, Vec::new(), Vec::new());
+        // Not a key for the server, but the slot of the argument decides about them too.
+        let others = ["CLUSTER KEYSLOT", "SPUBLISH"];
+        let commands = REDIS_COMMANDS.iter().filter(|command| !others.contains(&command.name));
+        let examples = commands.map(|command| match command.name {
+            "EVAL" | "EVALSHA" | "FCALL" => format!("{} the:key", example(command)),
+            _ => example(command),
+        });
+        for line in examples {
+            let args = parse_cli_args(&line).unwrap();
+            let ours = match first_key(&args) {
+                FirstKey::At(i) => Some(args[i].display()),
+                _ => None,
+            };
+            match driver.execute_read("db1", &format!("COMMAND GETKEYS {line}"), None).await {
+                Ok(keys) => match &keys.rows[0][1] {
+                    Value::Text(key) if Some(key) == ours.as_ref() => same += 1,
+                    key => wrong.push(format!("{line}: {ours:?}, the server says {key}")),
+                },
+                Err(e) if e.to_string().contains("no key arguments") => match ours {
+                    None => same += 1,
+                    Some(_) => wrong.push(format!("{line}: {ours:?}, the server sees no key")),
+                },
+                Err(e) => unknown.push(format!("{line}: {e}")),
+            }
+        }
+        println!("{same} agree. No answer:\n{}", unknown.join("\n"));
+        println!("Not the same:\n{}", wrong.join("\n"));
+        assert!(wrong.is_empty());
+        assert!(unknown.is_empty());
     }
 
     #[test]

@@ -198,6 +198,14 @@ impl KeyValueView {
             && self.list_focus.is_focused(window)
             && window.last_input_was_keyboard();
         let strip = || div().flex_none().border_t_1().border_color(rgb(p.border));
+        let note = |text: String| {
+            strip()
+                .px_3()
+                .py_1p5()
+                .type_role(TypeRole::Secondary)
+                .text_color(rgb(p.text))
+                .child(text)
+        };
         div()
             .size_full()
             .min_w_0()
@@ -219,18 +227,12 @@ impl KeyValueView {
                 self.scan.error.clone().filter(|_| !self.rows.is_empty()),
                 |d, error| d.child(strip().child(retry(cx, error))),
             )
+            .children(self.scan.notice().map(|notice| note(notice.into())))
             .when(status.at_cap && !status.complete, |d| {
-                d.child(
-                    strip()
-                        .px_3()
-                        .py_1p5()
-                        .type_role(TypeRole::Secondary)
-                        .text_color(rgb(p.text))
-                        .child(format!(
-                            "Showing the first {} keys. Use a narrower pattern.",
-                            thousands(MAX_LOADED_KEYS as u64)
-                        )),
-                )
+                d.child(note(format!(
+                    "Showing the first {} keys. Use a narrower pattern.",
+                    thousands(MAX_LOADED_KEYS as u64)
+                )))
             })
             .child(
                 pane_footer_frame(p)

@@ -598,8 +598,8 @@ struct Restore {
     /// How many keys the file has, if that is known.
     total: Option<u64>,
     outcome: KvRestoreOutcome,
-    /// Keys that were sent, but not answered.
-    unknown: u64,
+    /// How many keys of the last batch were sent, but not answered, and the size of that batch.
+    unknown: (usize, usize),
     /// What happened to the keys that the database had.
     cleared: Option<&'static str>,
 }
@@ -614,7 +614,7 @@ impl Restore {
         Self {
             total,
             outcome,
-            unknown: 0,
+            unknown: (0, 0),
             cleared: None,
         }
     }
@@ -622,11 +622,15 @@ impl Restore {
     /// The error of a restore that ends here.
     fn stop(self, cancelled: bool, why: impl Into<String>) -> BackupError {
         let mut lines = vec![why.into(), restore_text(&self.outcome, self.total)];
-        if self.unknown > 0 {
-            lines.push(format!(
-                "The result of the last {} is unknown.",
-                key_count(self.unknown, false)
-            ));
+        let (unknown, sent) = self.unknown;
+        if unknown > 0 {
+            // One node of a cluster may be silent while the others answer.
+            let of = match unknown < sent {
+                true => format!("{} of ", thousands(unknown as u64)),
+                false => String::new(),
+            };
+            let last = key_count(sent as u64, false);
+            lines.push(format!("The result of {of}the last {last} is unknown."));
         }
         lines.extend(self.cleared.map(String::from));
         BackupError::Incomplete {
@@ -699,6 +703,11 @@ fn wrong_version(why: &str) -> bool {
     why.contains("DUMP payload version")
 }
 
+/// Whether a node of a cluster did not get its keys. It would not get those of the next batch.
+fn unreachable_node(why: &str) -> bool {
+    why.starts_with("nothing was written")
+}
+
 /// Whether every other key would be refused for the same reason.
 fn refuses_all(why: &str) -> bool {
     let state = [
@@ -712,6 +721,7 @@ fn refuses_all(why: &str) -> bool {
         "BUSY ",
     ];
     wrong_version(why)
+        || unreachable_node(why)
         || state.iter().any(|code| why.starts_with(code))
         // The other `NOPERM` is about one key.
         || (why.starts_with("NOPERM") && why.contains("permissions to run"))
@@ -719,6 +729,9 @@ fn refuses_all(why: &str) -> bool {
 
 async fn explain(driver: &dyn DriverAdapter, header: &BackupHeader, why: &str) -> String {
     let why = why.trim_end_matches('.');
+    if unreachable_node(why) {
+        return format!("{why}.");
+    }
     if !wrong_version(why) {
         return format!("The server refused the data: {why}.");
     }
@@ -905,7 +918,7 @@ pub(crate) async fn restore_while(
             Err(e) => {
                 let why = e.to_string();
                 if why.contains(MAYBE_SAVED) {
-                    run.unknown = entries.len() as u64;
+                    run.unknown = (entries.len(), entries.len());
                 }
                 if check_primary(driver, database, &primary).await.is_err() {
                     return Err(run.stop_at_new_primary(&e));
@@ -916,15 +929,20 @@ pub(crate) async fn restore_while(
         count(progress, &entries);
         run.outcome.restored += part.restored;
         run.outcome.skipped += part.skipped;
-        let fatal = part
-            .failed
+        let (lost, failed): (Vec<_>, Vec<_>) =
+            part.failed.into_iter().partition(|(_, why)| why.contains(MAYBE_SAVED));
+        run.unknown = (lost.len(), entries.len());
+        let fatal = failed
             .iter()
             .map(|(_, why)| why)
             .find(|why| refuses_all(why))
             .cloned();
-        run.outcome.failed.extend(part.failed);
+        run.outcome.failed.extend(failed);
         if let Err(e) = check_primary(driver, database, &primary).await {
             return Err(run.stop_at_new_primary(&e));
+        }
+        if let Some((_, why)) = lost.into_iter().next() {
+            return Err(run.stop(false, format!("{}.", why.trim_end_matches('.'))));
         }
         if let Some(why) = fatal {
             let why = explain(driver, &header, &why).await;
@@ -1751,6 +1769,37 @@ mod tests {
                 unknown,
                 "{text}"
             );
+        }
+    }
+
+    /// In a cluster, the other nodes answer.
+    #[tokio::test]
+    async fn a_silent_node_ends_the_restore_with_its_keys_only() {
+        let folder = Folder::new();
+        folder.backup(&Server::many(600)).await.unwrap();
+        let lost = format!("Lost. The change {MAYBE_SAVED}");
+        let away = "nothing was written, because h2:7000: refused".to_string();
+        for (why, says) in [
+            (
+                lost,
+                "Lost. The change may have been saved.\nRestored 398 of 600 keys.\n\
+                 The result of 2 of the last 200 keys is unknown.",
+            ),
+            (
+                away,
+                "nothing was written, because h2:7000: refused.\nRestored 398 of 600 keys.\n\
+                 2 keys failed: ",
+            ),
+        ] {
+            let mut target = Server::many(0);
+            target.on_restore = Some(Box::new(move |server, entries| {
+                let failed = entries[..2].iter().map(|e| (e.key.clone(), why.clone())).collect();
+                (server.writes().len() == 2)
+                    .then_some(Ok(KvRestoreOutcome { restored: 198, skipped: 0, failed }))
+            }));
+            let (text, _) = message(folder.restore(&target, &RestoreOptions::default()).await);
+            assert!(text.starts_with(says), "{text}");
+            assert_eq!(target.writes().len(), 2);
         }
     }
 

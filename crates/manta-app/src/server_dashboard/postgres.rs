@@ -85,6 +85,7 @@ impl DashboardDialect for PostgresDashboard {
                     query: val_str(row, 8),
                     is_self: val_bool(row, 9),
                     is_active,
+                    node: None,
                 })
             })
             .collect()

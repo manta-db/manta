@@ -325,7 +325,8 @@ pub enum KvTopology {
 }
 
 /// What Manta can connect to. The form offers these, and the driver refuses the others.
-pub const SUPPORTED_TOPOLOGIES: &[KvTopology] = &[KvTopology::Standalone, KvTopology::Sentinel];
+pub const SUPPORTED_TOPOLOGIES: &[KvTopology] =
+    &[KvTopology::Standalone, KvTopology::Cluster, KvTopology::Sentinel];
 
 impl KvTopology {
     /// The name in files, form fields and URLs.

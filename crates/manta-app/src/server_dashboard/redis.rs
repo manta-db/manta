@@ -81,7 +81,70 @@ fn parse_client(line: &str) -> Option<ServerSession> {
             .join(" "),
         is_self: get("name") == OWN_CLIENT_NAME,
         is_active,
+        node: None,
     })
+}
+
+/// The rows of each node of a cluster, without their last column, which names the node. One group
+/// without a name for a single server.
+fn by_node(result: &QueryResult) -> Vec<(Option<String>, QueryResult)> {
+    let last = result.columns.last().map(|column| column.name.as_str());
+    if result.columns.len() < 2 || last != Some("node") {
+        return vec![(None, result.clone())];
+    }
+    let mut nodes: Vec<(Option<String>, QueryResult)> = Vec::new();
+    for row in &result.rows {
+        let Some((node, row)) = row.split_last() else { continue };
+        let node = Some(node.to_string());
+        if nodes.last().is_none_or(|(last, _)| *last != node) {
+            nodes.push((node, QueryResult::default()));
+        }
+        nodes.last_mut().unwrap().1.rows.push(row.to_vec());
+    }
+    nodes
+}
+
+/// The numbers of all nodes together, or `None` if one does not tell.
+fn total(numbers: &[Option<u64>]) -> Option<u64> {
+    let add = |sum: u64, number: &Option<u64>| Some(sum.saturating_add((*number)?));
+    numbers.first()?;
+    numbers.iter().try_fold(0, add)
+}
+
+/// When the last RDB save ended, on the node where that is the longest ago.
+fn last_save<'a>(
+    nodes: impl ExactSizeIterator<Item = &'a HashMap<String, String>>,
+) -> Option<String> {
+    let (count, mut never, mut oldest) = (nodes.len(), 0, 0);
+    for info in nodes {
+        if info.get("rdb_bgsave_in_progress").is_some_and(|running| running == "1") {
+            return Some("running".into());
+        }
+        let number = |name: &str| info.get(name)?.parse::<u64>().ok();
+        let age = (number("server_time_usec")? / 1_000_000)
+            .saturating_sub(number("rdb_last_save_time")?);
+        oldest = oldest.max(age);
+        // Until the first save, `rdb_last_save_time` is the start of the server.
+        never += usize::from(number("uptime_in_seconds").is_some_and(|uptime| age + 1 >= uptime));
+    }
+    Some(match (never, count) {
+        (_, 0) => return None,
+        (1, 1) => "none since start".into(),
+        (0, 1) => format!("{} ago", format_uptime(oldest)),
+        (0, _) => format!("oldest {} ago", format_uptime(oldest)),
+        (never, count) => format!("none since start on {never} of {count} nodes"),
+    })
+}
+
+/// The text of every node, in the order they come, each one once.
+fn distinct(texts: impl Iterator<Item = String>) -> Vec<String> {
+    let mut found = Vec::new();
+    texts.for_each(|text| {
+        if !found.contains(&text) {
+            found.push(text);
+        }
+    });
+    found
 }
 
 /// One line of `ACL LIST`: `user <name> on|off <rules>`.
@@ -159,24 +222,74 @@ fn slow_log_lines(result: &QueryResult) -> Vec<String> {
     if result.rows.is_empty() {
         return vec!["The slow log is empty.".into()];
     }
-    // An entry that cannot be read is shown as it came.
-    let raw = |row: &Vec<Value>| row.last().map(Value::to_string).unwrap_or_default();
-    let entries: Vec<_> = result
+    let mut entries = Vec::new();
+    for (node, part) in by_node(result) {
+        for row in &part.rows {
+            // An entry that cannot be read is shown as it came.
+            let raw = || row.last().map(Value::to_string).unwrap_or_default();
+            let entry = row.get(1).and_then(slow_log_entry).ok_or_else(raw);
+            entries.push((node.clone().unwrap_or_default(), entry));
+        }
+    }
+    let width = |texts: &mut dyn Iterator<Item = &String>| {
+        texts.map(|text| text.chars().count()).max().unwrap_or(0)
+    };
+    let client = width(&mut entries.iter().flat_map(|(_, e)| e).map(|e| &e[2])).max(6);
+    let node = width(&mut entries.iter().map(|(node, _)| node));
+    let line = |on: &str, entry: Result<[String; 4], String>| {
+        let on = if node == 0 { String::new() } else { format!("{on:<node$}  ") };
+        match entry {
+            Ok([time, duration, addr, command]) => {
+                format!("{on}{time:<19}  {duration:>9}  {addr:<client$}  {command}")
+            }
+            Err(raw) => format!("{on}{raw}"),
+        }
+    };
+    let header = ["Time", "Duration", "Client", "Command"].map(String::from);
+    let mut lines = vec![line("Node", Ok(header))];
+    lines.extend(entries.into_iter().map(|(on, entry)| line(&on, entry)));
+    lines
+}
+
+/// The rights in the reply to `ACL GETUSER` of one server, or `None` if there is no such user.
+fn role_rights(result: &QueryResult) -> Option<Vec<String>> {
+    // `ACL GETUSER` answers nil for a user that does not exist.
+    if !result.rows.iter().any(|row| row.len() > 1) {
+        return None;
+    }
+    let cells: Vec<JsonValue> = result
         .rows
         .iter()
-        .map(|row| row.get(1).and_then(slow_log_entry).ok_or_else(|| raw(row)))
-        .collect();
-    let header = ["Time", "Duration", "Client", "Command"].map(String::from);
-    let client = entries.iter().flatten().map(|e| e[2].chars().count()).max().unwrap_or(0).max(6);
-    std::iter::once(Ok(header))
-        .chain(entries)
-        .map(|entry| match entry {
-            Ok([time, duration, addr, command]) => {
-                format!("{time:<19}  {duration:>9}  {addr:<client$}  {command}")
-            }
-            Err(raw) => raw,
+        .filter_map(|row| match row.get(1)? {
+            Value::Json(json) => Some(json.clone()),
+            Value::Bytes(b) => Some(KvBytes(b.clone()).display().into()),
+            other => Some(other.to_string().into()),
         })
-        .collect()
+        .collect();
+    let or_none = |text: String| if text.is_empty() { "none".into() } else { text };
+    let mut lines = Vec::new();
+    for [name, value] in cells.as_chunks().0 {
+        let texts = words(value);
+        match name.as_str().unwrap_or_default() {
+            "flags" => lines.push(format!("Flags: {}", texts.join(" "))),
+            // Only the number: the reply holds the hashes.
+            "passwords" if texts.is_empty() => lines.push("Passwords: none".into()),
+            "passwords" => lines.push(format!("Passwords: {}", texts.len())),
+            "commands" => lines.push(format!("Commands: {}", or_none(texts.join(" ")))),
+            "keys" => lines.push(format!("Keys: {}", or_none(texts.join(" ")))),
+            "channels" => lines.push(format!("Channels: {}", or_none(texts.join(" ")))),
+            "selectors" => {
+                for selector in value.as_array().into_iter().flatten() {
+                    let pairs = selector.as_array().map(Vec::as_slice).unwrap_or_default();
+                    let rules: Vec<&str> =
+                        pairs.as_chunks::<2>().0.iter().flat_map(|[_, v]| words(v)).collect();
+                    lines.push(format!("Selector: {}", rules.join(" ")));
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(lines)
 }
 
 impl DashboardDialect for RedisDashboard {
@@ -201,14 +314,19 @@ impl DashboardDialect for RedisDashboard {
     }
 
     fn parse_sessions(&self, result: &QueryResult) -> Vec<ServerSession> {
-        result
-            .rows
-            .iter()
-            .flat_map(|row| val_str(row, 0).lines().filter_map(parse_client).collect::<Vec<_>>())
-            .collect()
+        let mut sessions = Vec::new();
+        for (node, reply) in by_node(result) {
+            for row in &reply.rows {
+                let text = val_str(row, 0);
+                let clients = text.lines().filter_map(parse_client);
+                sessions.extend(clients.map(|c| ServerSession { node: node.clone(), ..c }));
+            }
+        }
+        sessions
     }
 
-    /// Leaves out what the server does not send.
+    /// Leaves out what the server does not send. The numbers of a cluster are those of all its
+    /// primaries together.
     fn parse_metrics(
         &self,
         sessions: &[ServerSession],
@@ -216,81 +334,98 @@ impl DashboardDialect for RedisDashboard {
         _status: Option<&QueryResult>,
     ) -> ServerMetrics {
         let mut metrics = base_metrics(sessions);
-        let info: HashMap<String, String> = primary
+        type Info = HashMap<String, String>;
+        let nodes: Vec<(Option<String>, Info)> = primary
             .into_iter()
-            .flat_map(|info| &info.rows)
-            .map(|row| (val_str(row, 1), val_str(row, 2)))
+            .flat_map(by_node)
+            .map(|(node, info)| {
+                let line = |row: &Vec<Value>| (val_str(row, 1), val_str(row, 2));
+                (node, info.rows.iter().map(line).collect())
+            })
             .collect();
-        let text = |name: &str| info.get(name).map(String::as_str);
-        let number = |name: &str| text(name)?.parse::<u64>().ok();
+        let text = |info: &Info, name: &str| info.get(name).cloned();
+        let number = |info: &Info, name: &str| info.get(name)?.parse::<u64>().ok();
+        let numbers = |name: &str| -> Vec<Option<u64>> {
+            nodes.iter().map(|(_, info)| number(info, name)).collect()
+        };
+        let sum = |name: &str| total(&numbers(name));
+        let texts = |name: &str| distinct(nodes.iter().filter_map(|(_, info)| text(info, name)));
 
-        if let Some(clients) = number("connected_clients") {
+        if let Some(clients) = sum("connected_clients") {
             metrics.total_connections = clients;
         }
-        metrics.max_connections = number("maxclients");
-        metrics.uptime_secs = number("uptime_in_seconds");
-        metrics.server_version = text("redis_version").map(|v| format!("Redis {v}"));
+        metrics.max_connections = sum("maxclients");
+        // Of the node that started last. `None` is the smallest.
+        metrics.uptime_secs = numbers("uptime_in_seconds").into_iter().min().flatten();
+        let versions = texts("redis_version").join(", ");
+        metrics.server_version = (!versions.is_empty()).then(|| format!("Redis {versions}"));
 
-        let memory = number("used_memory").map(|used| {
-            match number("maxmemory").filter(|max| *max > 0) {
-                Some(max) => format!("{} / {}", format_bytes(used), format_bytes(max)),
-                None => format_bytes(used),
-            }
+        let max_memory: Vec<Option<u64>> =
+            numbers("maxmemory").into_iter().map(|max| max.filter(|max| *max > 0)).collect();
+        let memory = sum("used_memory").map(|used| match total(&max_memory) {
+            Some(max) => format!("{} / {}", format_bytes(used), format_bytes(max)),
+            None => format_bytes(used),
         });
-        let hit_rate = number("keyspace_hits").zip(number("keyspace_misses")).and_then(|(hits, misses)| {
+        let hit_rate = sum("keyspace_hits").zip(sum("keyspace_misses")).and_then(|(hits, misses)| {
             let reads = hits.saturating_add(misses);
             (reads > 0).then(|| {
                 let percent = format!("{:.1}", hits as f64 * 100.0 / reads as f64);
                 format!("{}%", percent.trim_end_matches(".0"))
             })
         });
-        let role = match text("role") {
-            Some("master") => Some(match number("connected_slaves") {
-                None | Some(0) => "primary".to_string(),
-                Some(1) => "primary, 1 replica".to_string(),
-                Some(n) => format!("primary, {n} replicas"),
-            }),
-            Some("slave") => text("master_host")
-                .zip(text("master_port"))
-                .map(|(host, port)| format!("replica of {host}:{port}")),
-            other => other.map(String::from),
+        let replicas = match sum("connected_slaves") {
+            None | Some(0) => String::new(),
+            Some(1) => ", 1 replica".to_string(),
+            Some(n) => format!(", {n} replicas"),
         };
-        let last_save = if text("rdb_bgsave_in_progress") == Some("1") {
-            Some("running".to_string())
-        } else {
-            number("server_time_usec").zip(number("rdb_last_save_time")).map(|(now, saved)| {
-                let age = (now / 1_000_000).saturating_sub(saved);
-                // Until the first save, `rdb_last_save_time` is the start of the server.
-                match metrics.uptime_secs {
-                    Some(uptime) if age + 1 >= uptime => "none since start".to_string(),
-                    _ => format!("{} ago", format_uptime(age)),
-                }
-            })
+        let role = match &*nodes {
+            [(_, info)] => match text(info, "role").as_deref() {
+                Some("master") => Some(format!("primary{replicas}")),
+                Some("slave") => text(info, "master_host")
+                    .zip(text(info, "master_port"))
+                    .map(|(host, port)| format!("replica of {host}:{port}")),
+                other => other.map(String::from),
+            },
+            [] => None,
+            nodes => Some(format!("{} primaries{replicas}", nodes.len())),
         };
-        let aof = text("aof_enabled").map(|on| if on == "1" { "on" } else { "off" }.to_string());
+        let aof = match &*texts("aof_enabled") {
+            [] => None,
+            [all] => Some(if all == "1" { "on" } else { "off" }.to_string()),
+            _ => {
+                let on = sum("aof_enabled").unwrap_or(0);
+                Some(format!("on for {on} of {} nodes", nodes.len()))
+            }
+        };
         metrics.extra = [
             ("Memory", memory),
-            ("Ops/s", text("instantaneous_ops_per_sec").map(String::from)),
+            ("Ops/s", sum("instantaneous_ops_per_sec").map(|ops| ops.to_string())),
             ("Hit rate", hit_rate),
             ("Role", role),
-            ("Last save", last_save),
-            ("Unsaved changes", text("rdb_changes_since_last_save").map(String::from)),
+            ("Last save", last_save(nodes.iter().map(|(_, info)| info))),
+            ("Unsaved changes", sum("rdb_changes_since_last_save").map(|n| n.to_string())),
             ("AOF", aof),
         ]
         .into_iter()
         .filter_map(|(label, value)| Some((label.to_string(), value?)))
         .collect();
 
-        metrics.problems = [
+        let problems = [
             ("rdb_last_bgsave_status", "err", "The last RDB save failed."),
             ("aof_last_write_status", "err", "The last write to the AOF failed."),
             ("aof_last_bgrewrite_status", "err", "The last AOF rewrite failed."),
             ("master_link_status", "down", "The link to the primary is down."),
-        ]
-        .into_iter()
-        .filter(|(name, bad, _)| text(name) == Some(bad))
-        .map(|(_, _, problem)| problem.to_string())
-        .collect();
+        ];
+        for (node, info) in &nodes {
+            for (name, bad, problem) in problems {
+                if info.get(name).is_some_and(|status| status == bad) {
+                    metrics.problems.push(match node {
+                        Some(node) => format!("{node}: {problem}"),
+                        None => problem.into(),
+                    });
+                }
+            }
+        }
         metrics
     }
 
@@ -339,15 +474,32 @@ impl DashboardDialect for RedisDashboard {
         if op == MaintenanceOp::RedisSlowLog {
             return slow_log_lines(result);
         }
-        result.rows.iter().map(|row| val_str(row, 0).trim().to_string()).collect()
+        let mut lines = Vec::new();
+        for (node, part) in by_node(result) {
+            let node = node.map_or(String::new(), |node| format!("{node}: "));
+            let text = part.rows.iter().map(|row| val_str(row, 0).trim().to_string());
+            lines.extend(text.map(|text| format!("{node}{text}")));
+        }
+        lines
     }
 
     fn roles_query(&self) -> Option<&'static str> {
         Some("ACL LIST")
     }
 
+    /// Each user once, with the rights that every node of a cluster gives.
     fn parse_roles(&self, result: &QueryResult) -> Vec<ServerRole> {
-        result.rows.iter().filter_map(|row| parse_acl_user(row.get(1)?)).collect()
+        let mut roles: Vec<ServerRole> = Vec::new();
+        for role in result.rows.iter().filter_map(|row| parse_acl_user(row.get(1)?)) {
+            match roles.iter_mut().find(|known| known.name == role.name) {
+                Some(known) => {
+                    known.can_login &= role.can_login;
+                    known.is_superuser &= role.is_superuser;
+                }
+                None => roles.push(role),
+            }
+        }
+        roles
     }
 
     fn users_error(&self, error: String) -> String {
@@ -364,40 +516,16 @@ impl DashboardDialect for RedisDashboard {
     }
 
     fn parse_role_grants(&self, result: &QueryResult) -> Vec<String> {
-        let cells: Vec<JsonValue> = result
-            .rows
-            .iter()
-            .filter_map(|row| match row.get(1)? {
-                Value::Json(json) => Some(json.clone()),
-                Value::Bytes(b) => Some(KvBytes(b.clone()).display().into()),
-                other => Some(other.to_string().into()),
-            })
-            .collect();
-        if !self.role_exists(result) {
-            return vec!["This user no longer exists.".into()];
+        let nodes: Vec<_> =
+            by_node(result).into_iter().map(|(node, reply)| (node, role_rights(&reply))).collect();
+        let first = nodes.first().and_then(|(_, rights)| rights.clone());
+        if nodes.iter().all(|(_, rights)| *rights == first) {
+            return first.unwrap_or_else(|| vec!["This user no longer exists.".into()]);
         }
-        let or_none = |text: String| if text.is_empty() { "none".into() } else { text };
-        let mut lines = Vec::new();
-        for [name, value] in cells.as_chunks().0 {
-            let texts = words(value);
-            match name.as_str().unwrap_or_default() {
-                "flags" => lines.push(format!("Flags: {}", texts.join(" "))),
-                // Only the number: the reply holds the hashes.
-                "passwords" if texts.is_empty() => lines.push("Passwords: none".into()),
-                "passwords" => lines.push(format!("Passwords: {}", texts.len())),
-                "commands" => lines.push(format!("Commands: {}", or_none(texts.join(" ")))),
-                "keys" => lines.push(format!("Keys: {}", or_none(texts.join(" ")))),
-                "channels" => lines.push(format!("Channels: {}", or_none(texts.join(" ")))),
-                "selectors" => {
-                    for selector in value.as_array().into_iter().flatten() {
-                        let pairs = selector.as_array().map(Vec::as_slice).unwrap_or_default();
-                        let rules: Vec<&str> =
-                            pairs.as_chunks::<2>().0.iter().flat_map(|[_, v]| words(v)).collect();
-                        lines.push(format!("Selector: {}", rules.join(" ")));
-                    }
-                }
-                _ => {}
-            }
+        let mut lines = vec!["The nodes of the cluster do not agree about this user.".into()];
+        for (node, rights) in nodes {
+            lines.push(format!("On {}:", node.unwrap_or_default()));
+            lines.extend(rights.unwrap_or_else(|| vec!["This user does not exist.".into()]));
         }
         lines
     }
@@ -426,9 +554,9 @@ impl DashboardDialect for RedisDashboard {
         self.role_grants_query(role)
     }
 
-    /// `ACL GETUSER` answers nil for a user that does not exist.
+    /// On every node: a change would create the user where it is missing.
     fn role_exists(&self, result: &QueryResult) -> bool {
-        result.rows.iter().any(|row| row.len() > 1)
+        by_node(result).iter().all(|(_, reply)| role_rights(reply).is_some())
     }
 
     fn grants_change_roles(&self) -> bool {
@@ -438,7 +566,8 @@ impl DashboardDialect for RedisDashboard {
     fn grant_note(&self) -> Option<&'static str> {
         Some(
             "These rights hold for the whole server, not for one database. Changes last until the \
-             server restarts unless they are saved with ACL SAVE or CONFIG REWRITE.",
+             server restarts unless they are saved with ACL SAVE or CONFIG REWRITE. In a \
+             cluster, a change goes to every primary, but not to the replicas.",
         )
     }
 
@@ -613,6 +742,106 @@ Replication connected_slaves 2";
         let blocked = &sessions[2];
         assert_eq!((blocked.user.as_str(), blocked.state.as_str()), ("", "blocked"));
         assert!(!blocked.is_self && !blocked.query.contains("name="), "{}", blocked.query);
+    }
+
+    /// The replies of the nodes of a cluster, as the driver joins them.
+    fn cluster(replies: &[(&str, QueryResult)]) -> QueryResult {
+        let columns = &replies[0].1.columns;
+        let names = columns.iter().map(|c| c.name.as_str()).chain(["node"]).collect::<Vec<_>>();
+        let of = |(node, reply): &(&str, QueryResult)| {
+            let row = |row: &Vec<Value>| [row.clone(), vec![text(node)]].concat();
+            reply.rows.iter().map(row).collect::<Vec<_>>()
+        };
+        result(&names, replies.iter().flat_map(of).collect())
+    }
+
+    #[test]
+    fn sessions_of_a_cluster_name_their_node_and_have_no_kill() {
+        let nodes = [("h1:1", reply(text(CLIENTS))), ("h2:2", reply(text(CLIENTS)))];
+        let sessions = REDIS_DASHBOARD.parse_sessions(&cluster(&nodes));
+        assert_eq!(sessions.len(), 6);
+        let keys: std::collections::HashSet<String> = sessions.iter().map(|s| s.key()).collect();
+        assert_eq!(keys.len(), 6);
+        assert_eq!((&*sessions[4].id, sessions[4].node.as_deref()), ("12", Some("h2:2")));
+        assert!(sessions[4].action_refusal().unwrap().contains("redis-cli"));
+        let single = REDIS_DASHBOARD.parse_sessions(&reply(text(CLIENTS)));
+        assert_eq!((single[0].key(), single[0].action_refusal()), ("11".into(), None));
+    }
+
+    #[test]
+    fn metrics_of_a_cluster_cover_every_node() {
+        let second = INFO
+            .replace("8.0.1", "8.2.0")
+            .replace("uptime_in_seconds 7200", "uptime_in_seconds 90000")
+            .replace("aof_enabled 1", "aof_enabled 0")
+            .replace("bgsave_status ok", "bgsave_status err")
+            .replace("rdb_last_save_time 1798381767", "rdb_last_save_time 1798378167");
+        let nodes = [("h1:1", info(INFO)), ("h2:2", info(&second))];
+        let found = REDIS_DASHBOARD.parse_metrics(&[], Some(&cluster(&nodes)), None);
+        assert_eq!((found.total_connections, found.max_connections), (24, Some(20_000)));
+        assert_eq!(found.uptime_secs, Some(7200));
+        assert_eq!(found.server_version.as_deref(), Some("Redis 8.0.1, 8.2.0"));
+        for (label, value) in [
+            ("Memory", "3.0 MiB"),
+            ("Ops/s", "84"),
+            ("Hit rate", "75%"),
+            ("Role", "2 primaries, 4 replicas"),
+            ("Last save", "oldest 2h 0m ago"),
+            ("Unsaved changes", "10"),
+            ("AOF", "on for 1 of 2 nodes"),
+        ] {
+            assert_eq!(extra(&found, label), Some(value), "{label}");
+        }
+        assert_eq!(found.problems, ["h2:2: The last RDB save failed."]);
+    }
+
+    #[test]
+    fn output_of_a_cluster_names_the_nodes() {
+        let started = |node| (node, reply(text("Background saving started")));
+        let reply = cluster(&[started("h1:1"), started("h2:2")]);
+        let lines = REDIS_DASHBOARD.format_output(MaintenanceOp::RedisBgSave, &reply);
+        assert_eq!(lines[1], "h2:2: Background saving started");
+
+        let entry = json!([1, 1_700_000_000, 12, ["GET", "k"], "10.0.0.1:5", "app"]);
+        let log = |node| (node, list(vec![Value::Json(entry.clone())]));
+        let odd = ("h3:3", list(vec![text("odd")]));
+        let lines = REDIS_DASHBOARD.format_output(
+            MaintenanceOp::RedisSlowLog,
+            &cluster(&[log("h1:1"), log("h2:2"), odd]),
+        );
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].starts_with("Node  Time"), "{}", lines[0]);
+        assert!(lines[2].starts_with("h2:2  ") && lines[2].ends_with("GET k"), "{}", lines[2]);
+        assert_eq!(lines[3], "h3:3  odd");
+    }
+
+    #[test]
+    fn users_of_a_cluster_are_listed_once() {
+        let acl = |lines: &[&str]| list(lines.iter().map(|line| text(line)).collect());
+        let nodes = [
+            ("h1:1", acl(&["user default on ~* +@all", "user bob on ~* +@all"])),
+            ("h2:2", acl(&["user default on ~* +@all", "user bob off ~* +get"])),
+        ];
+        let roles = REDIS_DASHBOARD.parse_roles(&cluster(&nodes));
+        let shown: Vec<_> =
+            roles.iter().map(|r| (&*r.name, r.can_login, r.is_superuser)).collect();
+        assert_eq!(shown, [("default", true, true), ("bob", false, false)]);
+
+        let user = |commands: &str| {
+            list(vec![text("flags"), Value::Json(json!(["on"])), text("commands"), text(commands)])
+        };
+        let gone = || result(&["reply"], vec![vec![Value::Null]]);
+        let same = cluster(&[("h1:1", user("+@all")), ("h2:2", user("+@all"))]);
+        assert_eq!(REDIS_DASHBOARD.parse_role_grants(&same), ["Flags: on", "Commands: +@all"]);
+        assert!(REDIS_DASHBOARD.role_exists(&same));
+        // A change would create the user on the second node.
+        let half = cluster(&[("h1:1", user("+get")), ("h2:2", gone())]);
+        assert!(!REDIS_DASHBOARD.role_exists(&half));
+        let lines = REDIS_DASHBOARD.parse_role_grants(&half);
+        assert!(lines[0].contains("do not agree"), "{lines:?}");
+        assert_eq!(lines[4..], ["On h2:2:", "This user does not exist."]);
+        let none = cluster(&[("h1:1", gone()), ("h2:2", gone())]);
+        assert_eq!(REDIS_DASHBOARD.parse_role_grants(&none), ["This user no longer exists."]);
     }
 
     #[test]

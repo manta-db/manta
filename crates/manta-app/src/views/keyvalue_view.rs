@@ -353,6 +353,7 @@ impl KeyValueView {
         cx.notify();
         match loaded {
             Loaded::Nothing => return,
+            Loaded::Restarted => return self.run(cx),
             Loaded::Added => {}
             Loaded::Replaced => self.scroll_to_top(),
         }

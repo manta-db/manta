@@ -19,6 +19,8 @@ mod trino;
 
 pub use dialect::{DashboardDialect, dashboard_dialect};
 
+use std::collections::HashMap;
+
 use crate::grid::split_object_ref;
 use manta_core::connection::{AccessMode, EngineKind};
 use manta_core::driver::{QueryResult, Value};
@@ -69,6 +71,26 @@ pub struct ServerSession {
     pub query: String,
     pub is_self: bool,
     pub is_active: bool,
+    /// The node of a cluster that has this session. Another node can use the same ID.
+    pub node: Option<String>,
+}
+
+impl ServerSession {
+    /// The ID, which is unique with the node.
+    pub fn key(&self) -> String {
+        match &self.node {
+            Some(node) => format!("{} on {node}", self.id),
+            None => self.id.clone(),
+        }
+    }
+
+    /// Why no action can be taken against this session, whatever the access mode.
+    pub fn action_refusal(&self) -> Option<&'static str> {
+        self.node.as_ref().map(|_| {
+            "Not available in a cluster, because an ID means another client on each node. Use \
+             redis-cli with the address of the node."
+        })
+    }
 }
 
 /// High-level summary metrics shown above the session list.
@@ -257,9 +279,10 @@ pub fn filter_sessions<'a>(
                 || s.state.to_ascii_lowercase().contains(&needle)
                 || s.command.to_ascii_lowercase().contains(&needle)
                 || s.query.to_ascii_lowercase().contains(&needle)
-                || s.client_addr
-                    .as_deref()
-                    .is_some_and(|c| c.to_ascii_lowercase().contains(&needle))
+                || [&s.client_addr, &s.node]
+                    .into_iter()
+                    .flatten()
+                    .any(|text| text.to_ascii_lowercase().contains(&needle))
         })
         .collect()
 }
@@ -275,6 +298,29 @@ pub fn sessions_note(matching: usize) -> Option<String> {
              in the menu to narrow the list."
         )
     })
+}
+
+/// Cuts a list that is too long, and says so. Each node of a cluster keeps the same share.
+pub fn cut_sessions(sessions: &mut Vec<&ServerSession>) -> Option<String> {
+    let matching = sessions.len();
+    let mut shown: HashMap<Option<&str>, usize> = HashMap::new();
+    sessions.iter().for_each(|s| *shown.entry(s.node.as_deref()).or_default() = 0);
+    let nodes = shown.len();
+    if nodes < 2 || matching <= MAX_LISTED_SESSIONS {
+        sessions.truncate(MAX_LISTED_SESSIONS);
+        return sessions_note(matching);
+    }
+    let share = (MAX_LISTED_SESSIONS / nodes).max(1);
+    sessions.retain(|s| {
+        let count = shown.entry(s.node.as_deref()).or_default();
+        *count += 1;
+        *count <= share
+    });
+    Some(format!(
+        "{} of {matching} sessions are listed, up to {share} of each node. Use Find Sessions in \
+         the menu to narrow the list.",
+        sessions.len()
+    ))
 }
 
 // ---------------------------------------------------------------- maintenance
@@ -941,6 +987,32 @@ mod tests {
     fn a_long_session_list_says_that_it_is_cut() {
         assert_eq!(sessions_note(MAX_LISTED_SESSIONS), None);
         assert!(sessions_note(3412).unwrap().contains("200 of 3412"));
+
+        let session = |node: Option<&str>| ServerSession {
+            node: node.map(String::from),
+            ..parse_sessions(
+                EngineKind::Redis,
+                &QueryResult { rows: vec![vec![Value::Text("id=1".into())]], ..Default::default() },
+            )
+            .remove(0)
+        };
+        let cut = |nodes: &[(Option<&str>, usize)]| {
+            let all: Vec<ServerSession> =
+                nodes.iter().flat_map(|(node, n)| vec![session(*node); *n]).collect();
+            let mut shown = all.iter().collect::<Vec<_>>();
+            let note = cut_sessions(&mut shown);
+            let counts: Vec<usize> = nodes
+                .iter()
+                .map(|(node, _)| shown.iter().filter(|s| s.node.as_deref() == *node).count())
+                .collect();
+            (counts, note)
+        };
+        assert_eq!(cut(&[(None, 3412)]), (vec![200], sessions_note(3412)));
+        assert_eq!(cut(&[(Some("a"), 100), (Some("b"), 100)]), (vec![100, 100], None));
+        // Each node of a cluster stays in the list.
+        let (counts, note) = cut(&[(Some("a"), 900), (Some("b"), 30), (Some("c"), 300)]);
+        assert_eq!(counts, [66, 30, 66]);
+        assert!(note.unwrap().starts_with("162 of 1230 sessions are listed, up to 66 of each"));
     }
 
     #[test]
@@ -1325,6 +1397,7 @@ mod tests {
             query: "SELECT 1".into(),
             is_self: false,
             is_active: true,
+            node: None,
         };
         assert_eq!(filter_sessions(&[session], false, "JOB-ABC").len(), 1);
     }

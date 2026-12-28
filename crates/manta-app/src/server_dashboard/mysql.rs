@@ -104,6 +104,7 @@ impl DashboardDialect for MySqlDashboard {
                     query: val_str(row, 7),
                     is_self: val_bool(row, 8),
                     is_active,
+                    node: None,
                 })
             })
             .collect()

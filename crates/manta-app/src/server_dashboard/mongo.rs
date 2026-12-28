@@ -250,6 +250,7 @@ impl DashboardDialect for MongoDashboard {
                     query,
                     is_self,
                     is_active: active,
+                    node: None,
                 })
             })
             .collect()

@@ -30,7 +30,7 @@ databricks = ["http-driver"]
 athena = ["http-driver"]
 http-driver = ["dep:reqwest"]
 mssql = ["dep:tiberius", "dep:tokio-util", "dep:futures-util", "dep:chrono"]
-redis = ["dep:redis", "dep:socket2", "dep:tokio-rustls"]
+redis = ["dep:futures-util", "dep:redis", "dep:socket2", "dep:tokio-rustls"]
 mongodb = ["dep:mongodb", "dep:futures-util"]
 sqlcipher = ["dep:rusqlite", "rusqlite/bundled-sqlcipher-vendored-openssl"]
 
@@ -47,7 +47,7 @@ keyring = { version = "3", features = ["apple-native", "windows-native", "sync-s
 manta-core = { path = "../manta-core" }
 mongodb = { version = "3.10", optional = true, default-features = false, features = ["compat-3-0-0", "rustls-tls", "dns-resolver"] }
 mysql_async = { version = "0.37", optional = true, default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12"] }
-redis = { version = "1.8", optional = true, default-features = false, features = ["tokio-comp"] }
+redis = { version = "1.8", optional = true, default-features = false, features = ["tokio-comp", "cluster"] }
 regex = "1"
 reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls-manual-roots", "gzip", "json", "http2"] }
 ring = "0.17"

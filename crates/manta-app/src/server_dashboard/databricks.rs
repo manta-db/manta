@@ -126,6 +126,7 @@ impl DashboardDialect for DatabricksDashboard {
                     query,
                     is_self,
                     is_active,
+                    node: None,
                 })
             })
             .collect()

@@ -759,8 +759,19 @@ impl RedisDriver {
             return Ok(KvApplyOutcome::Applied);
         }
         validate(&change)?;
-        let mut conn = self.pool.dedicated(db).await?;
-        let reason = match check(&mut conn, &change).await? {
+        let result = match self.save_change(db, &change).await {
+            // The key belongs to another node of the cluster now, and nothing was saved.
+            Err(e) if self.pool.moved(&change.key, &e).await? => {
+                self.save_change(db, &change).await
+            }
+            result => result,
+        };
+        result.map_err(|e| self.pool.explain(e))
+    }
+
+    async fn save_change(&self, db: u32, change: &KvKeyChange) -> Result<KvApplyOutcome> {
+        let mut conn = self.pool.dedicated(db, &change.key).await?;
+        let reason = match check(&mut conn, change).await? {
             Ok(commands) if self.commit(conn, &commands).await? => {
                 return Ok(KvApplyOutcome::Applied);
             }
@@ -783,14 +794,36 @@ impl RedisDriver {
                 matches!(row, RowMutation::Update(_)) && row_cells(row).contains_key("value");
             *keys.entry(key).or_default() |= changes_value;
         }
+        if !self.pool.share_a_slot(&row_keys) {
+            return Err(rejected(
+                "these rows belong to different slots of the cluster, which cannot be saved in one \
+                 transaction. Nothing was saved. Save them one at a time"
+                    .into(),
+            ));
+        }
+        let result = match self.save_rows(db, rows, &row_keys, &keys).await {
+            Err(e) if self.pool.moved(&row_keys[0], &e).await? => {
+                self.save_rows(db, rows, &row_keys, &keys).await
+            }
+            result => result,
+        };
+        result.map_err(|e| self.pool.explain(e))
+    }
 
-        let mut conn = self.pool.dedicated(db).await?;
+    async fn save_rows(
+        &self,
+        db: u32,
+        rows: &[RowMutation],
+        row_keys: &[KvBytes],
+        keys: &BTreeMap<&KvBytes, bool>,
+    ) -> Result<u64> {
+        let mut conn = self.pool.dedicated(db, &row_keys[0]).await?;
         let mut reads = pipe();
         reads.ignore_errors().cmd("WATCH");
         for key in keys.keys() {
             reads.arg(&key.0);
         }
-        for (key, changes_value) in &keys {
+        for (key, changes_value) in keys {
             reads.cmd("TYPE").arg(&key.0).cmd("PTTL").arg(&key.0);
             if *changes_value {
                 reads.cmd("GET").arg(&key.0);
@@ -804,7 +837,7 @@ impl RedisDriver {
         for (key, changes_value) in keys {
             let kv_type = KvType::from_reply(&parse::<String>(next())?);
             let ttl: i64 = parse(next())?;
-            let text = if changes_value { next() } else { Reply::Nil };
+            let text = if *changes_value { next() } else { Reply::Nil };
             let state = match kv_type {
                 Some(kv_type) if ttl != GONE => RowState {
                     // `GET` is an error for other types.
@@ -818,12 +851,12 @@ impl RedisDriver {
                 },
                 _ => RowState::default(),
             };
-            states.insert(key, state);
+            states.insert(*key, state);
         }
 
         let mut commands = Commands::new();
         let mut changed = 0;
-        for (row, key) in rows.iter().zip(&row_keys) {
+        for (row, key) in rows.iter().zip(row_keys) {
             let row = row_commands(row, key, states.entry(key).or_default())?;
             changed += u64::from(!row.is_empty());
             commands.extend(row);
@@ -847,10 +880,18 @@ impl RedisDriver {
         for key in keys {
             pipe.cmd("UNLINK").arg(&key.0);
         }
-        let (mut deleted, mut failed) = (0, None);
+        let (mut deleted, mut failed) = (0, None::<(&KvBytes, String)>);
         for (key, reply) in keys.iter().zip(self.pool.write_pipe(db, &pipe).await?) {
             match refusal(&reply) {
-                Some(why) => drop(failed.get_or_insert((key, why))),
+                // An unknown result matters more than a refusal: it changes what the count means.
+                Some(why)
+                    if failed.as_ref().is_none_or(|(_, first)| {
+                        why.contains(MAYBE_SAVED) && !first.contains(MAYBE_SAVED)
+                    }) =>
+                {
+                    failed = Some((key, why));
+                }
+                Some(_) => {}
                 None => deleted += parse::<u64>(reply)?,
             }
         }

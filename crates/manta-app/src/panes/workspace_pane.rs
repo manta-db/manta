@@ -207,7 +207,8 @@ fn render_agent_error_banner(
     )
 }
 
-/// Shown while a new CLI tab waits for Sentinel, which can take a while during a failover.
+/// Shown while a new CLI tab waits for Sentinel or a node of a cluster, which can take a while
+/// during a failover.
 fn render_finding_primary_banner(shell: &Shell, cx: &mut Context<Shell>) -> Option<Div> {
     let p = palette(cx);
     (shell.finding_primary > 0).then(|| {
@@ -218,7 +219,7 @@ fn render_finding_primary_banner(shell: &Shell, cx: &mut Context<Shell>) -> Opti
             .border_color(rgb(p.border))
             .type_role(TypeRole::Body)
             .text_color(rgb(p.muted))
-            .child("Asking Sentinel for the primary. The CLI opens when it is found…")
+            .child("Looking for the server to connect to. The CLI opens when it is found…")
     })
 }
 

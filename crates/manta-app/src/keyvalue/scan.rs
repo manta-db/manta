@@ -10,6 +10,8 @@ use super::keys::KeyList;
 const SCAN_KEYS: usize = 500;
 /// A click this soon after the end of a scan was meant for Stop.
 const LATE_CLICK: Duration = Duration::from_millis(500);
+/// How often a scan starts again because the slots of the cluster changed.
+const MAX_RESTARTS: usize = 5;
 
 /// What a click on the Scan/Stop button does.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -25,6 +27,8 @@ pub enum Loaded {
     Nothing,
     Added,
     Replaced,
+    /// The scan starts again. The loaded keys stay until its first page.
+    Restarted,
 }
 
 /// The loaded keys of one search and the scan that loads them.
@@ -49,6 +53,8 @@ pub struct KeyScan {
     waiting: bool,
     /// The last scan was stopped.
     stopped: bool,
+    /// How often this scan started again because the cluster changed.
+    restarts: usize,
 }
 
 impl KeyScan {
@@ -68,6 +74,16 @@ impl KeyScan {
             shown: false,
             waiting: false,
             stopped: false,
+            restarts: 0,
+        }
+    }
+
+    /// Tells that the scan started again by itself.
+    pub fn notice(&self) -> Option<&'static str> {
+        match self.running {
+            _ if self.restarts == 0 => None,
+            true => Some("The cluster changed. Scanning again."),
+            false => Some("The cluster changed. The keys were scanned again."),
         }
     }
 
@@ -114,6 +130,7 @@ impl KeyScan {
         self.error = None;
         self.refresh = false;
         (self.running, self.waiting, self.stopped) = (false, false, false);
+        self.restarts = 0;
         self.ticket += 1;
     }
 
@@ -196,6 +213,22 @@ impl KeyScan {
                 return Loaded::Nothing;
             }
         };
+        if page.restart {
+            self.refresh = true;
+            if self.restarts == MAX_RESTARTS {
+                self.restarts = 0;
+                self.error = Some(
+                    "The cluster keeps moving slots between its nodes, so a scan could miss keys. \
+                     Try again when the move has ended."
+                        .into(),
+                );
+                self.end(now);
+                return Loaded::Nothing;
+            }
+            self.restarts += 1;
+            self.goal = self.goal.max(self.list.status().loaded);
+            return Loaded::Restarted;
+        }
         let replaced = std::mem::take(&mut self.refresh);
         if replaced {
             self.generation = self.list.begin(&self.pattern);
@@ -205,7 +238,8 @@ impl KeyScan {
         if self.list.status().next_target(self.goal).is_none() {
             self.end(now);
         }
-        match replaced {
+        // After a restart, the list stays where the user scrolled it.
+        match replaced && self.restarts == 0 {
             true => Loaded::Replaced,
             false => Loaded::Added,
         }
@@ -223,6 +257,7 @@ impl KeyScan {
     fn run(&mut self) {
         self.error = None;
         self.stopped = false;
+        self.restarts = 0;
         let more = self.refresh || self.list.status().next_target(self.goal).is_some();
         self.running = more && self.shown;
         self.waiting = more && !self.shown;
@@ -300,6 +335,52 @@ mod tests {
         let second = answer(&mut scan, Ok(page(7_200..7_500, Some("n2"))));
         assert_eq!((second, scan.list.status().loaded), (Loaded::Added, 500));
         assert_eq!(asks(&mut scan), None);
+    }
+
+    #[test]
+    fn a_changed_cluster_is_scanned_again() {
+        let changed = || KvScanPage { restart: true, ..page(0..0, None) };
+        let mut scan = loaded();
+        scan.start("key:*".into(), Some(KvType::String));
+        answer(&mut scan, Ok(page(0..500, Some("c1"))));
+        scan.load_more(5_000);
+        answer(&mut scan, Ok(page(500..3_000, Some("c2"))));
+        assert_eq!(scan.notice(), None);
+
+        assert_eq!(answer(&mut scan, Ok(changed())), Loaded::Restarted);
+        assert_eq!(scan.notice(), Some("The cluster changed. Scanning again."));
+        assert_eq!(scan.list.status().loaded, 3_000, "the keys stay until the first page");
+        let (ticket, request) = scan.request().unwrap();
+        assert_eq!((request.cursor, request.type_filter), (None, Some(KvType::String)));
+        assert_eq!(request.pattern, KvBytes("key:*".into()));
+        // The scroll position stays, and as many keys come back.
+        let first = scan.finish(ticket, Ok(page(0..500, Some("n1"))), Instant::now());
+        assert_eq!((first, scan.list.status().loaded), (Loaded::Added, 500));
+        assert_eq!(asks(&mut scan), Some((Some("n1".into()), 5_000)));
+        answer(&mut scan, Ok(page(500..5_500, None)));
+        assert!(!scan.running() && scan.notice().unwrap().ends_with("scanned again."));
+
+        scan.start("key:*".into(), Some(KvType::String));
+        assert_eq!(scan.notice(), None);
+        for _ in 0..MAX_RESTARTS {
+            assert_eq!(answer(&mut scan, Ok(changed())), Loaded::Restarted);
+        }
+        assert_eq!(answer(&mut scan, Ok(changed())), Loaded::Nothing);
+        assert!(!scan.running() && scan.error.as_ref().unwrap().contains("keeps moving slots"));
+        assert_eq!(scan.list.status().loaded, 5_500);
+        scan.retry();
+        assert_eq!(asks(&mut scan), FROM_THE_START);
+    }
+
+    #[test]
+    fn a_stopped_restart_goes_on_from_the_old_position() {
+        let mut scan = loaded();
+        scan.load_more(500);
+        answer(&mut scan, Ok(KvScanPage { restart: true, ..page(0..0, None) }));
+        scan.stop(Instant::now());
+        scan.load_more(500);
+        // The driver sees that the cluster is another one and asks for the restart again.
+        assert_eq!(asks(&mut scan), c1(500));
     }
 
     #[test]

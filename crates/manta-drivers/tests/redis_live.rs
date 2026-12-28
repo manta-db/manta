@@ -1,7 +1,8 @@
 //! Live Redis test. Run with:
 //! `MANTA_TEST_REDIS_URL=redis://127.0.0.1:6379 cargo test -p manta-drivers --test redis_live -- --ignored`
 //!
-//! The Sentinel test needs the servers of `docker/redis-compose.yml`, which says how to run it.
+//! The Sentinel and Cluster tests need the servers of `docker/redis-compose.yml`, which says how to
+//! run them.
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::pin;
@@ -1404,4 +1405,340 @@ async fn live_sentinel_failover() {
     run(&drv, &all).await;
     assert!(found > 0);
     assert_eq!(first, Value::Int(found));
+}
+
+/// The tests on the cluster change its slots, so they run one after the other.
+static CLUSTER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A driver for the cluster of `MANTA_TEST_REDIS_CLUSTER`, whose first seed does not answer.
+async fn connect_to_cluster() -> Option<RedisDriver> {
+    let nodes = std::env::var("MANTA_TEST_REDIS_CLUSTER").unwrap_or_default();
+    if nodes.is_empty() {
+        eprintln!("skipped: MANTA_TEST_REDIS_CLUSTER is not set");
+        return None;
+    }
+    let mut cfg = ConnectionConfig::new("cluster-live", EngineKind::Redis, EnvTag::Local);
+    cfg.host = Some("127.0.0.1".into());
+    cfg.port = Some(1);
+    cfg.engine_options = Some(EngineOptions::Redis {
+        topology: KvTopology::Cluster,
+        extra_nodes: nodes.split(',').map(String::from).collect(),
+        sentinel_master: None,
+        sentinel_uses_auth: false,
+        key_separator: None,
+    });
+    let secrets = ResolvedSecrets::default();
+    let first = resolve_primary(&cfg, &secrets).await.unwrap();
+    assert_eq!(Ok(first), parse_node(nodes.split(',').next().unwrap(), 6379));
+    Some(connect_with(&cfg, &secrets).await)
+}
+
+/// Runs a command in the only database of a cluster.
+async fn run_db0(drv: &RedisDriver, command: &str) -> manta_core::Result<Vec<Vec<Value>>> {
+    drv.execute_write("db0", command).await.map(|reply| reply.rows)
+}
+
+async fn one_db0(drv: &RedisDriver, command: &str) -> Value {
+    let rows = run_db0(drv, command).await.unwrap_or_else(|e| panic!("{command}: {e}"));
+    rows[0][0].clone()
+}
+
+fn scan_all(prefix: &str, cursor: Option<String>) -> KvScanRequest {
+    let pattern = bytes(&format!("{prefix}*"));
+    KvScanRequest { pattern, type_filter: None, cursor, target: 500 }
+}
+
+/// The names that a complete scan finds, with repeated ones, and how often it started again.
+async fn scan_names(drv: &RedisDriver, prefix: &str) -> (Vec<KvBytes>, usize) {
+    let (mut names, mut cursor, mut restarts) = (Vec::new(), None, 0);
+    loop {
+        let page = drv.kv_scan("db0", scan_all(prefix, cursor)).await.unwrap();
+        if page.restart {
+            restarts += 1;
+            names.clear();
+        }
+        names.extend(page.keys.into_iter().map(|info| info.key));
+        cursor = page.next_cursor;
+        if cursor.is_none() && !page.restart {
+            return (names, restarts);
+        }
+    }
+}
+
+async fn delete_all(drv: &RedisDriver, prefix: &str) -> u64 {
+    let mut deleted = 0;
+    let (names, _) = scan_names(drv, prefix).await;
+    for keys in names.chunks(500) {
+        deleted += drv.kv_delete("db0", keys).await.unwrap();
+    }
+    deleted
+}
+
+/// Creates `<prefix><n>` for each `n` below `count`, with the value `v<n>`.
+async fn fill(drv: &RedisDriver, prefix: &str, count: usize) {
+    let sets = |n: usize| async move { run_db0(drv, &format!("SET {prefix}{n} v{n}")).await };
+    for start in (0..count).step_by(200) {
+        let end = count.min(start + 200);
+        for result in futures_util::future::join_all((start..end).map(sets)).await {
+            result.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Redis Cluster"]
+async fn live_cluster_reads_and_writes_across_slots() {
+    let _one = CLUSTER.lock().await;
+    let Some(drv) = connect_to_cluster().await else { return };
+    let prefix = format!("{}:", unique_prefix());
+    fill(&drv, &prefix, 10_000).await;
+
+    let (mut names, restarts) = scan_names(&drv, &prefix).await;
+    let found = names.len();
+    names.sort();
+    names.dedup();
+    println!("{found} names of 10,000 keys, {restarts} restarts");
+    assert_eq!((names.len(), restarts), (10_000, 0));
+    let page = drv.kv_scan("db0", scan_all(&prefix, None)).await.unwrap();
+    assert!(page.total_keys >= 10_000);
+
+    // Backup and restore: the same data comes back.
+    let mut dumps = Vec::new();
+    for keys in names.chunks(500) {
+        dumps.extend(drv.kv_dump("db0", keys).await.unwrap());
+    }
+    assert_eq!(dumps.len(), 10_000);
+    assert!(dumps.iter().zip(&names).all(|(dump, name)| dump.key == *name));
+    assert_eq!(delete_all(&drv, &prefix).await, 10_000);
+    assert_eq!(scan_names(&drv, &prefix).await.0, []);
+    for entries in dumps.chunks(500) {
+        let outcome = drv.kv_restore("db0", entries, false).await.unwrap();
+        assert_eq!((outcome.restored, outcome.skipped, outcome.failed), (entries.len() as u64, 0, vec![]));
+    }
+    for keys in names.chunks(500).zip(dumps.chunks(500)) {
+        assert_eq!(drv.kv_dump("db0", keys.0).await.unwrap(), keys.1);
+    }
+
+    // Edits on every node.
+    for n in 0..30 {
+        let key = format!("{prefix}{n}");
+        let ops = vec![set_string(Some(&format!("v{n}")), "edited")];
+        let change = KvKeyChange { key: bytes(&key), expected: Some(KvType::String), ops };
+        assert_eq!(drv.kv_apply("db0", change).await.unwrap(), KvApplyOutcome::Applied);
+        assert_eq!(one_db0(&drv, &format!("GET {key}")).await, text("edited"));
+    }
+    let rename = async |key: &str, to: &str| {
+        let ops = vec![rename(to)];
+        let change = KvKeyChange { key: bytes(key), expected: Some(KvType::String), ops };
+        drv.kv_apply("db0", change).await
+    };
+    let key = format!("{prefix}1");
+    let within = format!("{{{key}}}:renamed");
+    assert_eq!(rename(&key, &within).await.unwrap(), KvApplyOutcome::Applied);
+    let error = rename(&within, &format!("{prefix}other")).await.unwrap_err().to_string();
+    assert!(error.contains("CROSSSLOT"), "{error}");
+    assert_eq!(one_db0(&drv, &format!("GET {within}")).await, text("edited"));
+
+    let update = |n: usize| update(&format!("{prefix}{n}"), "value", "grid");
+    let error = drv.apply_mutations("db0", &prefix, &[update(3), update(4)]).await.unwrap_err();
+    assert!(error.to_string().contains("one at a time"), "{error}");
+    assert_eq!(one_db0(&drv, &format!("GET {prefix}3")).await, text("edited"));
+    assert_eq!(drv.apply_mutations("db0", &prefix, &[update(3)]).await.unwrap(), 1);
+    assert_eq!(one_db0(&drv, &format!("GET {prefix}3")).await, text("grid"));
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let source =
+        ReadSource::Object { object: format!("{prefix}*"), filter: None, sort: Vec::new() };
+    let read = drv.stream_read("db0", source, 500, tx);
+    let (rows, ()) = tokio::join!(read, async { while rx.recv().await.is_some() {} });
+    // The renamed key starts with a brace.
+    assert_eq!(rows.unwrap(), 9_999);
+    assert_eq!(delete_all(&drv, &prefix).await, 9_999);
+    assert_eq!(delete_all(&drv, &format!("{{{prefix}")).await, 1);
+}
+
+#[tokio::test]
+#[ignore = "needs Redis Cluster"]
+async fn live_cluster_commands_reach_the_right_nodes() {
+    let _one = CLUSTER.lock().await;
+    let Some(drv) = connect_to_cluster().await else { return };
+    let prefix = format!("{}:", unique_prefix());
+    fill(&drv, &prefix, 100).await;
+    assert_eq!(drv.list_databases().await.unwrap(), ["db0"]);
+    let read = async |command: &str| drv.execute_read("db0", command, None).await;
+
+    let keys = read(&format!("KEYS {prefix}*")).await.unwrap();
+    assert_eq!(keys.rows.len(), 100);
+    let Value::Int(size) = read("DBSIZE").await.unwrap().rows[0][0] else { panic!("no number") };
+    assert!(size >= 100);
+    let mut lists = Vec::new();
+    for command in ["INFO server", "CLIENT LIST", "ACL LIST", "CONFIG GET maxmemory"] {
+        let table = read(command).await.unwrap();
+        assert_eq!(table.columns.last().unwrap().name, "node", "{command}");
+        let nodes = table.rows.iter().map(|row| row.last().unwrap().to_string());
+        lists.push(nodes.collect::<std::collections::BTreeSet<_>>());
+    }
+    assert!(lists.iter().all(|nodes| nodes.len() == 3 && *nodes == lists[0]), "{lists:?}");
+
+    // A setting reaches every primary.
+    let old = read("CONFIG GET slowlog-max-len").await.unwrap().rows;
+    let set = async |value: &str| run_db0(&drv, &format!("CONFIG SET slowlog-max-len {value}")).await;
+    assert_eq!(set("77").await.unwrap().len(), 3);
+    let now = read("CONFIG GET slowlog-max-len").await.unwrap().rows;
+    assert_eq!(now.iter().filter(|row| row.contains(&text("77"))).count(), 3, "{now:?}");
+    let old = old.iter().flatten().map(Value::to_string).find(|v| v.parse::<u64>().is_ok_and(|n| n > 2));
+    set(&old.unwrap()).await.unwrap();
+
+    let error = read(&format!("MGET {prefix}1 {prefix}2")).await.unwrap_err().to_string();
+    assert!(error.contains("CROSSSLOT"), "{error}");
+    run_db0(&drv, &format!("MSET {{{prefix}t}}a 1 {{{prefix}t}}b 2")).await.unwrap();
+    let both = read(&format!("MGET {{{prefix}t}}a {{{prefix}t}}b")).await.unwrap();
+    assert_eq!(both.rows.len(), 2);
+    let script = format!("EVAL \"return redis.call('GET', KEYS[1])\" 1 {prefix}7");
+    assert_eq!(one_db0(&drv, &script).await, text("v7"));
+    for refused in ["CLIENT KILL ID 1", "EVAL \"return 1\" 0", "DEBUG SLEEP 0", "SHUTDOWN"] {
+        let error = run_db0(&drv, refused).await.unwrap_err().to_string();
+        assert!(error.contains("redis-cli"), "{refused}: {error}");
+    }
+    assert!(read("SCAN 0").await.unwrap_err().to_string().contains("key browser"));
+    assert_eq!(delete_all(&drv, &prefix).await + delete_all(&drv, &format!("{{{prefix}")).await, 102);
+}
+
+/// Moves one slot with keys from its node to another one, and back.
+#[tokio::test]
+#[ignore = "needs Redis Cluster"]
+async fn live_cluster_slot_moves_while_a_scan_runs() {
+    let _one = CLUSTER.lock().await;
+    let Some(drv) = connect_to_cluster().await else { return };
+    let prefix = format!("{}:", unique_prefix());
+    fill(&drv, &prefix, 3_000).await;
+    let tagged = format!("{{{prefix}tag}}");
+    fill(&drv, &tagged, 300).await;
+    let slot = one_db0(&drv, &format!("CLUSTER KEYSLOT {tagged}")).await.to_string();
+
+    // The primaries, each with a connection of its own: address, ID and driver.
+    let mut primaries = Vec::new();
+    let view = connect_to(("127.0.0.1".into(), 17000), None).await;
+    let nodes = one_db0(&view, "CLUSTER NODES").await.to_string();
+    for line in nodes.lines().filter(|line| line.contains("master") && line.contains('-')) {
+        let parts: Vec<&str> = line.split(' ').collect();
+        let address = parse_node(parts[1].split('@').next().unwrap(), 0).unwrap();
+        let node = connect_to(address.clone(), None).await;
+        primaries.push((address, parts[0].to_string(), node));
+    }
+    assert_eq!(primaries.len(), 3, "{nodes}");
+    let owner = {
+        let mut owner = None;
+        for (i, (.., node)) in primaries.iter().enumerate() {
+            if run_db0(node, &format!("GET {tagged}1")).await.is_ok() {
+                owner = Some(i);
+            }
+        }
+        owner.expect("an owner")
+    };
+    let primary = drv.kv_primary("db0").await.unwrap();
+
+    for (from, to) in [(owner, (owner + 1) % 3), ((owner + 1) % 3, owner)] {
+        let ((_, from_id, source), (address, to_id, target)) = (&primaries[from], &primaries[to]);
+        let first = drv.kv_scan("db0", scan_all(&prefix, None)).await.unwrap();
+        run_db0(target, &format!("CLUSTER SETSLOT {slot} IMPORTING {from_id}")).await.unwrap();
+        run_db0(source, &format!("CLUSTER SETSLOT {slot} MIGRATING {to_id}")).await.unwrap();
+        // Half of the keys have moved.
+        let migrate = async |keys: std::ops::Range<usize>| {
+            let keys: Vec<String> = keys.map(|n| format!("{tagged}{n}")).collect();
+            let keys = keys.join(" ");
+            let (host, port) = address;
+            let line = format!("MIGRATE {host} {port} \"\" 0 5000 KEYS {keys}");
+            run_db0(source, &line).await.unwrap();
+        };
+        migrate(0..150).await;
+        for n in [3, 200] {
+            let value = drv.execute_read("db0", &format!("GET {tagged}{n}"), None).await.unwrap();
+            assert_eq!(value.rows[0][0], text(&format!("v{n}")));
+        }
+        let error = run_db0(&drv, &format!("SET {tagged}3 lost")).await.unwrap_err().to_string();
+        assert!(error.contains("Try again"), "{error}");
+        let keys = [3, 200].map(|n| bytes(&format!("{tagged}{n}")));
+        assert_eq!(drv.kv_dump("db0", &keys).await.unwrap().len(), 2);
+        let ops = vec![set_string(Some("v3"), "lost")];
+        let change = KvKeyChange { key: keys[0].clone(), expected: Some(KvType::String), ops };
+        let error = drv.kv_apply("db0", change).await.unwrap_err().to_string();
+        assert!(error.contains("Try again"), "{error}");
+        // A whole scan finds every key in the middle of the move.
+        let (mut names, _) = scan_names(&drv, &tagged).await;
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 300);
+
+        migrate(150..300).await;
+        for (.., node) in &primaries {
+            run_db0(node, &format!("CLUSTER SETSLOT {slot} NODE {to_id}")).await.unwrap();
+        }
+        // The scan from before the move cannot go on.
+        assert!(first.next_cursor.is_some());
+        let page = drv.kv_scan("db0", scan_all(&prefix, first.next_cursor)).await.unwrap();
+        assert!(page.restart, "{page:?}");
+        let (mut names, _) = scan_names(&drv, &prefix).await;
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 3_000);
+        assert_eq!(one_db0(&drv, &format!("GET {tagged}3")).await, text("v3"));
+        assert_eq!(run_db0(&drv, &format!("SET {tagged}3 v3")).await.unwrap().len(), 1);
+    }
+    // No data was lost, so a restore may go on.
+    assert_eq!(drv.kv_primary("db0").await.unwrap(), primary);
+    assert_eq!(delete_all(&drv, &tagged).await, 300);
+    assert_eq!(delete_all(&drv, &prefix).await, 3_000);
+}
+
+/// The replica of the first shard takes over during a restore, and gives its slots back.
+#[tokio::test]
+#[ignore = "needs Redis Cluster"]
+async fn live_cluster_failover_is_noticed() {
+    let _one = CLUSTER.lock().await;
+    let Some(drv) = connect_to_cluster().await else { return };
+    let prefix = format!("{}:", unique_prefix());
+    run_db0(&drv, &format!("SET {prefix}one 1")).await.unwrap();
+    let dump = drv.kv_dump("db0", &[bytes(&format!("{prefix}one"))]).await.unwrap().remove(0);
+    let becomes_primary = async |port: u16| {
+        let node = connect_to(("127.0.0.1".into(), port), None).await;
+        eventually("no takeover", async || {
+            // It refuses while it is still copying. A second command would start the takeover again.
+            run_db0(&node, "CLUSTER FAILOVER").await.ok()?;
+            for _ in 0..60 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let role = node.execute_read("db0", "ROLE", None).await.ok()?;
+                if format!("{:?}", role.rows).contains("master") {
+                    return Some(());
+                }
+            }
+            None
+        })
+        .await;
+    };
+    let mut restored = 0;
+    for port in [17003, 17000] {
+        let primary = drv.kv_primary("db0").await.unwrap();
+        let restore = async {
+            loop {
+                let name = |n| bytes(&format!("{prefix}{}", restored + n));
+                let entries: Vec<KvDumpEntry> =
+                    (0..50).map(|n| KvDumpEntry { key: name(n), ..dump.clone() }).collect();
+                let outcome = drv.kv_restore("db0", &entries, false).await.unwrap();
+                assert_eq!((outcome.restored, outcome.failed), (50, vec![]));
+                restored += 50;
+                if drv.kv_primary("db0").await.unwrap() != primary {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::join!(becomes_primary(port), restore);
+    }
+    let (mut names, _) = scan_names(&drv, &prefix).await;
+    names.sort();
+    names.dedup();
+    println!("restored {restored} keys, of which {} are there", names.len() - 1);
+    assert_eq!(names.len(), restored + 1);
+    assert_eq!(delete_all(&drv, &prefix).await as usize, restored + 1);
 }

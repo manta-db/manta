@@ -508,7 +508,7 @@ pub struct Shell {
     pub(crate) focus: FocusHandle,
     /// Why the last agent launch failed, shown above the workspace.
     agent_error: Option<String>,
-    /// How many new CLI tabs wait until Sentinel names the primary.
+    /// How many new CLI tabs wait until Sentinel names the primary, or a cluster node answers.
     finding_primary: usize,
     /// The account sign-in running in the background (Claude Code, Codex), if any.
     account_login: Option<(LoginView, LoginRun)>,
@@ -2646,9 +2646,14 @@ impl Shell {
         let data_dir = self.services.data_dir.clone();
         let conn_for_job = conn.clone();
         let database = key.database.clone();
-        let uses_sentinel = conn.kv_topology() == KvTopology::Sentinel;
+        // Where the CLI starts: the primary that Sentinel names, or a cluster node that answers.
+        let node = match conn.kv_topology() {
+            KvTopology::Standalone => None,
+            KvTopology::Cluster => Some("a node of the cluster"),
+            KvTopology::Sentinel => Some("the primary"),
+        };
         // The pane of an asleep tab already says that it starts.
-        let shows_wait = uses_sentinel && into.is_none();
+        let shows_wait = node.is_some() && into.is_none();
         let (asks, asked) = tokio::sync::oneshot::channel();
 
         let job = self.services.runtime.spawn(async move {
@@ -2672,11 +2677,11 @@ impl Shell {
             .map_err(|e| format!("Secret load task failed: {e}"))?
             .map_err(|e| format!("Could not prepare the connection: {e}"))?;
 
-            if uses_sentinel {
+            if let Some(node) = node {
                 let _ = asks.send(());
                 let (host, port) = manta_drivers::redis::resolve_primary(&conn_for_job, &secrets)
                     .await
-                    .map_err(|e| format!("Could not find the primary: {e}"))?;
+                    .map_err(|e| format!("Could not find {node}: {e}"))?;
                 (conn_for_job.host, conn_for_job.port) = (Some(host), Some(port));
             }
 

@@ -37,14 +37,16 @@ use tokio::sync::mpsc::Sender;
 use crate::ssh::SshTunnelManager;
 
 mod apply;
+mod cluster;
 mod connect;
 #[cfg(test)]
 mod mock;
 mod reply;
 mod scan;
 
-use connect::{Connector, Pool, command, hide_password, redis_error};
-use reply::{info_rows, to_query_result};
+use cluster::Pool;
+use connect::{Connector, hide_password, redis_error};
+use reply::info_rows;
 use scan::VALUE_BATCH;
 
 const SCAN_LIMIT: usize = 2_000;
@@ -88,7 +90,7 @@ impl RedisDriver {
         ssh: Arc<SshTunnelManager>,
     ) -> Result<Self> {
         let drv = Self {
-            pool: Pool::new(Connector::new(cfg, secrets, &ssh).await?),
+            pool: Pool::new(Connector::new(cfg, secrets, &ssh).await?).await?,
             default_db: default_db_index(cfg),
             topology: cfg.kv_topology(),
             key_separator: cfg.key_separator().into(),
@@ -194,6 +196,9 @@ impl DriverAdapter for RedisDriver {
     }
 
     async fn list_databases(&self) -> Result<Vec<String>> {
+        if self.topology == KvTopology::Cluster {
+            return Ok(vec!["db0".into()]);
+        }
         let mut databases = cmd("CONFIG");
         databases.arg("GET").arg("databases");
         let count = match self.pool.read(self.default_db, &databases).await {
@@ -229,7 +234,8 @@ impl DriverAdapter for RedisDriver {
             cursor: None,
             target: SCHEMA_KEYS,
         };
-        let (mut keys, _, _) = self.scan_names(db_idx, &scan).await?;
+        // A scan that has to start again found nothing. The next look at the schema does.
+        let mut keys = self.scan_names(db_idx, &scan).await?.keys;
         keys.truncate(SCHEMA_KEYS);
         let mut prefixes: BTreeMap<String, usize> = BTreeMap::new();
         let separator = self.key_separator.as_bytes();
@@ -276,21 +282,8 @@ impl DriverAdapter for RedisDriver {
         let start = Instant::now();
         let db_idx = self.db_index(database);
 
-        let mut scan = KvScanRequest {
-            pattern: KvBytes(key_pattern(&req.object, req.filter.as_deref()).into()),
-            type_filter: None,
-            cursor: None,
-            target: SCAN_LIMIT,
-        };
-        let mut keys = Vec::new();
-        loop {
-            let (found, next, _) = self.scan_names(db_idx, &scan).await?;
-            keys.extend(found);
-            scan.cursor = next;
-            if scan.cursor.is_none() || keys.len() >= SCAN_LIMIT {
-                break;
-            }
-        }
+        let pattern = key_pattern(&req.object, req.filter.as_deref());
+        let mut keys = self.all_names(db_idx, &pattern, SCAN_LIMIT).await?;
         keys.truncate(SCAN_LIMIT);
         keys.sort();
         keys.dedup();
@@ -349,15 +342,7 @@ impl DriverAdapter for RedisDriver {
             )));
         }
         let args = parse_cli_args(query.trim())?;
-
-        let start = Instant::now();
-        let reply = self.pool.read(self.db_index(database), &command(&args)).await?;
-        Ok(to_query_result(
-            &args,
-            reply,
-            start.elapsed().as_millis() as u64,
-            limit,
-        ))
+        self.pool.typed(self.db_index(database), &args, false, limit).await
     }
 
     /// Rows come in the order of the scan: sorting them would need every row in memory.
@@ -402,15 +387,7 @@ impl DriverAdapter for RedisDriver {
             return Err(MantaError::SessionSwitchBlocked(reason));
         }
         let args = parse_cli_args(statement.trim())?;
-
-        let start = Instant::now();
-        let reply = self.pool.write(self.db_index(database), &command(&args)).await?;
-        let mut qr = to_query_result(
-            &args,
-            reply,
-            start.elapsed().as_millis() as u64,
-            None,
-        );
+        let mut qr = self.pool.typed(self.db_index(database), &args, true, None).await?;
         qr.rows_affected = 1;
         Ok(qr)
     }
@@ -636,20 +613,6 @@ mod tests {
         assert_eq!(added.rows[0][0], Value::Text("carol".into()));
 
         handle.abort();
-    }
-
-    #[tokio::test]
-    async fn cluster_is_refused_before_a_connection() {
-        let (port, mock, _server) = spawn_mock_redis().await;
-        let options = serde_json::from_str(r#"{"kind":"redis","topology":"cluster"}"#).unwrap();
-        let refused = connect_with(port, ResolvedSecrets::default(), Some(options)).await;
-        match refused.err() {
-            Some(MantaError::Unsupported(m)) => {
-                assert_eq!(m, "Redis Cluster is not supported yet.")
-            }
-            other => panic!("{other:?}"),
-        }
-        assert_eq!(mock.connections(), 0);
     }
 
     #[tokio::test]
@@ -1391,7 +1354,7 @@ mod tests {
     async fn close_ends_every_connection() {
         let (drv, mock, _server) = connect_mock().await;
         get(&drv, "db3", "k").await.unwrap();
-        let mut dedicated = drv.pool.dedicated(0).await.unwrap();
+        let mut dedicated = drv.pool.dedicated(0, &KvBytes("k".into())).await.unwrap();
         let open_connections = async |count| {
             while mock.open_connections() != count {
                 tokio::time::sleep(Duration::from_millis(5)).await;

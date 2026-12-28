@@ -433,18 +433,22 @@ pub fn type_filters(json: bool) -> impl Iterator<Item = (&'static str, KvType)> 
 }
 
 /// The number of keys per database in the reply to `INFO keyspace`, which leaves out databases
-/// without keys.
+/// without keys. Each node of a cluster has rows of its own.
 pub fn keyspace_counts(info: &QueryResult) -> HashMap<String, u64> {
     let count = |row: &Vec<Value>| {
-        let [_, Value::Text(database), Value::Text(stats)] = row.as_slice() else {
+        let [_, Value::Text(database), Value::Text(stats), ..] = row.as_slice() else {
             return None;
         };
         let keys = stats
             .split(',')
             .find_map(|stat| stat.strip_prefix("keys="))?;
-        Some((database.clone(), keys.parse().ok()?))
+        Some((database.clone(), keys.parse::<u64>().ok()?))
     };
-    info.rows.iter().filter_map(count).collect()
+    let mut counts = HashMap::new();
+    for (database, keys) in info.rows.iter().filter_map(count) {
+        *counts.entry(database).or_default() += keys;
+    }
+    counts
 }
 
 #[cfg(test)]
@@ -1114,6 +1118,11 @@ mod tests {
             counts,
             HashMap::from([("db0".into(), 1_003_421), ("db12".into(), 2)])
         );
+        let of_node = |keys: &str, node: &str| {
+            [row("Keyspace", "db0", keys), vec![Value::Text(node.into())]].concat()
+        };
+        let cluster = table(vec![of_node("keys=2", "h1:7000"), of_node("keys=3", "h2:7000")]);
+        assert_eq!(keyspace_counts(&cluster), HashMap::from([("db0".into(), 5)]));
         assert!(keyspace_counts(&table(Vec::new())).is_empty());
     }
 

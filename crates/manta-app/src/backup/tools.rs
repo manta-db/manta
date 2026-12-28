@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use manta_core::connection::{
     AccessMode, ConnectionConfig, EngineKind, EngineOptions, HttpAuthMode, ResolvedSecrets,
 };
+use manta_core::keyvalue::KvTopology;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
 use super::dialect::{CliCommandContext, backup_dialect, interactive_cli_dialect};
@@ -1242,6 +1243,11 @@ pub(super) fn append_redis_connection(
     args: &mut Vec<String>,
     env: &mut Vec<(String, String)>,
 ) -> Result<(), String> {
+    // Go to the node that serves a key.
+    match cfg.kv_topology() {
+        KvTopology::Cluster => args.push("-c".into()),
+        KvTopology::Standalone | KvTopology::Sentinel => {}
+    }
     let mut option = |name: &str, value: String| args.extend([name.to_string(), value]);
     let host = cfg
         .host
@@ -2678,9 +2684,9 @@ mod tests {
         assert!(refusal(&redis, &options(sentinel)).unwrap().contains("changed"));
         options(sentinel)(&mut redis);
         assert_eq!(refusal(&redis, &|_| {}), None);
-        // `redis-cli` would talk to one node only.
         options(r#"{"kind":"redis","topology":"cluster"}"#)(&mut redis);
-        assert_eq!(refusal(&redis, &|_| {}), Some("Redis Cluster is not supported yet."));
+        assert_eq!(refusal(&redis, &|_| {}), None);
+        assert!(refusal(&redis, &options(sentinel)).unwrap().contains("changed"));
 
         // Built as Read-Only: a CLI with its own read-only mode starts, `redis-cli` does not.
         let [mut postgres, mut redis] = [EngineKind::Postgres, EngineKind::Redis]

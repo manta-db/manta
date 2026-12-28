@@ -26,13 +26,13 @@ use manta_app::server_dashboard::{
     DashboardSubTab, GrantAction, GrantScopeKind, MaintenanceOp, MaintenanceScope, OpScopeKind,
     Privilege, ServerMetrics, ServerRole, ServerSession, SessionAction, available_ops,
     available_privileges, build_grant_sql, build_maintenance_sql, build_session_action_sql,
-    MAX_LISTED_SESSIONS, check_grant_access, check_maintenance_access, check_session_action,
-    connected_user_query, default_sub_tab, fallback_roles_query, filter_sessions, format_duration,
+    check_grant_access, check_maintenance_access, check_session_action, connected_user_query,
+    cut_sessions, default_sub_tab, fallback_roles_query, filter_sessions, format_duration,
     format_maintenance_output, format_uptime, grant_note, grant_warning, grants_change_roles,
     metrics_query, metrics_row_limit, optional_status_query, parse_connected_user, parse_metrics,
     parse_role_grants, parse_roles, parse_sessions, preview_sql, prune_privileges_for_scope,
     role_check_query, role_exists, role_grants_query, roles_query, session_action_problem,
-    sessions_note, sessions_query, users_error,
+    sessions_query, users_error,
 };
 use manta_app::ui::chrome::{
     TypeStyleExt, empty_state, partition_toolbar_actions, segmented_switch, sub_strip_frame,
@@ -330,7 +330,7 @@ impl ServerDashboardView {
         let Loadable::Ready((all, _)) = &self.sessions else {
             return None;
         };
-        let sel = all.iter().find(|s| s.id == sid)?;
+        let sel = all.iter().find(|s| s.key() == sid)?;
         let p = palette(cx);
         let mono = mono_font(cx);
         let full_sql = sel.query.clone();
@@ -386,7 +386,7 @@ impl ServerDashboardView {
                                     .font_family(mono.clone())
                                     .type_role(TypeRole::SectionTitle)
                                     .text_color(rgb(p.text))
-                                    .child(format!("Session #{}", sel.id)),
+                                    .child(format!("Session #{}", sel.key())),
                             )
                             .when(sel.is_self, |d| {
                                 d.child(pill(
@@ -1372,12 +1372,13 @@ impl ServerDashboardView {
             )),
             Loadable::Ready((all, metrics)) => {
                 let mut filtered = filter_sessions(all, self.active_only, &search);
-                let cut_note = sessions_note(filtered.len());
-                filtered.truncate(MAX_LISTED_SESSIONS);
+                let cut_note = cut_sessions(&mut filtered);
+                let has_nodes = all.iter().any(|s| s.node.is_some());
                 let key_value = self.is_key_value();
                 // Redis numbers every client since its start.
                 let id_width = px(if key_value { 120. } else { 72. });
                 let actions_width = px(if key_value { 64. } else { 152. });
+                let place_width = px(if has_nodes { 170. } else { 110. });
                 let mono = mono_font(cx);
 
                 let metric_item = |label: &str, value: String, value_color: u32| {
@@ -1462,7 +1463,11 @@ impl ServerDashboardView {
                     .text_color(rgb(p.text))
                     .child(div().w(id_width).child("ID"))
                     .child(div().w(px(110.)).child("User"))
-                    .child(div().w(px(110.)).child("Database"))
+                    // A cluster has only one database.
+                    .child(match has_nodes {
+                        true => div().w(place_width).child("Node"),
+                        false => div().w(place_width).child("Database"),
+                    })
                     .child(div().w(px(110.)).child("State"))
                     .child(div().w(px(76.)).child(if key_value { "Age" } else { "Duration" }))
                     .child(div().flex_1().min_w_0().child(if key_value { "Client" } else { "Query" }))
@@ -1480,7 +1485,7 @@ impl ServerDashboardView {
                     rows_col = rows_col.child(empty_state(p, "No matching sessions."));
                 } else {
                     for (idx, s) in filtered.into_iter().enumerate() {
-                        let sid = s.id.clone();
+                        let sid = s.key();
                         let is_self = s.is_self;
                         let is_selected =
                             self.selected_session.as_deref() == Some(sid.as_str());
@@ -1503,14 +1508,16 @@ impl ServerDashboardView {
                             preview_sql(&s.query, MAX_PREVIEW_CHARS)
                         };
                         let id_label = if is_self {
-                            format!("{sid} (self)")
+                            format!("{} (self)", s.id)
                         } else {
-                            sid.clone()
+                            s.id.clone()
                         };
-                        let disable_actions = read_only || is_self || self.action_busy;
+                        let refusal = s.action_refusal();
+                        let disable_actions =
+                            read_only || is_self || self.action_busy || refusal.is_some();
                         let sid_row = sid.clone();
-                        let sid_cancel = sid.clone();
-                        let sid_kill = sid.clone();
+                        let sid_cancel = s.id.clone();
+                        let sid_kill = s.id.clone();
 
                         rows_col = rows_col.child(
                             div()
@@ -1556,11 +1563,11 @@ impl ServerDashboardView {
                                 )
                                 .child(
                                     div()
-                                        .w(px(110.))
+                                        .w(place_width)
                                         .type_role(TypeRole::Body)
                                         .text_color(rgb(p.muted))
                                         .truncate()
-                                        .child(s.database.clone()),
+                                        .child(s.node.as_ref().unwrap_or(&s.database).clone()),
                                 )
                                 .child(
                                     div()
@@ -1621,6 +1628,7 @@ impl ServerDashboardView {
                                                 None,
                                             )
                                             .disabled(disable_actions)
+                                            .when_some(refusal, |b, why| b.tooltip(why))
                                             .on_click(cx.listener(
                                                 move |this, _: &ClickEvent, _, cx| {
                                                     cx.stop_propagation();

@@ -152,6 +152,7 @@ impl DashboardDialect for TrinoDashboard {
                     query,
                     is_self,
                     is_active,
+                    node: None,
                 })
             })
             .collect()
