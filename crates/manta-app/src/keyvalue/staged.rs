@@ -324,9 +324,36 @@ pub enum KvElement {
 pub struct StagedKey {
     key: KvBytes,
     kv_type: KvType,
-    /// Every `stage` call, so that `undo` can replay all but the last one.
-    calls: Vec<KvOp>,
+    /// Every `stage` call, so that `undo` can replay all but the last one. An edit of the whole
+    /// value lacks its old text if that is `loaded`.
+    calls: Vec<Call>,
+    /// The old text of the first edit of the whole value. It can be large, so it is kept once.
+    loaded: Option<Vec<u8>>,
     ops: Vec<KvOp>,
+}
+
+#[derive(Debug)]
+struct Call {
+    op: KvOp,
+    replaces_loaded: bool,
+}
+
+/// Takes the old text out of an edit of the whole value.
+fn take_old(op: &mut KvOp) -> Option<Vec<u8>> {
+    match op {
+        KvOp::SetString { old, .. } => old.take().map(|old| old.0),
+        KvOp::SetJson { old, .. } => old.take().map(String::into_bytes),
+        _ => None,
+    }
+}
+
+/// The opposite of [`take_old`].
+fn put_old(op: &mut KvOp, text: Vec<u8>) {
+    match op {
+        KvOp::SetString { old, .. } => *old = Some(KvBytes(text)),
+        KvOp::SetJson { old, .. } => *old = String::from_utf8(text).ok(),
+        _ => {}
+    }
 }
 
 impl StagedKey {
@@ -335,12 +362,25 @@ impl StagedKey {
             key,
             kv_type,
             calls: Vec::new(),
+            loaded: None,
             ops: Vec::new(),
         }
     }
 
-    pub fn stage(&mut self, op: KvOp) {
-        self.calls.push(op.clone());
+    pub fn stage(&mut self, mut op: KvOp) {
+        let old = take_old(&mut op);
+        if self.loaded.is_none() {
+            self.loaded.clone_from(&old);
+        }
+        let replaces_loaded = old.is_some() && old == self.loaded;
+        let mut call = Call { op: op.clone(), replaces_loaded };
+        if let Some(old) = old {
+            if !replaces_loaded {
+                put_old(&mut call.op, old.clone());
+            }
+            put_old(&mut op, old);
+        }
+        self.calls.push(call);
         self.apply(op);
     }
 
@@ -349,9 +389,19 @@ impl StagedKey {
             return false;
         }
         self.ops.clear();
-        for op in self.calls.clone() {
+        let calls = std::mem::take(&mut self.calls);
+        for call in &calls {
+            let mut op = call.op.clone();
+            // `merge` takes the old text from the op that is there already.
+            if call.replaces_loaded
+                && self.op_for(&KvElement::Whole).is_none()
+                && let Some(old) = &self.loaded
+            {
+                put_old(&mut op, old.clone());
+            }
             self.apply(op);
         }
+        self.calls = calls;
         true
     }
 
@@ -713,6 +763,43 @@ mod tests {
             front: true,
         };
         assert_eq!(staged(&[gone, push.clone()]), [push]);
+    }
+
+    #[test]
+    fn the_old_text_of_a_large_value_is_kept_once() {
+        let old = "x".repeat(1_000);
+        let json = |old: Option<&str>, new: usize| KvOp::SetJson {
+            old: old.map(String::from),
+            new: new.to_string(),
+        };
+        let string = |old: Option<&str>, new: usize| KvOp::SetString {
+            old: old.map(bytes),
+            new: bytes(&new.to_string()),
+        };
+        let run = |kv_type: KvType, op: &dyn Fn(Option<&str>, usize) -> KvOp| {
+            let mut key = StagedKey::new(bytes("k"), kv_type);
+            for new in 0..50 {
+                key.stage(op(Some(&old), new));
+            }
+            let kept: usize = key.calls.iter().map(|call| format!("{call:?}").len()).sum();
+            assert!(kept < 50 * 200, "{kept}");
+            // Back to the loaded text and away again: the next edit needs the old text itself.
+            key.stage(KvOp::DeleteKey);
+            key.stage(op(Some(&old), 99));
+            assert_eq!(key.ops(), [op(Some(&old), 99)]);
+            assert!(key.undo() && key.undo() && key.undo());
+            assert_eq!(key.ops(), [op(Some(&old), 48)]);
+            // Another old text, or none, is not taken for the first one.
+            for other in [Some("y"), None] {
+                key.stage(KvOp::DeleteKey);
+                key.stage(op(other, 7));
+                key.stage(KvOp::SetTtl { ttl_ms: None });
+                assert!(key.undo());
+                assert_eq!(key.ops(), [op(other, 7)]);
+            }
+        };
+        run(KvType::Json, &json);
+        run(KvType::String, &string);
     }
 
     #[test]
