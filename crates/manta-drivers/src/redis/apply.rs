@@ -448,9 +448,10 @@ async fn check(
     let mut restored = Commands::new();
     if !edited.is_empty() {
         // Dragonfly ends a time of n seconds during the second after it, and tells it as n + 1.
-        let (expire, extra, ttls) = match (field_ttls(next())?, field_ttls(next())?) {
-            (Some(ms), _) => ("HPEXPIRE", 0, ms),
-            (None, seconds) => ("HEXPIRE", 1, seconds.unwrap_or_default()),
+        let (ms, seconds) = (next(), next());
+        let (expire, extra, ttls) = match field_ttls(ms)? {
+            Some(ms) => ("HPEXPIRE", 0, ms),
+            None => ("HEXPIRE", 1, field_ttls(seconds)?.unwrap_or_default()),
         };
         for (field, ttl) in edited.iter().zip(ttls) {
             if ttl == GONE {
@@ -1474,6 +1475,20 @@ mod tests {
             let commands: Vec<String> = mock.commands().iter().map(|c| c.join(" ")).collect();
             assert_eq!(commands.iter().find(|c| c.contains("EXPIRE")).map(|c| &**c), sent);
         }
+        // `HPTTL` told the exact time, so `HTTL` does not matter.
+        let (drv, mock, _server) = connect_mock().await;
+        mock.script(|c| {
+            let reply = match c[0].as_str() {
+                "HGET" => "$3\r\nold\r\n",
+                "HTTL" => "-NOPERM User x has no permissions to run the 'httl' command\r\n",
+                _ => return None,
+            };
+            Some((reply.into(), NO_DELAY))
+        });
+        let ops = vec![set_field(Some("old"))];
+        let outcome = apply(&drv, "user:2", Some(KvType::Hash), ops).await;
+        assert_eq!(outcome.unwrap(), KvApplyOutcome::Applied);
+        assert_eq!(mock.times("HPEXPIRE user:2 5000 FIELDS 1 f"), 1);
         // The field expired after `HGET`. `HSET` would bring it back for good.
         let (drv, mock, _server) = connect_mock().await;
         answer_field(&mock, "*1\r\n:-2\r\n");

@@ -1235,6 +1235,29 @@ async fn live_a_delete_during_scans_is_saved_or_an_error() {
     assert!(lies.is_empty(), "{lies:?}");
 }
 
+/// The exact times come from `HPTTL`. `HTTL` is only for servers without it.
+#[tokio::test]
+#[ignore = "needs a live Redis"]
+async fn live_a_user_without_httl_saves_a_field() {
+    let admin = connect().await;
+    if !knows(&admin, "HPTTL").await {
+        return;
+    }
+    let key = format!("{}:fields", unique_prefix());
+    run(&admin, &format!("HSET {key} a 1")).await;
+    run(&admin, &format!("HEXPIRE {key} 600 FIELDS 1 a")).await;
+    let (page, saved) = as_user(&admin, "-httl", async |drv: RedisDriver| {
+        let page = read_all(&drv, &bytes(&key), None, 10).await;
+        (page, apply(&drv, &key, Some(KvType::Hash), vec![set_field("a", Some("1"), "2")]).await)
+    })
+    .await;
+    assert_eq!(saved.unwrap(), KvApplyOutcome::Applied);
+    assert!(format!("{page:?}").contains("ttl_ms: Some("), "{page:?}");
+    let ttl = column(&admin, &format!("HTTL {key} FIELDS 1 a"), 1).await;
+    assert!((500..=600).contains(&ttl[0].parse::<i64>().unwrap()), "{ttl:?}");
+    run(&admin, &format!("DEL {key}")).await;
+}
+
 #[tokio::test]
 #[ignore = "needs a live Redis"]
 async fn live_every_other_change_is_checked_and_saved() {
