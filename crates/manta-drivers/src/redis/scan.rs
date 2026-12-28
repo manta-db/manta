@@ -23,7 +23,9 @@ pub(super) const SCAN_COUNT: usize = 500;
 /// `COUNT` doubles up to this while rounds find fewer than [`FEW_MATCHES`] items.
 const MAX_SCAN_COUNT: usize = 10_000;
 const FEW_MATCHES: usize = 50;
-pub(super) const TIME_BUDGET: Duration = Duration::from_secs(1);
+/// A page ends with the first round trip that finishes after this. The rest is for that round trip:
+/// a scan has to report its progress each second.
+pub(super) const TIME_BUDGET: Duration = Duration::from_millis(850);
 /// The longest JSON text that is opened.
 const MAX_JSON_TEXT: u64 = 10 * 1024 * 1024;
 /// A document that needs more memory on the server is refused without loading it. The text can be

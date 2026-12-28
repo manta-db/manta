@@ -216,24 +216,25 @@ In the app, from the handling of the click until the window has built the frame 
 
 | Action | Target | Local | +50 ms |
 |---|---|---|---|
-| First 500 keys for `*` (20 runs) | under 300 ms | 20 / 38 ms as a list, 17 / 22 ms as a tree | 117 / 125 ms as a tree |
+| First 500 keys for `*` (20 runs) | under 300 ms | 18 / 22 ms as a list, 14 / 21 ms as a tree | 121 / 125 ms as a tree |
 | First page of the big hash, 200 fields (20 runs) | under 200 ms | 18 / 24 ms | 169 / 175 ms |
-| A pattern that matches nothing: time between two progress reports | at most 1 s | met: the whole scan takes 322 / 353 ms (20 runs) | **missed:** 1,092 / 1,105 ms (35 reports in 5 scans) |
-| Stop during that scan (20 runs) | at once | not measured, the scan is too short | 11 / 16 ms, and no page came after it |
+| A pattern that matches nothing: time between two progress reports | at most 1 s | the whole scan takes 294 / 314 ms (20 runs) | 928 / 935 ms (40 reports in 5 scans) |
+| Stop during that scan (12 runs) | at once | not measured, the scan is too short | 10 / 16 ms, and no page came after it |
 | Scrolling 100,000 loaded keys, wheel and scrollbar | no visible stutter | 4.3 / 6.6 ms for each frame as a list (370 frames), 4.1 / 6.1 ms as a tree (369 frames) | same, nothing is sent |
 
 - The frames were drawn in software on a virtual screen. The times are the work of the app for a frame (build, layout, paint) without the graphics card, so nobody has looked at the scrolling on a real screen. At 60 Hz a frame has 16.7 ms.
-- The missed target: `TIME_BUDGET` ends a page after 1 s, but only between two round trips. The last round trip comes on top.
+- `TIME_BUDGET` ends a page after 850 ms, but only between two round trips. The last round trip comes on top, so a connection with more than about 100 ms of delay reports less often than each second (calculated, not measured). With a budget of 1 s, the time between two reports was 1,092 / 1,105 ms.
+- The rows for the big hash and for scrolling were measured before the budget changed from 1 s to 850 ms. Neither uses it up.
 - Each "Load more" of 5,000 keys updates the list on the UI thread. That took 16 / 30 ms while the list grew to 100,000 keys.
 
 In the driver only:
 
 | Call | Local | +50 ms |
 |---|---|---|
-| `kv_scan`, first 500 keys, new connection (20 runs) | 1.6 / 5.0 ms | 106 / 108 ms |
-| `kv_read`, first page of the big hash, new connection (20 runs) | 1.3 / 3.8 ms | 208 / 210 ms |
-| the same, second read (20 runs) | 0.7 / 1.1 ms | 156 / 157 ms |
-| `kv_scan`, a pattern that matches nothing, each page | 235 / 248 ms (5 pages in 5 scans) | 1,074 / 1,091 ms (35 pages in 5 scans) |
+| `kv_scan`, first 500 keys, new connection (20 runs) | 1.6 / 2.8 ms | 107 / 107 ms |
+| `kv_read`, first page of the big hash, new connection (20 runs) | 1.1 / 2.0 ms | 209 / 210 ms |
+| the same, second read (20 runs) | 0.7 / 0.8 ms | 157 / 158 ms |
+| `kv_scan`, a pattern that matches nothing, each page | 229 / 246 ms (5 pages in 5 scans) | 912 / 923 ms (40 pages in 5 scans) |
 
 - The metadata of a batch takes one round trip (target: 1). `scan_uses_one_pipeline_for_metadata` checks it with a mock.
 - The first read on a new connection also asks for `kv_capabilities`. That is one more round trip, which the key tab has done before the user opens a key.
